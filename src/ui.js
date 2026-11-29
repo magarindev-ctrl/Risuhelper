@@ -216,6 +216,11 @@ class RisuHelperApp {
     this.pendingAttachments = [];
     this.lightboxImage = null;
     this._dragDepth = 0;
+    // Sequential tail deletion (recoverable until confirmed) & last-user edit/resend (v1.1.5)
+    this.deletedTailStash = [];
+    this.editingLastUser = false;
+    this.editingLastUserText = '';
+    this.editingLastUserAttachments = [];
     // Persistent saved conversations & Antigravity-style long-chat compaction state
     this.conversationStore = createEmptyStore();
     this.activeConversationId = null;
@@ -612,12 +617,16 @@ class RisuHelperApp {
       this.showToast('응답 생성 중에는 새 대화를 시작할 수 없습니다.');
       return;
     }
+    if (saveCurrent && this.deletedTailStash.length > 0) {
+      this._clearTailRecoveryState({ restore: true });
+    }
     if (saveCurrent && (this.messages.length > 0 || this.conversationSummary || this.conversationCustomTitle)) {
       await this.syncActiveConversationToStore({ touchTimestamp: false, persistNow: true });
     }
     this.activeConversationId = null;
     this.messages = [];
     this.pendingAttachments = [];
+    this._clearTailRecoveryState({ restore: false });
     this.closeImageLightbox({ render: false });
     this.conversationTitle = '';
     this.conversationCustomTitle = false;
@@ -643,6 +652,9 @@ class RisuHelperApp {
       return;
     }
     if (!id) return;
+    if (this.activeConversationId !== id && this.deletedTailStash.length > 0) {
+      this._clearTailRecoveryState({ restore: true });
+    }
     if (this.activeConversationId !== id && (this.messages.length > 0 || this.conversationSummary || this.conversationCustomTitle)) {
       await this.syncActiveConversationToStore({ touchTimestamp: false, persistNow: false });
     }
@@ -653,6 +665,7 @@ class RisuHelperApp {
     }
     this._hydrateConversationRecord(target);
     this.pendingAttachments = [];
+    this._clearTailRecoveryState({ restore: false });
     this.closeImageLightbox({ render: false });
     this.conversationStore = { ...this.conversationStore, activeId: target.id };
     this.conversationsPanelOpen = false;
@@ -1962,6 +1975,175 @@ class RisuHelperApp {
     }
   }
 
+  hasAppliedProposal(msg) {
+    if (!msg || msg.role !== 'assistant') return false;
+    return Array.isArray(msg.proposals) && msg.proposals.some(p => Boolean(p?.applied || p?.sent));
+  }
+
+  canDeleteLastMessage() {
+    if (this.busy || this.applyingGroup) {
+      return { ok: false, reason: '작업 진행 중에는 삭제할 수 없습니다.' };
+    }
+    if (!this.messages || this.messages.length === 0) {
+      return { ok: false, reason: '삭제할 대화가 없습니다.' };
+    }
+    const lastIdx = this.messages.length - 1;
+    const hasCompaction = Boolean(this.conversationSummary && this.conversationCompactedCount > 0);
+    if (hasCompaction && lastIdx < this.conversationCompactedCount) {
+      return { ok: false, reason: '이미 요약된 이전 대화는 삭제할 수 없습니다.' };
+    }
+    const lastMsg = this.messages[lastIdx];
+    if (this.hasAppliedProposal(lastMsg)) {
+      const hasUndoable = Array.isArray(lastMsg.proposals) && lastMsg.proposals.some(p => p?.applied && p?.undoId);
+      return {
+        ok: false,
+        reason: hasUndoable
+          ? '적용한 변경이 포함된 대화는 삭제할 수 없습니다. (되돌리기 후 삭제 가능)'
+          : '이미 적용된 변경이 포함된 대화 전까지만 삭제할 수 있습니다.',
+      };
+    }
+    return { ok: true, index: lastIdx, message: lastMsg };
+  }
+
+  _clearTailRecoveryState({ restore = false } = {}) {
+    if (restore && this.deletedTailStash.length > 0) {
+      while (this.deletedTailStash.length > 0) {
+        const entry = this.deletedTailStash.pop();
+        if (entry?.msg) this.messages.push(entry.msg);
+      }
+    }
+    this.deletedTailStash = [];
+    this.editingLastUser = false;
+    this.editingLastUserText = '';
+    this.editingLastUserAttachments = [];
+  }
+
+  deleteLastMessage() {
+    const check = this.canDeleteLastMessage();
+    if (!check.ok) {
+      this.showToast(check.reason);
+      return false;
+    }
+    const removed = this.messages.pop();
+    this.deletedTailStash.push({ msg: removed });
+    this.editingLastUser = false;
+    this.editingLastUserText = '';
+    this.editingLastUserAttachments = [];
+    const who = removed.role === 'user'
+      ? '사용자 메시지'
+      : removed.error
+        ? '실패한 응답'
+        : 'RisuHelper 응답';
+    this.showToast(`${who} 삭제됨 (확정 전 — 복구 가능 · ${this.deletedTailStash.length}건 대기)`);
+    return true;
+  }
+
+  restoreLastDeletedMessage() {
+    if (this.busy || this.deletedTailStash.length === 0) return false;
+    const entry = this.deletedTailStash.pop();
+    if (entry?.msg) this.messages.push(entry.msg);
+    this.editingLastUser = false;
+    this.editingLastUserText = '';
+    this.editingLastUserAttachments = [];
+    this.showToast('마지막 삭제를 복구했습니다.');
+    this.scrollChatToBottom();
+    return true;
+  }
+
+  restoreAllDeletedMessages() {
+    if (this.busy || this.deletedTailStash.length === 0) return false;
+    const count = this.deletedTailStash.length;
+    this._clearTailRecoveryState({ restore: true });
+    this.showToast(`삭제 대기 ${count}건을 모두 복구했습니다.`);
+    this.scrollChatToBottom();
+    return true;
+  }
+
+  async commitDeletedMessages() {
+    if (this.busy) return false;
+    const count = this.deletedTailStash.length;
+    this._clearTailRecoveryState({ restore: false });
+    await this.syncActiveConversationToStore({ touchTimestamp: true, persistNow: true });
+    this.showToast(count > 0 ? `✓ 대화 ${count}건 삭제를 확정했습니다.` : '삭제를 확정했습니다.');
+    return true;
+  }
+
+  startEditLastUserMessage() {
+    if (this.busy || this.messages.length === 0) return false;
+    const lastIdx = this.messages.length - 1;
+    const hasCompaction = Boolean(this.conversationSummary && this.conversationCompactedCount > 0);
+    if (hasCompaction && lastIdx < this.conversationCompactedCount) {
+      this.showToast('이미 요약된 메시지는 수정할 수 없습니다.');
+      return false;
+    }
+    const lastMsg = this.messages[lastIdx];
+    if (!lastMsg || lastMsg.role !== 'user') return false;
+    this.editingLastUser = true;
+    this.editingLastUserText = String(lastMsg.content ?? '');
+    this.editingLastUserAttachments = Array.isArray(lastMsg.attachments) ? [...lastMsg.attachments] : [];
+    this.render();
+    this.scrollChatToBottom();
+    return true;
+  }
+
+  cancelEditLastUserMessage() {
+    if (!this.editingLastUser) return;
+    this.editingLastUser = false;
+    this.editingLastUserText = '';
+    this.editingLastUserAttachments = [];
+    this.render();
+  }
+
+  removeEditingLastUserAttachment(id) {
+    if (!this.editingLastUser) return;
+    this.editingLastUserAttachments = this.editingLastUserAttachments.filter(a => a.id !== id);
+    this.render();
+  }
+
+  async submitEditedLastUserMessage(nextText = null) {
+    if (this.busy || this.messages.length === 0) return;
+    const lastMsg = this.messages[this.messages.length - 1];
+    if (!lastMsg || lastMsg.role !== 'user') return;
+    const rawText = nextText !== null
+      ? String(nextText)
+      : String(this.doc.querySelector('.rh-edit-user-textarea')?.value ?? this.editingLastUserText ?? '');
+    const trimmed = rawText.trim();
+    const nextAttachments = [...this.editingLastUserAttachments];
+    if (!trimmed && nextAttachments.length === 0) {
+      this.showToast('재송신할 메시지 내용이나 첨부 파일이 필요합니다.');
+      return;
+    }
+    this._clearTailRecoveryState({ restore: false });
+    this.messages.pop();
+    await this.sendMessage(trimmed, { attachments: nextAttachments });
+  }
+
+  async resendLastUserMessage() {
+    if (this.busy || this.messages.length === 0) return;
+    const lastMsg = this.messages[this.messages.length - 1];
+    if (!lastMsg || lastMsg.role !== 'user') return;
+    const text = String(lastMsg.content ?? '');
+    const attachments = Array.isArray(lastMsg.attachments) ? [...lastMsg.attachments] : [];
+    if (!text.trim() && attachments.length === 0) {
+      this.showToast('재송신할 메시지 내용이 비어 있습니다.');
+      return;
+    }
+    this._clearTailRecoveryState({ restore: false });
+    this.messages.pop();
+    await this.sendMessage(text, { attachments });
+  }
+
+  async retryFailedLastTurn() {
+    if (this.busy || this.messages.length < 2) return;
+    const lastMsg = this.messages[this.messages.length - 1];
+    const prevMsg = this.messages[this.messages.length - 2];
+    if (!lastMsg || lastMsg.role !== 'assistant' || !lastMsg.error) return;
+    if (!prevMsg || prevMsg.role !== 'user') return;
+    this._clearTailRecoveryState({ restore: false });
+    this.messages.pop();
+    await this.resendLastUserMessage();
+  }
+
   async sendMessage(text, opts = {}) {
     const trimmed = String(text || '').trim();
     const turnAttachments = Array.isArray(opts.attachments)
@@ -1969,6 +2151,8 @@ class RisuHelperApp {
       : [...this.pendingAttachments];
     if ((!trimmed && turnAttachments.length === 0) || this.busy) return;
     if (!opts.attachments) this.pendingAttachments = [];
+    // Sending a new or resent message finalizes any pending tail deletions and closes edit mode.
+    this._clearTailRecoveryState({ restore: false });
 
     await this.refreshContextSnapshot({ forceChatList: true });
     // A chat named in the request ("2번 채팅", its exact name) becomes the reference chat and
@@ -4105,10 +4289,106 @@ class RisuHelperApp {
     );
   }
 
+  renderLastUserEditor() {
+    const doc = this.doc;
+    const atts = Array.isArray(this.editingLastUserAttachments) ? this.editingLastUserAttachments : [];
+    const editArea = h(doc, 'textarea', {
+      class: 'rh-user-edit-textarea',
+      placeholder: '메시지를 수정한 뒤 재송신하세요 (Ctrl+Enter 재송신 · Esc 취소)',
+      value: this.editingLastUserText,
+      oninput: (e) => {
+        this.editingLastUserText = e?.target?.value ?? editArea.value;
+      },
+      onkeydown: (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+          e.preventDefault();
+          this.submitEditedLastUserMessage(editArea.value);
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          this.cancelEditLastUserMessage();
+        }
+      },
+    });
+    return h(doc, 'div', { class: 'rh-user-edit-box' },
+      atts.length > 0 && h(doc, 'div', { class: 'rh-user-edit-atts' },
+        ...atts.map(att => h(doc, 'span', {
+          class: 'rh-user-edit-att-chip',
+          title: att.name || '첨부',
+        },
+          h(doc, 'span', {}, `${attachmentIcon(att)} ${att.name || '첨부'}${att.kind === 'image' && !att.base64 ? ' (원본 없음)' : ''}`),
+          h(doc, 'button', {
+            type: 'button',
+            class: 'rh-user-edit-att-remove',
+            title: '이 첨부 제외',
+            onclick: () => this.removeEditingLastUserAttachment(att.id),
+          }, '×')
+        ))
+      ),
+      editArea,
+      h(doc, 'div', { class: 'rh-user-edit-actions' },
+        h(doc, 'button', {
+          type: 'button',
+          class: 'rh-btn primary rh-btn-resend-submit',
+          disabled: this.busy,
+          onclick: () => this.submitEditedLastUserMessage(editArea.value),
+        }, '🚀 수정 후 재송신'),
+        h(doc, 'button', {
+          type: 'button',
+          class: 'rh-btn ghost rh-btn-resend-cancel',
+          disabled: this.busy,
+          onclick: () => this.cancelEditLastUserMessage(),
+        }, '취소')
+      )
+    );
+  }
+
+  renderTailRecoveryBar() {
+    if (!this.deletedTailStash || this.deletedTailStash.length === 0) return null;
+    const doc = this.doc;
+    const delCheck = this.canDeleteLastMessage();
+    const count = this.deletedTailStash.length;
+    return h(doc, 'div', { class: 'rh-recovery-bar' },
+      h(doc, 'div', { class: 'rh-recovery-info' },
+        h(doc, 'span', { class: 'rh-recovery-title' }, `🗑️ 대화 ${count}건 삭제 대기 (확정 전 · 복구 가능)`),
+        !delCheck.ok && this.messages.length > 0 && h(doc, 'span', { class: 'rh-recovery-lock' }, `🔒 ${delCheck.reason}`)
+      ),
+      h(doc, 'div', { class: 'rh-recovery-actions' },
+        delCheck.ok && h(doc, 'button', {
+          type: 'button',
+          class: 'rh-btn danger rh-btn-delete-last-more',
+          disabled: this.busy,
+          onclick: () => this.deleteLastMessage(),
+        }, '🗑️ 이전 대화 더 삭제'),
+        h(doc, 'button', {
+          type: 'button',
+          class: 'rh-btn ghost rh-btn-restore-one',
+          disabled: this.busy,
+          onclick: () => this.restoreLastDeletedMessage(),
+        }, '↩ 1건 복구'),
+        count >= 2 && h(doc, 'button', {
+          type: 'button',
+          class: 'rh-btn ghost rh-btn-restore-all',
+          disabled: this.busy,
+          onclick: () => this.restoreAllDeletedMessages(),
+        }, '전체 복구'),
+        h(doc, 'button', {
+          type: 'button',
+          class: 'rh-btn ok rh-btn-commit-delete',
+          disabled: this.busy,
+          onclick: () => this.commitDeletedMessages(),
+        }, '✓ 삭제 확정')
+      )
+    );
+  }
+
   render() {
     const doc = this.doc;
     this._streamingBody = null;
     const prevInput = doc.querySelector('.rh-composer-input')?.value ?? '';
+    const prevEditUserInput = doc.querySelector('.rh-edit-user-textarea')?.value;
+    if (this.editingLastUser && prevEditUserInput !== undefined) {
+      this.editingLastUserText = prevEditUserInput;
+    }
     const prevPresetScroll = doc.querySelector('.rh-preset-body')?.scrollTop ?? null;
     const prevChatScroll = doc.querySelector('.rh-chat')?.scrollTop ?? null;
     const prevDetailsOpen = new Map();
@@ -4392,17 +4672,46 @@ class RisuHelperApp {
           chatEl.appendChild(this.renderCompactionCard());
         }
         const msg = this.messages[msgIdx];
+        const isLastMsg = msgIdx === this.messages.length - 1;
         const isCompacted = hasCompaction && msgIdx < compactSplit;
         const msgWrap = h(doc, 'div', { class: `rh-msg ${msg.role}${isCompacted ? ' compacted' : ''}` });
         if (msg.role === 'user') {
-          const attEl = this.renderUserMessageAttachments(msg.attachments);
-          msgWrap.appendChild(
-            h(doc, 'div', { class: `rh-bubble${attEl ? ' has-attachments' : ''}` },
-              attEl,
-              msg.content && h(doc, 'div', { class: 'rh-user-text' }, msg.content),
-              isCompacted && h(doc, 'span', { class: 'rh-compacted-tag' }, '요약됨')
-            )
-          );
+          if (isLastMsg && this.editingLastUser && !isCompacted) {
+            msgWrap.appendChild(
+              h(doc, 'div', { class: 'rh-bubble editing' }, this.renderLastUserEditor())
+            );
+          } else {
+            const attEl = this.renderUserMessageAttachments(msg.attachments);
+            msgWrap.appendChild(
+              h(doc, 'div', { class: `rh-bubble${attEl ? ' has-attachments' : ''}` },
+                attEl,
+                msg.content && h(doc, 'div', { class: 'rh-user-text' }, msg.content),
+                isCompacted && h(doc, 'span', { class: 'rh-compacted-tag' }, '요약됨')
+              )
+            );
+            if (isLastMsg && !isCompacted && !this.busy) {
+              const delCheck = this.canDeleteLastMessage();
+              msgWrap.appendChild(
+                h(doc, 'div', { class: 'rh-user-actions' },
+                  h(doc, 'button', {
+                    type: 'button',
+                    class: 'rh-user-act rh-btn-edit-last-user',
+                    onclick: () => this.startEditLastUserMessage(),
+                  }, '✏️ 수정 후 재송신'),
+                  h(doc, 'button', {
+                    type: 'button',
+                    class: 'rh-user-act rh-btn-resend-last-user',
+                    onclick: () => this.resendLastUserMessage(),
+                  }, '↻ 재송신'),
+                  delCheck.ok && h(doc, 'button', {
+                    type: 'button',
+                    class: 'rh-user-act danger rh-btn-delete-last',
+                    onclick: () => this.deleteLastMessage(),
+                  }, '🗑️ 삭제')
+                )
+              );
+            }
+          }
         } else {
           const bubble = h(doc, 'div', { class: 'rh-bubble' });
           let barLeft;
@@ -4435,22 +4744,43 @@ class RisuHelperApp {
               isCompacted && h(doc, 'span', { class: 'rh-compacted-tag' }, '요약됨')
             );
           }
-          const barActions = (!msg.error && !msg.streaming && msg.content)
-            ? h(doc, 'div', { class: 'rh-msg-actions' },
+          const barActionButtons = [];
+          if (!msg.error && !msg.streaming && msg.content) {
+            barActionButtons.push(
+              h(doc, 'button', {
+                class: `rh-msg-act${msg.rawView ? ' active' : ''}`,
+                type: 'button',
+                onclick: () => {
+                  msg.rawView = !msg.rawView;
+                  this.render();
+                },
+              }, msg.rawView ? '서식 보기' : '원문 보기'),
+              h(doc, 'button', {
+                class: 'rh-msg-act',
+                type: 'button',
+                onclick: () => this.copyText(msg.content),
+              }, '복사')
+            );
+          }
+          if (isLastMsg && !msg.streaming && !this.busy && !msg.error) {
+            const delCheck = this.canDeleteLastMessage();
+            if (delCheck.ok) {
+              barActionButtons.push(
                 h(doc, 'button', {
-                  class: `rh-msg-act${msg.rawView ? ' active' : ''}`,
+                  class: 'rh-msg-act danger rh-btn-delete-last',
                   type: 'button',
-                  onclick: () => {
-                    msg.rawView = !msg.rawView;
-                    this.render();
-                  },
-                }, msg.rawView ? '서식 보기' : '원문 보기'),
-                h(doc, 'button', {
-                  class: 'rh-msg-act',
-                  type: 'button',
-                  onclick: () => this.copyText(msg.content),
-                }, '복사')
-              )
+                  title: '마지막 대화 삭제 (확정 전 복구 가능)',
+                  onclick: () => this.deleteLastMessage(),
+                }, '삭제')
+              );
+            } else if (this.deletedTailStash.length > 0 && this.hasAppliedProposal(msg)) {
+              barActionButtons.push(
+                h(doc, 'span', { class: 'rh-msg-locked', title: delCheck.reason }, '🔒 적용됨')
+              );
+            }
+          }
+          const barActions = barActionButtons.length > 0
+            ? h(doc, 'div', { class: 'rh-msg-actions' }, ...barActionButtons)
             : null;
           bubble.appendChild(h(doc, 'div', { class: 'rh-msg-bar' }, barLeft, barActions));
 
@@ -4458,6 +4788,25 @@ class RisuHelperApp {
           if (msg.streaming) this._streamingBody = { msg, el: body };
           if (msg.error) {
             body.appendChild(h(doc, 'div', { class: 'rh-banner error' }, `오류: ${msg.error}`));
+            if (isLastMsg && !this.busy) {
+              const hasPrevUser = msgIdx > 0 && this.messages[msgIdx - 1]?.role === 'user';
+              const delCheck = this.canDeleteLastMessage();
+              body.appendChild(
+                h(doc, 'div', { class: 'rh-error-actions' },
+                  hasPrevUser && h(doc, 'button', {
+                    type: 'button',
+                    class: 'rh-btn primary rh-btn-retry-failed',
+                    onclick: () => this.retryFailedLastTurn(),
+                  }, '↻ 바로 재시도'),
+                  delCheck.ok && h(doc, 'button', {
+                    type: 'button',
+                    class: 'rh-btn danger rh-btn-delete-last',
+                    title: '실패한 응답을 삭제해 직전 사용자 메시지를 수정·재송신하거나 이전 대화를 순차 삭제합니다',
+                    onclick: () => this.deleteLastMessage(),
+                  }, '🗑️ 마지막 삭제')
+                )
+              );
+            }
           } else if (msg.rawView) {
             body.appendChild(h(doc, 'pre', { class: 'rh-raw-pre' }, msg.content));
           } else {
@@ -4637,6 +4986,7 @@ class RisuHelperApp {
       this.extensionsPanelOpen && this.renderExtensionsPanel(),
       this.settingsOpen && this.renderSettingsPanel(),
       chatEl,
+      this.renderTailRecoveryBar(),
       composer,
       dropOverlay,
       this.confirmDialog && this.renderConfirmDialog(),
