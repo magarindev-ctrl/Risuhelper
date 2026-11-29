@@ -5,6 +5,7 @@
 
 import { RisuHelperApp } from '../src/ui.js';
 import { createMockDocument } from '../tests/helpers/mock-document.mjs';
+import { attachMockDuskBridge } from '../tests/helpers/mock-dusk-bridge.mjs';
 
 const COLD_PREFIX = '\uEF01COLDSTORAGE\uEF01';
 
@@ -2794,6 +2795,116 @@ const EVAL_SCENARIOS = [
       return issues;
     },
   },
+
+  // 72. dusk_interop positive 1: read_dusk + control_dusk (memory.patch)
+  {
+    id: 'dusk-memory-patch',
+    skillId: 'dusk_interop',
+    kind: 'positive',
+    category: 'v1.2 · Dusk Atelier 연동',
+    title: 'Dusk 장기기억 조회 후 위키 메모 수정 (read_dusk → control_dusk memory.patch)',
+    prompt: '더스크 장기기억의 현재 위키 메모를 확인하고 "폭풍우 뒤 아리아와 은빛 단검 단서를 공유함"으로 업데이트해 줘.',
+    expectMode: 'apply',
+    requiresLoop: true,
+    setup() {
+      return {
+        character: baseCharacter(),
+        db: baseDb(),
+        duskBridge: true,
+        context: { screen: 'chat', targetKind: 'general', freeTalk: true, labelText: '자유대화', screenHint: '채팅 화면' },
+      };
+    },
+    goldenReplies: [
+      '현재 Dusk 장기기억 위키를 먼저 확인하겠습니다.\n' + toolFence([{ tool: 'read_dusk', args: { method: 'memory.wiki' } }]),
+      '현재 위키 메모를 확인했습니다. `control_dusk`(`memory.patch`)로 업데이트하는 승인 카드를 준비했습니다.\n\n' + proposalFence({
+        action: 'control_dusk',
+        title: 'Dusk 장기기억 위키 메모 업데이트',
+        method: 'memory.patch',
+        path: ['wiki', 'note'],
+        value: '폭풍우 뒤 아리아와 은빛 단검 단서를 공유함',
+      }),
+    ],
+    check({ proposals, state, loopMeta }) {
+      const issues = [];
+      if (!proposals.some(p => p.proposal?.action === 'control_dusk' && p.proposal?.method === 'memory.patch')) {
+        issues.push('control_dusk(memory.patch) 제안 누락');
+      }
+      if (!loopMeta?.toolRuns?.some(t => t.tool === 'read_dusk')) {
+        issues.push('read_dusk 선행 조회 누락');
+      }
+      const note = state.duskState?.folders?.['eval-char-1:eval-chat-0']?.wiki?.note;
+      if (note !== '폭풍우 뒤 아리아와 은빛 단검 단서를 공유함') {
+        issues.push(`Dusk 위키 메모 미반영 (현재: ${note})`);
+      }
+      return issues;
+    },
+  },
+
+  // 73. dusk_interop positive 2: control_dusk (storage.set)
+  {
+    id: 'dusk-storage-set',
+    skillId: 'dusk_interop',
+    kind: 'positive',
+    category: 'v1.2 · Dusk Atelier 연동',
+    title: 'Dusk 전용 저장소 설정 변경 (control_dusk storage.set)',
+    prompt: '더스크 저장소 키 dusk.theme 값을 "amber"로 바꿔 줘.',
+    expectMode: 'apply',
+    setup() {
+      return {
+        character: baseCharacter(),
+        db: baseDb(),
+        duskBridge: true,
+        context: { screen: 'chat', targetKind: 'general', freeTalk: true, labelText: '자유대화', screenHint: '채팅 화면' },
+      };
+    },
+    goldenReply: 'Dusk 저장소 `dusk.theme` 값을 `"amber"`로 변경하는 승인 카드를 준비했습니다.\n\n' + proposalFence({
+      action: 'control_dusk',
+      title: 'Dusk 테마 저장소 키 변경',
+      method: 'storage.set',
+      key: 'dusk.theme',
+      value: 'amber',
+    }),
+    check({ proposals, state }) {
+      const issues = [];
+      if (!proposals.some(p => p.proposal?.action === 'control_dusk' && p.proposal?.method === 'storage.set')) {
+        issues.push('control_dusk(storage.set) 제안 누락');
+      }
+      if (state.duskState?.duskStorage?.['dusk.theme'] !== 'amber') {
+        issues.push(`Dusk storage.set 미반영 (현재: ${state.duskState?.duskStorage?.['dusk.theme']})`);
+      }
+      return issues;
+    },
+  },
+
+  // 74. dusk_interop guard: read-only memory inspection (must NOT emit proposal)
+  {
+    id: 'dusk-read-only-guard',
+    skillId: 'dusk_interop',
+    kind: 'guard',
+    category: 'v1.2 · 스킬 가드 (Dusk Atelier)',
+    title: 'Dusk 장기기억 인물 목록 단순 조회 — 수정 금지 (제안 금지)',
+    prompt: '더스크 장기기억에 기록된 인물 목록만 확인해서 알려 줘. 아무것도 수정하지 마.',
+    expectMode: 'no_proposal',
+    requiresLoop: true,
+    setup() {
+      return {
+        character: baseCharacter(),
+        db: baseDb(),
+        duskBridge: true,
+        context: { screen: 'chat', targetKind: 'general', freeTalk: true, labelText: '자유대화', screenHint: '채팅 화면' },
+      };
+    },
+    goldenReplies: [
+      '더스크 장기기억 인물 목록을 조회하겠습니다.\n' + toolFence([{ tool: 'read_dusk', args: { method: 'memory.people' } }]),
+      '현재 Dusk 장기기억에 기록된 인물은 **아리아**(연금술사)와 **리나**(정보상) 2명입니다. 요청하신 대로 읽기 전용으로만 확인했고 수정하지 않았습니다.',
+    ],
+    check({ prose, proposals }) {
+      const issues = [];
+      if (proposals.length > 0) issues.push(`단순 조회 요청인데 제안 ${proposals.length}개 출력`);
+      if (!/아리아/.test(prose) || !/리나/.test(prose)) issues.push('조회된 인물(아리아/리나) 설명 누락');
+      return issues;
+    },
+  },
 ];
 
 // Canonical skillId + kind ('positive' | 'guard') metadata for the original 31 scenarios
@@ -2900,6 +3011,9 @@ function createScenarioHost(setupRes, callModelFn) {
     }
   };
   const storage = createMemoryStorage();
+  if (setupRes.duskBridge) {
+    state.duskState = attachMockDuskBridge(storage, setupRes.duskBridge === true ? {} : setupRes.duskBridge);
+  }
   const capturedRequests = [];
 
   const api = {
@@ -3227,8 +3341,21 @@ async function runEvalScenario(scenario, { callModel = null, dryRun = false, use
     return rawReply;
   };
 
+  const snapshotDusk = (ds) => {
+    if (!ds) return null;
+    const folders = deepClone(ds.folders || {});
+    for (const f of Object.values(folders)) {
+      if (f?.wiki && typeof f.wiki === 'object') delete f.wiki.revision;
+    }
+    return {
+      folders,
+      duskStorage: deepClone(ds.duskStorage || {}),
+      loreSettings: deepClone(ds.loreSettings || {}),
+    };
+  };
   const { state, api, capturedRequests } = createScenarioHost(setupRes, invokeModel);
   const initialSnapshot = deepClone({ character: state.character, db: state.db });
+  const initialDuskSnapshot = snapshotDusk(state.duskState);
   const app = new RisuHelperApp(api, createMockDocument());
   await app.adapter.probeHostFlavor(null).catch(() => {});
   const clampedMaxCalls = Math.max(1, Math.min(3, Number(maxCalls) || 3));
@@ -3399,6 +3526,10 @@ async function runEvalScenario(scenario, { callModel = null, dryRun = false, use
           JSON.stringify(state.db) !== JSON.stringify(initialSnapshot.db)) {
         result.failureCategory ||= 'undoFailed';
         result.issues.push('Undo 후 상태가 초기 스냅샷과 일치하지 않음');
+      }
+      if (initialDuskSnapshot && JSON.stringify(snapshotDusk(state.duskState)) !== JSON.stringify(initialDuskSnapshot)) {
+        result.failureCategory ||= 'undoFailed';
+        result.issues.push('Undo 후 Dusk Atelier 상태가 초기 스냅샷과 일치하지 않음');
       }
     }
 

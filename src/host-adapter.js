@@ -39,6 +39,7 @@ import {
   applyM3Proposal,
   revertHostApiRecord,
 } from './m3-actions.js';
+import { DuskInteropClient } from './dusk-interop.js';
 
 const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const DB_PERMISSION_ERROR =
@@ -1135,6 +1136,8 @@ class HostAdapter {
     this._runtimeInfo = null;
     this._lastMatchedModuleId = null;
     this._chatPanelState = null;
+    this._duskManifest = null;
+    this.dusk = new DuskInteropClient(api);
     this.extensionRuntime = new ExtensionRuntime(api, { adapter: this });
   }
 
@@ -1164,7 +1167,31 @@ class HostAdapter {
     this._probedFlavor = probed;
     this._capabilities = probed.capabilities;
     this._runtimeInfo = probed.runtime;
+    this._duskManifest = probed.duskManifest || null;
     return this._probedFlavor;
+  }
+
+  /**
+   * Re-checks `da_interop:dusk` in `pluginStorage` dynamically (handles Dusk Atelier starting
+   * after RisuHelper or toggling long-term memory / custom addons at runtime).
+   */
+  async refreshDuskCapability() {
+    const manifest = await this.dusk.getManifest();
+    this._duskManifest = manifest;
+    const available = Boolean(manifest?.available);
+    if (this._capabilities) {
+      this._capabilities.duskInterop = available;
+    } else if (this._probedFlavor?.capabilities) {
+      this._probedFlavor.capabilities.duskInterop = available;
+    } else if (available) {
+      const syncFlavor = detectHostFlavorSync(this.api);
+      this._capabilities = { ...syncFlavor.capabilities, duskInterop: true };
+    }
+    return manifest;
+  }
+
+  getDuskManifest() {
+    return this._duskManifest;
   }
 
   detectHostFlavor() {

@@ -1035,9 +1035,9 @@ test('M3 fork capability gating hides fork-only skills & tools on non-matching h
   const up = makeFullHost('RisuAI');
   const upAdapter = new HostAdapter(up.api);
   await upAdapter.probeHostFlavor(null);
-  assert.equal(READ_TOOL_DEFS.length, 15);
+  assert.equal(READ_TOOL_DEFS.length, 16);
   const availUp = getAvailableReadTools(upAdapter.getCapabilities(), { allowFetchLog: true });
-  assert.equal(availUp.length, 13, 'fork-only read_bard_wiki & inspect_host_tools hidden on upstream RisuAI');
+  assert.equal(availUp.length, 13, 'fork-only read_bard_wiki, inspect_host_tools & dusk-only read_dusk hidden on plain upstream RisuAI');
   for (const def of availUp) {
     const sampleArgs = def.id === 'load_skill' ? { skillIds: ['theme_hud'] }
       : def.id === 'search_workspace' ? { query: '아리아' }

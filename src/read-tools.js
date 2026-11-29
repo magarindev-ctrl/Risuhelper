@@ -7,6 +7,7 @@ import { ALLOWED_CHAR_FIELDS } from './version.js';
 import { AUTHOR_NOTE_FIELD } from './fields.js';
 import { listChats, chatName, isColdStoredChat } from './chat-transfer.js';
 import { loadSkillPack } from './skills.js';
+import { validateDuskStorageKey } from './dusk-interop.js';
 import {
   extractLuaFromTriggers,
   findOrphanedLorebooks,
@@ -140,6 +141,13 @@ const READ_TOOL_DEFS = [
     argsHint: '',
     requiresCapabilities: ['risunestHostTools'],
   },
+  {
+    id: 'read_dusk',
+    label: 'Dusk Atelier 조회',
+    summary: 'Dusk Atelier 읽기 전용 API·장기기억·위키·관계·설정·메서드 목록 조회',
+    argsHint: 'method?,params?,query?',
+    requiresCapabilities: ['duskInterop'],
+  },
 ];
 
 const READ_TOOL_BY_ID = new Map(READ_TOOL_DEFS.map(t => [t.id, t]));
@@ -210,6 +218,7 @@ function describeToolCall(call) {
     case 'search_translation': return `번역 캐시 검색(${String(args.query || '').slice(0, 16)})`;
     case 'read_bard_wiki': return 'BardWiki 문서·컨텍스트 조회';
     case 'inspect_host_tools': return 'RisuNest 호스트 툴 목록 조회';
+    case 'read_dusk': return `Dusk 조회(${String(args.method || '메서드 목록').slice(0, 24)})`;
     default: return READ_TOOL_BY_ID.get(tool)?.label || tool || '도구 실행';
   }
 }
@@ -1701,6 +1710,132 @@ async function runInspectHostTools(adapter) {
   };
 }
 
+function filterDuskPayloadByQuery(data, query) {
+  const q = String(query || '').trim().toLowerCase();
+  if (!q || data == null) return { filtered: data, filteredApplied: false };
+  if (Array.isArray(data)) {
+    const hits = data.filter(item => JSON.stringify(item).toLowerCase().includes(q));
+    return { filtered: hits, filteredApplied: true, totalBeforeFilter: data.length };
+  }
+  if (typeof data === 'object') {
+    const out = {};
+    let matched = 0;
+    for (const [k, v] of Object.entries(data)) {
+      if (k.toLowerCase().includes(q) || JSON.stringify(v).toLowerCase().includes(q)) {
+        out[k] = v;
+        matched++;
+      }
+    }
+    return { filtered: matched > 0 ? out : data, filteredApplied: matched > 0 };
+  }
+  return { filtered: data, filteredApplied: false };
+}
+
+/**
+ * Strictly Read-Only Dusk Atelier DA Interop tool (`read_dusk`).
+ * - Omitting `method` (or passing `discover`/`methods`) returns the live `da_interop:dusk`
+ *   manifest without even performing a bridge roundtrip.
+ * - Any `write`, `ai`, or `ui` method is strictly rejected here and redirected to the
+ *   approval-gated `control_dusk` proposal action.
+ */
+async function runReadDusk(adapter, args = {}, toolContext = {}) {
+  const manifest = await adapter.refreshDuskCapability();
+  if (!manifest?.available) {
+    return {
+      ok: false,
+      error: 'Dusk Atelier 연동(da_interop:dusk)을 찾을 수 없습니다. Dusk Atelier 플러그인이 켜져 있는지 확인해 주세요.',
+    };
+  }
+
+  const method = String(args.method ?? '').trim();
+  const maxChars = Math.max(1000, Math.min(40000, Number(args.maxChars) || 12000));
+  if (!method || method === 'discover' || method === 'methods') {
+    const readMethods = manifest.methods
+      .filter(m => m.kind === 'read')
+      .map(m => ({ name: m.name, desc: m.desc, ...(m.params ? { params: m.params } : {}) }));
+    const controlMethods = manifest.methods
+      .filter(m => m.kind !== 'read')
+      .map(m => ({ name: m.name, kind: m.kind, desc: m.desc, ...(m.params ? { params: m.params } : {}) }));
+    return {
+      ok: true,
+      action: 'discover',
+      version: manifest.version,
+      hasLongTermMemory: manifest.hasLongTermMemory,
+      totalMethods: manifest.methods.length,
+      readMethods,
+      controlMethods,
+      note: 'readMethods는 read_dusk로 즉시 조회 가능하고, controlMethods(write/ai/ui)는 control_dusk 승인 카드로 제안해야 합니다.',
+    };
+  }
+
+  const def = manifest.methodsByName.get(method);
+  if (!def) {
+    const availReads = manifest.methods.filter(m => m.kind === 'read').map(m => m.name);
+    return {
+      ok: false,
+      error: `Dusk Atelier에 "${method}" 메서드가 없습니다. (장기기억 등 애드온이 꺼져 있을 수 있습니다.) 사용 가능한 읽기 메서드: ${availReads.join(', ')}`,
+    };
+  }
+  if (def.kind !== 'read') {
+    return {
+      ok: false,
+      error: `"${method}"은(는) ${def.kind} 메서드이므로 읽기 전용 도구(read_dusk)에서 실행할 수 없습니다. 사용자 승인을 거치는 control_dusk 제안 카드를 사용하세요.`,
+    };
+  }
+
+  const mergedParams = args.params && typeof args.params === 'object' && !Array.isArray(args.params)
+    ? { ...args.params }
+    : {};
+  for (const key of ['chaId', 'chatId', 'name', 'key', 'limit']) {
+    if (args[key] !== undefined && mergedParams[key] === undefined) {
+      mergedParams[key] = args[key];
+    }
+  }
+  if (method === 'memory.search' && args.query !== undefined && mergedParams.query === undefined) {
+    mergedParams.query = String(args.query);
+  }
+  if (method === 'storage.get') {
+    const keyCheck = validateDuskStorageKey(mergedParams.key);
+    if (!keyCheck.ok) return { ok: false, error: keyCheck.error };
+    mergedParams.key = keyCheck.key;
+  }
+  if (method === 'memory.folder' && (!mergedParams.chaId || !mergedParams.chatId)) {
+    const cur = await adapter.dusk.call('memory.current', null, { isCancelled: toolContext?.isCancelled });
+    if (!cur?.chaId || !cur?.chatId) {
+      return { ok: false, error: '현재 열린 채팅의 Dusk chaId/chatId를 확인할 수 없습니다. memory.chats로 채팅 목록을 먼저 조회하세요.' };
+    }
+    mergedParams.chaId = mergedParams.chaId || String(cur.chaId);
+    mergedParams.chatId = mergedParams.chatId || String(cur.chatId);
+  }
+
+  const callParams = Object.keys(mergedParams).length > 0 ? mergedParams : null;
+  const rawResult = await adapter.dusk.call(method, callParams, { isCancelled: toolContext?.isCancelled });
+  const filterQuery = method === 'memory.search' ? '' : String(args.query || '').trim();
+  const { filtered, filteredApplied, totalBeforeFilter } = filterDuskPayloadByQuery(rawResult, filterQuery);
+
+  const serialized = JSON.stringify(filtered ?? null);
+  if (serialized.length <= maxChars) {
+    return {
+      ok: true,
+      method,
+      version: manifest.version,
+      ...(callParams ? { params: callParams } : {}),
+      ...(filteredApplied ? { filteredByQuery: filterQuery, totalBeforeFilter } : {}),
+      result: filtered,
+    };
+  }
+  return {
+    ok: true,
+    method,
+    version: manifest.version,
+    ...(callParams ? { params: callParams } : {}),
+    ...(filteredApplied ? { filteredByQuery: filterQuery, totalBeforeFilter } : {}),
+    truncated: true,
+    totalChars: serialized.length,
+    resultPreview: serialized.slice(0, maxChars) + `\n... (총 ${serialized.length.toLocaleString()}자 중 앞 ${maxChars.toLocaleString()}자만 표시 · query나 limit으로 범위를 좁히세요)`,
+  };
+}
+
 /**
  * Fast, 0-token local full-text / regex search across character fields, lorebooks (char/chat/module),
  * Lua scripts, regex scripts, personas, and active chat messages. Returns exact line numbers and
@@ -2079,6 +2214,9 @@ async function executeReadTool(adapter, call, toolContext = {}, unlocks = null, 
         break;
       case 'inspect_host_tools':
         result = await runInspectHostTools(adapter);
+        break;
+      case 'read_dusk':
+        result = await runReadDusk(adapter, args, toolContext);
         break;
       default:
         result = { ok: false, error: `지원하지 않는 도구입니다: ${tool}` };

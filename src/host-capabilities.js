@@ -7,6 +7,8 @@
 // catch-all Proxy; identify the host via `getRuntimeInfo()` and `<title>` first, then consult
 // the verified host capability profile.
 
+import { readDuskManifest } from './dusk-interop.js';
+
 function isCatchAllProxyApi(api) {
   return Boolean(api && typeof api.__risuhelper_nonexistent_probe__ === 'function');
 }
@@ -40,7 +42,7 @@ const MODERN_BASE_CAPABILITIES = {
   pluginChannel: true,
   localPluginStorage: true,
 
-  // Upstream-only / fork-only capabilities
+  // Upstream-only / fork-only / optional plugin interop capabilities
   createInlay: false,
   lazyChats: false,
   bardWiki: false,
@@ -49,6 +51,7 @@ const MODERN_BASE_CAPABILITIES = {
   risunestHostTools: false,
   risunestEvents: false,
   risunestSaveFile: false,
+  duskInterop: false,
 };
 
 const HOST_PROFILES = {
@@ -305,10 +308,20 @@ async function probeHostCapabilities(api, rootDoc = null) {
     ? profile.capabilities
     : refineNonProxyCapabilities(api, profile.capabilities);
 
+  // 4. Optional Dusk Atelier DA Interop probe (pure pluginStorage read, zero prompts)
+  let duskManifest = null;
+  try {
+    duskManifest = await readDuskManifest(api);
+    capabilities.duskInterop = Boolean(duskManifest?.available);
+  } catch {
+    capabilities.duskInterop = false;
+  }
+
   return {
     ...profile,
     capabilities,
     runtime,
+    duskManifest,
     isProxy,
   };
 }

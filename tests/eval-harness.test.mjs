@@ -6,10 +6,10 @@ import assert from 'node:assert/strict';
 import { EVAL_SCENARIOS, runEvalScenario, hasUnclosedProposalFence, formatUndoConflict } from '../tools/eval-scenarios.mjs';
 import { DEFAULT_MAX_TOKENS, parseArgs, summarizeResults, renderMarkdownReport } from '../tools/eval-real-model.mjs';
 
-test('eval harness defines 71 unique scenarios and every scenario passes with its golden reply (including multi-call loops & undo)', async () => {
-  assert.equal(EVAL_SCENARIOS.length, 71);
+test('eval harness defines 74 unique scenarios and every scenario passes with its golden reply (including multi-call loops & undo)', async () => {
+  assert.equal(EVAL_SCENARIOS.length, 74);
   const ids = new Set(EVAL_SCENARIOS.map(s => s.id));
-  assert.equal(ids.size, 71, 'all scenario IDs must be unique');
+  assert.equal(ids.size, 74, 'all scenario IDs must be unique');
 
   const results = [];
   for (const sc of EVAL_SCENARIOS) {
@@ -21,18 +21,18 @@ test('eval harness defines 71 unique scenarios and every scenario passes with it
   }
 
   const summary = summarizeResults(results, { mode: 'golden', provider: 'golden', model: '', maxTokens: DEFAULT_MAX_TOKENS, maxCalls: 3, runs: 1, timestamp: '2026-01-01T00:00:00Z' });
-  assert.equal(summary.passed, 71);
-  assert.equal(summary.total, 71);
+  assert.equal(summary.passed, 74);
+  assert.equal(summary.total, 74);
   assert.equal(summary.passRate, 100);
   assert.ok(summary.loopStats.singleCallRate >= 80, `expected >=80% 1-call completion, got ${summary.loopStats.singleCallRate}%`);
-  assert.equal(summary.loopStats.loopTotal, 3);
-  assert.equal(summary.loopStats.loopPassed, 3);
+  assert.equal(summary.loopStats.loopTotal, 5);
+  assert.equal(summary.loopStats.loopPassed, 5);
   assert.ok(summary.loopStats.maxCallsObserved <= 3);
   const md = renderMarkdownReport(results, summary);
-  assert.match(md, /71 \/ 71 \(100%\)/);
+  assert.match(md, /74 \/ 74 \(100%\)/);
   assert.match(md, /호출 루프 지표/);
 
-  // Verify the 3 loop scenarios genuinely fail under maxCalls=1 while passing under maxCalls=3
+  // Verify all loop scenarios genuinely fail under maxCalls=1 while passing under maxCalls=3
   for (const sc of EVAL_SCENARIOS.filter(s => s.requiresLoop)) {
     const single = await runEvalScenario(sc, { useGolden: true, maxCalls: 1 });
     assert.equal(single.ok, false, `loop scenario ${sc.id} should fail in 1-call mode`);
@@ -147,7 +147,7 @@ test('eval CLI defaults maxTokens to 8192 and maxCalls to 3, and supports --runs
   assert.match(md, /\| `focused-desc-patch` \| 포커스 · 부분 편집 \| 1\/2 \|/);
 });
 
-test('dist/risuhelper-eval.js boots in a Plugin v3 sandbox, runs all 71 scenarios (including multi-call loops) via runLLMModel without touching real host data, and renders copyable Markdown report', async () => {
+test('dist/risuhelper-eval.js boots in a Plugin v3 sandbox, runs all 74 scenarios (including multi-call loops) via runLLMModel without touching real host data, and renders copyable Markdown report', async () => {
   const fs = await import('node:fs');
   const path = await import('node:path');
   const vm = await import('node:vm');
@@ -252,17 +252,17 @@ test('dist/risuhelper-eval.js boots in a Plugin v3 sandbox, runs all 71 scenario
   assert.ok(startBtn);
   startBtn.click();
 
-  // Wait for all 71 virtual-host runs (68 single-call + 3 two-call = 74 LLM calls) to complete
+  // Wait for all 74 virtual-host runs (69 single-call + 5 two-call = 79 LLM calls) to complete
   const started = Date.now();
   while (Date.now() - started < 15000) {
     if (doc.querySelector('.rhe-textarea')?.value) break;
     await new Promise(r => setTimeout(r, 25));
   }
 
-  assert.equal(calledModes.length, 74);
+  assert.equal(calledModes.length, 79);
   assert.ok(calledModes.every(m => m === 'submodel'));
   const report = doc.querySelector('.rhe-textarea')?.value || '';
-  assert.match(report, /71 \/ 71 \(100%\)/);
+  assert.match(report, /74 \/ 74 \(100%\)/);
   assert.match(report, /modelMode=submodel/);
   assert.match(report, /maxCalls=3/);
   assert.match(report, /platform=web\/local/);

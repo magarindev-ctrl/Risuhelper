@@ -32,11 +32,12 @@ const FULL_CAPS = {
   risunestQuery: true,
   risunestPatch: true,
   risunestHostTools: true,
+  duskInterop: true,
 };
 
 test('M2/M3 100% reachability: every VALID_ACTION belongs to exactly one skill, every skill satisfies metadata/maxChars, and capability gating hides unsupported skills across L0/L1/L2', () => {
   const actions = [...VALID_ACTIONS];
-  assert.equal(actions.length, 36);
+  assert.equal(actions.length, 37);
 
   const check = validateSkillRegistry(actions);
   assert.equal(check.ok, true, `skill registry issues:\n- ${check.issues.join('\n- ')}`);
@@ -118,7 +119,7 @@ test('M2 prompt-schema consistency: every action name mentioned in system prompt
   }
 });
 
-test('M2/M3 336-utterance Korean routing corpus achieves >=95% L0 recall and 100% combined L0+L2 reachability', () => {
+test('M2/M3 352-utterance Korean routing corpus achieves >=95% L0 recall and 100% combined L0+L2 reachability', () => {
   assert.ok(ROUTING_CORPUS.length >= 300, `corpus must have >=300 utterances, got ${ROUTING_CORPUS.length}`);
 
   // Verify every built-in skill is well represented in the corpus
@@ -167,7 +168,7 @@ test('M2/M3 336-utterance Korean routing corpus achieves >=95% L0 recall and 100
   assert.equal(combinedRecall, 100, `combined L0+L2 reachability must be 100%, got ${combinedRecall.toFixed(1)}%`);
 });
 
-test('M2/M3 per-skill evaluation coverage: every one of the 21 built-in skills has >=3 eval scenarios (>=2 positive, >=1 guard)', () => {
+test('M2/M3 per-skill evaluation coverage: every one of the 22 built-in skills has >=3 eval scenarios (>=2 positive, >=1 guard)', () => {
   const stats = new Map(SKILL_DEFS.map(d => [d.id, { positive: 0, guard: 0 }]));
   for (const sc of EVAL_SCENARIOS) {
     assert.ok(sc.skillId && stats.has(sc.skillId), `scenario ${sc.id} missing valid skillId (${sc.skillId})`);
@@ -181,7 +182,7 @@ test('M2/M3 per-skill evaluation coverage: every one of the 21 built-in skills h
   }
 });
 
-test('M2/M3 system prompt size budget stays strictly at or below v0.5.1 level (<=9,232 chars avg) even with 21 skills & 14 Read-Only tools enabled', async () => {
+test('M2/M3 system prompt size budget stays strictly at or below v0.5.1 level (<=9,232 chars avg) even with 22 skills & 16 Read-Only tools enabled', async () => {
   const V051_AVG_SYS_CHARS = 9232;
   const allSys = [];
   for (const sc of EVAL_SCENARIOS) {

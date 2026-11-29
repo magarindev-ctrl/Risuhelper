@@ -148,6 +148,13 @@ function requiresConfirmation(proposal) {
   if (proposal.action === 'manage_bard_wiki' && proposal.operation === 'trash_document') return true;
   if (proposal.action === 'manage_extensions' && proposal.operation === 'remove') return true;
   if (proposal.action === 'organize_chat_folders' && proposal.operation === 'delete_folder') return true;
+  if (proposal.action === 'control_dusk') {
+    const m = String(proposal.method || '').trim();
+    const params = proposal.params && typeof proposal.params === 'object' ? proposal.params : {};
+    const hasVal = Object.prototype.hasOwnProperty.call(proposal, 'value') || Object.prototype.hasOwnProperty.call(params, 'value');
+    if (m === 'memory.mergeSplits') return true;
+    if ((m === 'memory.patch' || m === 'storage.set') && (Boolean(proposal.delete) || !hasVal)) return true;
+  }
   return false;
 }
 
@@ -189,6 +196,7 @@ const VALID_ACTIONS = new Set([
   'manage_extensions',
   'manage_bard_wiki',
   'patch_risunest_conversation',
+  'control_dusk',
 ]);
 
 /**
@@ -727,6 +735,7 @@ const PROPOSAL_KEYS_BY_ACTION = {
   manage_extensions: ['operation', 'rule', 'ruleId', 'enabled', 'dryRunSample'],
   manage_bard_wiki: ['operation', 'documentId', 'id', 'type', 'title', 'aliases', 'markdown', 'content', 'grade', 'category', 'tags', 'contextMode', 'mode'],
   patch_risunest_conversation: ['characterId', 'conversationId', 'messages', 'chatVariables', 'patch'],
+  control_dusk: ['method', 'params', 'chaId', 'chatId', 'path', 'value', 'delete', 'key', 'k', 'candidateAction', 'question', 'mode', 'prompt', 'messages', 'tab', 'text'],
 };
 
 function findUnknownProposalKeys(item) {
@@ -1174,6 +1183,12 @@ function validateProposal(item) {
     const hasPatch = item.patch && typeof item.patch === 'object' && !Array.isArray(item.patch) && Object.keys(item.patch).length > 0;
     if (!hasMessages && !hasVars && !hasPatch) {
       return 'patch_risunest_conversation에는 1개 이상의 messages 또는 chatVariables 패치가 필요합니다.';
+    }
+  }
+  if (item.action === 'control_dusk') {
+    const method = String(item.method || '').trim();
+    if (!method || !/^[a-z][a-z0-9]*(?:\.[a-zA-Z][a-zA-Z0-9]*)+$/.test(method)) {
+      return 'control_dusk에는 유효한 Dusk 메서드 이름(method, 예: memory.patch, storage.set, lore.saveSettings, memory.candidate, memory.ask, ai.run, ui.open)이 필요합니다.';
     }
   }
   return null;

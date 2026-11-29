@@ -138,6 +138,10 @@ const KNOWLEDGE_SECTIONS = {
   risunest_native: `[RisuNest 전용 네이티브 대화 패치 · 조회]
 - RisuNest에서는 \`list_items\`/\`read_chat\`이 \`queryCharacters\`/\`queryConversations\`/\`queryConversationMessages\` 페이지네이션 고속 경로를 우선 사용합니다.
 - \`patch_risunest_conversation\`: \`risunestReadConversationContext\`로 현재 리비전·값을 확인한 뒤 \`risunestPatchConversation\`으로 대화 메시지(\`messages[]\`)와 채팅 변수(\`chatVariables\`)를 원자적·낙관적 잠금(\`mutationId\`/\`expected\`)으로 정밀 패치합니다.`,
+
+  dusk_interop: `[Dusk Atelier DA Interop (read_dusk · control_dusk)]
+- \`read_dusk\`: 읽기 전용(\`kind:"read"\`) 조회(\`method\` 생략 시 전체 메서드·애드온 목록 반환; 본체 \`dusk.info\`/\`memory.current\`/\`folder\`/\`storage.get\`/\`lore.settings\`, 장기기억 \`memory.people\`/\`wiki\`/\`scenes\`/\`search\`/\`health\`/\`candidates\` 등).
+- \`control_dusk\`: 쓰기·AI·UI(\`memory.patch\`/\`storage.set\`/\`lore.saveSettings\`/\`memory.candidate\`/\`mergeSplits\`/\`retry\`/\`ask\`/\`ai.run\`/\`ui.open\`/\`toast\`·커스텀) 승인 카드 제안(\`memory.patch\`는 \`path\` 수정·\`delete:true\` 삭제, \`chaId\`/\`chatId\` 자동).`,
 };
 
 function buildKnowledgeForContext(context) {

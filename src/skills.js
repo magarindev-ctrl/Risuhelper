@@ -533,6 +533,30 @@ const SKILL_DEFS = [
     ],
     rawDelimiters: false,
   },
+  {
+    id: 'dusk_interop',
+    label: 'Dusk Atelier 연동',
+    summary: 'Dusk Atelier DA Interop 조회(read_dusk) 및 제어(control_dusk)',
+    requiresCapabilities: ['duskInterop'],
+    actions: ['control_dusk'],
+    tools: ['read_dusk', 'host_info'],
+    maxChars: 2000,
+    triggers: {
+      screens: [],
+      targetKinds: [],
+      keywords: /더스크|dusk|아틀리에|atelier|da[\s_-]*interop|장기\s*기억|기억\s*(?:폴더|색인|위키|장면|관계도?|감정|호칭|게이지|검색|건강|검진|후보|병합|재시도|블록|상태|설정|실패|수정|패치)|인물\s*(?:위키|후보|프로필|관계도?)|루네(?:에게|한테|\s*물어)|memory\.(?:current|index|folder|patch|chats|people|person|wiki|scenes|relations|feelings|adult|world|gauges|personas|search|ask|block|health|candidates|candidate|mergeSplits|retry|fails|events|settings|status)|storage\.(?:keys|get|set)|lore\.(?:settings|saveSettings)|ai\.run|ui\.(?:open|toast)|control_dusk|read_dusk/i,
+      contextKeys: [],
+      freeTalkSchemaBaseline: false,
+    },
+    knowledge: ['dusk_interop'],
+    rules: [
+      'Dusk 조회는 `read_dusk`(method 생략 시 전체 목록), 쓰기·AI·UI는 `control_dusk` 승인 카드로 제안하세요.',
+    ],
+    schemas: [
+      '- Dusk 제어: {"action":"control_dusk","title":"설명","method":"memory.patch|storage.set|lore.saveSettings|memory.candidate|memory.mergeSplits|memory.retry|memory.ask|ai.run|ui.open|ui.toast","path":["wiki","note"],"value":"값","params":{}}',
+    ],
+    rawDelimiters: false,
+  },
 ];
 
 const SKILL_BY_ID = new Map(SKILL_DEFS.map(s => [s.id, s]));

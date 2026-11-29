@@ -401,6 +401,24 @@ const ROUTING_CORPUS = [
   { expectedSkill: 'risunest_native', context: CHAT_FREE_TALK, userInput: 'RisuNest 메시지 빠른 편집 버튼 설명해 줘' },
   { expectedSkill: 'risunest_native', context: CHAT_FREE_TALK, userInput: '리스네스트에서 대화 제목만 안전하게 고쳐 줘' },
   { expectedSkill: 'risunest_native', context: CHAT_FREE_TALK, userInput: '이 네이티브 앱의 대화 레코드를 저수준 패치 API로 바로 수정해 줘', expectL2Fallback: true },
+
+  // 22. dusk_interop (16) — Dusk Atelier DA Interop read_dusk & control_dusk
+  { expectedSkill: 'dusk_interop', context: CHAT_FREE_TALK, userInput: '더스크 아틀리에(Dusk Atelier) 설치된 메서드 목록 보여 줘' },
+  { expectedSkill: 'dusk_interop', context: CHAT_FREE_TALK, userInput: '더스크 장기기억에서 인물 목록(memory.people) 조회해 줘' },
+  { expectedSkill: 'dusk_interop', context: CHAT_FREE_TALK, userInput: '장기기억 위키에 리나 메모 추가해 줘' },
+  { expectedSkill: 'dusk_interop', context: CHAT_FREE_TALK, userInput: 'Dusk 장기기억에서 왕립 도서관 검색해 줘' },
+  { expectedSkill: 'dusk_interop', context: CHAT_FREE_TALK, userInput: '더스크 memory.patch로 위키 메모 수정해 줘' },
+  { expectedSkill: 'dusk_interop', context: CHAT_FREE_TALK, userInput: '더스크 저장소 storage.keys 목록 확인해 줘' },
+  { expectedSkill: 'dusk_interop', context: CHAT_FREE_TALK, userInput: 'Dusk storage.set으로 dusk.theme 값을 dark로 바꿔 줘' },
+  { expectedSkill: 'dusk_interop', context: CHAT_FREE_TALK, userInput: '더스크 로어북 설정(lore.settings) 확인하고 규칙 바꿔 줘' },
+  { expectedSkill: 'dusk_interop', context: CHAT_FREE_TALK, userInput: '장기기억 건강 검진(memory.health) 돌려서 분할 폴더 있는지 봐 줘' },
+  { expectedSkill: 'dusk_interop', context: CHAT_FREE_TALK, userInput: '인물 후보 목록 확인해서 에린을 정식 위키로 승격해 줘' },
+  { expectedSkill: 'dusk_interop', context: CHAT_FREE_TALK, userInput: '루네한테 아리아가 마지막에 남긴 약속이 뭐였는지 물어봐 줘' },
+  { expectedSkill: 'dusk_interop', context: CHAT_FREE_TALK, userInput: '기억 관계도랑 감정선 현황 정리해 줘' },
+  { expectedSkill: 'dusk_interop', context: CHAT_FREE_TALK, userInput: '더스크 UI 패널(ui.open) 열어 줘' },
+  { expectedSkill: 'dusk_interop', context: CHAT_FREE_TALK, userInput: '기억 실패(memory.fails) 목록 보고 재시도해 줘' },
+  { expectedSkill: 'dusk_interop', context: CHAT_FREE_TALK, userInput: 'Dusk Atelier의 ai.run은 바로 실행되는 거야 아니면 승인 카드가 떠?' },
+  { expectedSkill: 'dusk_interop', context: CHAT_FREE_TALK, userInput: '연동된 외부 확장 브릿지의 공용 저장소 설정을 한 번 점검해 줘', expectL2Fallback: true },
 ];
 
 export { ROUTING_CORPUS };

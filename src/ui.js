@@ -71,6 +71,7 @@ import {
   formatAttachmentsForPrompt,
   extractAttachmentRoutingHints,
 } from './attachments.js';
+import { startRisuHelperInteropHost } from './dusk-interop.js';
 
 const DEFAULT_SETTINGS = {
   modelMode: 'model',
@@ -135,6 +136,7 @@ const ACTION_LABELS = {
   manage_extensions: '상주 확장 규칙',
   manage_bard_wiki: 'BardWiki 문서 관리',
   patch_risunest_conversation: 'RisuNest 대화 패치',
+  control_dusk: 'Dusk Atelier 제어',
 };
 
 function h(doc, tag, props = {}, ...children) {
@@ -202,6 +204,7 @@ class RisuHelperApp {
     this.extensionsPanelOpen = false;
     this.lastAuditResult = null;
     this._risunestCleanups = [];
+    this._duskInteropHost = null;
     this.presetState = newPresetState();
     this.hostModuleCatalog = [];
     this.lastPresetPreview = null;
@@ -335,6 +338,7 @@ class RisuHelperApp {
     this.tracker.chipPos = normalizeChipPos(this.settings.floatingChipPos);
     const trackerStarted = await this.tracker.start().catch(() => false);
     await this.adapter.probeHostFlavor(this.tracker.rootDoc).catch(() => {});
+    await this._ensureDuskInteropHost().catch(() => {});
 
     // Wire & restore user-approved declarative resident extensions (zero arbitrary JS; respects Safe Mode setting)
     this.adapter.extensionRuntime.onAlert = (alert) => {
@@ -1168,10 +1172,63 @@ class RisuHelperApp {
     };
   }
 
+  async _ensureDuskInteropHost() {
+    if (this._duskInteropHost) return this._duskInteropHost;
+    const manifest = await this.adapter.refreshDuskCapability();
+    if (!manifest?.available) return null;
+    this._duskInteropHost = await startRisuHelperInteropHost(this.api, {
+      version: VERSION,
+      doc: this.doc,
+      fields: [
+        { key: 'modelMode', label: '모델 모드', type: 'select', options: ['model', 'submodel'], default: 'model' },
+        { key: 'maxLlmCalls', label: '요청당 최대 호출', type: 'number', min: 1, max: 3, default: 3 },
+        { key: 'dockMode', label: '오른쪽 도킹', type: 'boolean', default: false },
+        { key: 'showFloatingChip', label: '플로팅 버튼 표시', type: 'boolean', default: true },
+      ],
+      getValues: () => ({
+        modelMode: this.settings.modelMode,
+        maxLlmCalls: this.settings.maxLlmCalls,
+        dockMode: Boolean(this.settings.dockMode),
+        showFloatingChip: Boolean(this.settings.showFloatingChip),
+      }),
+      apply: async (values) => {
+        if (values.modelMode === 'model' || values.modelMode === 'submodel') {
+          this.settings.modelMode = values.modelMode;
+        }
+        if (values.maxLlmCalls !== undefined) {
+          this.settings.maxLlmCalls = normalizeMaxCalls(values.maxLlmCalls);
+        }
+        if (typeof values.showFloatingChip === 'boolean') {
+          this.settings.showFloatingChip = values.showFloatingChip;
+          this.tracker.showFloatingChip = values.showFloatingChip;
+        }
+        if (typeof values.dockMode === 'boolean' && values.dockMode !== Boolean(this.settings.dockMode)) {
+          this.settings.dockMode = values.dockMode;
+          if (this.isOpen) await this.toggleDockMode(values.dockMode);
+        }
+        await this.saveSettings();
+        if (this.isOpen) this.render();
+      },
+      actions: [
+        {
+          key: 'open',
+          label: 'RisuHelper 열기',
+          description: 'RisuHelper 어시스턴트 패널을 엽니다',
+          run: async () => {
+            await this.open();
+            return { opened: true, version: VERSION };
+          },
+        },
+      ],
+    });
+    return this._duskInteropHost;
+  }
+
   async open({ forceDock = null } = {}) {
     const wantDock = forceDock !== null ? Boolean(forceDock) : Boolean(this.settings.dockMode);
     this.isOpen = true;
     await this.syncHostTheme();
+    await this._ensureDuskInteropHost().catch(() => {});
     if (wantDock && !this.tracker.enabled) {
       await this.tracker.start().catch(() => false);
     }
@@ -1908,6 +1965,7 @@ class RisuHelperApp {
     const maxCalls = normalizeMaxCalls(this.settings.maxLlmCalls);
     const enableTools = opts.enableTools !== undefined ? Boolean(opts.enableTools) : maxCalls > 1;
     const allowFetchLog = Boolean(opts.allowFetchLog ?? this.attachedFetchLog);
+    await this.adapter.refreshDuskCapability().catch(() => {});
     const directMessages = buildConversationMessages({
       context: ctx,
       snapshot: this.activeSnapshot,
@@ -2329,6 +2387,7 @@ class RisuHelperApp {
           allowFetchLog: hadOptInFetchLog,
           attachedFetchLog: optInLogSnapshot,
           attachedFiles: attachedTextFiles,
+          isCancelled: () => Boolean(job.cancelled),
         },
         onProgress: (info) => {
           assistantMsg.progressLabel = info?.label || '응답 생성 중...';
@@ -3717,6 +3776,36 @@ class RisuHelperApp {
             await this.exportAuditReport();
           },
         }, '💾 진단 리포트 저장')
+      ),
+      this.adapter.getDuskManifest()?.available && h(doc, 'div', { class: 'rh-row', style: 'justify-content:space-between;gap:6px;flex-wrap:wrap;' },
+        h(doc, 'span', { class: 'rh-pill rh-dusk-pill' },
+          `🌙 Dusk Atelier${this.adapter.getDuskManifest().version ? ` v${this.adapter.getDuskManifest().version}` : ''} · 메서드 ${this.adapter.getDuskManifest().methods.length}개${this.adapter.getDuskManifest().hasLongTermMemory ? ' · 장기기억' : ''}`
+        ),
+        h(doc, 'div', { class: 'rh-row', style: 'gap:4px;' },
+          h(doc, 'button', {
+            type: 'button',
+            class: 'rh-btn ghost rh-btn-dusk-open',
+            onclick: async () => {
+              try {
+                await this.adapter.dusk.call('ui.open', null);
+                this.showToast('Dusk Atelier 화면을 열었습니다.');
+              } catch (err) {
+                this.showToast(err?.message || 'Dusk 열기 실패');
+              }
+            },
+          }, 'Dusk 열기'),
+          h(doc, 'button', {
+            type: 'button',
+            class: 'rh-btn ghost',
+            title: 'Dusk Atelier 메서드 목록 다시 확인',
+            onclick: async () => {
+              const m = await this.adapter.refreshDuskCapability();
+              this.showToast(m?.available
+                ? `Dusk v${m.version || '?'} 연동 확인 (${m.methods.length}개 메서드)`
+                : 'Dusk Atelier 연동을 찾지 못했습니다.');
+            },
+          }, '↻')
+        )
       ),
       h(doc, 'div', { class: 'rh-row', style: 'justify-content:space-between;' },
         h(doc, 'span', { class: 'rh-menu-section-label' }, '전송 모드'),
@@ -5205,6 +5294,8 @@ class RisuHelperApp {
       await this.flushConversations();
     }
     this.currentJob?.stop?.('플러그인이 언로드되었습니다.');
+    try { this._duskInteropHost?.stop?.(); } catch {}
+    this._duskInteropHost = null;
     try { await this.adapter.extensionRuntime?.dispose?.(); } catch {}
     for (const unsub of this._risunestCleanups || []) {
       try { await unsub(); } catch {}
