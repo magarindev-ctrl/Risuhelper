@@ -7,6 +7,7 @@
 
 const DUSK_SPEC = 1;
 const DUSK_BRIDGE_KEY = 'da_interop:dusk';
+const DUSK_PERMS_KEY = 'dusk.bridge.perms.v1';
 const DUSK_CALL_PREFIX = 'da_interop:call:';
 const DUSK_REPLY_PREFIX = 'da_interop:reply:';
 const DUSK_REG_PREFIX = 'da_interop:reg:';
@@ -17,12 +18,19 @@ const DUSK_CLIENT_ID = 'risuhelper';
 const DUSK_ID_RE = /^[a-z0-9][a-z0-9._-]{1,63}$/;
 const DUSK_METHOD_NAME_RE = /^[a-z][a-z0-9]*(?:\.[a-zA-Z][a-zA-Z0-9]*)+$/;
 const DUSK_KEY_RE = /^(dusk[.\-]|rbm:|risupot\.)/;
-const DUSK_ACTION_KEY_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
+// Matches upstream Dusk Atelier `interopSnippet.js` action key rule (no dots).
+const DUSK_ACTION_KEY_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const DUSK_KINDS = new Set(['read', 'write', 'ai', 'ui']);
 const BAD_PATH_SEGMENTS = new Set(['__proto__', 'prototype', 'constructor']);
 const DUSK_ACTION_TTL_MS = 15000;
+const DUSK_CALL_TTL_MS = 30000;
+const DUSK_STALE_CALL_GRACE_MS = 35000;
+// Bridge responses allow up to 8 MiB (`duskbridge.js`); registered action results allow 1 MiB (`interopSnippet.js`).
 const DUSK_RESULT_MAX = 8 * 1048576;
-const DEFAULT_CALL_TIMEOUT_MS = 60000;
+const DUSK_ACTION_RESULT_MAX = 1048576;
+const DEFAULT_CALL_TIMEOUT_MS = 35000;
+const DEFAULT_AUTHORIZED_READ_TIMEOUT_MS = 15000;
+const DEFAULT_LIVENESS_TIMEOUT_MS = 6500;
 const DEFAULT_AI_TIMEOUT_MS = 180000;
 const DEFAULT_POLL_STEP_MS = 250;
 
@@ -69,6 +77,36 @@ async function readStorageJson(api, key, fallback = null) {
     return typeof raw === 'string' ? JSON.parse(raw) : raw;
   } catch {
     return fallback;
+  }
+}
+
+/**
+ * Pure Read-Only inspection of a raw `pluginStorage` value so callers can distinguish:
+ * - missing/empty key (`exists: false`)
+ * - valid JSON `"null"` (`exists: true, isJsonNull: true`)
+ * - raw non-JSON string such as Dusk's `"on"` / `"off"` flags (`exists: true, isRawNonJson: true`)
+ */
+async function inspectRawStorageKey(api, key) {
+  const ps = api?.pluginStorage;
+  if (!ps || typeof ps.getItem !== 'function') {
+    return { readable: false, exists: false, raw: null, isRawNonJson: false, isJsonNull: false, parsed: null };
+  }
+  try {
+    const raw = await ps.getItem(key);
+    if (raw === null || raw === undefined || raw === '') {
+      return { readable: true, exists: false, raw: null, isRawNonJson: false, isJsonNull: false, parsed: null };
+    }
+    if (typeof raw !== 'string') {
+      return { readable: true, exists: true, raw: null, isRawNonJson: false, isJsonNull: raw === null, parsed: raw };
+    }
+    try {
+      const parsed = JSON.parse(raw);
+      return { readable: true, exists: true, raw, isRawNonJson: false, isJsonNull: parsed === null, parsed };
+    } catch {
+      return { readable: true, exists: true, raw, isRawNonJson: true, isJsonNull: false, parsed: null };
+    }
+  } catch {
+    return { readable: false, exists: false, raw: null, isRawNonJson: false, isJsonNull: false, parsed: null };
   }
 }
 
@@ -145,11 +183,22 @@ function getValueAtPath(obj, path) {
 }
 
 /**
- * Pure Read-Only probe of `da_interop:dusk` in `pluginStorage`. Never writes or prompts.
+ * Pure Read-Only probe of `da_interop:dusk`, `dusk.bridge.perms.v1`, and prior call/reply state
+ * in `pluginStorage`. Never writes or prompts.
+ *
+ * Because Dusk Atelier does not remove `da_interop:dusk` on stop/uninstall, this also detects:
+ * - explicit block (`perms[clientId].allow === false`)
+ * - persisted unanswered stale call (`call.rev > reply.rev`, older than 35s, and `manifest.at <= call.at`)
+ *   which automatically clears once Dusk starts again and publishes a newer `manifest.at`.
  */
-async function readDuskManifest(api) {
+async function readDuskManifest(api, { clientId = DUSK_CLIENT_ID } = {}) {
   const empty = {
     available: false,
+    present: false,
+    authorized: false,
+    blocked: false,
+    staleUnanswered: false,
+    offlineReason: 'missing',
     spec: 0,
     version: '',
     at: 0,
@@ -180,11 +229,42 @@ async function readDuskManifest(api) {
     methodsByName.set(name, entry);
     if (LONG_TERM_MEMORY_METHODS.has(name)) hasLongTermMemory = true;
   }
+  const present = methods.length > 0 || Number(raw.spec) >= 1;
+  if (!present) return empty;
+
+  const manifestAt = Number(raw.at) || 0;
+  const [perms, lastCall, lastReply] = await Promise.all([
+    readStorageJson(api, DUSK_PERMS_KEY, null),
+    readStorageJson(api, DUSK_CALL_PREFIX + clientId, null),
+    readStorageJson(api, DUSK_REPLY_PREFIX + clientId, null),
+  ]);
+  const permEntry = perms && typeof perms === 'object' ? perms[clientId] : null;
+  const authorized = permEntry?.allow === true;
+  const blocked = permEntry?.allow === false;
+
+  const callRev = Number.isInteger(lastCall?.rev) ? lastCall.rev : 0;
+  const replyRev = Number.isInteger(lastReply?.rev) ? lastReply.rev : 0;
+  const callAt = Number(lastCall?.at) || 0;
+  const staleUnanswered = Boolean(
+    callRev > replyRev &&
+    callAt > 0 &&
+    (Date.now() - callAt) > DUSK_STALE_CALL_GRACE_MS &&
+    manifestAt <= callAt
+  );
+
+  const available = !blocked && !staleUnanswered;
+  const offlineReason = blocked ? 'blocked' : (staleUnanswered ? 'stale_unanswered' : null);
+
   return {
-    available: methods.length > 0 || Number(raw.spec) >= 1,
+    available,
+    present: true,
+    authorized,
+    blocked,
+    staleUnanswered,
+    offlineReason,
     spec: Number(raw.spec) || 1,
     version: String(raw.version || ''),
-    at: Number(raw.at) || 0,
+    at: manifestAt,
     methods,
     methodsByName,
     hasLongTermMemory,
@@ -203,7 +283,7 @@ function formatDuskBridgeError(rawError, method = '') {
     return `Dusk Atelier가 30초 내에 요청(${method || '호출'})을 처리하지 못했습니다. Dusk 플러그인이 활성화되어 있고 현재 화면이 열려 있는지 확인해 주세요.`;
   }
   if (/^timeout/i.test(msg)) {
-    return `Dusk Atelier 응답 시간이 초과되었습니다(${method || '호출'}). Dusk가 켜져 있는지 또는 오른쪽 위 허용 알림을 놓치지 않았는지 확인해 주세요.`;
+    return `Dusk Atelier 응답 시간이 초과되었습니다(${method || '호출'}). Dusk 플러그인이 꺼져 있거나 삭제되었을 수 있으며, 처음 연동 시 오른쪽 위 허용 알림을 놓치지 않았는지 확인해 주세요.`;
   }
   if (/^unknown method:/i.test(msg)) {
     return `Dusk Atelier에 해당 메서드가 없습니다(${msg}). Dusk 버전이 낮거나 장기기억 등 필요한 애드온이 꺼져 있을 수 있습니다.`;
@@ -221,19 +301,46 @@ function formatDuskBridgeError(rawError, method = '') {
  * Serialized DA Interop v1 client compatible with `Pyser08/Dusk-Atelier` (`src/data/duskbridge.js`).
  */
 class DuskInteropClient {
-  constructor(api, { clientId = DUSK_CLIENT_ID, stepMs = DEFAULT_POLL_STEP_MS } = {}) {
+  constructor(api, { clientId = DUSK_CLIENT_ID, stepMs = DEFAULT_POLL_STEP_MS, onUnresponsive = null } = {}) {
     if (!DUSK_ID_RE.test(String(clientId || ''))) {
       throw new Error(`[DA Interop] 잘못된 clientId입니다: ${clientId}`);
     }
     this.api = api;
     this.clientId = clientId;
     this.stepMs = Math.max(5, Number(stepMs) || DEFAULT_POLL_STEP_MS);
+    this.onUnresponsive = typeof onUnresponsive === 'function' ? onUnresponsive : null;
     this._chain = Promise.resolve();
     this._lastManifest = null;
+    this._unresponsive = false;
+    this._unresponsiveManifestAt = 0;
+    this._lastAliveAt = 0;
   }
 
-  async getManifest() {
-    const manifest = await readDuskManifest(this.api);
+  isMarkedUnresponsive(manifest = this._lastManifest) {
+    if (!this._unresponsive) return false;
+    const at = Number(manifest?.at) || 0;
+    if (at > this._unresponsiveManifestAt) {
+      // Dusk republished da_interop:dusk after restart -> recover automatically
+      this._unresponsive = false;
+      this._unresponsiveManifestAt = 0;
+      return false;
+    }
+    return true;
+  }
+
+  resetLiveness() {
+    this._unresponsive = false;
+    this._unresponsiveManifestAt = 0;
+    this._lastAliveAt = 0;
+  }
+
+  async getManifest({ force = false } = {}) {
+    if (force) this.resetLiveness();
+    const manifest = await readDuskManifest(this.api, { clientId: this.clientId });
+    if (manifest.present && this.isMarkedUnresponsive(manifest)) {
+      manifest.available = false;
+      manifest.offlineReason = 'unresponsive';
+    }
     this._lastManifest = manifest;
     return manifest;
   }
@@ -253,6 +360,32 @@ class DuskInteropClient {
     return kind ? m.methods.filter(item => item.kind === kind) : m.methods;
   }
 
+  /**
+   * Non-intrusive liveness check:
+   * - If `dusk.bridge.perms.v1[clientId].allow === true`, silently pings `dusk.info` (never prompts user).
+   * - If not yet authorized, relies strictly on read-only manifest & stale-call state without prompting.
+   */
+  async probeLiveness({ timeoutMs = DEFAULT_LIVENESS_TIMEOUT_MS, cacheMs = 60000, force = false } = {}) {
+    const manifest = await this.getManifest({ force });
+    if (!manifest.present) return { alive: false, reason: 'missing', manifest };
+    if (manifest.blocked) return { alive: false, reason: 'blocked', manifest };
+    if (!force && !manifest.available) return { alive: false, reason: manifest.offlineReason || 'unresponsive', manifest };
+    if (!force && this._lastAliveAt > 0 && (Date.now() - this._lastAliveAt) < cacheMs && !this.isMarkedUnresponsive(manifest)) {
+      return { alive: true, cached: true, manifest };
+    }
+    if (!manifest.authorized) {
+      return { alive: Boolean(manifest.available), verified: false, reason: manifest.offlineReason || null, manifest };
+    }
+    try {
+      await this.call('dusk.info', null, { timeoutMs });
+      const fresh = await this.getManifest();
+      return { alive: true, verified: true, reason: null, manifest: fresh };
+    } catch (err) {
+      const fresh = await this.getManifest();
+      return { alive: false, verified: true, reason: 'timeout', error: err?.message || String(err), manifest: fresh };
+    }
+  }
+
   call(method, params = null, options = {}) {
     const job = this._chain.then(() => this._callOnce(String(method || '').trim(), params, options));
     this._chain = job.catch(() => {});
@@ -267,9 +400,16 @@ class DuskInteropClient {
       throw new Error(`[Dusk Atelier] 올바르지 않은 메서드 이름입니다: ${method || '(비어 있음)'}`);
     }
 
+    const manifest = this._lastManifest || await readDuskManifest(this.api, { clientId: this.clientId });
+    const def = manifest?.methodsByName?.get(method) || null;
+    const isAi = method === 'ai.run' || method === 'memory.ask' || def?.kind === 'ai';
+    const isAuthorizedNonWrite = Boolean(manifest?.authorized) && def?.kind !== 'write' && !isAi;
+
     const timeoutMs = Number.isFinite(Number(options.timeoutMs)) && Number(options.timeoutMs) > 0
       ? Number(options.timeoutMs)
-      : (method === 'ai.run' || method === 'memory.ask' ? DEFAULT_AI_TIMEOUT_MS : DEFAULT_CALL_TIMEOUT_MS);
+      : (isAi
+          ? DEFAULT_AI_TIMEOUT_MS
+          : (isAuthorizedNonWrite ? DEFAULT_AUTHORIZED_READ_TIMEOUT_MS : DEFAULT_CALL_TIMEOUT_MS));
     const stepMs = Number.isFinite(Number(options.stepMs)) && Number(options.stepMs) > 0
       ? Number(options.stepMs)
       : this.stepMs;
@@ -297,6 +437,10 @@ class DuskInteropClient {
       }
       const reply = await readStorageJson(this.api, replyKey, null);
       if (reply && Number(reply.rev) >= rev) {
+        // Dusk replied -> bridge is definitely alive
+        this._unresponsive = false;
+        this._unresponsiveManifestAt = 0;
+        this._lastAliveAt = Date.now();
         if (Number(reply.rev) !== rev) {
           throw new Error(formatDuskBridgeError('superseded', method));
         }
@@ -308,6 +452,10 @@ class DuskInteropClient {
       await sleep(stepMs);
     }
 
+    // Zero reply within timeout -> trip unresponsive circuit breaker so subsequent turns don't stall
+    this._unresponsive = true;
+    this._unresponsiveManifestAt = Number(manifest?.at) || Date.now();
+    try { this.onUnresponsive?.({ method, manifest }); } catch {}
     throw new Error(formatDuskBridgeError('timeout', method));
   }
 }
@@ -315,7 +463,9 @@ class DuskInteropClient {
 /**
  * Bidirectional ② DA Interop host registration (`da_interop:reg:risuhelper`) so Dusk Atelier's
  * plugin settings screen can view/adjust RisuHelper settings and trigger safe actions (e.g. open).
- * Only registers when `da_interop:dusk` already exists in `pluginStorage`, and cleans up 100% on `stop()`.
+ * Only registers when `da_interop:dusk` already exists and is active in `pluginStorage`.
+ * `stop()` halts RisuHelper's local polling timers cleanly on plugin unload while preserving
+ * `da_interop:reg:risuhelper` per DA Interop v1 convention (Dusk lets users prune stale entries).
  */
 async function startRisuHelperInteropHost(api, {
   id = DUSK_CLIENT_ID,
@@ -336,7 +486,7 @@ async function startRisuHelperInteropHost(api, {
   if (!api?.pluginStorage?.getItem || !api?.pluginStorage?.setItem) return null;
   if (!DUSK_ID_RE.test(String(id || ''))) return null;
   if (requireDuskPresent) {
-    const manifest = await readDuskManifest(api);
+    const manifest = await readDuskManifest(api, { clientId: id });
     if (!manifest.available) return null;
   }
 
@@ -437,7 +587,7 @@ async function startRisuHelperInteropHost(api, {
             source: 'dusk-atelier',
           });
           actionResult = out === undefined ? null : cloneJson(out);
-          if (JSON.stringify(actionResult).length > DUSK_RESULT_MAX) {
+          if (JSON.stringify(actionResult).length > DUSK_ACTION_RESULT_MAX) {
             actionResult = null;
             actionError = 'result too large';
           }
@@ -512,6 +662,7 @@ async function startRisuHelperInteropHost(api, {
 export {
   DUSK_SPEC,
   DUSK_BRIDGE_KEY,
+  DUSK_PERMS_KEY,
   DUSK_CALL_PREFIX,
   DUSK_REPLY_PREFIX,
   DUSK_REG_PREFIX,
@@ -520,8 +671,18 @@ export {
   DUSK_CLIENT_ID,
   DUSK_KEY_RE,
   DUSK_METHOD_NAME_RE,
+  DUSK_ACTION_KEY_RE,
   DUSK_KINDS,
+  DUSK_RESULT_MAX,
+  DUSK_ACTION_RESULT_MAX,
+  DUSK_CALL_TTL_MS,
+  DUSK_STALE_CALL_GRACE_MS,
+  DEFAULT_CALL_TIMEOUT_MS,
+  DEFAULT_AUTHORIZED_READ_TIMEOUT_MS,
+  DEFAULT_LIVENESS_TIMEOUT_MS,
+  DEFAULT_AI_TIMEOUT_MS,
   LONG_TERM_MEMORY_METHODS,
+  inspectRawStorageKey,
   validateDuskPath,
   validateDuskStorageKey,
   getValueAtPath,

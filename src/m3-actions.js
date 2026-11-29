@@ -15,6 +15,7 @@ import {
 } from './extensions-runtime.js';
 import {
   DUSK_METHOD_NAME_RE,
+  inspectRawStorageKey,
   validateDuskPath,
   validateDuskStorageKey,
   getValueAtPath,
@@ -1810,7 +1811,7 @@ async function previewM3Proposal(adapter, proposal, target) {
         ...(plan.destructiveWarning ? { destructiveWarning: plan.destructiveWarning } : {}),
         ...(plan.confirmLabel ? { confirmLabel: plan.confirmLabel } : {}),
         target,
-        hostBinding: null,
+        hostBinding: plan.hostBinding || null,
       };
     }
     default:
@@ -1828,12 +1829,36 @@ function formatDuskPreviewValue(val, missingLabel = '(없음)') {
   }
 }
 
-async function planControlDusk(adapter, proposal) {
+async function resolveDuskChatBinding(adapter, rawParams, options = {}, { required = false } = {}) {
+  const pinned = options?.hostBinding?.duskChat || null;
+  let chaId = rawParams.chaId ? String(rawParams.chaId) : (pinned?.chaId ? String(pinned.chaId) : '');
+  let chatId = rawParams.chatId ? String(rawParams.chatId) : (pinned?.chatId ? String(pinned.chatId) : '');
+  if (!chaId || !chatId) {
+    try {
+      const cur = await adapter.dusk.call('memory.current', null);
+      if (cur?.chaId && cur?.chatId) {
+        chaId = chaId || String(cur.chaId);
+        chatId = chatId || String(cur.chatId);
+      }
+    } catch (err) {
+      if (required) {
+        return { ok: false, error: `현재 Dusk 채팅 확인 실패: ${err?.message || err}` };
+      }
+    }
+  }
+  if (required && (!chaId || !chatId)) {
+    return { ok: false, error: '대상 Dusk 채팅의 chaId와 chatId를 확인할 수 없습니다.' };
+  }
+  const hostBinding = (chaId && chatId) ? { duskChat: { chaId, chatId } } : null;
+  return { ok: true, chaId, chatId, hostBinding };
+}
+
+async function planControlDusk(adapter, proposal, options = {}) {
   const manifest = await adapter.refreshDuskCapability();
   if (!manifest?.available) {
     return {
       ok: false,
-      error: 'Dusk Atelier 연동(da_interop:dusk)을 찾을 수 없습니다. Dusk Atelier 플러그인이 켜져 있는지 확인해 주세요.',
+      error: 'Dusk Atelier 연동(da_interop:dusk)을 찾을 수 없거나 응답하지 않습니다. Dusk Atelier 플러그인이 켜져 있는지 확인해 주세요.',
     };
   }
 
@@ -1875,36 +1900,75 @@ async function planControlDusk(adapter, proposal) {
   const writeWarning = def.kind === 'write'
     ? '적용 시 Dusk Atelier 화면 오른쪽 위 허용 알림에서도 승인해야 실제로 반영됩니다.'
     : null;
+  const joinWarnings = (...items) => {
+    const list = items.filter(Boolean);
+    return list.length > 0 ? list.join(' ') : null;
+  };
   const label = proposal.title || `Dusk Atelier · ${method}`;
 
   if (method === 'memory.patch') {
     const pathCheck = validateDuskPath(rawParams.path);
     if (!pathCheck.ok) return { ok: false, error: pathCheck.error };
-    let chaId = rawParams.chaId ? String(rawParams.chaId) : '';
-    let chatId = rawParams.chatId ? String(rawParams.chatId) : '';
-    if (!chaId || !chatId) {
-      try {
-        const cur = await adapter.dusk.call('memory.current', null);
-        if (cur?.chaId && cur?.chatId) {
-          chaId = chaId || String(cur.chaId);
-          chatId = chatId || String(cur.chatId);
-        }
-      } catch (err) {
-        return { ok: false, error: `현재 Dusk 채팅 확인 실패: ${err?.message || err}` };
-      }
-    }
-    if (!chaId || !chatId) {
-      return { ok: false, error: 'memory.patch에는 대상 채팅의 chaId와 chatId가 필요합니다.' };
-    }
+    const chatRes = await resolveDuskChatBinding(adapter, rawParams, options, { required: true });
+    if (!chatRes.ok) return { ok: false, error: chatRes.error };
+    const { chaId, chatId, hostBinding } = chatRes;
+
     const isDelete = Boolean(proposal.delete) || !Object.prototype.hasOwnProperty.call(rawParams, 'value') || rawParams.value === undefined;
+    let beforeReadOk = false;
+    let beforeReadError = null;
     let beforeExists = false;
     let beforeValue;
+    let folder = null;
     try {
-      const folder = await adapter.dusk.call('memory.folder', { chaId, chatId });
+      folder = await adapter.dusk.call('memory.folder', { chaId, chatId });
+      beforeReadOk = true;
       const curAtPath = getValueAtPath(folder, pathCheck.path);
       beforeExists = curAtPath.exists;
       beforeValue = curAtPath.value;
-    } catch {}
+    } catch (err) {
+      beforeReadError = err?.message || String(err);
+    }
+
+    let undoMeta = null;
+    if (beforeReadOk) {
+      const parentPath = pathCheck.path.slice(0, -1);
+      const lastKey = pathCheck.path[pathCheck.path.length - 1];
+      const parentAt = parentPath.length > 0
+        ? getValueAtPath(folder, parentPath)
+        : { exists: Boolean(folder && typeof folder === 'object'), value: folder };
+      const isArrayLengthMutation = Array.isArray(parentAt.value) && Number.isInteger(lastKey) && (isDelete || !beforeExists);
+
+      if (isArrayLengthMutation) {
+        const beforeParent = clone(parentAt.value);
+        const afterParent = clone(parentAt.value);
+        if (isDelete) {
+          if (lastKey >= 0 && lastKey < afterParent.length) afterParent.splice(lastKey, 1);
+        } else {
+          afterParent[lastKey] = clone(rawParams.value);
+        }
+        undoMeta = {
+          duskMethod: 'memory.patch',
+          chaId,
+          chatId,
+          path: pathCheck.path,
+          restoreParentArray: true,
+          parentPath,
+          beforeParent,
+          afterParent,
+        };
+      } else {
+        undoMeta = {
+          duskMethod: 'memory.patch',
+          chaId,
+          chatId,
+          path: pathCheck.path,
+          beforeExists,
+          beforeValue: beforeExists ? clone(beforeValue) : undefined,
+          afterExists: !isDelete,
+          afterValue: isDelete ? undefined : clone(rawParams.value),
+        };
+      }
+    }
 
     const callParams = {
       chaId,
@@ -1913,26 +1977,30 @@ async function planControlDusk(adapter, proposal) {
       ...(isDelete ? {} : { value: clone(rawParams.value) }),
     };
     const pathText = pathCheck.path.join('.');
+    const beforeDisplay = beforeReadOk
+      ? formatDuskPreviewValue(beforeExists ? beforeValue : undefined)
+      : `(현재 값 조회 실패: ${beforeReadError})`;
     return {
       ok: true,
       method,
       kind: def.kind,
       callParams,
+      hostBinding,
       label: proposal.title || `Dusk 기억 패치 (${pathText})`,
-      before: `대상 채팅: ${chaId} / ${chatId}\n경로: ${pathText}\n현재 값:\n${formatDuskPreviewValue(beforeExists ? beforeValue : undefined)}`,
+      before: `대상 채팅: ${chaId} / ${chatId}\n경로: ${pathText}\n현재 값:\n${beforeDisplay}`,
       after: `대상 채팅: ${chaId} / ${chatId}\n경로: ${pathText}\n변경 후:\n${isDelete ? '(항목 삭제)' : formatDuskPreviewValue(rawParams.value)}`,
-      warning: writeWarning,
+      warning: joinWarnings(
+        writeWarning,
+        !beforeReadOk ? '사전 상태 조회에 실패해 적용 후 자동 되돌리기가 비활성화됩니다.' : null
+      ),
       requiresConfirm: isDelete,
-      destructiveWarning: isDelete ? `Dusk 장기기억 경로 "${pathText}" 항목을 삭제합니다. 적용 후 되돌리기로 복원할 수 있습니다.` : null,
+      destructiveWarning: isDelete
+        ? (beforeReadOk
+            ? `Dusk 장기기억 경로 "${pathText}" 항목을 삭제합니다. 적용 후 되돌리기로 복원할 수 있습니다.`
+            : `Dusk 장기기억 경로 "${pathText}" 항목을 삭제합니다. (사전 상태 조회 실패로 자동 되돌리기 불가)`)
+        : null,
       confirmLabel: isDelete ? '기억 항목 삭제 이해함' : null,
-      undoMeta: {
-        duskMethod: 'memory.patch',
-        chaId,
-        chatId,
-        path: pathCheck.path,
-        beforeExists,
-        beforeValue: beforeExists ? clone(beforeValue) : undefined,
-      },
+      undoMeta,
     };
   }
 
@@ -1940,33 +2008,61 @@ async function planControlDusk(adapter, proposal) {
     const keyCheck = validateDuskStorageKey(rawParams.key);
     if (!keyCheck.ok) return { ok: false, error: keyCheck.error };
     const isDelete = Boolean(proposal.delete) || !Object.prototype.hasOwnProperty.call(rawParams, 'value') || rawParams.value === undefined;
+
+    // Inspect raw pluginStorage value read-only to prevent corrupting Dusk's raw non-JSON string keys
+    // (such as `dusk.protlink.on = "on"|"off"`), which Dusk's JSON-only storage.set would re-wrap in quotes.
+    const rawInfo = await inspectRawStorageKey(adapter.api, keyCheck.key);
+    if (rawInfo.isRawNonJson) {
+      const sample = String(rawInfo.raw || '').slice(0, 40);
+      return {
+        ok: false,
+        error: `Dusk 키 "${keyCheck.key}"는 JSON이 아닌 원문 문자열("${sample}")로 저장된 키입니다. Dusk의 storage.set은 값을 JSON으로 직렬화하므로 포맷 손상을 막기 위해 수정을 차단했습니다.`,
+      };
+    }
+
+    let beforeReadOk = false;
+    let beforeReadError = null;
     let beforeValue = null;
     try {
       beforeValue = await adapter.dusk.call('storage.get', { key: keyCheck.key });
-    } catch {}
-    const beforeExists = beforeValue !== null && beforeValue !== undefined;
+      beforeReadOk = true;
+    } catch (err) {
+      beforeReadError = err?.message || String(err);
+    }
+    const beforeExists = beforeReadOk && ((beforeValue !== null && beforeValue !== undefined) || Boolean(rawInfo.isJsonNull));
     const callParams = {
       key: keyCheck.key,
       ...(isDelete ? {} : { value: clone(rawParams.value) }),
     };
+    const beforeDisplay = beforeReadOk
+      ? formatDuskPreviewValue(beforeExists ? beforeValue : undefined)
+      : `(현재 값 조회 실패: ${beforeReadError})`;
     return {
       ok: true,
       method,
       kind: def.kind,
       callParams,
+      hostBinding: null,
       label: proposal.title || `Dusk 저장소 ${isDelete ? '삭제' : '수정'} (${keyCheck.key})`,
-      before: `키: ${keyCheck.key}\n현재 값:\n${formatDuskPreviewValue(beforeExists ? beforeValue : undefined)}`,
+      before: `키: ${keyCheck.key}\n현재 값:\n${beforeDisplay}`,
       after: `키: ${keyCheck.key}\n변경 후:\n${isDelete ? '(키 삭제)' : formatDuskPreviewValue(rawParams.value)}`,
-      warning: writeWarning,
+      warning: joinWarnings(
+        writeWarning,
+        !beforeReadOk ? '사전 상태 조회에 실패해 적용 후 자동 되돌리기가 비활성화됩니다.' : null
+      ),
       requiresConfirm: isDelete,
       destructiveWarning: isDelete ? `Dusk 저장 키 "${keyCheck.key}"를 삭제합니다.` : null,
       confirmLabel: isDelete ? '저장 키 삭제 이해함' : null,
-      undoMeta: {
-        duskMethod: 'storage.set',
-        key: keyCheck.key,
-        beforeExists,
-        beforeValue: beforeExists ? clone(beforeValue) : undefined,
-      },
+      undoMeta: beforeReadOk
+        ? {
+            duskMethod: 'storage.set',
+            key: keyCheck.key,
+            beforeExists,
+            beforeValue: beforeExists ? clone(beforeValue) : undefined,
+            afterExists: !isDelete,
+            afterValue: isDelete ? undefined : clone(rawParams.value),
+          }
+        : null,
     };
   }
 
@@ -1975,21 +2071,32 @@ async function planControlDusk(adapter, proposal) {
     if (!nextVal || typeof nextVal !== 'object' || Array.isArray(nextVal)) {
       return { ok: false, error: 'lore.saveSettings에는 설정 객체 value가 필요합니다.' };
     }
+    let beforeReadOk = false;
+    let beforeReadError = null;
     let beforeValue = null;
     try {
       beforeValue = await adapter.dusk.call('lore.settings', null);
-    } catch {}
+      beforeReadOk = true;
+    } catch (err) {
+      beforeReadError = err?.message || String(err);
+    }
     return {
       ok: true,
       method,
       kind: def.kind,
       callParams: { value: clone(nextVal) },
+      hostBinding: null,
       label: proposal.title || 'Dusk 로어북 규칙 설정 저장',
-      before: formatDuskPreviewValue(beforeValue ?? undefined),
+      before: beforeReadOk
+        ? formatDuskPreviewValue(beforeValue ?? undefined)
+        : `(현재 설정 조회 실패: ${beforeReadError})`,
       after: formatDuskPreviewValue(nextVal),
-      warning: writeWarning,
-      undoMeta: beforeValue && typeof beforeValue === 'object'
-        ? { duskMethod: 'lore.saveSettings', beforeValue: clone(beforeValue) }
+      warning: joinWarnings(
+        writeWarning,
+        !beforeReadOk ? '사전 설정 조회에 실패해 적용 후 자동 되돌리기가 비활성화됩니다.' : null
+      ),
+      undoMeta: beforeReadOk && beforeValue && typeof beforeValue === 'object'
+        ? { duskMethod: 'lore.saveSettings', beforeValue: clone(beforeValue), afterValue: clone(nextVal) }
         : null,
     };
   }
@@ -2001,9 +2108,10 @@ async function planControlDusk(adapter, proposal) {
     if (!['make', 'ignore', 'unignore'].includes(candAction)) {
       return { ok: false, error: 'memory.candidate의 action은 make, ignore, unignore 중 하나여야 합니다.' };
     }
+    const chatRes = await resolveDuskChatBinding(adapter, rawParams, options, { required: false });
     const callParams = {
-      ...(rawParams.chaId ? { chaId: String(rawParams.chaId) } : {}),
-      ...(rawParams.chatId ? { chatId: String(rawParams.chatId) } : {}),
+      ...(chatRes.chaId ? { chaId: chatRes.chaId } : {}),
+      ...(chatRes.chatId ? { chatId: chatRes.chatId } : {}),
       k,
       action: candAction,
     };
@@ -2013,8 +2121,9 @@ async function planControlDusk(adapter, proposal) {
       method,
       kind: def.kind,
       callParams,
+      hostBinding: chatRes.hostBinding,
       label: proposal.title || `Dusk 인물 후보 처리 (${k} · ${actionKo})`,
-      before: `후보 키: ${k}`,
+      before: `${chatRes.chaId && chatRes.chatId ? `대상 채팅: ${chatRes.chaId} / ${chatRes.chatId}\n` : ''}후보 키: ${k}`,
       after: `동작: ${candAction} (${actionKo})`,
       warning: writeWarning,
       undoMeta: (candAction === 'ignore' || candAction === 'unignore')
@@ -2024,15 +2133,17 @@ async function planControlDusk(adapter, proposal) {
             ...(callParams.chatId ? { chatId: callParams.chatId } : {}),
             k,
             inverseAction: candAction === 'ignore' ? 'unignore' : 'ignore',
+            expectedIgnored: candAction === 'ignore',
           }
         : null,
     };
   }
 
   if (method === 'memory.mergeSplits') {
+    const chatRes = await resolveDuskChatBinding(adapter, rawParams, options, { required: false });
     const callParams = {
-      ...(rawParams.chaId ? { chaId: String(rawParams.chaId) } : {}),
-      ...(rawParams.chatId ? { chatId: String(rawParams.chatId) } : {}),
+      ...(chatRes.chaId ? { chaId: chatRes.chaId } : {}),
+      ...(chatRes.chatId ? { chatId: chatRes.chatId } : {}),
     };
     let splitSummary = '같은 인물로 분산된 기억 묶음을 하나로 병합합니다.';
     if (manifest.methodsByName.has('memory.health')) {
@@ -2048,8 +2159,9 @@ async function planControlDusk(adapter, proposal) {
       method,
       kind: def.kind,
       callParams: Object.keys(callParams).length ? callParams : null,
+      hostBinding: chatRes.hostBinding,
       label: proposal.title || 'Dusk 분산 인물 기억 병합',
-      before: '병합 전 상태',
+      before: chatRes.chaId && chatRes.chatId ? `대상 채팅: ${chatRes.chaId} / ${chatRes.chatId}` : '병합 전 상태',
       after: splitSummary,
       warning: writeWarning,
       requiresConfirm: true,
@@ -2060,17 +2172,19 @@ async function planControlDusk(adapter, proposal) {
   }
 
   if (method === 'memory.retry') {
+    const chatRes = await resolveDuskChatBinding(adapter, rawParams, options, { required: false });
     const callParams = {
-      ...(rawParams.chaId ? { chaId: String(rawParams.chaId) } : {}),
-      ...(rawParams.chatId ? { chatId: String(rawParams.chatId) } : {}),
+      ...(chatRes.chaId ? { chaId: chatRes.chaId } : {}),
+      ...(chatRes.chatId ? { chatId: chatRes.chatId } : {}),
     };
     return {
       ok: true,
       method,
       kind: def.kind,
       callParams: Object.keys(callParams).length ? callParams : null,
+      hostBinding: chatRes.hostBinding,
       label: proposal.title || 'Dusk 실패 기억 재기록',
-      before: '기록 누락/실패 응답 대기 중',
+      before: chatRes.chaId && chatRes.chatId ? `대상 채팅: ${chatRes.chaId} / ${chatRes.chatId}` : '기록 누락/실패 응답 대기 중',
       after: 'Dusk 장기기억에 누락된 응답 재기록을 요청합니다.',
       warning: writeWarning,
       undoMeta: null,
@@ -2081,9 +2195,10 @@ async function planControlDusk(adapter, proposal) {
     const question = String(rawParams.question || '').trim();
     if (!question) return { ok: false, error: 'memory.ask에는 질문(question) 문자열이 필요합니다.' };
     const mode = rawParams.mode === 'free' ? 'free' : 'memory';
+    const chatRes = await resolveDuskChatBinding(adapter, rawParams, options, { required: false });
     const callParams = {
-      ...(rawParams.chaId ? { chaId: String(rawParams.chaId) } : {}),
-      ...(rawParams.chatId ? { chatId: String(rawParams.chatId) } : {}),
+      ...(chatRes.chaId ? { chaId: chatRes.chaId } : {}),
+      ...(chatRes.chatId ? { chatId: chatRes.chatId } : {}),
       question,
       mode,
     };
@@ -2092,8 +2207,9 @@ async function planControlDusk(adapter, proposal) {
       method,
       kind: def.kind,
       callParams,
+      hostBinding: chatRes.hostBinding,
       label: proposal.title || `Dusk 루네에게 묻기 (${mode})`,
-      before: `모드: ${mode}`,
+      before: `${chatRes.chaId && chatRes.chatId ? `대상 채팅: ${chatRes.chaId} / ${chatRes.chatId}\n` : ''}모드: ${mode}`,
       after: `질문: ${question}`,
       warning: 'Dusk AI 모델을 호출합니다(최대 3분 대기).',
       undoMeta: null,
@@ -2516,10 +2632,10 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
     }
 
     case 'control_dusk': {
-      const plan = await planControlDusk(adapter, proposal);
+      const plan = await planControlDusk(adapter, proposal, options);
       if (!plan.ok) throw new Error(plan.error);
-      const timeoutMs = plan.kind === 'ai' ? 180000 : 60000;
-      const result = await adapter.dusk.call(plan.method, plan.callParams, { timeoutMs });
+      const callOpts = plan.kind === 'ai' ? { timeoutMs: 180000 } : {};
+      const result = await adapter.dusk.call(plan.method, plan.callParams, callOpts);
       let undoId = null;
       if (plan.undoMeta) {
         undoId = adapter._recordChange(
@@ -2832,23 +2948,122 @@ async function revertHostApiRecord(adapter, entity, ops) {
     if (entity.kind === 'dusk_interop') {
       if (!adapter.dusk) continue;
       if (op.duskMethod === 'memory.patch') {
-        await adapter.dusk.call('memory.patch', {
-          chaId: op.chaId,
-          chatId: op.chatId,
-          path: op.path,
-          ...(op.beforeExists ? { value: clone(op.beforeValue) } : {}),
-        });
-        reverted++;
+        let liveFolder = null;
+        let readOk = false;
+        try {
+          liveFolder = await adapter.dusk.call('memory.folder', { chaId: op.chaId, chatId: op.chatId });
+          readOk = true;
+        } catch {}
+
+        if (op.restoreParentArray && Array.isArray(op.parentPath)) {
+          if (readOk) {
+            const curParent = getValueAtPath(liveFolder, op.parentPath);
+            if (!curParent.exists || !deepEqual(curParent.value, op.afterParent)) {
+              conflicts.push({
+                path: `dusk.memory.${op.parentPath.join('.')}`,
+                reason: '적용 이후 Dusk 기억 배열이 다시 변경되었습니다.',
+              });
+              continue;
+            }
+          }
+          await adapter.dusk.call('memory.patch', {
+            chaId: op.chaId,
+            chatId: op.chatId,
+            path: op.parentPath,
+            value: clone(op.beforeParent),
+          });
+          reverted++;
+        } else {
+          if (readOk && op.afterExists !== undefined) {
+            const curAt = getValueAtPath(liveFolder, op.path);
+            const matchesExpected = op.afterExists
+              ? (curAt.exists && deepEqual(curAt.value, op.afterValue))
+              : !curAt.exists;
+            if (!matchesExpected) {
+              conflicts.push({
+                path: `dusk.memory.${(op.path || []).join('.')}`,
+                reason: '적용 이후 Dusk 기억 값이 다시 변경되었습니다.',
+              });
+              continue;
+            }
+          }
+          await adapter.dusk.call('memory.patch', {
+            chaId: op.chaId,
+            chatId: op.chatId,
+            path: op.path,
+            ...(op.beforeExists ? { value: clone(op.beforeValue) } : {}),
+          });
+          reverted++;
+        }
       } else if (op.duskMethod === 'storage.set') {
+        const rawInfo = await inspectRawStorageKey(adapter.api, op.key);
+        if (rawInfo.isRawNonJson) {
+          conflicts.push({
+            path: `dusk.storage.${op.key}`,
+            reason: '적용 이후 키가 JSON이 아닌 원문 문자열로 변경되어 되돌릴 수 없습니다.',
+          });
+          continue;
+        }
+        let curVal = null;
+        let readOk = false;
+        try {
+          curVal = await adapter.dusk.call('storage.get', { key: op.key });
+          readOk = true;
+        } catch {}
+        if (readOk && op.afterExists !== undefined) {
+          const curExists = (curVal !== null && curVal !== undefined) || Boolean(rawInfo.isJsonNull);
+          const matchesExpected = op.afterExists
+            ? (curExists && deepEqual(curVal, op.afterValue))
+            : !curExists;
+          if (!matchesExpected) {
+            conflicts.push({
+              path: `dusk.storage.${op.key}`,
+              reason: '적용 이후 Dusk 저장 값이 다시 변경되었습니다.',
+            });
+            continue;
+          }
+        }
         await adapter.dusk.call('storage.set', {
           key: op.key,
           ...(op.beforeExists ? { value: clone(op.beforeValue) } : {}),
         });
         reverted++;
       } else if (op.duskMethod === 'lore.saveSettings' && op.beforeValue && typeof op.beforeValue === 'object') {
+        let curSettings = null;
+        let readOk = false;
+        try {
+          curSettings = await adapter.dusk.call('lore.settings', null);
+          readOk = true;
+        } catch {}
+        if (readOk && op.afterValue && curSettings && !deepEqual(curSettings, op.afterValue)) {
+          conflicts.push({
+            path: 'dusk.lore.settings',
+            reason: '적용 이후 Dusk 로어북 설정이 다시 변경되었습니다.',
+          });
+          continue;
+        }
         await adapter.dusk.call('lore.saveSettings', { value: clone(op.beforeValue) });
         reverted++;
       } else if (op.duskMethod === 'memory.candidate' && op.inverseAction) {
+        if (op.expectedIgnored !== undefined) {
+          try {
+            const candParams = {
+              ...(op.chaId ? { chaId: op.chaId } : {}),
+              ...(op.chatId ? { chatId: op.chatId } : {}),
+            };
+            const list = await adapter.dusk.call('memory.candidates', Object.keys(candParams).length ? candParams : null);
+            if (Array.isArray(list)) {
+              const live = list.find(c => c && (c.k === op.k || c.name === op.k));
+              if (!live || Boolean(live.ignored) !== Boolean(op.expectedIgnored)) {
+                conflicts.push({
+                  path: `dusk.memory.candidate.${op.k}`,
+                  reason: '적용 이후 Dusk 인물 후보 상태가 다시 변경되었습니다.',
+                });
+                continue;
+              }
+            }
+          } catch {}
+        }
         await adapter.dusk.call('memory.candidate', {
           ...(op.chaId ? { chaId: op.chaId } : {}),
           ...(op.chatId ? { chatId: op.chatId } : {}),

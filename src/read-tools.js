@@ -7,7 +7,7 @@ import { ALLOWED_CHAR_FIELDS } from './version.js';
 import { AUTHOR_NOTE_FIELD } from './fields.js';
 import { listChats, chatName, isColdStoredChat } from './chat-transfer.js';
 import { loadSkillPack } from './skills.js';
-import { validateDuskStorageKey } from './dusk-interop.js';
+import { validateDuskStorageKey, inspectRawStorageKey } from './dusk-interop.js';
 import {
   extractLuaFromTriggers,
   findOrphanedLorebooks,
@@ -1810,6 +1810,16 @@ async function runReadDusk(adapter, args = {}, toolContext = {}) {
 
   const callParams = Object.keys(mergedParams).length > 0 ? mergedParams : null;
   const rawResult = await adapter.dusk.call(method, callParams, { isCancelled: toolContext?.isCancelled });
+  let rawNonJsonMeta = null;
+  if (method === 'storage.get' && rawResult === null && mergedParams.key) {
+    const rawInfo = await inspectRawStorageKey(adapter.api, mergedParams.key);
+    if (rawInfo.isRawNonJson) {
+      rawNonJsonMeta = {
+        rawNonJsonValue: rawInfo.raw,
+        warning: '이 키는 JSON이 아닌 원문 문자열로 저장되어 있어 Dusk storage.get은 null을 반환하며, storage.set(JSON 직렬화)으로 수정하면 포맷이 깨집니다.',
+      };
+    }
+  }
   const filterQuery = method === 'memory.search' ? '' : String(args.query || '').trim();
   const { filtered, filteredApplied, totalBeforeFilter } = filterDuskPayloadByQuery(rawResult, filterQuery);
 
@@ -1821,6 +1831,7 @@ async function runReadDusk(adapter, args = {}, toolContext = {}) {
       version: manifest.version,
       ...(callParams ? { params: callParams } : {}),
       ...(filteredApplied ? { filteredByQuery: filterQuery, totalBeforeFilter } : {}),
+      ...(rawNonJsonMeta || {}),
       result: filtered,
     };
   }
@@ -1830,6 +1841,7 @@ async function runReadDusk(adapter, args = {}, toolContext = {}) {
     version: manifest.version,
     ...(callParams ? { params: callParams } : {}),
     ...(filteredApplied ? { filteredByQuery: filterQuery, totalBeforeFilter } : {}),
+    ...(rawNonJsonMeta || {}),
     truncated: true,
     totalChars: serialized.length,
     resultPreview: serialized.slice(0, maxChars) + `\n... (총 ${serialized.length.toLocaleString()}자 중 앞 ${maxChars.toLocaleString()}자만 표시 · query나 limit으로 범위를 좁히세요)`,

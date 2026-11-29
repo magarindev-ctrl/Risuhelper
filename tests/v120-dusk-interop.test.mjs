@@ -65,7 +65,7 @@ test('DuskInteropClient: monotonic rev, reload continuity, concurrent serializat
     client.call('memory.current'),
     client.call('storage.keys'),
   ]);
-  assert.equal(r1.version, '2.2.72');
+  assert.equal(r1.version, '2.2.73');
   assert.equal(r2.chaId, 'eval-char-1');
   assert.ok(Array.isArray(r3) && r3.includes('dusk.theme'));
   assert.deepEqual(duskState.callLog.map(c => c.rev), [1, 2, 3]);
@@ -183,7 +183,7 @@ test('read_dusk tool: discover (0 calls), core + LTM + custom read methods, filt
   // 1. discover / omitted method makes 0 bridge calls
   const disc = await executeReadTool(adapter, { tool: 'read_dusk', args: {} });
   assert.equal(disc.ok, true);
-  assert.equal(disc.result.version, '2.2.72');
+  assert.equal(disc.result.version, '2.2.73');
   assert.equal(disc.result.hasLongTermMemory, true);
   assert.ok(disc.result.readMethods.some(m => m.name === 'custom.echo'));
   assert.ok(disc.result.controlMethods.some(m => m.name === 'custom.mutate'));
@@ -439,14 +439,18 @@ test('Bundled dist/risuhelper.js UI E2E: ☰ Dusk status + Dusk 열기 + read_du
   });
 
   try {
-    // Bidirectional host registration exists in pluginStorage
+    // Bidirectional host registration exists in pluginStorage with exact Dusk `toggle` field types
     await booted.waitFor(() => Boolean(storage.data[`${DUSK_REG_PREFIX}risuhelper`]), 'Dusk reg key');
     const reg = JSON.parse(storage.data[`${DUSK_REG_PREFIX}risuhelper`]);
     assert.equal(reg.id, 'risuhelper');
+    const dockField = reg.fields.find(f => f.key === 'dockMode');
+    const chipField = reg.fields.find(f => f.key === 'showFloatingChip');
+    assert.equal(dockField?.type, 'toggle', 'dockMode must use Dusk toggle type');
+    assert.equal(chipField?.type, 'toggle', 'showFloatingChip must use Dusk toggle type');
 
     // Open ☰ menu -> Dusk status pill & Dusk 열기 button are rendered
     await booted.click('☰');
-    await booted.waitFor(() => booted.bodyText().includes('Dusk Atelier v2.2.72'), 'Dusk menu status');
+    await booted.waitFor(() => booted.bodyText().includes('Dusk Atelier v2.2.73'), 'Dusk menu status');
     assert.ok(booted.bodyText().includes('장기기억'), 'LTM badge shown in menu');
 
     // Click Dusk 열기 -> triggers ui.open through DA Interop bridge
@@ -472,3 +476,250 @@ test('Bundled dist/risuhelper.js UI E2E: ☰ Dusk status + Dusk 열기 + read_du
     await booted.unload();
   }
 });
+
+test('Audit #1: deleting an array element via memory.patch restores the full original array on Undo without losing shifted items', async () => {
+  const { api, duskState } = makeBaseHost({ attachDusk: true });
+  duskState.folders['eval-char-1:eval-chat-0'].wiki.tags = ['A', 'B', 'C'];
+  const adapter = new HostAdapter(api);
+  await adapter.probeHostFlavor(null);
+  const target = { targetKind: 'general' };
+
+  const delProp = { action: 'control_dusk', method: 'memory.patch', path: ['wiki', 'tags', 0], delete: true };
+  const prev = await adapter.previewProposal(delProp, target);
+  assert.equal(prev.ok, true);
+  assert.equal(prev.requiresConfirm, true);
+
+  await adapter.applyProposal(delProp, target, { hostBinding: prev.hostBinding });
+  assert.deepEqual(duskState.folders['eval-char-1:eval-chat-0'].wiki.tags, ['B', 'C']);
+
+  const undoRes = await adapter.undo();
+  assert.equal(undoRes.conflicts.length, 0);
+  assert.deepEqual(duskState.folders['eval-char-1:eval-chat-0'].wiki.tags, ['A', 'B', 'C']);
+});
+
+test('Audit #2: pre-read failure never shows "(없음)" and disables auto-Undo so existing Dusk values are never deleted', async () => {
+  const { api, duskState } = makeBaseHost({ attachDusk: true });
+  const adapter = new HostAdapter(api);
+  await adapter.probeHostFlavor(null);
+  const target = { targetKind: 'general' };
+
+  // memory.folder fails during pre-read
+  duskState.forceErrorByMethod['memory.folder'] = 'denied';
+  const patchProp = { action: 'control_dusk', method: 'memory.patch', path: ['wiki', 'note'], value: '변경된 메모' };
+  const prev1 = await adapter.previewProposal(patchProp, target);
+  assert.equal(prev1.ok, true);
+  assert.doesNotMatch(prev1.before, /\(없음\)/);
+  assert.match(prev1.before, /조회 실패/);
+  assert.match(prev1.warning, /자동 되돌리기/);
+  const applied1 = await adapter.applyProposal(patchProp, target, { hostBinding: prev1.hostBinding });
+  assert.equal(applied1.undoId, null, 'must NOT record destructive undo when prior value could not be read');
+  assert.equal(adapter.undoUnitCount(), 0);
+  delete duskState.forceErrorByMethod['memory.folder'];
+
+  // storage.get fails during pre-read
+  duskState.forceErrorByMethod['storage.get'] = 'denied';
+  const storeProp = { action: 'control_dusk', method: 'storage.set', key: 'dusk.theme', value: 'amber' };
+  const prev2 = await adapter.previewProposal(storeProp, target);
+  assert.equal(prev2.ok, true);
+  assert.doesNotMatch(prev2.before, /\(없음\)/);
+  assert.match(prev2.before, /조회 실패/);
+  const applied2 = await adapter.applyProposal(storeProp, target, { hostBinding: prev2.hostBinding });
+  assert.equal(applied2.undoId, null);
+  assert.equal(adapter.undoUnitCount(), 0);
+});
+
+test('Audit #3: raw non-JSON Dusk string keys (e.g. dusk.protlink.on="on") are surfaced in read_dusk and blocked from JSON-only storage.set', async () => {
+  const { api, storage } = makeBaseHost({
+    attachDusk: true,
+    duskOptions: { rawStorage: { 'dusk.protlink.on': 'on' } },
+  });
+  const adapter = new HostAdapter(api);
+  await adapter.probeHostFlavor(null);
+  const target = { targetKind: 'general' };
+
+  // read_dusk sees real Dusk null + rawNonJsonValue warning
+  const readRes = await executeReadTool(adapter, { tool: 'read_dusk', args: { method: 'storage.get', key: 'dusk.protlink.on' } });
+  assert.equal(readRes.ok, true);
+  assert.equal(readRes.result.result, null);
+  assert.equal(readRes.result.rawNonJsonValue, 'on');
+  assert.match(readRes.result.warning, /원문 문자열/);
+
+  // control_dusk(storage.set) refuses to corrupt raw non-JSON key
+  const prev = await adapter.previewProposal({ action: 'control_dusk', method: 'storage.set', key: 'dusk.protlink.on', value: 'off' }, target);
+  assert.equal(prev.ok, false);
+  assert.match(prev.error, /원문 문자열/);
+  assert.equal(storage.data['dusk.protlink.on'], 'on', 'raw non-JSON key must remain untouched');
+});
+
+test('Audit #4: control_dusk pins target chat in hostBinding so switching chats before apply modifies Chat A, never Chat B', async () => {
+  const { api, duskState } = makeBaseHost({ attachDusk: true });
+  duskState.folders['char-2:chat-2'] = {
+    wiki: { revision: 1, note: '채팅 B 원본 메모', people: [] },
+    scenes: [],
+    relations: [],
+    feelings: [],
+    candidates: [],
+    fails: [],
+    splits: [],
+  };
+  const adapter = new HostAdapter(api);
+  await adapter.probeHostFlavor(null);
+  const target = { targetKind: 'general' };
+
+  // Preview on Chat A (eval-char-1 / eval-chat-0)
+  const prop = { action: 'control_dusk', method: 'memory.patch', path: ['wiki', 'note'], value: '채팅 A 수정' };
+  const prev = await adapter.previewProposal(prop, target);
+  assert.equal(prev.ok, true);
+  assert.deepEqual(prev.hostBinding, { duskChat: { chaId: 'eval-char-1', chatId: 'eval-chat-0' } });
+
+  // User switches active RisuAI/Dusk chat to Chat B BEFORE clicking Apply
+  duskState.current = { chaId: 'char-2', chatId: 'chat-2', charName: '다른 캐릭터', chatName: '채팅 B' };
+
+  // Apply with pinned hostBinding -> MUST update Chat A, leaving Chat B untouched
+  await adapter.applyProposal(prop, target, { hostBinding: prev.hostBinding });
+  assert.equal(duskState.folders['eval-char-1:eval-chat-0'].wiki.note, '채팅 A 수정');
+  assert.equal(duskState.folders['char-2:chat-2'].wiki.note, '채팅 B 원본 메모');
+
+  // Undo restores Chat A without touching Chat B
+  await adapter.undo();
+  assert.equal(duskState.folders['eval-char-1:eval-chat-0'].wiki.note, '항구 도시 연금술 공방 기록');
+  assert.equal(duskState.folders['char-2:chat-2'].wiki.note, '채팅 B 원본 메모');
+});
+
+test('Audit Minor #1: Dusk Undo detects post-apply conflicts and refuses to overwrite external Dusk edits', async () => {
+  const { api, duskState, storage } = makeBaseHost({ attachDusk: true });
+  const adapter = new HostAdapter(api);
+  await adapter.probeHostFlavor(null);
+  const target = { targetKind: 'general' };
+
+  // 1. memory.patch conflict
+  const p1 = { action: 'control_dusk', method: 'memory.patch', path: ['wiki', 'note'], value: '헬퍼 수정' };
+  await adapter.applyProposal(p1, target);
+  duskState.folders['eval-char-1:eval-chat-0'].wiki.note = '사용자가 더스크에서 직접 고친 내용';
+  await assert.rejects(() => adapter.undo(), err => err?.code === 'UNDO_CONFLICT');
+  assert.equal(duskState.folders['eval-char-1:eval-chat-0'].wiki.note, '사용자가 더스크에서 직접 고친 내용');
+
+  // 2. memory.patch array-delete conflict
+  duskState.folders['eval-char-1:eval-chat-0'].wiki.tags = ['A', 'B', 'C'];
+  const pArr = { action: 'control_dusk', method: 'memory.patch', path: ['wiki', 'tags', 0], delete: true };
+  await adapter.applyProposal(pArr, target);
+  duskState.folders['eval-char-1:eval-chat-0'].wiki.tags.push('D');
+  await assert.rejects(() => adapter.undo(), err => err?.code === 'UNDO_CONFLICT');
+  assert.deepEqual(duskState.folders['eval-char-1:eval-chat-0'].wiki.tags, ['B', 'C', 'D']);
+
+  // 3. storage.set conflict
+  const p2 = { action: 'control_dusk', method: 'storage.set', key: 'dusk.theme', value: 'forest' };
+  await adapter.applyProposal(p2, target);
+  storage.data['dusk.theme'] = JSON.stringify('obsidian');
+  await assert.rejects(() => adapter.undo(), err => err?.code === 'UNDO_CONFLICT');
+  assert.equal(JSON.parse(storage.data['dusk.theme']), 'obsidian');
+
+  // 4. lore.saveSettings conflict
+  const p3 = { action: 'control_dusk', method: 'lore.saveSettings', value: { scanDepth: 10, tokenBudget: 3000, recursive: true } };
+  await adapter.applyProposal(p3, target);
+  duskState.loreSettings = { scanDepth: 20, tokenBudget: 5000, recursive: false };
+  await assert.rejects(() => adapter.undo(), err => err?.code === 'UNDO_CONFLICT');
+  assert.equal(duskState.loreSettings.scanDepth, 20);
+});
+
+test('Audit #5, #6 & Minor #2/#3: toggle fields + setChipVisible + saveSettings->refresh() + re-entrancy guard + 1MiB/key spec', async () => {
+  const { RisuHelperApp } = await import('../src/ui.js');
+  const { createMockDocument } = await import('./helpers/mock-document.mjs');
+  const { api, storage } = makeBaseHost({ attachDusk: true });
+  const app = new RisuHelperApp(api, createMockDocument());
+  const chipCalls = [];
+  app.tracker.setChipVisible = async (v) => { chipCalls.push(Boolean(v)); app.tracker.showFloatingChip = Boolean(v); };
+
+  try {
+    // Minor #2: concurrent _ensureDuskInteropHost() shares one host instance
+    const [h1, h2] = await Promise.all([app._ensureDuskInteropHost(), app._ensureDuskInteropHost()]);
+    assert.ok(h1 && h1 === h2, 'concurrent _ensureDuskInteropHost must not spawn duplicate hosts');
+
+    // #5: Dusk patch toggles showFloatingChip=false and calls tracker.setChipVisible(false)
+    storage.data[`${DUSK_PATCH_PREFIX}risuhelper`] = JSON.stringify({
+      rev: 1,
+      values: { showFloatingChip: false, modelMode: 'submodel' },
+      updatedAt: Date.now(),
+    });
+    await h1.checkNow();
+    assert.equal(app.settings.showFloatingChip, false);
+    assert.deepEqual(chipCalls, [false]);
+    assert.equal(app.settings.modelMode, 'submodel');
+
+    // #6: RisuHelper-side setting change + saveSettings() pushes updated values to da_interop:reg:risuhelper
+    app.settings.modelMode = 'model';
+    app.settings.maxLlmCalls = 2;
+    await app.saveSettings();
+    await new Promise(r => setTimeout(r, 20));
+    const regAfter = JSON.parse(storage.data[`${DUSK_REG_PREFIX}risuhelper`]);
+    assert.equal(regAfter.values.modelMode, 'model');
+    assert.equal(regAfter.values.maxLlmCalls, 2);
+  } finally {
+    await app.destroy();
+  }
+
+  // Minor #3: dotted action key rejected & action result > 1 MiB rejected
+  const hostSpec = await startRisuHelperInteropHost(api, {
+    id: 'spec-test',
+    version: '1.2.1',
+    pollMs: 0,
+    actionPollMs: 0,
+    actions: [
+      { key: 'bad.key', label: 'dotted', run: () => 'nope' },
+      { key: 'huge_out', label: 'huge', run: () => 'x'.repeat(1100000) },
+    ],
+  });
+  try {
+    const regSpec = JSON.parse(storage.data[`${DUSK_REG_PREFIX}spec-test`]);
+    assert.deepEqual(regSpec.actions.map(a => a.key), ['huge_out'], 'dotted action keys must be filtered out');
+    storage.data[`${DUSK_ACTION_PREFIX}spec-test`] = JSON.stringify({
+      rev: 1,
+      key: 'huge_out',
+      args: null,
+      updatedAt: Date.now(),
+    });
+    await hostSpec.checkNow();
+    const regHuge = JSON.parse(storage.data[`${DUSK_REG_PREFIX}spec-test`]);
+    assert.equal(regHuge.actionError, 'result too large');
+    assert.equal(regHuge.actionResult, null);
+  } finally {
+    hostSpec.stop();
+  }
+});
+
+test('Audit #7: Dusk disabled/uninstalled (stale da_interop:dusk) detected via liveness probe, stale unanswered call, and auto-recovers on Dusk restart', async () => {
+  // Case A: authorized Dusk stops replying -> silent verifyLiveness disables duskInterop without hanging 60s
+  const { api, storage, duskState } = makeBaseHost({
+    attachDusk: true,
+    duskOptions: { authorized: true },
+  });
+  const adapter = new HostAdapter(api);
+  adapter.dusk.stepMs = 5;
+  await adapter.probeHostFlavor(null);
+  assert.equal(adapter.hasCapability('duskInterop'), true);
+
+  // Dusk is turned off (da_interop:dusk remains in pluginStorage, replies stop)
+  duskState.dropReplies = true;
+  const offlineManifest = await adapter.refreshDuskCapability({ verifyLiveness: true, timeoutMs: 30 });
+  assert.equal(offlineManifest.available, false);
+  assert.equal(offlineManifest.present, true);
+  assert.equal(adapter.hasCapability('duskInterop'), false);
+
+  // Case B: simulated reload after an unanswered stale call (>35s old) -> immediately offline without waiting
+  const oldAt = Date.now() - 60000;
+  duskState.republishManifest(oldAt - 5000);
+  storage.data[`${DUSK_CALL_PREFIX}risuhelper`] = JSON.stringify({ rev: 99, method: 'dusk.info', params: null, at: oldAt });
+  storage.data[`${DUSK_REPLY_PREFIX}risuhelper`] = JSON.stringify({ rev: 98, ok: true, result: {}, at: oldAt - 10000 });
+  const reloadedManifest = await readDuskManifest(api);
+  assert.equal(reloadedManifest.present, true);
+  assert.equal(reloadedManifest.staleUnanswered, true);
+  assert.equal(reloadedManifest.available, false);
+
+  // Case C: user re-enables Dusk -> Dusk republishes da_interop:dusk with newer `at` -> auto-recovers immediately
+  duskState.dropReplies = false;
+  duskState.republishManifest(Date.now());
+  const recovered = await adapter.refreshDuskCapability({ verifyLiveness: true, timeoutMs: 200 });
+  assert.equal(recovered.available, true);
+  assert.equal(adapter.hasCapability('duskInterop'), true);
+});
+

@@ -1137,8 +1137,27 @@ class HostAdapter {
     this._lastMatchedModuleId = null;
     this._chatPanelState = null;
     this._duskManifest = null;
-    this.dusk = new DuskInteropClient(api);
+    this.dusk = new DuskInteropClient(api, {
+      onUnresponsive: () => {
+        if (this._duskManifest) {
+          this._duskManifest = { ...this._duskManifest, available: false, offlineReason: 'unresponsive' };
+        }
+        this._setDuskInteropCapability(false);
+      },
+    });
     this.extensionRuntime = new ExtensionRuntime(api, { adapter: this });
+  }
+
+  _setDuskInteropCapability(available) {
+    const flag = Boolean(available);
+    if (this._capabilities) {
+      this._capabilities.duskInterop = flag;
+    } else if (this._probedFlavor?.capabilities) {
+      this._probedFlavor.capabilities.duskInterop = flag;
+    } else if (flag) {
+      const syncFlavor = detectHostFlavorSync(this.api);
+      this._capabilities = { ...syncFlavor.capabilities, duskInterop: true };
+    }
   }
 
   _resolveWriteModuleIndex(modules, proposal, target, options = {}) {
@@ -1173,20 +1192,19 @@ class HostAdapter {
 
   /**
    * Re-checks `da_interop:dusk` in `pluginStorage` dynamically (handles Dusk Atelier starting
-   * after RisuHelper or toggling long-term memory / custom addons at runtime).
+   * after RisuHelper, turning off/uninstalling, or toggling long-term memory / custom addons).
    */
-  async refreshDuskCapability() {
-    const manifest = await this.dusk.getManifest();
-    this._duskManifest = manifest;
-    const available = Boolean(manifest?.available);
-    if (this._capabilities) {
-      this._capabilities.duskInterop = available;
-    } else if (this._probedFlavor?.capabilities) {
-      this._probedFlavor.capabilities.duskInterop = available;
-    } else if (available) {
-      const syncFlavor = detectHostFlavorSync(this.api);
-      this._capabilities = { ...syncFlavor.capabilities, duskInterop: true };
+  async refreshDuskCapability({ forceProbe = false, verifyLiveness = false, timeoutMs } = {}) {
+    let manifest = await this.dusk.getManifest({ force: forceProbe });
+    if (verifyLiveness && manifest?.present && !manifest.blocked && (manifest.available || forceProbe)) {
+      const probe = await this.dusk.probeLiveness({
+        force: forceProbe,
+        ...(timeoutMs ? { timeoutMs } : {}),
+      });
+      manifest = probe.manifest || manifest;
     }
+    this._duskManifest = manifest;
+    this._setDuskInteropCapability(Boolean(manifest?.available));
     return manifest;
   }
 

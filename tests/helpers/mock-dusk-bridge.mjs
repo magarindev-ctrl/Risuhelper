@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Faithful in-memory mock of Dusk Atelier DA Interop v1 (`src/data/duskbridge.js`)
 // for unit tests, eval scenarios, and bundled UI E2E tests. Zero Node built-in imports.
+//
+// Matches real Dusk `duskbridge.js` behavior:
+// - `storage.get` / `storage.set` / `storage.keys` operate directly on shared `pluginStorage`
+//   using `readJson` (returns `null` on raw non-JSON strings) and `writeJson` (`JSON.stringify`).
+// - `memory.patch` uses `setPath` (`Array.splice(k, 1)` on delete, direct index assignment on set).
+// - `da_interop:dusk` stays in `pluginStorage` even when `dropReplies = true` (simulating Dusk off).
 
 const DUSK_KEY_RE = /^(dusk[.\-]|rbm:|risupot\.)/;
 const BAD_SEG = new Set(['__proto__', 'prototype', 'constructor']);
@@ -52,6 +58,15 @@ function cloneJson(v) {
   return JSON.parse(JSON.stringify(v ?? null));
 }
 
+function readJsonFromMap(data, key, fb = null) {
+  try {
+    const v = Object.prototype.hasOwnProperty.call(data, key) ? data[key] : null;
+    return v == null || v === '' ? fb : typeof v === 'string' ? JSON.parse(v) : v;
+  } catch {
+    return fb;
+  }
+}
+
 function applyMemoryPatch(folder, path, hasValue, value) {
   if (!Array.isArray(path) || path.length === 0) throw new Error('invalid path');
   let cur = folder;
@@ -59,7 +74,6 @@ function applyMemoryPatch(folder, path, hasValue, value) {
     const seg = path[i];
     if (BAD_SEG.has(String(seg))) throw new Error('forbidden path segment');
     if (cur[seg] == null || typeof cur[seg] !== 'object') {
-      if (!hasValue) return;
       cur[seg] = Number.isInteger(path[i + 1]) ? [] : {};
     }
     cur = cur[seg];
@@ -75,8 +89,7 @@ function applyMemoryPatch(folder, path, hasValue, value) {
   } else {
     cur[last] = cloneJson(value);
   }
-  if (path[0] === 'wiki') {
-    folder.wiki = folder.wiki && typeof folder.wiki === 'object' ? folder.wiki : {};
+  if (path[0] === 'wiki' && folder.wiki && typeof folder.wiki === 'object') {
     folder.wiki.revision = (Number(folder.wiki.revision) || 0) + 1;
   }
 }
@@ -116,7 +129,7 @@ function defaultFolder() {
  */
 function attachMockDuskBridge(storage, options = {}) {
   const hasLongTermMemory = options.hasLongTermMemory !== false;
-  const version = options.version || '2.2.72';
+  const version = options.version || '2.2.73';
   const customMethods = Array.isArray(options.customMethods) ? options.customMethods : [];
 
   const current = {
@@ -133,12 +146,39 @@ function attachMockDuskBridge(storage, options = {}) {
     folders[folderKey(current.chaId, current.chatId)] = defaultFolder();
   }
 
-  const duskStorage = {
+  // Seed real pluginStorage JSON keys (exact mirror of Dusk's writeJson)
+  const initialDuskStorage = {
     'dusk.theme': 'midnight',
     'dusk.panelOpen': false,
     'rbm:memory.enabled': true,
     ...(options.duskStorage ? cloneJson(options.duskStorage) : {}),
   };
+  for (const [k, v] of Object.entries(initialDuskStorage)) {
+    storage.data[k] = JSON.stringify(v);
+  }
+  // Optional raw non-JSON string keys (e.g. `{ 'dusk.protlink.on': 'on' }`)
+  if (options.rawStorage && typeof options.rawStorage === 'object') {
+    for (const [k, v] of Object.entries(options.rawStorage)) {
+      storage.data[k] = String(v);
+    }
+  }
+  // Optional authorization state in `dusk.bridge.perms.v1`
+  if (options.authorized === true || options.authorized === false) {
+    storage.data['dusk.bridge.perms.v1'] = JSON.stringify({
+      risuhelper: { allow: options.authorized, at: Date.now() },
+    });
+  }
+
+  const syncDuskStorageMirror = () => {
+    const out = {};
+    for (const k of Object.keys(storage.data)) {
+      if (!DUSK_KEY_RE.test(k) || k === 'dusk.bridge.perms.v1') continue;
+      const val = readJsonFromMap(storage.data, k, undefined);
+      if (val !== undefined) out[k] = val;
+    }
+    return out;
+  };
+
   const loreSettings = options.loreSettings
     ? cloneJson(options.loreSettings)
     : { scanDepth: 6, tokenBudget: 2048, recursive: true };
@@ -158,7 +198,7 @@ function attachMockDuskBridge(storage, options = {}) {
     hasLongTermMemory,
     current,
     folders,
-    duskStorage,
+    duskStorage: syncDuskStorageMirror(),
     loreSettings,
     uiCalls: [],
     aiCalls: [],
@@ -166,15 +206,17 @@ function attachMockDuskBridge(storage, options = {}) {
     forceErrorByMethod: { ...(options.forceErrorByMethod || {}) },
     dropReplies: Boolean(options.dropReplies),
     overrideReplyRev: null,
+    republishManifest(at = Date.now()) {
+      storage.data['da_interop:dusk'] = JSON.stringify({
+        spec: 1,
+        version,
+        methods: methodDefs,
+        at,
+      });
+    },
   };
 
-  const manifest = {
-    spec: 1,
-    version,
-    methods: methodDefs,
-    at: Date.now(),
-  };
-  storage.data['da_interop:dusk'] = JSON.stringify(manifest);
+  state.republishManifest(Number(options.manifestAt) || Date.now());
 
   const methodMap = new Map(methodDefs.map(m => [m.name, m]));
 
@@ -208,7 +250,7 @@ function attachMockDuskBridge(storage, options = {}) {
           ],
         };
       case 'memory.current':
-        return { ok: true, result: cloneJson(current) };
+        return { ok: true, result: cloneJson(state.current) };
       case 'memory.index':
         return {
           ok: true,
@@ -223,29 +265,31 @@ function attachMockDuskBridge(storage, options = {}) {
         const folder = getFolder(p);
         const hasVal = Object.prototype.hasOwnProperty.call(p, 'value') && p.value !== undefined;
         applyMemoryPatch(folder, p.path, hasVal, p.value);
-        return { ok: true, result: { ok: true, revision: folder.wiki?.revision ?? 0 } };
+        return { ok: true, result: true };
       }
       case 'storage.keys':
-        return { ok: true, result: Object.keys(duskStorage).filter(k => DUSK_KEY_RE.test(k)) };
+        return { ok: true, result: Object.keys(storage.data).filter(k => DUSK_KEY_RE.test(k)) };
       case 'storage.get': {
         const k = String(p.key || '');
-        if (!DUSK_KEY_RE.test(k)) return { ok: false, error: `forbidden key: ${k}` };
-        return { ok: true, result: Object.prototype.hasOwnProperty.call(duskStorage, k) ? cloneJson(duskStorage[k]) : null };
+        if (!DUSK_KEY_RE.test(k)) return { ok: false, error: `Dusk 키만 읽을 수 있어요` };
+        // Exact real Dusk behavior: JSON.parse failure (raw string like "on") returns null
+        return { ok: true, result: readJsonFromMap(storage.data, k, null) };
       }
       case 'storage.set': {
         const k = String(p.key || '');
-        if (!DUSK_KEY_RE.test(k)) return { ok: false, error: `forbidden key: ${k}` };
+        if (!DUSK_KEY_RE.test(k)) return { ok: false, error: `Dusk 키만 쓸 수 있어요` };
         const hasVal = Object.prototype.hasOwnProperty.call(p, 'value') && p.value !== undefined;
-        if (!hasVal) delete duskStorage[k];
-        else duskStorage[k] = cloneJson(p.value);
-        return { ok: true, result: { ok: true, key: k, deleted: !hasVal } };
+        if (!hasVal) delete storage.data[k];
+        else storage.data[k] = JSON.stringify(p.value);
+        state.duskStorage = syncDuskStorageMirror();
+        return { ok: true, result: true };
       }
       case 'lore.settings':
         return { ok: true, result: cloneJson(state.loreSettings) };
       case 'lore.saveSettings': {
         const next = p.value && typeof p.value === 'object' ? p.value : (p.settings && typeof p.settings === 'object' ? p.settings : p);
         state.loreSettings = cloneJson(next);
-        return { ok: true, result: { ok: true, settings: cloneJson(state.loreSettings) } };
+        return { ok: true, result: true };
       }
       case 'ai.run': {
         state.aiCalls.push({ method: 'ai.run', params: cloneJson(p) });
@@ -253,14 +297,14 @@ function attachMockDuskBridge(storage, options = {}) {
       }
       case 'ui.open': {
         state.uiCalls.push({ method: 'ui.open', params: cloneJson(p) });
-        return { ok: true, result: { ok: true, tab: p.tab || 'home' } };
+        return { ok: true, result: true };
       }
       case 'ui.toast': {
         state.uiCalls.push({ method: 'ui.toast', params: cloneJson(p) });
-        return { ok: true, result: { ok: true } };
+        return { ok: true, result: true };
       }
       case 'memory.chats':
-        return { ok: true, result: [{ chaId: current.chaId, chatId: current.chatId, name: current.chatName }] };
+        return { ok: true, result: [{ chaId: state.current.chaId, chatId: state.current.chatId, name: state.current.chatName }] };
       case 'memory.people':
         return { ok: true, result: cloneJson(getFolder(p).wiki?.people || []) };
       case 'memory.person': {
@@ -338,7 +382,7 @@ function attachMockDuskBridge(storage, options = {}) {
         } else {
           return { ok: false, error: `invalid candidate action: ${p.action}` };
         }
-        return { ok: true, result: { ok: true, k: cand.k, action: p.action } };
+        return { ok: true, result: true };
       }
       case 'memory.mergeSplits': {
         const f = getFolder(p);
