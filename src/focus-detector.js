@@ -1485,6 +1485,12 @@ const CHIP_ANCHORS = {
 };
 const CHIP_CYCLE_ORDER = ['br', 'mr', 'tr', 'tl', 'ml', 'bl'];
 const LONG_PRESS_MS = 600;
+const CHIP_EDGE_TAB_W = 30;
+const CHIP_EDGE_TAB_H = 60;
+const CHIP_EDGE_DETACH_PX = 36;
+const CHIP_EDGE_TEXT = '‹\n✨';
+const DEFAULT_CHIP_LABEL = '⋮⋮ ✨ RisuHelper';
+const DEFAULT_DOUBLE_CLICK_MS = 280;
 
 function extractPointerXY(ev) {
   const src = ev?.touches?.[0] ?? ev?.changedTouches?.[0] ?? ev;
@@ -1495,6 +1501,10 @@ function extractPointerXY(ev) {
 
 function normalizeChipPos(pos) {
   if (!pos || typeof pos !== 'object') return null;
+  if (pos.edge === 'right') {
+    const top = Number.isFinite(pos.top) ? Math.round(pos.top) : null;
+    return { edge: 'right', top };
+  }
   if (typeof pos.anchor === 'string' && Object.hasOwn(CHIP_ANCHORS, pos.anchor)) {
     return { anchor: pos.anchor };
   }
@@ -1504,8 +1514,38 @@ function normalizeChipPos(pos) {
   return null;
 }
 
+function clampEdgeTop(top, chipH, viewH) {
+  const h = chipH > 0 ? chipH : CHIP_EDGE_TAB_H;
+  const maxTop = Math.max(8, Math.round(viewH - h - 8));
+  return Math.max(8, Math.min(maxTop, Math.round(top)));
+}
+
+function shouldSnapToRightWall({ rawLeft, chipW, pointerX, viewW, dx = 0, startedDocked = false } = {}) {
+  if (!Number.isFinite(viewW) || viewW <= 0) return false;
+  const w = chipW > 0 ? chipW : 140;
+  const rightGap = viewW - (rawLeft + w);
+  const hasPointer = Number.isFinite(pointerX);
+  const pointerRightGap = hasPointer ? (viewW - pointerX) : Infinity;
+  // Guard against stale/offset bounding rects: pointer must actually be on the right-edge side
+  if (hasPointer && pointerRightGap > w + 24) return false;
+  if (startedDocked) {
+    return rightGap <= 20 || pointerRightGap <= 28;
+  }
+  if (rightGap <= 6 || pointerRightGap <= 20) return true;
+  if (dx >= 8 && (rightGap <= 24 || pointerRightGap <= 32)) return true;
+  return false;
+}
+
 function estimateChipOrigin(pos, chipW, chipH, viewW, viewH) {
   const norm = normalizeChipPos(pos);
+  if (norm?.edge === 'right') {
+    const w = chipW > 0 ? chipW : CHIP_EDGE_TAB_W;
+    const h = chipH > 0 ? chipH : CHIP_EDGE_TAB_H;
+    const top = Number.isFinite(norm.top)
+      ? clampEdgeTop(norm.top, h, viewH)
+      : Math.max(8, Math.round((viewH - h) / 2));
+    return { left: Math.max(0, Math.round(viewW - w)), top };
+  }
   if (norm && Number.isFinite(norm.left) && Number.isFinite(norm.top)) {
     return { left: norm.left, top: norm.top };
   }
@@ -1526,6 +1566,21 @@ function buildChipStyle({ pos = null, left = null, top = null, dragging = false 
   const norm = pos
     ? normalizeChipPos(pos)
     : (Number.isFinite(left) && Number.isFinite(top) ? { left, top } : null);
+  if (norm?.edge === 'right') {
+    const posCss = Number.isFinite(norm.top)
+      ? `right:0px;top:${Math.round(norm.top)}px;`
+      : 'right:0px;top:50%;transform:translateY(-50%);';
+    return (
+      `position:fixed;${posCss}z-index:999;display:inline-flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;box-sizing:border-box;` +
+      `width:${CHIP_EDGE_TAB_W}px;min-height:${CHIP_EDGE_TAB_H}px;padding:8px 3px;border-radius:12px 0 0 12px;` +
+      `background:${dragging ? 'rgba(30,41,59,0.96)' : 'rgba(24,24,27,0.88)'};color:#f4f4f5;` +
+      `border:1px solid ${dragging ? 'rgba(92,141,255,0.9)' : 'rgba(161,161,170,0.45)'};border-right:none;` +
+      'font-size:12px;font-weight:700;line-height:1.15;white-space:pre-line;text-align:center;' +
+      `box-shadow:${dragging ? '-4px 0 18px rgba(92,141,255,0.42)' : '-3px 0 14px rgba(0,0,0,0.32)'};` +
+      `cursor:${dragging ? 'grabbing' : 'grab'};touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent;` +
+      'overflow:hidden;backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);'
+    );
+  }
   let posCss = CHIP_ANCHORS.br;
   if (norm?.anchor) {
     posCss = CHIP_ANCHORS[norm.anchor];
@@ -1559,7 +1614,8 @@ const MAX_DOCK_WIDTH = 640;
 
 /**
  * Manages allowed Plugin v3 rootDoc listeners (pointer/touch/mouse/click/keyup) to cache the latest
- * focused context BEFORE a user clicks the plugin button, renders a draggable floating chip,
+ * focused context BEFORE a user clicks the plugin button, renders a draggable floating chip
+ * (with PC & mobile right-wall magnetic attach/detach and single/double click gestures),
  * and manages optional PC right-side docking so RisuAI remains interactive alongside RisuHelper.
  */
 class FocusTracker {
@@ -1567,6 +1623,10 @@ class FocusTracker {
     this.api = api;
     this.onChange = options.onChange || (() => {});
     this.onChipClick = options.onChipClick || (() => {});
+    this.onChipDoubleClick = typeof options.onChipDoubleClick === 'function' ? options.onChipDoubleClick : null;
+    this.doubleClickMs = Number.isFinite(options.doubleClickMs) && options.doubleClickMs > 0
+      ? options.doubleClickMs
+      : DEFAULT_DOUBLE_CLICK_MS;
     this.onChipMove = options.onChipMove || (() => {});
     this.showFloatingChip = options.showFloatingChip ?? true;
     this.chipPos = normalizeChipPos(options.chipPos);
@@ -1584,10 +1644,16 @@ class FocusTracker {
     this._dragHandled = false;
     this._lastDragStart = 0;
     this._lastDownType = '';
+    this._lastPrimaryType = '';
+    this._lastPrimaryEndAt = 0;
     this._longPressTimer = null;
+    this._pendingClickTimer = null;
     this._suppressClickUntil = 0;
     this._cachedViewport = null;
     this._cachedChipRect = null;
+    this._lastFloatingSize = null;
+    this._chipFullLabel = DEFAULT_CHIP_LABEL;
+    this._lastAppliedChipText = '';
     this._styleInFlight = false;
     this._pendingStyleUpdate = null;
     this._dockFrame = null;
@@ -1661,6 +1727,9 @@ class FocusTracker {
         const top = rect.top ?? rect.y;
         if (Number.isFinite(left) && Number.isFinite(top) && rect.width > 0 && rect.height > 0) {
           this._cachedChipRect = { left, top, width: rect.width, height: rect.height };
+          if (this.chipPos?.edge !== 'right' && rect.width >= 60) {
+            this._lastFloatingSize = { width: rect.width, height: rect.height };
+          }
         }
       }
       if (view && view.width > 0 && view.height > 0) {
@@ -1683,7 +1752,7 @@ class FocusTracker {
       for (const moveEvt of ['pointermove', 'touchmove', 'mousemove']) {
         try {
           const id = await rootDoc.addEventListener(moveEvt, (e) => {
-            this._handlePointerMove(e);
+            this._handlePointerMove(e, moveEvt);
           });
           if (id) this.listenerIds.push({ type: moveEvt, id });
         } catch (err) { noteDetectError(err); }
@@ -1692,7 +1761,7 @@ class FocusTracker {
       for (const endEvt of ['pointerup', 'touchend', 'mouseup', 'pointercancel', 'touchcancel']) {
         try {
           const id = await rootDoc.addEventListener(endEvt, () => {
-            this._handlePointerEnd();
+            this._handlePointerEnd(endEvt);
           });
           if (id) this.listenerIds.push({ type: endEvt, id });
         } catch (err) { noteDetectError(err); }
@@ -2037,6 +2106,35 @@ class FocusTracker {
     }
   }
 
+  _chipTextForPos(pos) {
+    return pos?.edge === 'right' ? CHIP_EDGE_TEXT : (this._chipFullLabel || DEFAULT_CHIP_LABEL);
+  }
+
+  _cancelPendingClick() {
+    if (this._pendingClickTimer) {
+      clearTimeout(this._pendingClickTimer);
+      this._pendingClickTimer = null;
+    }
+  }
+
+  _dispatchChipTap(ctx) {
+    if (typeof this.onChipDoubleClick !== 'function') {
+      this.onChipClick(ctx);
+      return;
+    }
+    if (this._pendingClickTimer) {
+      clearTimeout(this._pendingClickTimer);
+      this._pendingClickTimer = null;
+      this.onChipDoubleClick(ctx);
+      return;
+    }
+    const snapCtx = ctx;
+    this._pendingClickTimer = setTimeout(() => {
+      this._pendingClickTimer = null;
+      this.onChipClick(snapCtx);
+    }, this.doubleClickMs);
+  }
+
   async _applyChipStyle(pos, dragging = false) {
     if (!this.chipEl) return;
     try {
@@ -2044,6 +2142,11 @@ class FocusTracker {
         pos,
         dragging,
       }));
+      const wantText = this._chipTextForPos(pos);
+      if (wantText !== this._lastAppliedChipText) {
+        this._lastAppliedChipText = wantText;
+        await this.chipEl.setTextContent(wantText);
+      }
     } catch (err) { noteDetectError(err); }
   }
 
@@ -2070,7 +2173,52 @@ class FocusTracker {
     }
   }
 
+  _computeDragTarget(drag) {
+    const dx = drag.lastX - drag.startX;
+    const dy = drag.lastY - drag.startY;
+    const floatW = drag.floatW || 140;
+    const floatH = drag.floatH || 36;
+
+    if (drag.startedDocked) {
+      if (!drag.detached && (drag.startX - drag.lastX) >= CHIP_EDGE_DETACH_PX) {
+        drag.detached = true;
+      }
+      if (!drag.detached) {
+        const top = clampEdgeTop(drag.originTop + dy, drag.chipH || CHIP_EDGE_TAB_H, drag.viewH);
+        return { edge: 'right', top };
+      }
+      const rawLeft = drag.lastX - Math.round(floatW / 2);
+      const rawTop = drag.originTop + dy;
+      if (shouldSnapToRightWall({
+        rawLeft,
+        chipW: floatW,
+        pointerX: drag.lastX,
+        viewW: drag.viewW,
+        dx,
+        startedDocked: true,
+      })) {
+        return { edge: 'right', top: clampEdgeTop(rawTop, CHIP_EDGE_TAB_H, drag.viewH) };
+      }
+      return clampChipPos(rawLeft, rawTop, floatW, floatH, drag.viewW, drag.viewH);
+    }
+
+    const rawLeft = drag.originLeft + dx;
+    const rawTop = drag.originTop + dy;
+    if (shouldSnapToRightWall({
+      rawLeft,
+      chipW: floatW,
+      pointerX: drag.lastX,
+      viewW: drag.viewW,
+      dx,
+      startedDocked: false,
+    })) {
+      return { edge: 'right', top: clampEdgeTop(rawTop, CHIP_EDGE_TAB_H, drag.viewH) };
+    }
+    return clampChipPos(rawLeft, rawTop, floatW, floatH, drag.viewW, drag.viewH);
+  }
+
   async _cycleChipSpot() {
+    this._cancelPendingClick();
     const view = this._cachedViewport || await this._getViewportSize();
     const chipW = this._cachedChipRect?.width || 140;
     const chipH = this._cachedChipRect?.height || 36;
@@ -2097,25 +2245,43 @@ class FocusTracker {
     this.onChipMove(nextPos);
   }
 
-  async _handleChipPointerDown(e) {
+  async _handleChipPointerDown(e, sourceEvt = '') {
     if (!this.chipEl) return;
     if (e?.button === 1 || e?.button === 2) return;
     if (this._drag?.active) return; // Dedupe paired pointerdown + touchstart + mousedown
 
     const now = Date.now();
-    const evType = String(e?.type || '');
+    const evType = String(e?.type || sourceEvt || '');
+    // Suppress synthetic compatibility mousedown fired by mobile browsers right after touch/pointer taps
+    if (
+      evType === 'mousedown' &&
+      (this._lastPrimaryType === 'pointerdown' || this._lastPrimaryType === 'touchstart') &&
+      now - Math.max(this._lastDragStart, this._lastPrimaryEndAt) < 600
+    ) {
+      return;
+    }
     if (evType && this._lastDownType && this._lastDownType !== evType && now - this._lastDragStart < 120) {
       return;
     }
     this._lastDragStart = now;
     this._lastDownType = evType;
+    if (evType === 'pointerdown' || evType === 'touchstart') {
+      this._lastPrimaryType = evType;
+    }
     this._dragHandled = false;
 
     const xy = extractPointerXY(e);
     const view = this._cachedViewport || { width: 1024, height: 768 };
+    const startedDocked = this.chipPos?.edge === 'right';
     const cachedRect = this._cachedChipRect;
-    const chipW = cachedRect?.width > 0 ? cachedRect.width : 140;
-    const chipH = cachedRect?.height > 0 ? cachedRect.height : 36;
+    const chipW = cachedRect?.width > 0 ? cachedRect.width : (startedDocked ? CHIP_EDGE_TAB_W : 140);
+    const chipH = cachedRect?.height > 0 ? cachedRect.height : (startedDocked ? CHIP_EDGE_TAB_H : 36);
+    const floatW = startedDocked
+      ? (this._lastFloatingSize?.width || 148)
+      : chipW;
+    const floatH = startedDocked
+      ? (this._lastFloatingSize?.height || 36)
+      : chipH;
     const origin = (cachedRect && Number.isFinite(cachedRect.left) && Number.isFinite(cachedRect.top))
       ? { left: cachedRect.left, top: cachedRect.top }
       : estimateChipOrigin(this.chipPos, chipW, chipH, view.width, view.height);
@@ -2124,6 +2290,9 @@ class FocusTracker {
       active: true,
       startedAt: now,
       moved: false,
+      startedDocked,
+      detached: false,
+      isTouch: evType === 'touchstart' || e?.pointerType === 'touch',
       hasCoords: Boolean(xy),
       startX: xy ? xy[0] : 0,
       startY: xy ? xy[1] : 0,
@@ -2133,6 +2302,8 @@ class FocusTracker {
       originTop: origin.top,
       chipW,
       chipH,
+      floatW,
+      floatH,
       viewW: view.width,
       viewH: view.height,
     };
@@ -2160,11 +2331,18 @@ class FocusTracker {
         const top = rect.top ?? rect.y;
         if (Number.isFinite(left) && Number.isFinite(top) && rect.width > 0 && rect.height > 0) {
           this._cachedChipRect = { left, top, width: rect.width, height: rect.height };
+          if (!startedDocked && rect.width >= 60) {
+            this._lastFloatingSize = { width: rect.width, height: rect.height };
+          }
           if (this._drag === drag && drag.active && !drag.moved) {
             drag.originLeft = left;
             drag.originTop = top;
             drag.chipW = rect.width;
             drag.chipH = rect.height;
+            if (!startedDocked) {
+              drag.floatW = rect.width;
+              drag.floatH = rect.height;
+            }
           }
         }
       }
@@ -2174,14 +2352,7 @@ class FocusTracker {
           drag.viewW = liveView.width;
           drag.viewH = liveView.height;
           if (drag.moved && drag.hasCoords) {
-            const nextPos = clampChipPos(
-              drag.originLeft + (drag.lastX - drag.startX),
-              drag.originTop + (drag.lastY - drag.startY),
-              drag.chipW,
-              drag.chipH,
-              drag.viewW,
-              drag.viewH
-            );
+            const nextPos = this._computeDragTarget(drag);
             this._queueChipStyle(nextPos, true);
           }
         }
@@ -2189,13 +2360,14 @@ class FocusTracker {
     } catch (err) { noteDetectError(err); }
   }
 
-  _handlePointerMove(e) {
+  _handlePointerMove(e, sourceEvt = '') {
     const drag = this._drag;
     if (!drag || !drag.active || !drag.hasCoords) return;
 
+    const evType = String(e?.type || sourceEvt || '');
     // If mouse button was released outside the window, end drag immediately when cursor returns
-    if ((e?.type === 'mousemove' || e?.type === 'pointermove') && typeof e?.buttons === 'number' && e.buttons === 0) {
-      this._handlePointerEnd();
+    if ((evType === 'mousemove' || evType === 'pointermove') && typeof e?.buttons === 'number' && e.buttons === 0) {
+      this._handlePointerEnd(evType);
       return;
     }
 
@@ -2207,77 +2379,93 @@ class FocusTracker {
     drag.lastY = y;
     const dx = x - drag.startX;
     const dy = y - drag.startY;
-    if (!drag.moved && Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return;
+    const threshold = drag.isTouch ? 8 : DRAG_THRESHOLD_PX;
+    if (!drag.moved && Math.hypot(dx, dy) < threshold) return;
 
     if (!drag.moved) {
       drag.moved = true;
       clearTimeout(this._longPressTimer);
+      this._cancelPendingClick();
     }
 
-    const nextPos = clampChipPos(
-      drag.originLeft + dx,
-      drag.originTop + dy,
-      drag.chipW,
-      drag.chipH,
-      drag.viewW,
-      drag.viewH
-    );
+    const nextPos = this._computeDragTarget(drag);
     this._queueChipStyle(nextPos, true);
   }
 
-  async _handlePointerEnd() {
+  async _handlePointerEnd(sourceEvt = '') {
     clearTimeout(this._longPressTimer);
     const drag = this._drag;
     if (!drag || !drag.active) return;
     drag.active = false;
     this._drag = null;
 
+    const now = Date.now();
+    if (sourceEvt === 'pointerup' || sourceEvt === 'touchend' || sourceEvt === 'pointercancel' || sourceEvt === 'touchcancel') {
+      this._lastPrimaryEndAt = now;
+    }
+
     if (drag.moved && drag.hasCoords) {
-      const finalPos = clampChipPos(
-        drag.originLeft + (drag.lastX - drag.startX),
-        drag.originTop + (drag.lastY - drag.startY),
-        drag.chipW,
-        drag.chipH,
-        drag.viewW,
-        drag.viewH
-      );
+      const finalPos = this._computeDragTarget(drag);
 
       this._dragHandled = true;
-      this._suppressClickUntil = Date.now() + 450;
+      this._suppressClickUntil = now + 450;
       this.chipPos = finalPos;
-      this._cachedChipRect = {
-        left: finalPos.left,
-        top: finalPos.top,
-        width: drag.chipW,
-        height: drag.chipH,
-      };
+      this._cachedChipRect = finalPos.edge === 'right'
+        ? {
+            left: Math.max(0, drag.viewW - CHIP_EDGE_TAB_W),
+            top: finalPos.top,
+            width: CHIP_EDGE_TAB_W,
+            height: CHIP_EDGE_TAB_H,
+          }
+        : {
+            left: finalPos.left,
+            top: finalPos.top,
+            width: drag.floatW,
+            height: drag.floatH,
+          };
       this._pendingStyleUpdate = null;
       await this._applyChipStyle(finalPos, false);
       this.onChipMove(finalPos);
       return;
     }
 
-    const held = Date.now() - drag.startedAt;
+    if (sourceEvt === 'pointercancel' || sourceEvt === 'touchcancel') {
+      this._dragHandled = true;
+      this._suppressClickUntil = now + 250;
+      return;
+    }
+
+    const held = now - drag.startedAt;
     this._dragHandled = true;
-    this._suppressClickUntil = Date.now() + 450;
+    this._suppressClickUntil = now + 450;
     if (held >= LONG_PRESS_MS) {
       await this._cycleChipSpot();
       return;
     }
-    this.onChipClick(this.lastContext);
+    this._dispatchChipTap(this.lastContext);
   }
 
   async setChipPosition(pos) {
     this._lastDragStart = 0;
     this._lastDownType = '';
+    this._lastPrimaryType = '';
+    this._lastPrimaryEndAt = 0;
     const norm = normalizeChipPos(pos);
-    if (norm?.anchor) {
+    if (norm?.edge === 'right') {
+      if (Number.isFinite(norm.top)) {
+        const view = await this._getViewportSize();
+        this.chipPos = { edge: 'right', top: clampEdgeTop(norm.top, CHIP_EDGE_TAB_H, view.height) };
+      } else {
+        this.chipPos = { edge: 'right', top: null };
+      }
+      this._cachedChipRect = null;
+    } else if (norm?.anchor) {
       this.chipPos = norm;
       this._cachedChipRect = null;
     } else if (norm && Number.isFinite(norm.left) && Number.isFinite(norm.top)) {
       const view = await this._getViewportSize();
-      const chipW = this._cachedChipRect?.width || 140;
-      const chipH = this._cachedChipRect?.height || 36;
+      const chipW = this._lastFloatingSize?.width || this._cachedChipRect?.width || 140;
+      const chipH = this._lastFloatingSize?.height || this._cachedChipRect?.height || 36;
       this.chipPos = clampChipPos(norm.left, norm.top, chipW, chipH, view.width, view.height);
     } else {
       this.chipPos = null;
@@ -2327,7 +2515,10 @@ class FocusTracker {
       // Use <div> instead of <button> so grabbing/dragging never steals :focus from the active editor
       const chip = await this.rootDoc.createElement('div');
       await chip.setAttribute(CHIP_ATTR, '1');
-      if (this.chipPos && Number.isFinite(this.chipPos.left) && Number.isFinite(this.chipPos.top)) {
+      if (this.chipPos?.edge === 'right' && Number.isFinite(this.chipPos.top)) {
+        const view = await this._getViewportSize();
+        this.chipPos = { edge: 'right', top: clampEdgeTop(this.chipPos.top, CHIP_EDGE_TAB_H, view.height) };
+      } else if (this.chipPos && Number.isFinite(this.chipPos.left) && Number.isFinite(this.chipPos.top)) {
         const view = await this._getViewportSize();
         this.chipPos = clampChipPos(this.chipPos.left, this.chipPos.top, 140, 36, view.width, view.height);
       }
@@ -2335,13 +2526,15 @@ class FocusTracker {
         pos: this.chipPos,
         dragging: false,
       }));
-      await chip.setTextContent('⋮⋮ ✨ RisuHelper');
+      const initText = this._chipTextForPos(this.chipPos);
+      this._lastAppliedChipText = initText;
+      await chip.setTextContent(initText);
 
       const attachedListeners = [];
       for (const downEvt of ['pointerdown', 'touchstart', 'mousedown']) {
         try {
           const downId = await chip.addEventListener(downEvt, (e) => {
-            this._handleChipPointerDown(e);
+            this._handleChipPointerDown(e, downEvt);
           });
           if (downId) attachedListeners.push({ type: downEvt, id: downId });
         } catch (err) { noteDetectError(err); }
@@ -2353,7 +2546,7 @@ class FocusTracker {
             this._dragHandled = false;
             return;
           }
-          this.onChipClick(this.lastContext);
+          this._dispatchChipTap(this.lastContext);
         });
         if (clickId) attachedListeners.push({ type: 'click', id: clickId });
       } catch (err) { noteDetectError(err); }
@@ -2391,20 +2584,25 @@ class FocusTracker {
   }
 
   async updateChipLabel(ctx) {
-    if (!this.chipEl || !ctx) return;
+    if (!ctx) return;
+    const text = ctx.labelText ? `⋮⋮ ✨ ${ctx.labelText}` : DEFAULT_CHIP_LABEL;
+    this._chipFullLabel = text.slice(0, 36);
+    if (!this.chipEl || this.chipPos?.edge === 'right') return;
     try {
-      const text = ctx.labelText ? `⋮⋮ ✨ ${ctx.labelText}` : '⋮⋮ ✨ RisuHelper';
-      await this.chipEl.setTextContent(text.slice(0, 36));
+      this._lastAppliedChipText = this._chipFullLabel;
+      await this.chipEl.setTextContent(this._chipFullLabel);
       await this._refreshChipMetrics();
     } catch (err) { noteDetectError(err); }
   }
 
   async unmountFloatingChip() {
     clearTimeout(this._longPressTimer);
+    this._cancelPendingClick();
     this._drag = null;
     this._dragHandled = false;
     this._pendingStyleUpdate = null;
     this._cachedChipRect = null;
+    this._lastAppliedChipText = '';
     const chip = this.chipEl;
     const listeners = this.chipListenerIds;
     this.chipEl = null;
@@ -2433,10 +2631,12 @@ class FocusTracker {
     this.enabled = false;
     this._cancelPendingFreeTalk();
     clearTimeout(this._longPressTimer);
+    this._cancelPendingClick();
     this._drag = null;
     this._dragHandled = false;
     this._pendingStyleUpdate = null;
     this._cachedChipRect = null;
+    this._lastAppliedChipText = '';
     await this.releaseDock({ restoreChip: false });
     await this.unmountFloatingChip();
     if (this.rootDoc) {
@@ -2600,6 +2800,8 @@ export {
   FREE_TALK_LABEL,
   syncModuleEditorDom,
   normalizeChipPos,
+  buildChipStyle,
+  shouldSnapToRightWall,
   MIN_DOCK_VIEWPORT_PX,
   FocusTracker,
 };

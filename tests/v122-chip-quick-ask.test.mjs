@@ -1,0 +1,438 @@
+// Tests for v1.2.2 PC & Mobile floating chip right-wall magnetic attach/detach,
+// single-click (main panel) vs double-click (Spotlight Quick-Ask widget), and bundled E2E flows.
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  FocusTracker,
+  normalizeChipPos,
+  buildChipStyle,
+  shouldSnapToRightWall,
+} from '../src/focus-detector.js';
+import { bootBundle, createMemoryStorage, proposalBlock, tick } from './helpers/boot-bundle.mjs';
+
+function createMockRootDoc({ width = 1280, height = 800, initialRect = { left: 600, top: 400, width: 148, height: 36 } } = {}) {
+  const docListeners = new Map();
+  const chipListeners = new Map();
+  let nextId = 1;
+  const state = {
+    width,
+    height,
+    chipMounted: false,
+    chipText: '',
+    chipStyle: '',
+    chipRect: { ...initialRect },
+    removedCount: 0,
+  };
+
+  const chipNode = {
+    attrs: {},
+    async setAttribute(k, v) { this.attrs[k] = v; },
+    async setStyleAttribute(s) { state.chipStyle = s; },
+    async setTextContent(t) { state.chipText = t; },
+    async getBoundingClientRect() { return { ...state.chipRect }; },
+    async addEventListener(evt, fn) {
+      const id = `chip-${evt}-${nextId++}`;
+      chipListeners.set(evt, fn);
+      return id;
+    },
+    async removeEventListener() {},
+    async remove() {
+      state.chipMounted = false;
+      state.removedCount++;
+    },
+  };
+
+  const rootDoc = {
+    async getBoundingClientRect() { return { width: state.width, height: state.height, top: 0, left: 0 }; },
+    async querySelector(sel) {
+      if (sel === 'body') {
+        return {
+          async appendChild() { state.chipMounted = true; },
+        };
+      }
+      return null;
+    },
+    async querySelectorAll() { return { async length() { return 0; }, async at() { return null; } }; },
+    async createElement() { return chipNode; },
+    async addEventListener(type, fn) {
+      const id = `doc-${type}-${nextId++}`;
+      docListeners.set(id, { type, fn });
+      return id;
+    },
+    async removeEventListener(_type, id) { docListeners.delete(id); },
+  };
+
+  const fireDoc = (type, ev = {}) => {
+    for (const entry of docListeners.values()) {
+      if (entry.type === type) entry.fn({ type, ...ev });
+    }
+  };
+  const fireChip = (type, ev = {}) => {
+    const fn = chipListeners.get(type);
+    if (fn) fn({ type, ...ev });
+  };
+
+  return { rootDoc, state, chipNode, chipListeners, docListeners, fireDoc, fireChip };
+}
+
+test('normalizeChipPos, buildChipStyle, and shouldSnapToRightWall handle right-wall edge state cleanly', () => {
+  assert.deepEqual(normalizeChipPos({ edge: 'right', top: 240.4 }), { edge: 'right', top: 240 });
+  assert.deepEqual(normalizeChipPos({ edge: 'right', top: null }), { edge: 'right', top: null });
+
+  const dockedStyle = buildChipStyle({ pos: { edge: 'right', top: 240 }, dragging: false });
+  assert.match(dockedStyle, /right:0px;top:240px;/);
+  assert.match(dockedStyle, /border-radius:12px 0 0 12px;/);
+  assert.match(dockedStyle, /border-right:none;/);
+
+  const centeredDocked = buildChipStyle({ pos: { edge: 'right', top: null }, dragging: false });
+  assert.match(centeredDocked, /right:0px;top:50%;transform:translateY\(-50%\);/);
+
+  // Floating drag rightward near right edge snaps; staying mid-screen does not
+  assert.equal(shouldSnapToRightWall({ rawLeft: 860, chipW: 148, pointerX: 1005, viewW: 1024, dx: 200 }), true);
+  assert.equal(shouldSnapToRightWall({ rawLeft: 400, chipW: 148, pointerX: 470, viewW: 1024, dx: 50 }), false);
+  // Dragging straight up from default right:14px does NOT accidentally snap
+  assert.equal(shouldSnapToRightWall({ rawLeft: 862, chipW: 148, pointerX: 920, viewW: 1024, dx: 0 }), false);
+});
+
+test('FocusTracker supports PC and Mobile right-wall magnetic attach, vertical slide, and pull-left detach', async () => {
+  // 1. PC viewport (1280x800)
+  const pc = createMockRootDoc({
+    width: 1280,
+    height: 800,
+    initialRect: { left: 600, top: 380, width: 148, height: 36 },
+  });
+  let lastMove = null;
+  const tracker = new FocusTracker(
+    { async getRootDocument() { return pc.rootDoc; } },
+    {
+      showFloatingChip: true,
+      onChipMove: (pos) => { lastMove = pos; },
+    }
+  );
+  assert.equal(await tracker.start(), true);
+  await tracker.updateChipLabel({ labelText: '캐릭터 설명' });
+  assert.equal(pc.state.chipText, '⋮⋮ ✨ 캐릭터 설명');
+
+  // Drag rightward to right wall -> snaps magnetically
+  pc.fireChip('pointerdown', { clientX: 660, clientY: 398, button: 0 });
+  await tick(10);
+  pc.fireDoc('pointermove', { clientX: 1265, clientY: 320, buttons: 1 });
+  await tick(20);
+  assert.match(pc.state.chipStyle, /right:0px;/, 'live drag should preview snapped right-wall tab');
+  assert.equal(pc.state.chipText, '‹\n✨', 'snapped right-wall tab shows slim chevron+sparkle label');
+
+  pc.fireDoc('pointerup', { clientX: 1265, clientY: 320 });
+  await tick(20);
+  assert.deepEqual(lastMove, { edge: 'right', top: 302 });
+  assert.match(pc.state.chipStyle, /right:0px;top:302px;/);
+  assert.equal(pc.state.chipText, '‹\n✨');
+
+  // Focus label updates while docked on right wall must NOT widen the slim tab
+  await tracker.updateChipLabel({ labelText: '첫 메시지' });
+  assert.equal(pc.state.chipText, '‹\n✨');
+
+  // Vertical slide along right wall (small horizontal drift, big vertical move) keeps it attached
+  pc.state.chipRect = { left: 1250, top: 302, width: 30, height: 60 };
+  lastMove = null;
+  pc.fireChip('pointerdown', { clientX: 1265, clientY: 330, button: 0 });
+  await tick(10);
+  pc.fireDoc('pointermove', { clientX: 1260, clientY: 180, buttons: 1 });
+  await tick(20);
+  pc.fireDoc('pointerup', { clientX: 1260, clientY: 180 });
+  await tick(20);
+  assert.deepEqual(lastMove, { edge: 'right', top: 152 });
+  assert.equal(pc.state.chipText, '‹\n✨');
+
+  // Pull left >= 36px from right wall -> detaches back to floating pill with latest label!
+  pc.state.chipRect = { left: 1250, top: 152, width: 30, height: 60 };
+  lastMove = null;
+  pc.fireChip('pointerdown', { clientX: 1265, clientY: 180, button: 0 });
+  await tick(10);
+  pc.fireDoc('pointermove', { clientX: 1020, clientY: 220, buttons: 1 });
+  await tick(20);
+  assert.match(pc.state.chipStyle, /border-radius:999px;/, 'pulling left immediately morphs back into floating pill');
+  assert.equal(pc.state.chipText, '⋮⋮ ✨ 첫 메시지', 'detaching restores the latest focus context label');
+
+  pc.fireDoc('pointerup', { clientX: 1020, clientY: 220 });
+  await tick(20);
+  assert.ok(lastMove && Number.isFinite(lastMove.left) && Number.isFinite(lastMove.top));
+  assert.equal(lastMove.edge, undefined);
+  assert.match(pc.state.chipStyle, /left:\d+px;top:\d+px;/);
+
+  await tracker.stop();
+
+  // 2. Mobile viewport (390x640) using touch events + reload height clamping
+  const mob = createMockRootDoc({
+    width: 390,
+    height: 640,
+    initialRect: { left: 180, top: 300, width: 148, height: 36 },
+  });
+  let mobMove = null;
+  const mobTracker = new FocusTracker(
+    { async getRootDocument() { return mob.rootDoc; } },
+    {
+      showFloatingChip: true,
+      chipPos: { edge: 'right', top: 900 }, // saved on taller PC screen -> must clamp on 640px mobile
+      onChipMove: (pos) => { mobMove = pos; },
+    }
+  );
+  assert.equal(await mobTracker.start(), true);
+  assert.equal(mobTracker.chipPos.edge, 'right');
+  assert.ok(mobTracker.chipPos.top <= 640 - 60 - 8, 'saved right-wall top must clamp to shorter mobile viewport');
+  assert.equal(mob.state.chipText, '‹\n✨');
+
+  // Mobile touch pull-left detaches from right wall
+  mob.state.chipRect = { left: 360, top: mobTracker.chipPos.top, width: 30, height: 60 };
+  mob.fireChip('touchstart', { touches: [{ clientX: 375, clientY: 500 }] });
+  await tick(10);
+  mob.fireDoc('touchmove', { touches: [{ clientX: 210, clientY: 420 }] });
+  await tick(20);
+  mob.fireDoc('touchend', { changedTouches: [{ clientX: 210, clientY: 420 }] });
+  await tick(20);
+  assert.ok(mobMove && Number.isFinite(mobMove.left) && mobMove.edge === undefined, 'mobile touch pull-left detaches chip');
+  assert.match(mob.state.chipText, /^⋮⋮ ✨ /, 'detaching restores floating pill label');
+
+  // Mobile touch drag back to right edge re-attaches
+  mob.state.chipRect = { left: mobMove.left, top: mobMove.top, width: 148, height: 36 };
+  mobMove = null;
+  mob.fireChip('touchstart', { touches: [{ clientX: 210, clientY: 420 }] });
+  await tick(10);
+  mob.fireDoc('touchmove', { touches: [{ clientX: 378, clientY: 360 }] });
+  await tick(20);
+  mob.fireDoc('touchend', { changedTouches: [{ clientX: 378, clientY: 360 }] });
+  await tick(20);
+  assert.ok(mobMove && mobMove.edge === 'right', 'mobile touch drag to right wall snaps chip');
+  assert.equal(mob.state.chipText, '‹\n✨');
+
+  await mobTracker.stop();
+});
+
+test('FocusTracker distinguishes single-click (main) vs double-click (quick ask) cleanly on PC, mobile, and right-wall tab without synthetic mouse false positives', async () => {
+  const mock = createMockRootDoc({
+    width: 390,
+    height: 844,
+    initialRect: { left: 360, top: 360, width: 30, height: 60 },
+  });
+  let singleCount = 0;
+  let doubleCount = 0;
+  const tracker = new FocusTracker(
+    { async getRootDocument() { return mock.rootDoc; } },
+    {
+      showFloatingChip: true,
+      chipPos: { edge: 'right', top: 360 },
+      doubleClickMs: 80,
+      onChipClick: () => { singleCount++; },
+      onChipDoubleClick: () => { doubleCount++; },
+    }
+  );
+  assert.equal(await tracker.start(), true);
+
+  // 1. Mobile single tap + browser synthetic compatibility mousedown/mouseup/click -> MUST fire singleCount ONCE, doubleCount 0!
+  mock.fireChip('pointerdown', { clientX: 375, clientY: 390, pointerType: 'touch', button: 0 });
+  mock.fireChip('touchstart', { touches: [{ clientX: 375, clientY: 390 }] });
+  mock.fireDoc('pointerup', { clientX: 375, clientY: 390 });
+  mock.fireDoc('touchend', { changedTouches: [{ clientX: 375, clientY: 390 }] });
+  await tick(30);
+  // Synthetic mobile compatibility mouse events arrive ~30ms after touchend
+  mock.fireChip('mousedown', { clientX: 375, clientY: 390, button: 0 });
+  mock.fireDoc('mouseup', { clientX: 375, clientY: 390 });
+  mock.fireChip('click');
+  await tick(90);
+  assert.equal(singleCount, 1, 'single mobile tap with synthetic mouse tail must open main once');
+  assert.equal(doubleCount, 0, 'synthetic compatibility mousedown must NOT trigger false double-click');
+
+  // 2. Rapid double-tap on right-wall tab -> fires doubleCount ONCE, singleCount unchanged!
+  mock.fireChip('pointerdown', { clientX: 375, clientY: 390, pointerType: 'touch', button: 0 });
+  mock.fireDoc('pointerup', { clientX: 375, clientY: 390 });
+  await tick(25);
+  mock.fireChip('pointerdown', { clientX: 376, clientY: 392, pointerType: 'touch', button: 0 });
+  mock.fireDoc('pointerup', { clientX: 376, clientY: 392 });
+  await tick(110);
+  assert.equal(doubleCount, 1, 'rapid double-tap must trigger Quick-Ask callback');
+  assert.equal(singleCount, 1, 'double-tap must suppress single-click main open');
+
+  // 3. Touch cancel aborts cleanly without firing single or double click
+  mock.fireChip('touchstart', { touches: [{ clientX: 375, clientY: 390 }] });
+  mock.fireDoc('touchcancel');
+  await tick(100);
+  assert.equal(singleCount, 1);
+  assert.equal(doubleCount, 1);
+
+  // 4. Tap 1 followed immediately by a drag cancels the pending single-click
+  mock.fireChip('pointerdown', { clientX: 375, clientY: 390, button: 0 });
+  mock.fireDoc('pointerup', { clientX: 375, clientY: 390 });
+  await tick(20);
+  mock.fireChip('pointerdown', { clientX: 375, clientY: 390, button: 0 });
+  mock.fireDoc('pointermove', { clientX: 375, clientY: 260, buttons: 1 });
+  mock.fireDoc('pointerup', { clientX: 375, clientY: 260 });
+  await tick(110);
+  assert.equal(singleCount, 1, 'starting a drag must cancel pending single-click');
+  assert.equal(doubleCount, 1);
+
+  await tracker.stop();
+});
+
+test('Bundled dist/risuhelper.js E2E: double-click opens Spotlight Quick-Ask, IME-safe Enter sends & applies proposal, switches to Main, single-click opens Main', async () => {
+  const mock = createMockRootDoc({
+    width: 1280,
+    height: 800,
+    initialRect: { left: 1100, top: 690, width: 148, height: 36 },
+  });
+  let showCalls = 0;
+  let hideCalls = 0;
+  const state = {
+    character: {
+      chaId: 'char-quick-1',
+      name: '스포트라이트',
+      desc: '기존 설명 텍스트',
+      firstMessage: '안녕하세요',
+      globalLore: [],
+      customscript: [],
+      triggerscript: [],
+      chats: [{ message: [] }],
+    },
+  };
+  const replyWithProposal = [
+    '빠르게 다듬어 보았습니다!',
+    proposalBlock({ action: 'replace_text', title: '설명 개선', content: '개선된 설명 텍스트' }),
+  ].join('\n');
+
+  const ui = await bootBundle({
+    state,
+    runLLMModel: async () => replyWithProposal,
+    extraApi: {
+      async getRootDocument() { return mock.rootDoc; },
+      async showContainer() { showCalls++; },
+      async hideContainer() { hideCalls++; },
+    },
+  });
+
+  // Select a target first, then close the panel so we start from the host screen with the floating chip
+  await ui.selectTarget('char_field:desc');
+  await ui.click('닫기');
+  const hidesAfterClose = hideCalls;
+  const showsBeforeDbl = showCalls;
+
+  // 1. Double-click floating chip -> opens Spotlight Quick-Ask widget (NOT full drawer)
+  mock.fireChip('pointerdown', { clientX: 1140, clientY: 705, button: 0 });
+  mock.fireDoc('pointerup', { clientX: 1140, clientY: 705 });
+  await tick(40);
+  mock.fireChip('pointerdown', { clientX: 1140, clientY: 705, button: 0 });
+  mock.fireDoc('pointerup', { clientX: 1140, clientY: 705 });
+  await ui.waitFor(() => Boolean(ui.doc.querySelector('.rh-quick-card')), 'Quick-Ask Spotlight card');
+
+  assert.equal(showCalls, showsBeforeDbl + 1);
+  assert.equal(ui.doc.querySelector('.rh-drawer'), null, 'double-click must open Quick-Ask widget without main drawer');
+  const quickInput = ui.doc.querySelector('.rh-quick-input');
+  assert.ok(quickInput, 'Quick-Ask input bar must be mounted');
+
+  // 2. Korean IME composing Enter must NOT submit
+  quickInput.value = '설명 다듬어줘';
+  for (const fn of quickInput.listeners.get('keydown') || []) {
+    fn({ key: 'Enter', isComposing: true, keyCode: 229, preventDefault() {}, stopPropagation() {} });
+  }
+  await tick(40);
+  assert.equal(ui.doc.querySelector('.rh-quick-results'), null, 'IME composing Enter must not submit prematurely');
+
+  // 3. Regular Enter submits -> streams and renders answer + proposal card right inside Spotlight widget
+  for (const fn of quickInput.listeners.get('keydown') || []) {
+    fn({ key: 'Enter', isComposing: false, keyCode: 13, preventDefault() {}, stopPropagation() {} });
+  }
+  await ui.waitFor(() => /빠르게 다듬어 보았습니다/.test(ui.bodyText()), 'Quick-Ask answer rendered');
+  assert.ok(ui.doc.querySelector('.rh-quick-results'), 'answer renders inside compact .rh-quick-results');
+
+  // Apply proposal directly inside Quick-Ask widget
+  await ui.click('적용');
+  assert.equal(state.character.desc, '개선된 설명 텍스트', 'proposal applied right from Quick-Ask widget');
+
+  // 4. Switch seamlessly from Quick-Ask to Main screen preserving the Q&A
+  await ui.click('메인 화면 ↗');
+  await ui.waitFor(() => Boolean(ui.doc.querySelector('.rh-drawer')), 'main drawer after switching from Quick-Ask');
+  assert.equal(ui.doc.querySelector('.rh-quick-card'), null);
+  assert.match(ui.bodyText(), /빠르게 다듬어 보았습니다/, 'conversation continues seamlessly in main drawer');
+
+  // 5. Close main drawer, then SINGLE-CLICK floating chip -> opens Main screen (after doubleClickMs window)
+  await ui.click('닫기');
+  assert.ok(hideCalls > hidesAfterClose);
+  mock.fireChip('pointerdown', { clientX: 1140, clientY: 705, button: 0 });
+  mock.fireDoc('pointerup', { clientX: 1140, clientY: 705 });
+  await ui.waitFor(() => Boolean(ui.doc.querySelector('.rh-drawer')), 'main drawer on single chip click');
+  assert.equal(ui.doc.querySelector('.rh-quick-card'), null, 'single-click must open main drawer, not Quick-Ask');
+
+  await ui.unload();
+});
+
+test('Bundled dist/risuhelper.js E2E: Quick-Ask closes via Escape & backdrop, and Settings right-wall attach persists across reload', async () => {
+  const storage = createMemoryStorage();
+  const mock1 = createMockRootDoc({ width: 1280, height: 800 });
+  let hideCalls = 0;
+  const state = {
+    character: {
+      chaId: 'char-quick-2',
+      name: '벽고정테스트',
+      desc: '설명',
+      firstMessage: '안녕',
+      globalLore: [],
+      customscript: [],
+      triggerscript: [],
+      chats: [{ message: [] }],
+    },
+  };
+
+  const ui1 = await bootBundle({
+    state,
+    storage,
+    runLLMModel: async () => 'ok',
+    extraApi: {
+      async getRootDocument() { return mock1.rootDoc; },
+      async hideContainer() { hideCalls++; },
+    },
+  });
+
+  // 1. Open Quick-Ask via ☰ menu -> Escape closes it
+  await ui1.click('☰');
+  await ui1.click('⚡ 빠른 질문');
+  await ui1.waitFor(() => Boolean(ui1.doc.querySelector('.rh-quick-card')), 'Quick-Ask from menu');
+  const hidesBeforeEsc = hideCalls;
+  ui1.doc.dispatchEvent('keydown', { key: 'Escape' });
+  await tick(30);
+  assert.equal(hideCalls, hidesBeforeEsc + 1, 'Escape closes Quick-Ask widget');
+
+  // 2. Open Quick-Ask via double-click -> clicking backdrop closes it
+  mock1.fireChip('pointerdown', { clientX: 1140, clientY: 705, button: 0 });
+  mock1.fireDoc('pointerup', { clientX: 1140, clientY: 705 });
+  await tick(40);
+  mock1.fireChip('pointerdown', { clientX: 1140, clientY: 705, button: 0 });
+  mock1.fireDoc('pointerup', { clientX: 1140, clientY: 705 });
+  await ui1.waitFor(() => Boolean(ui1.doc.querySelector('.rh-quick-card')), 'Quick-Ask reopened');
+  const hidesBeforeBackdrop = hideCalls;
+  ui1.doc.querySelector('.rh-quick-shell').click();
+  await tick(30);
+  assert.equal(hideCalls, hidesBeforeBackdrop + 1, 'clicking backdrop closes Quick-Ask widget');
+
+  // 3. Open main -> Settings -> click '⇥ 오른쪽 벽 붙이기' -> snaps chip & saves to storage
+  await ui1.reopen();
+  await ui1.click('설정');
+  await ui1.click('⇥ 오른쪽 벽 붙이기');
+  assert.match(mock1.state.chipStyle, /right:0px;top:50%;transform:translateY\(-50%\);/);
+  assert.equal(mock1.state.chipText, '‹\n✨');
+
+  const saved = JSON.parse(storage.data.risuhelper_state_v1);
+  assert.deepEqual(saved.floatingChipPos, { edge: 'right', top: null });
+  await ui1.unload();
+
+  // 4. Reload plugin with persisted storage -> chip starts mounted on the right wall!
+  const mock2 = createMockRootDoc({ width: 390, height: 844 });
+  const ui2 = await bootBundle({
+    state,
+    storage,
+    runLLMModel: async () => 'ok',
+    extraApi: {
+      async getRootDocument() { return mock2.rootDoc; },
+    },
+  });
+  assert.match(mock2.state.chipStyle, /right:0px;top:50%;transform:translateY\(-50%\);/, 'reloaded chip restores right-wall attachment');
+  assert.equal(mock2.state.chipText, '‹\n✨');
+  await ui2.unload();
+});

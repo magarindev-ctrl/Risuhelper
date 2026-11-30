@@ -1,17 +1,17 @@
 //@name risuhelper-eval
 //@display-name RisuHelper 실모델 평가기 (임시)
 //@api 3.0
-//@version 1.2.1
+//@version 1.2.2
 
 /*
- * RisuHelper 20-Scenario Evaluator Plugin (temporary dev tool, v1.2.1)
+ * RisuHelper 20-Scenario Evaluator Plugin (temporary dev tool, v1.2.2)
  * License: GPL-3.0-only
  */
 (() => {
   'use strict';
   const __modules = {
   "src/version.js"(__require, __exports) {
-const VERSION = '1.2.1';
+const VERSION = '1.2.2';
 const PLUGIN_NAME = 'risuhelper';
 const STORAGE_KEY = 'risuhelper_state_v1';
 const PRESET_STORAGE_KEY = 'risuhelper_preset_v1';
@@ -22023,6 +22023,184 @@ html, body {
   gap: 6px;
   flex-wrap: wrap;
 }
+
+/* Spotlight-style Quick-Ask Widget (floating chip double-click, PC & Mobile) */
+.rh-shell.rh-quick-shell {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  padding: min(14vh, 108px) 16px 24px;
+  background: var(--rh-backdrop);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}
+
+.rh-quick-card {
+  position: relative;
+  width: min(580px, 100%);
+  max-height: calc(100% - 8px);
+  background: var(--rh-panel);
+  border: 1px solid var(--rh-border);
+  border-radius: 16px;
+  box-shadow: 0 22px 60px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.04);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: rh-quick-pop 140ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes rh-quick-pop {
+  from {
+    opacity: 0;
+    transform: translateY(-8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.rh-quick-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--rh-bg);
+  border-bottom: 1px solid var(--rh-border);
+  flex-shrink: 0;
+}
+
+.rh-quick-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--rh-accent);
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  flex-shrink: 0;
+}
+
+.rh-quick-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--rh-text);
+  font-family: var(--rh-font);
+  font-size: 15px;
+  line-height: 1.4;
+  padding: 4px 2px;
+  outline: none;
+}
+
+.rh-quick-input::placeholder {
+  color: var(--rh-muted);
+}
+
+.rh-quick-submit {
+  flex-shrink: 0;
+  padding: 6px 12px;
+}
+
+.rh-quick-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 6px 12px;
+  background: var(--rh-surface);
+  border-bottom: 1px solid var(--rh-border);
+  font-size: 11.5px;
+  color: var(--rh-muted);
+  flex-shrink: 0;
+}
+
+.rh-quick-meta-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+  flex-wrap: wrap;
+}
+
+.rh-quick-target {
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rh-quick-meta-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.rh-quick-meta-actions .rh-btn {
+  padding: 3px 8px;
+  font-size: 11px;
+}
+
+.rh-quick-suggestions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 12px;
+  background: var(--rh-panel);
+  flex-shrink: 0;
+}
+
+.rh-quick-results {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: var(--rh-panel);
+}
+
+.rh-quick-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--rh-bg);
+  border-top: 1px solid var(--rh-border);
+  font-size: 11px;
+  color: var(--rh-muted);
+  flex-shrink: 0;
+}
+
+@media (max-width: 839px) {
+  .rh-shell.rh-quick-shell {
+    align-items: center;
+    justify-content: flex-start;
+    padding: max(10px, env(safe-area-inset-top)) 10px 10px;
+  }
+  .rh-quick-card {
+    border-radius: 14px;
+  }
+  .rh-quick-input {
+    font-size: 16px;
+  }
+  .rh-quick-target {
+    max-width: 170px;
+  }
+  .rh-quick-footer {
+    display: none;
+  }
+}
 `;
 
   __exports.STYLES = STYLES;
@@ -23516,6 +23694,12 @@ const CHIP_ANCHORS = {
 };
 const CHIP_CYCLE_ORDER = ['br', 'mr', 'tr', 'tl', 'ml', 'bl'];
 const LONG_PRESS_MS = 600;
+const CHIP_EDGE_TAB_W = 30;
+const CHIP_EDGE_TAB_H = 60;
+const CHIP_EDGE_DETACH_PX = 36;
+const CHIP_EDGE_TEXT = '‹\n✨';
+const DEFAULT_CHIP_LABEL = '⋮⋮ ✨ RisuHelper';
+const DEFAULT_DOUBLE_CLICK_MS = 280;
 
 function extractPointerXY(ev) {
   const src = ev?.touches?.[0] ?? ev?.changedTouches?.[0] ?? ev;
@@ -23526,6 +23710,10 @@ function extractPointerXY(ev) {
 
 function normalizeChipPos(pos) {
   if (!pos || typeof pos !== 'object') return null;
+  if (pos.edge === 'right') {
+    const top = Number.isFinite(pos.top) ? Math.round(pos.top) : null;
+    return { edge: 'right', top };
+  }
   if (typeof pos.anchor === 'string' && Object.hasOwn(CHIP_ANCHORS, pos.anchor)) {
     return { anchor: pos.anchor };
   }
@@ -23535,8 +23723,38 @@ function normalizeChipPos(pos) {
   return null;
 }
 
+function clampEdgeTop(top, chipH, viewH) {
+  const h = chipH > 0 ? chipH : CHIP_EDGE_TAB_H;
+  const maxTop = Math.max(8, Math.round(viewH - h - 8));
+  return Math.max(8, Math.min(maxTop, Math.round(top)));
+}
+
+function shouldSnapToRightWall({ rawLeft, chipW, pointerX, viewW, dx = 0, startedDocked = false } = {}) {
+  if (!Number.isFinite(viewW) || viewW <= 0) return false;
+  const w = chipW > 0 ? chipW : 140;
+  const rightGap = viewW - (rawLeft + w);
+  const hasPointer = Number.isFinite(pointerX);
+  const pointerRightGap = hasPointer ? (viewW - pointerX) : Infinity;
+  // Guard against stale/offset bounding rects: pointer must actually be on the right-edge side
+  if (hasPointer && pointerRightGap > w + 24) return false;
+  if (startedDocked) {
+    return rightGap <= 20 || pointerRightGap <= 28;
+  }
+  if (rightGap <= 6 || pointerRightGap <= 20) return true;
+  if (dx >= 8 && (rightGap <= 24 || pointerRightGap <= 32)) return true;
+  return false;
+}
+
 function estimateChipOrigin(pos, chipW, chipH, viewW, viewH) {
   const norm = normalizeChipPos(pos);
+  if (norm?.edge === 'right') {
+    const w = chipW > 0 ? chipW : CHIP_EDGE_TAB_W;
+    const h = chipH > 0 ? chipH : CHIP_EDGE_TAB_H;
+    const top = Number.isFinite(norm.top)
+      ? clampEdgeTop(norm.top, h, viewH)
+      : Math.max(8, Math.round((viewH - h) / 2));
+    return { left: Math.max(0, Math.round(viewW - w)), top };
+  }
   if (norm && Number.isFinite(norm.left) && Number.isFinite(norm.top)) {
     return { left: norm.left, top: norm.top };
   }
@@ -23557,6 +23775,21 @@ function buildChipStyle({ pos = null, left = null, top = null, dragging = false 
   const norm = pos
     ? normalizeChipPos(pos)
     : (Number.isFinite(left) && Number.isFinite(top) ? { left, top } : null);
+  if (norm?.edge === 'right') {
+    const posCss = Number.isFinite(norm.top)
+      ? `right:0px;top:${Math.round(norm.top)}px;`
+      : 'right:0px;top:50%;transform:translateY(-50%);';
+    return (
+      `position:fixed;${posCss}z-index:999;display:inline-flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;box-sizing:border-box;` +
+      `width:${CHIP_EDGE_TAB_W}px;min-height:${CHIP_EDGE_TAB_H}px;padding:8px 3px;border-radius:12px 0 0 12px;` +
+      `background:${dragging ? 'rgba(30,41,59,0.96)' : 'rgba(24,24,27,0.88)'};color:#f4f4f5;` +
+      `border:1px solid ${dragging ? 'rgba(92,141,255,0.9)' : 'rgba(161,161,170,0.45)'};border-right:none;` +
+      'font-size:12px;font-weight:700;line-height:1.15;white-space:pre-line;text-align:center;' +
+      `box-shadow:${dragging ? '-4px 0 18px rgba(92,141,255,0.42)' : '-3px 0 14px rgba(0,0,0,0.32)'};` +
+      `cursor:${dragging ? 'grabbing' : 'grab'};touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent;` +
+      'overflow:hidden;backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);'
+    );
+  }
   let posCss = CHIP_ANCHORS.br;
   if (norm?.anchor) {
     posCss = CHIP_ANCHORS[norm.anchor];
@@ -23590,7 +23823,8 @@ const MAX_DOCK_WIDTH = 640;
 
 /**
  * Manages allowed Plugin v3 rootDoc listeners (pointer/touch/mouse/click/keyup) to cache the latest
- * focused context BEFORE a user clicks the plugin button, renders a draggable floating chip,
+ * focused context BEFORE a user clicks the plugin button, renders a draggable floating chip
+ * (with PC & mobile right-wall magnetic attach/detach and single/double click gestures),
  * and manages optional PC right-side docking so RisuAI remains interactive alongside RisuHelper.
  */
 class FocusTracker {
@@ -23598,6 +23832,10 @@ class FocusTracker {
     this.api = api;
     this.onChange = options.onChange || (() => {});
     this.onChipClick = options.onChipClick || (() => {});
+    this.onChipDoubleClick = typeof options.onChipDoubleClick === 'function' ? options.onChipDoubleClick : null;
+    this.doubleClickMs = Number.isFinite(options.doubleClickMs) && options.doubleClickMs > 0
+      ? options.doubleClickMs
+      : DEFAULT_DOUBLE_CLICK_MS;
     this.onChipMove = options.onChipMove || (() => {});
     this.showFloatingChip = options.showFloatingChip ?? true;
     this.chipPos = normalizeChipPos(options.chipPos);
@@ -23615,10 +23853,16 @@ class FocusTracker {
     this._dragHandled = false;
     this._lastDragStart = 0;
     this._lastDownType = '';
+    this._lastPrimaryType = '';
+    this._lastPrimaryEndAt = 0;
     this._longPressTimer = null;
+    this._pendingClickTimer = null;
     this._suppressClickUntil = 0;
     this._cachedViewport = null;
     this._cachedChipRect = null;
+    this._lastFloatingSize = null;
+    this._chipFullLabel = DEFAULT_CHIP_LABEL;
+    this._lastAppliedChipText = '';
     this._styleInFlight = false;
     this._pendingStyleUpdate = null;
     this._dockFrame = null;
@@ -23692,6 +23936,9 @@ class FocusTracker {
         const top = rect.top ?? rect.y;
         if (Number.isFinite(left) && Number.isFinite(top) && rect.width > 0 && rect.height > 0) {
           this._cachedChipRect = { left, top, width: rect.width, height: rect.height };
+          if (this.chipPos?.edge !== 'right' && rect.width >= 60) {
+            this._lastFloatingSize = { width: rect.width, height: rect.height };
+          }
         }
       }
       if (view && view.width > 0 && view.height > 0) {
@@ -23714,7 +23961,7 @@ class FocusTracker {
       for (const moveEvt of ['pointermove', 'touchmove', 'mousemove']) {
         try {
           const id = await rootDoc.addEventListener(moveEvt, (e) => {
-            this._handlePointerMove(e);
+            this._handlePointerMove(e, moveEvt);
           });
           if (id) this.listenerIds.push({ type: moveEvt, id });
         } catch (err) { noteDetectError(err); }
@@ -23723,7 +23970,7 @@ class FocusTracker {
       for (const endEvt of ['pointerup', 'touchend', 'mouseup', 'pointercancel', 'touchcancel']) {
         try {
           const id = await rootDoc.addEventListener(endEvt, () => {
-            this._handlePointerEnd();
+            this._handlePointerEnd(endEvt);
           });
           if (id) this.listenerIds.push({ type: endEvt, id });
         } catch (err) { noteDetectError(err); }
@@ -24068,6 +24315,35 @@ class FocusTracker {
     }
   }
 
+  _chipTextForPos(pos) {
+    return pos?.edge === 'right' ? CHIP_EDGE_TEXT : (this._chipFullLabel || DEFAULT_CHIP_LABEL);
+  }
+
+  _cancelPendingClick() {
+    if (this._pendingClickTimer) {
+      clearTimeout(this._pendingClickTimer);
+      this._pendingClickTimer = null;
+    }
+  }
+
+  _dispatchChipTap(ctx) {
+    if (typeof this.onChipDoubleClick !== 'function') {
+      this.onChipClick(ctx);
+      return;
+    }
+    if (this._pendingClickTimer) {
+      clearTimeout(this._pendingClickTimer);
+      this._pendingClickTimer = null;
+      this.onChipDoubleClick(ctx);
+      return;
+    }
+    const snapCtx = ctx;
+    this._pendingClickTimer = setTimeout(() => {
+      this._pendingClickTimer = null;
+      this.onChipClick(snapCtx);
+    }, this.doubleClickMs);
+  }
+
   async _applyChipStyle(pos, dragging = false) {
     if (!this.chipEl) return;
     try {
@@ -24075,6 +24351,11 @@ class FocusTracker {
         pos,
         dragging,
       }));
+      const wantText = this._chipTextForPos(pos);
+      if (wantText !== this._lastAppliedChipText) {
+        this._lastAppliedChipText = wantText;
+        await this.chipEl.setTextContent(wantText);
+      }
     } catch (err) { noteDetectError(err); }
   }
 
@@ -24101,7 +24382,52 @@ class FocusTracker {
     }
   }
 
+  _computeDragTarget(drag) {
+    const dx = drag.lastX - drag.startX;
+    const dy = drag.lastY - drag.startY;
+    const floatW = drag.floatW || 140;
+    const floatH = drag.floatH || 36;
+
+    if (drag.startedDocked) {
+      if (!drag.detached && (drag.startX - drag.lastX) >= CHIP_EDGE_DETACH_PX) {
+        drag.detached = true;
+      }
+      if (!drag.detached) {
+        const top = clampEdgeTop(drag.originTop + dy, drag.chipH || CHIP_EDGE_TAB_H, drag.viewH);
+        return { edge: 'right', top };
+      }
+      const rawLeft = drag.lastX - Math.round(floatW / 2);
+      const rawTop = drag.originTop + dy;
+      if (shouldSnapToRightWall({
+        rawLeft,
+        chipW: floatW,
+        pointerX: drag.lastX,
+        viewW: drag.viewW,
+        dx,
+        startedDocked: true,
+      })) {
+        return { edge: 'right', top: clampEdgeTop(rawTop, CHIP_EDGE_TAB_H, drag.viewH) };
+      }
+      return clampChipPos(rawLeft, rawTop, floatW, floatH, drag.viewW, drag.viewH);
+    }
+
+    const rawLeft = drag.originLeft + dx;
+    const rawTop = drag.originTop + dy;
+    if (shouldSnapToRightWall({
+      rawLeft,
+      chipW: floatW,
+      pointerX: drag.lastX,
+      viewW: drag.viewW,
+      dx,
+      startedDocked: false,
+    })) {
+      return { edge: 'right', top: clampEdgeTop(rawTop, CHIP_EDGE_TAB_H, drag.viewH) };
+    }
+    return clampChipPos(rawLeft, rawTop, floatW, floatH, drag.viewW, drag.viewH);
+  }
+
   async _cycleChipSpot() {
+    this._cancelPendingClick();
     const view = this._cachedViewport || await this._getViewportSize();
     const chipW = this._cachedChipRect?.width || 140;
     const chipH = this._cachedChipRect?.height || 36;
@@ -24128,25 +24454,43 @@ class FocusTracker {
     this.onChipMove(nextPos);
   }
 
-  async _handleChipPointerDown(e) {
+  async _handleChipPointerDown(e, sourceEvt = '') {
     if (!this.chipEl) return;
     if (e?.button === 1 || e?.button === 2) return;
     if (this._drag?.active) return; // Dedupe paired pointerdown + touchstart + mousedown
 
     const now = Date.now();
-    const evType = String(e?.type || '');
+    const evType = String(e?.type || sourceEvt || '');
+    // Suppress synthetic compatibility mousedown fired by mobile browsers right after touch/pointer taps
+    if (
+      evType === 'mousedown' &&
+      (this._lastPrimaryType === 'pointerdown' || this._lastPrimaryType === 'touchstart') &&
+      now - Math.max(this._lastDragStart, this._lastPrimaryEndAt) < 600
+    ) {
+      return;
+    }
     if (evType && this._lastDownType && this._lastDownType !== evType && now - this._lastDragStart < 120) {
       return;
     }
     this._lastDragStart = now;
     this._lastDownType = evType;
+    if (evType === 'pointerdown' || evType === 'touchstart') {
+      this._lastPrimaryType = evType;
+    }
     this._dragHandled = false;
 
     const xy = extractPointerXY(e);
     const view = this._cachedViewport || { width: 1024, height: 768 };
+    const startedDocked = this.chipPos?.edge === 'right';
     const cachedRect = this._cachedChipRect;
-    const chipW = cachedRect?.width > 0 ? cachedRect.width : 140;
-    const chipH = cachedRect?.height > 0 ? cachedRect.height : 36;
+    const chipW = cachedRect?.width > 0 ? cachedRect.width : (startedDocked ? CHIP_EDGE_TAB_W : 140);
+    const chipH = cachedRect?.height > 0 ? cachedRect.height : (startedDocked ? CHIP_EDGE_TAB_H : 36);
+    const floatW = startedDocked
+      ? (this._lastFloatingSize?.width || 148)
+      : chipW;
+    const floatH = startedDocked
+      ? (this._lastFloatingSize?.height || 36)
+      : chipH;
     const origin = (cachedRect && Number.isFinite(cachedRect.left) && Number.isFinite(cachedRect.top))
       ? { left: cachedRect.left, top: cachedRect.top }
       : estimateChipOrigin(this.chipPos, chipW, chipH, view.width, view.height);
@@ -24155,6 +24499,9 @@ class FocusTracker {
       active: true,
       startedAt: now,
       moved: false,
+      startedDocked,
+      detached: false,
+      isTouch: evType === 'touchstart' || e?.pointerType === 'touch',
       hasCoords: Boolean(xy),
       startX: xy ? xy[0] : 0,
       startY: xy ? xy[1] : 0,
@@ -24164,6 +24511,8 @@ class FocusTracker {
       originTop: origin.top,
       chipW,
       chipH,
+      floatW,
+      floatH,
       viewW: view.width,
       viewH: view.height,
     };
@@ -24191,11 +24540,18 @@ class FocusTracker {
         const top = rect.top ?? rect.y;
         if (Number.isFinite(left) && Number.isFinite(top) && rect.width > 0 && rect.height > 0) {
           this._cachedChipRect = { left, top, width: rect.width, height: rect.height };
+          if (!startedDocked && rect.width >= 60) {
+            this._lastFloatingSize = { width: rect.width, height: rect.height };
+          }
           if (this._drag === drag && drag.active && !drag.moved) {
             drag.originLeft = left;
             drag.originTop = top;
             drag.chipW = rect.width;
             drag.chipH = rect.height;
+            if (!startedDocked) {
+              drag.floatW = rect.width;
+              drag.floatH = rect.height;
+            }
           }
         }
       }
@@ -24205,14 +24561,7 @@ class FocusTracker {
           drag.viewW = liveView.width;
           drag.viewH = liveView.height;
           if (drag.moved && drag.hasCoords) {
-            const nextPos = clampChipPos(
-              drag.originLeft + (drag.lastX - drag.startX),
-              drag.originTop + (drag.lastY - drag.startY),
-              drag.chipW,
-              drag.chipH,
-              drag.viewW,
-              drag.viewH
-            );
+            const nextPos = this._computeDragTarget(drag);
             this._queueChipStyle(nextPos, true);
           }
         }
@@ -24220,13 +24569,14 @@ class FocusTracker {
     } catch (err) { noteDetectError(err); }
   }
 
-  _handlePointerMove(e) {
+  _handlePointerMove(e, sourceEvt = '') {
     const drag = this._drag;
     if (!drag || !drag.active || !drag.hasCoords) return;
 
+    const evType = String(e?.type || sourceEvt || '');
     // If mouse button was released outside the window, end drag immediately when cursor returns
-    if ((e?.type === 'mousemove' || e?.type === 'pointermove') && typeof e?.buttons === 'number' && e.buttons === 0) {
-      this._handlePointerEnd();
+    if ((evType === 'mousemove' || evType === 'pointermove') && typeof e?.buttons === 'number' && e.buttons === 0) {
+      this._handlePointerEnd(evType);
       return;
     }
 
@@ -24238,77 +24588,93 @@ class FocusTracker {
     drag.lastY = y;
     const dx = x - drag.startX;
     const dy = y - drag.startY;
-    if (!drag.moved && Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return;
+    const threshold = drag.isTouch ? 8 : DRAG_THRESHOLD_PX;
+    if (!drag.moved && Math.hypot(dx, dy) < threshold) return;
 
     if (!drag.moved) {
       drag.moved = true;
       clearTimeout(this._longPressTimer);
+      this._cancelPendingClick();
     }
 
-    const nextPos = clampChipPos(
-      drag.originLeft + dx,
-      drag.originTop + dy,
-      drag.chipW,
-      drag.chipH,
-      drag.viewW,
-      drag.viewH
-    );
+    const nextPos = this._computeDragTarget(drag);
     this._queueChipStyle(nextPos, true);
   }
 
-  async _handlePointerEnd() {
+  async _handlePointerEnd(sourceEvt = '') {
     clearTimeout(this._longPressTimer);
     const drag = this._drag;
     if (!drag || !drag.active) return;
     drag.active = false;
     this._drag = null;
 
+    const now = Date.now();
+    if (sourceEvt === 'pointerup' || sourceEvt === 'touchend' || sourceEvt === 'pointercancel' || sourceEvt === 'touchcancel') {
+      this._lastPrimaryEndAt = now;
+    }
+
     if (drag.moved && drag.hasCoords) {
-      const finalPos = clampChipPos(
-        drag.originLeft + (drag.lastX - drag.startX),
-        drag.originTop + (drag.lastY - drag.startY),
-        drag.chipW,
-        drag.chipH,
-        drag.viewW,
-        drag.viewH
-      );
+      const finalPos = this._computeDragTarget(drag);
 
       this._dragHandled = true;
-      this._suppressClickUntil = Date.now() + 450;
+      this._suppressClickUntil = now + 450;
       this.chipPos = finalPos;
-      this._cachedChipRect = {
-        left: finalPos.left,
-        top: finalPos.top,
-        width: drag.chipW,
-        height: drag.chipH,
-      };
+      this._cachedChipRect = finalPos.edge === 'right'
+        ? {
+            left: Math.max(0, drag.viewW - CHIP_EDGE_TAB_W),
+            top: finalPos.top,
+            width: CHIP_EDGE_TAB_W,
+            height: CHIP_EDGE_TAB_H,
+          }
+        : {
+            left: finalPos.left,
+            top: finalPos.top,
+            width: drag.floatW,
+            height: drag.floatH,
+          };
       this._pendingStyleUpdate = null;
       await this._applyChipStyle(finalPos, false);
       this.onChipMove(finalPos);
       return;
     }
 
-    const held = Date.now() - drag.startedAt;
+    if (sourceEvt === 'pointercancel' || sourceEvt === 'touchcancel') {
+      this._dragHandled = true;
+      this._suppressClickUntil = now + 250;
+      return;
+    }
+
+    const held = now - drag.startedAt;
     this._dragHandled = true;
-    this._suppressClickUntil = Date.now() + 450;
+    this._suppressClickUntil = now + 450;
     if (held >= LONG_PRESS_MS) {
       await this._cycleChipSpot();
       return;
     }
-    this.onChipClick(this.lastContext);
+    this._dispatchChipTap(this.lastContext);
   }
 
   async setChipPosition(pos) {
     this._lastDragStart = 0;
     this._lastDownType = '';
+    this._lastPrimaryType = '';
+    this._lastPrimaryEndAt = 0;
     const norm = normalizeChipPos(pos);
-    if (norm?.anchor) {
+    if (norm?.edge === 'right') {
+      if (Number.isFinite(norm.top)) {
+        const view = await this._getViewportSize();
+        this.chipPos = { edge: 'right', top: clampEdgeTop(norm.top, CHIP_EDGE_TAB_H, view.height) };
+      } else {
+        this.chipPos = { edge: 'right', top: null };
+      }
+      this._cachedChipRect = null;
+    } else if (norm?.anchor) {
       this.chipPos = norm;
       this._cachedChipRect = null;
     } else if (norm && Number.isFinite(norm.left) && Number.isFinite(norm.top)) {
       const view = await this._getViewportSize();
-      const chipW = this._cachedChipRect?.width || 140;
-      const chipH = this._cachedChipRect?.height || 36;
+      const chipW = this._lastFloatingSize?.width || this._cachedChipRect?.width || 140;
+      const chipH = this._lastFloatingSize?.height || this._cachedChipRect?.height || 36;
       this.chipPos = clampChipPos(norm.left, norm.top, chipW, chipH, view.width, view.height);
     } else {
       this.chipPos = null;
@@ -24358,7 +24724,10 @@ class FocusTracker {
       // Use <div> instead of <button> so grabbing/dragging never steals :focus from the active editor
       const chip = await this.rootDoc.createElement('div');
       await chip.setAttribute(CHIP_ATTR, '1');
-      if (this.chipPos && Number.isFinite(this.chipPos.left) && Number.isFinite(this.chipPos.top)) {
+      if (this.chipPos?.edge === 'right' && Number.isFinite(this.chipPos.top)) {
+        const view = await this._getViewportSize();
+        this.chipPos = { edge: 'right', top: clampEdgeTop(this.chipPos.top, CHIP_EDGE_TAB_H, view.height) };
+      } else if (this.chipPos && Number.isFinite(this.chipPos.left) && Number.isFinite(this.chipPos.top)) {
         const view = await this._getViewportSize();
         this.chipPos = clampChipPos(this.chipPos.left, this.chipPos.top, 140, 36, view.width, view.height);
       }
@@ -24366,13 +24735,15 @@ class FocusTracker {
         pos: this.chipPos,
         dragging: false,
       }));
-      await chip.setTextContent('⋮⋮ ✨ RisuHelper');
+      const initText = this._chipTextForPos(this.chipPos);
+      this._lastAppliedChipText = initText;
+      await chip.setTextContent(initText);
 
       const attachedListeners = [];
       for (const downEvt of ['pointerdown', 'touchstart', 'mousedown']) {
         try {
           const downId = await chip.addEventListener(downEvt, (e) => {
-            this._handleChipPointerDown(e);
+            this._handleChipPointerDown(e, downEvt);
           });
           if (downId) attachedListeners.push({ type: downEvt, id: downId });
         } catch (err) { noteDetectError(err); }
@@ -24384,7 +24755,7 @@ class FocusTracker {
             this._dragHandled = false;
             return;
           }
-          this.onChipClick(this.lastContext);
+          this._dispatchChipTap(this.lastContext);
         });
         if (clickId) attachedListeners.push({ type: 'click', id: clickId });
       } catch (err) { noteDetectError(err); }
@@ -24422,20 +24793,25 @@ class FocusTracker {
   }
 
   async updateChipLabel(ctx) {
-    if (!this.chipEl || !ctx) return;
+    if (!ctx) return;
+    const text = ctx.labelText ? `⋮⋮ ✨ ${ctx.labelText}` : DEFAULT_CHIP_LABEL;
+    this._chipFullLabel = text.slice(0, 36);
+    if (!this.chipEl || this.chipPos?.edge === 'right') return;
     try {
-      const text = ctx.labelText ? `⋮⋮ ✨ ${ctx.labelText}` : '⋮⋮ ✨ RisuHelper';
-      await this.chipEl.setTextContent(text.slice(0, 36));
+      this._lastAppliedChipText = this._chipFullLabel;
+      await this.chipEl.setTextContent(this._chipFullLabel);
       await this._refreshChipMetrics();
     } catch (err) { noteDetectError(err); }
   }
 
   async unmountFloatingChip() {
     clearTimeout(this._longPressTimer);
+    this._cancelPendingClick();
     this._drag = null;
     this._dragHandled = false;
     this._pendingStyleUpdate = null;
     this._cachedChipRect = null;
+    this._lastAppliedChipText = '';
     const chip = this.chipEl;
     const listeners = this.chipListenerIds;
     this.chipEl = null;
@@ -24464,10 +24840,12 @@ class FocusTracker {
     this.enabled = false;
     this._cancelPendingFreeTalk();
     clearTimeout(this._longPressTimer);
+    this._cancelPendingClick();
     this._drag = null;
     this._dragHandled = false;
     this._pendingStyleUpdate = null;
     this._cachedChipRect = null;
+    this._lastAppliedChipText = '';
     await this.releaseDock({ restoreChip: false });
     await this.unmountFloatingChip();
     if (this.rootDoc) {
@@ -24630,6 +25008,8 @@ async function syncModuleEditorDom(rootDoc, { targetKind, fieldKey, loreIndex, r
   __exports.FREE_TALK_LABEL = FREE_TALK_LABEL;
   __exports.syncModuleEditorDom = syncModuleEditorDom;
   __exports.normalizeChipPos = normalizeChipPos;
+  __exports.buildChipStyle = buildChipStyle;
+  __exports.shouldSnapToRightWall = shouldSnapToRightWall;
   __exports.MIN_DOCK_VIEWPORT_PX = MIN_DOCK_VIEWPORT_PX;
   __exports.FocusTracker = FocusTracker;
 
@@ -29746,6 +30126,9 @@ class RisuHelperApp {
       onChipClick: () => {
         this.open();
       },
+      onChipDoubleClick: () => {
+        this.openQuickAsk();
+      },
       onChipMove: (pos) => {
         this.settings.floatingChipPos = pos;
         this.saveSettings();
@@ -29754,6 +30137,10 @@ class RisuHelperApp {
 
     this.isOpen = false;
     this.isDocked = false;
+    this.quickAskOpen = false;
+    this.quickAskInput = '';
+    this.quickAskTurnIndex = null;
+    this._quickAskKeyHandler = null;
     this.syncPanelMode();
     this.menuOpen = false;
     this.settingsOpen = false;
@@ -30798,6 +31185,15 @@ class RisuHelperApp {
                 return { opened: true, version: VERSION };
               },
             },
+            {
+              key: 'quickAsk',
+              label: 'RisuHelper 빠른 질문 위젯',
+              description: 'Spotlight형 빠른 AI 질문 미니 바를 엽니다',
+              run: async () => {
+                await this.openQuickAsk();
+                return { opened: true, quickAsk: true, version: VERSION };
+              },
+            },
           ],
         });
         if (this._destroyed) {
@@ -30818,7 +31214,91 @@ class RisuHelperApp {
     this._duskInteropHost = null;
   }
 
+  _bindQuickAskKeys() {
+    this._unbindQuickAskKeys();
+    if (typeof this.doc.addEventListener !== 'function') return;
+    this._quickAskKeyHandler = (e) => {
+      if (!this.quickAskOpen || !this.isOpen) return;
+      if (this.confirmDialog || this.lightboxImage) return;
+      if (e?.key === 'Escape') {
+        e.preventDefault?.();
+        e.stopPropagation?.();
+        this.close();
+      }
+    };
+    this.doc.addEventListener('keydown', this._quickAskKeyHandler);
+  }
+
+  _unbindQuickAskKeys() {
+    if (this._quickAskKeyHandler && typeof this.doc.removeEventListener === 'function') {
+      this.doc.removeEventListener('keydown', this._quickAskKeyHandler);
+    }
+    this._quickAskKeyHandler = null;
+  }
+
+  _focusQuickAskInput() {
+    try {
+      const input = this.doc.querySelector('.rh-quick-input');
+      if (input && typeof input.focus === 'function') input.focus();
+    } catch {}
+  }
+
+  async openQuickAsk() {
+    if (this.isDocked) {
+      await this.tracker.releaseDock({ restoreChip: false });
+      this.isDocked = false;
+    }
+    this.isOpen = true;
+    this.quickAskOpen = true;
+    this.quickAskTurnIndex = (this.busy && this.messages.length >= 2)
+      ? Math.max(0, this.messages.length - 2)
+      : null;
+    this.menuOpen = false;
+    this.settingsOpen = false;
+    this.presetPanelOpen = false;
+    this.conversationsPanelOpen = false;
+    this.extensionsPanelOpen = false;
+    this.syncPanelMode();
+    await this.syncHostTheme();
+    await this._ensureDuskInteropHost().catch(() => {});
+    if (this.tracker.enabled) {
+      await this.tracker.onPanelOpen('overlay');
+    }
+    this._lastLiveFocusSig = this._focusSignature(this.detectedContext);
+    if (typeof this.api.showContainer === 'function') {
+      await this.api.showContainer('fullscreen');
+    }
+    this._bindQuickAskKeys();
+    await this.refreshContextSnapshot({ forceChatList: true });
+    this.render();
+    this._focusQuickAskInput();
+  }
+
+  async switchQuickAskToMain() {
+    this._unbindQuickAskKeys();
+    this.quickAskOpen = false;
+    this.quickAskInput = '';
+    this.quickAskTurnIndex = null;
+    await this.open();
+  }
+
+  async submitQuickAsk(rawText) {
+    const trimmed = String(rawText || '').trim();
+    if (!trimmed || this.busy) return;
+    if (this.quickAskTurnIndex === null || this.quickAskTurnIndex > this.messages.length) {
+      this.quickAskTurnIndex = this.messages.length;
+    }
+    this.quickAskInput = '';
+    const inputEl = this.doc.querySelector('.rh-quick-input');
+    if (inputEl) inputEl.value = '';
+    await this.sendMessage(trimmed);
+  }
+
   async open({ forceDock = null } = {}) {
+    this._unbindQuickAskKeys();
+    this.quickAskOpen = false;
+    this.quickAskInput = '';
+    this.quickAskTurnIndex = null;
     const wantDock = forceDock !== null ? Boolean(forceDock) : Boolean(this.settings.dockMode);
     this.isOpen = true;
     await this.syncHostTheme();
@@ -30878,9 +31358,13 @@ class RisuHelperApp {
   }
 
   async close() {
+    this._unbindQuickAskKeys();
     this._closeConfirm(false, { render: false });
     this.closeImageLightbox({ render: false });
     this.attachedFetchLog = null;
+    this.quickAskOpen = false;
+    this.quickAskInput = '';
+    this.quickAskTurnIndex = null;
     this.menuOpen = false;
     this.conversationsPanelOpen = false;
     this.editingTitle = false;
@@ -32353,7 +32837,7 @@ class RisuHelperApp {
   }
 
   scrollChatToBottom() {
-    const chat = this.doc.querySelector('.rh-chat');
+    const chat = this.doc.querySelector('.rh-chat') || this.doc.querySelector('.rh-quick-results');
     if (chat) chat.scrollTop = chat.scrollHeight;
   }
 
@@ -33183,7 +33667,7 @@ class RisuHelperApp {
                 this.render();
               },
             }),
-            '화면에 플로팅 버튼 표시 (드래그 이동 가능 · mainDom 필요)'
+            '화면에 플로팅 버튼 표시 (드래그·오른쪽 벽 붙이기 · 클릭: 메인 / 더블클릭: 빠른 질문 · mainDom 필요)'
           ),
           h(doc, 'label', {},
             h(doc, 'input', {
@@ -33229,9 +33713,10 @@ class RisuHelperApp {
         )
       ),
       this.settings.showFloatingChip && h(doc, 'div', { class: 'rh-field' },
-        h(doc, 'span', {}, '플로팅 버튼 빠른 위치 이동 (다른 플러그인과 겹칠 때 · 직접 드래그도 가능)'),
+        h(doc, 'span', {}, '플로팅 버튼 빠른 위치 이동 · 오른쪽 벽 붙이기/떼기 (PC·모바일 직접 드래그 지원)'),
         h(doc, 'div', { class: 'rh-row', style: 'flex-wrap:wrap;gap:6px;' },
           ...[
+            { label: '⇥ 오른쪽 벽 붙이기', pos: { edge: 'right', top: null } },
             { label: '↖ 좌상', pos: { anchor: 'tl' } },
             { label: '↗ 우상', pos: { anchor: 'tr' } },
             { label: '← 좌중앙', pos: { anchor: 'ml' } },
@@ -33242,17 +33727,26 @@ class RisuHelperApp {
             const cur = this.settings.floatingChipPos;
             const isActive = preset.pos === null
               ? (!cur || cur.anchor === 'br')
-              : (cur?.anchor === preset.pos.anchor);
+              : preset.pos.edge === 'right'
+                ? (cur?.edge === 'right')
+                : (cur?.anchor === preset.pos.anchor);
             return h(doc, 'button', {
               class: `rh-btn${isActive ? ' primary' : ''}`,
               onclick: async () => {
                 this.settings.floatingChipPos = preset.pos;
                 await this.saveSettings();
                 await this.tracker.setChipPosition(preset.pos);
-                this.showToast(`플로팅 버튼을 ${preset.label} 위치로 옮겼습니다.`);
+                this.showToast(
+                  preset.pos?.edge === 'right'
+                    ? '플로팅 버튼을 오른쪽 벽에 붙였습니다. (왼쪽으로 끌어내면 떨어집니다)'
+                    : `플로팅 버튼을 ${preset.label} 위치로 옮겼습니다.`
+                );
               },
             }, preset.label);
           })
+        ),
+        h(doc, 'span', { style: 'font-size:11px;color:var(--rh-muted);margin-top:2px;' },
+          '오른쪽 가장자리로 드래그하면 슬림 탭으로 착 붙고, 왼쪽으로 끌어내면 다시 떨어집니다. · 한 번 클릭: 메인 화면 · 두 번 빠르게 클릭: 빠른 질문 위젯'
         )
       )
     );
@@ -33279,6 +33773,11 @@ class RisuHelperApp {
         )
       ),
       h(doc, 'div', { class: 'rh-actions' },
+        h(doc, 'button', {
+          class: 'rh-btn',
+          title: 'Spotlight형 빠른 AI 질문 미니 바 열기 (플로팅 버튼 더블클릭)',
+          onclick: () => this.openQuickAsk(),
+        }, '⚡ 빠른 질문'),
         h(doc, 'button', {
           class: `rh-btn${this.conversationsPanelOpen ? ' primary' : ''}`,
           onclick: () => {
@@ -34113,7 +34612,282 @@ class RisuHelperApp {
     );
   }
 
+  renderQuickAskWidget() {
+    const doc = this.doc;
+    this._streamingBody = null;
+    const prevQuickInput = doc.querySelector('.rh-quick-input')?.value ?? this.quickAskInput ?? '';
+    this.quickAskInput = prevQuickInput;
+    const prevQuickScroll = doc.querySelector('.rh-quick-results')?.scrollTop ?? null;
+    doc.body.textContent = '';
+
+    const ctx = this.getEffectiveContext();
+    const quickPrompts = getQuickPromptsForContext(ctx).slice(0, 4);
+    const sessionMsgs = (this.quickAskTurnIndex !== null && this.quickAskTurnIndex < this.messages.length)
+      ? this.messages.slice(this.quickAskTurnIndex)
+      : [];
+    const hasResults = sessionMsgs.length > 0;
+    const hasUndo = this.adapter.undoUnitCount() > 0;
+    const targetLabel = this.activeSnapshot?.label || ctx.labelText || '자유대화';
+    const modelLabel = this.presetState.mode === 'preset'
+      ? (this.presetState.preset ? `프리셋: ${this.presetState.preset.name}` : '프리셋')
+      : (this.settings.modelMode === 'submodel' ? '보조 모델' : '메인 모델');
+
+    const triggerQuickSubmit = () => {
+      const val = String(inputEl.value || '').trim();
+      if (!val || this.busy) return;
+      inputEl.value = '';
+      this.quickAskInput = '';
+      this.submitQuickAsk(val);
+    };
+
+    const inputEl = h(doc, 'input', {
+      type: 'text',
+      class: 'rh-quick-input',
+      enterkeyhint: 'send',
+      autocomplete: 'off',
+      placeholder: hasResults
+        ? '이어서 질문하거나 새 요청 입력... (Enter 전송)'
+        : 'RisuHelper에게 빠르게 질문·요청... (Enter 전송)',
+      value: prevQuickInput,
+      oninput: (e) => {
+        this.quickAskInput = e.target.value;
+      },
+      onkeydown: (e) => {
+        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+          e.preventDefault();
+          triggerQuickSubmit();
+        } else if (e.key === 'Escape' && !this.confirmDialog && !this.lightboxImage) {
+          e.preventDefault();
+          e.stopPropagation();
+          this.close();
+        }
+      },
+    });
+
+    const actionBtn = this.busy
+      ? h(doc, 'button', {
+          type: 'button',
+          class: 'rh-btn danger rh-quick-submit',
+          onclick: () => { this.currentJob?.stop?.('사용자가 요청을 중단했습니다.'); },
+        }, '중단')
+      : h(doc, 'button', {
+          type: 'button',
+          class: 'rh-btn primary rh-quick-submit',
+          onclick: triggerQuickSubmit,
+        }, '전송');
+
+    const topBar = h(doc, 'div', { class: 'rh-quick-bar' },
+      h(doc, 'div', { class: 'rh-quick-icon', 'aria-hidden': 'true' }, '✨'),
+      inputEl,
+      actionBtn
+    );
+
+    const metaBar = h(doc, 'div', { class: 'rh-quick-meta' },
+      h(doc, 'div', { class: 'rh-quick-meta-left' },
+        h(doc, 'span', { class: 'rh-pill detected rh-quick-target', title: `현재 대상: ${targetLabel}` }, `📍 ${targetLabel}`),
+        h(doc, 'span', { class: 'rh-pill' }, modelLabel)
+      ),
+      h(doc, 'div', { class: 'rh-quick-meta-actions' },
+        hasUndo && h(doc, 'button', {
+          type: 'button',
+          class: 'rh-btn',
+          onclick: () => this.undoLatest(),
+        }, `되돌리기 (${this.adapter.undoUnitCount()})`),
+        h(doc, 'button', {
+          type: 'button',
+          class: 'rh-btn rh-quick-to-main',
+          title: '전체 메인 패널로 전환합니다 (현재 대화 유지)',
+          onclick: () => this.switchQuickAskToMain(),
+        }, '메인 화면 ↗'),
+        h(doc, 'button', {
+          type: 'button',
+          class: 'rh-btn ghost rh-quick-close',
+          'aria-label': '닫기',
+          onclick: () => this.close(),
+        }, '✕')
+      )
+    );
+
+    let bodyEl;
+    if (!hasResults) {
+      bodyEl = quickPrompts.length > 0
+        ? h(doc, 'div', { class: 'rh-quick-suggestions' },
+            ...quickPrompts.map(q =>
+              h(doc, 'button', {
+                type: 'button',
+                class: 'rh-chip',
+                onclick: () => this.submitQuickAsk(q.prompt),
+              }, q.label)
+            )
+          )
+        : null;
+    } else {
+      const resultsEl = h(doc, 'div', { class: 'rh-quick-results' });
+      for (let i = 0; i < sessionMsgs.length; i++) {
+        const msg = sessionMsgs[i];
+        const isLastMsg = i === sessionMsgs.length - 1;
+        const msgWrap = h(doc, 'div', { class: `rh-msg ${msg.role}` });
+        if (msg.role === 'user') {
+          msgWrap.appendChild(
+            h(doc, 'div', { class: 'rh-bubble' },
+              h(doc, 'div', { class: 'rh-user-text' }, msg.content)
+            )
+          );
+        } else {
+          const bubble = h(doc, 'div', { class: 'rh-bubble' });
+          let barLeft;
+          if (msg.streaming) {
+            barLeft = h(doc, 'span', { class: 'rh-msg-badge' }, h(doc, 'span', { class: 'rh-streaming-dot' }), msg.progressLabel || '응답 생성 중...');
+          } else if (msg.error) {
+            barLeft = h(doc, 'span', { class: 'rh-msg-badge' }, '오류');
+          } else {
+            const baseLabel = msg.rawView ? 'RisuHelper · 원문' : 'RisuHelper';
+            let metaSpan = null;
+            if (msg.loopMeta) {
+              const m = msg.loopMeta;
+              const parts = [`호출 ${m.callsUsed}/${m.maxCalls}`];
+              if (m.toolRuns?.length > 0) parts.push(`읽기 도구 ${m.toolRuns.length}건`);
+              metaSpan = h(doc, 'span', { class: 'rh-msg-meta' }, ` · ${parts.join(' · ')}`);
+            }
+            barLeft = h(doc, 'span', { class: 'rh-msg-badge' }, baseLabel, metaSpan);
+          }
+
+          const barActionButtons = [];
+          if (!msg.error && !msg.streaming && msg.content) {
+            barActionButtons.push(
+              h(doc, 'button', {
+                class: `rh-msg-act${msg.rawView ? ' active' : ''}`,
+                type: 'button',
+                onclick: () => {
+                  msg.rawView = !msg.rawView;
+                  this.render();
+                },
+              }, msg.rawView ? '서식 보기' : '원문 보기'),
+              h(doc, 'button', {
+                class: 'rh-msg-act',
+                type: 'button',
+                onclick: () => this.copyText(msg.content),
+              }, '복사')
+            );
+          }
+          if (!msg.streaming && isLastMsg) {
+            barActionButtons.push(
+              h(doc, 'button', {
+                class: 'rh-msg-act',
+                type: 'button',
+                onclick: () => this.switchQuickAskToMain(),
+              }, '메인에서 이어가기 ↗')
+            );
+          }
+
+          bubble.appendChild(
+            h(doc, 'div', { class: 'rh-msg-bar' },
+              barLeft,
+              barActionButtons.length > 0 ? h(doc, 'div', { class: 'rh-msg-actions' }, ...barActionButtons) : null
+            )
+          );
+
+          const body = h(doc, 'div', { class: 'rh-msg-body' });
+          if (msg.streaming) this._streamingBody = { msg, el: body };
+          if (msg.error) {
+            body.appendChild(h(doc, 'div', { class: 'rh-banner error' }, `오류: ${msg.error}`));
+            if (isLastMsg && !this.busy) {
+              body.appendChild(
+                h(doc, 'div', { class: 'rh-error-actions' },
+                  h(doc, 'button', {
+                    type: 'button',
+                    class: 'rh-btn primary rh-btn-retry-failed',
+                    onclick: () => this.retryFailedLastTurn(),
+                  }, '↻ 바로 재시도')
+                )
+              );
+            }
+          } else if (msg.rawView) {
+            body.appendChild(h(doc, 'pre', { class: 'rh-raw-pre' }, msg.content));
+          } else {
+            renderMarkdown(doc, body, msg.content, {
+              onCopy: (codeText) => this.copyText(codeText),
+            });
+          }
+          bubble.appendChild(body);
+          msgWrap.appendChild(bubble);
+
+          for (const err of msg.parseErrors || []) {
+            msgWrap.appendChild(h(doc, 'div', { class: 'rh-banner error' }, `제안 블록 파싱 실패: ${err.error}`));
+          }
+          const applicable = this.applicableProposals(msg);
+          const showApplyAll = applicable.length >= 2 &&
+            !applicable.every(item => (item.pinnedTarget?.targetKind || item.preview?.target?.targetKind) === 'chat_input');
+          if (showApplyAll || msg.groupId) {
+            msgWrap.appendChild(
+              h(doc, 'div', { class: 'rh-row', style: 'gap:6px;flex-wrap:wrap;' },
+                showApplyAll && h(doc, 'button', {
+                  class: 'rh-btn primary',
+                  disabled: this.busy || this.applyingGroup,
+                  onclick: () => this.applyAllProposals(msg),
+                }, `모두 적용 (${applicable.length})`),
+                msg.groupId && h(doc, 'button', {
+                  class: 'rh-btn ok',
+                  onclick: () => this.commitUndoHistory({ groupId: msg.groupId }),
+                }, '✓ 묶음 확정'),
+                msg.groupId && h(doc, 'button', {
+                  class: 'rh-btn danger',
+                  onclick: () => this.undoProposalGroup(msg),
+                }, '묶음 되돌리기')
+              )
+            );
+          }
+          for (const item of msg.proposals || []) {
+            msgWrap.appendChild(this.renderProposalCard(item));
+          }
+        }
+        resultsEl.appendChild(msgWrap);
+      }
+      bodyEl = resultsEl;
+    }
+
+    const footerEl = h(doc, 'div', { class: 'rh-quick-footer' },
+      h(doc, 'span', {}, 'Enter 전송 · Esc 닫기 · 바깥 클릭으로 닫기'),
+      h(doc, 'span', {}, '대화 내역은 메인 화면에 자동 저장됩니다')
+    );
+
+    const card = h(doc, 'section', {
+      class: 'rh-quick-card',
+      role: 'dialog',
+      'aria-label': 'RisuHelper 빠른 질문 위젯',
+      onclick: (e) => e.stopPropagation(),
+    },
+      topBar,
+      metaBar,
+      bodyEl,
+      footerEl
+    );
+
+    const shell = h(doc, 'div', {
+      class: 'rh-shell rh-quick-shell',
+      onclick: () => this.close(),
+    },
+      card,
+      this.confirmDialog && this.renderConfirmDialog()
+    );
+
+    doc.body.appendChild(shell);
+
+    if (this.toastText) {
+      doc.body.appendChild(h(doc, 'div', { class: 'rh-toast' }, this.toastText));
+    }
+
+    if (prevQuickScroll !== null) {
+      const nextResults = doc.querySelector('.rh-quick-results');
+      if (nextResults) nextResults.scrollTop = prevQuickScroll;
+    }
+  }
+
   render() {
+    if (this.quickAskOpen) {
+      this.renderQuickAskWidget();
+      return;
+    }
     const doc = this.doc;
     this._streamingBody = null;
     const prevInput = doc.querySelector('.rh-composer-input')?.value ?? '';
@@ -34929,6 +35703,7 @@ class RisuHelperApp {
 
   async destroy() {
     this._destroyed = true;
+    this._unbindQuickAskKeys();
     this._closeConfirm(false, { render: false });
     clearTimeout(this.toastTimer);
     if (this._undoSaveTimer) {

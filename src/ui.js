@@ -189,6 +189,9 @@ class RisuHelperApp {
       onChipClick: () => {
         this.open();
       },
+      onChipDoubleClick: () => {
+        this.openQuickAsk();
+      },
       onChipMove: (pos) => {
         this.settings.floatingChipPos = pos;
         this.saveSettings();
@@ -197,6 +200,10 @@ class RisuHelperApp {
 
     this.isOpen = false;
     this.isDocked = false;
+    this.quickAskOpen = false;
+    this.quickAskInput = '';
+    this.quickAskTurnIndex = null;
+    this._quickAskKeyHandler = null;
     this.syncPanelMode();
     this.menuOpen = false;
     this.settingsOpen = false;
@@ -1241,6 +1248,15 @@ class RisuHelperApp {
                 return { opened: true, version: VERSION };
               },
             },
+            {
+              key: 'quickAsk',
+              label: 'RisuHelper 빠른 질문 위젯',
+              description: 'Spotlight형 빠른 AI 질문 미니 바를 엽니다',
+              run: async () => {
+                await this.openQuickAsk();
+                return { opened: true, quickAsk: true, version: VERSION };
+              },
+            },
           ],
         });
         if (this._destroyed) {
@@ -1261,7 +1277,91 @@ class RisuHelperApp {
     this._duskInteropHost = null;
   }
 
+  _bindQuickAskKeys() {
+    this._unbindQuickAskKeys();
+    if (typeof this.doc.addEventListener !== 'function') return;
+    this._quickAskKeyHandler = (e) => {
+      if (!this.quickAskOpen || !this.isOpen) return;
+      if (this.confirmDialog || this.lightboxImage) return;
+      if (e?.key === 'Escape') {
+        e.preventDefault?.();
+        e.stopPropagation?.();
+        this.close();
+      }
+    };
+    this.doc.addEventListener('keydown', this._quickAskKeyHandler);
+  }
+
+  _unbindQuickAskKeys() {
+    if (this._quickAskKeyHandler && typeof this.doc.removeEventListener === 'function') {
+      this.doc.removeEventListener('keydown', this._quickAskKeyHandler);
+    }
+    this._quickAskKeyHandler = null;
+  }
+
+  _focusQuickAskInput() {
+    try {
+      const input = this.doc.querySelector('.rh-quick-input');
+      if (input && typeof input.focus === 'function') input.focus();
+    } catch {}
+  }
+
+  async openQuickAsk() {
+    if (this.isDocked) {
+      await this.tracker.releaseDock({ restoreChip: false });
+      this.isDocked = false;
+    }
+    this.isOpen = true;
+    this.quickAskOpen = true;
+    this.quickAskTurnIndex = (this.busy && this.messages.length >= 2)
+      ? Math.max(0, this.messages.length - 2)
+      : null;
+    this.menuOpen = false;
+    this.settingsOpen = false;
+    this.presetPanelOpen = false;
+    this.conversationsPanelOpen = false;
+    this.extensionsPanelOpen = false;
+    this.syncPanelMode();
+    await this.syncHostTheme();
+    await this._ensureDuskInteropHost().catch(() => {});
+    if (this.tracker.enabled) {
+      await this.tracker.onPanelOpen('overlay');
+    }
+    this._lastLiveFocusSig = this._focusSignature(this.detectedContext);
+    if (typeof this.api.showContainer === 'function') {
+      await this.api.showContainer('fullscreen');
+    }
+    this._bindQuickAskKeys();
+    await this.refreshContextSnapshot({ forceChatList: true });
+    this.render();
+    this._focusQuickAskInput();
+  }
+
+  async switchQuickAskToMain() {
+    this._unbindQuickAskKeys();
+    this.quickAskOpen = false;
+    this.quickAskInput = '';
+    this.quickAskTurnIndex = null;
+    await this.open();
+  }
+
+  async submitQuickAsk(rawText) {
+    const trimmed = String(rawText || '').trim();
+    if (!trimmed || this.busy) return;
+    if (this.quickAskTurnIndex === null || this.quickAskTurnIndex > this.messages.length) {
+      this.quickAskTurnIndex = this.messages.length;
+    }
+    this.quickAskInput = '';
+    const inputEl = this.doc.querySelector('.rh-quick-input');
+    if (inputEl) inputEl.value = '';
+    await this.sendMessage(trimmed);
+  }
+
   async open({ forceDock = null } = {}) {
+    this._unbindQuickAskKeys();
+    this.quickAskOpen = false;
+    this.quickAskInput = '';
+    this.quickAskTurnIndex = null;
     const wantDock = forceDock !== null ? Boolean(forceDock) : Boolean(this.settings.dockMode);
     this.isOpen = true;
     await this.syncHostTheme();
@@ -1321,9 +1421,13 @@ class RisuHelperApp {
   }
 
   async close() {
+    this._unbindQuickAskKeys();
     this._closeConfirm(false, { render: false });
     this.closeImageLightbox({ render: false });
     this.attachedFetchLog = null;
+    this.quickAskOpen = false;
+    this.quickAskInput = '';
+    this.quickAskTurnIndex = null;
     this.menuOpen = false;
     this.conversationsPanelOpen = false;
     this.editingTitle = false;
@@ -2796,7 +2900,7 @@ class RisuHelperApp {
   }
 
   scrollChatToBottom() {
-    const chat = this.doc.querySelector('.rh-chat');
+    const chat = this.doc.querySelector('.rh-chat') || this.doc.querySelector('.rh-quick-results');
     if (chat) chat.scrollTop = chat.scrollHeight;
   }
 
@@ -3626,7 +3730,7 @@ class RisuHelperApp {
                 this.render();
               },
             }),
-            '화면에 플로팅 버튼 표시 (드래그 이동 가능 · mainDom 필요)'
+            '화면에 플로팅 버튼 표시 (드래그·오른쪽 벽 붙이기 · 클릭: 메인 / 더블클릭: 빠른 질문 · mainDom 필요)'
           ),
           h(doc, 'label', {},
             h(doc, 'input', {
@@ -3672,9 +3776,10 @@ class RisuHelperApp {
         )
       ),
       this.settings.showFloatingChip && h(doc, 'div', { class: 'rh-field' },
-        h(doc, 'span', {}, '플로팅 버튼 빠른 위치 이동 (다른 플러그인과 겹칠 때 · 직접 드래그도 가능)'),
+        h(doc, 'span', {}, '플로팅 버튼 빠른 위치 이동 · 오른쪽 벽 붙이기/떼기 (PC·모바일 직접 드래그 지원)'),
         h(doc, 'div', { class: 'rh-row', style: 'flex-wrap:wrap;gap:6px;' },
           ...[
+            { label: '⇥ 오른쪽 벽 붙이기', pos: { edge: 'right', top: null } },
             { label: '↖ 좌상', pos: { anchor: 'tl' } },
             { label: '↗ 우상', pos: { anchor: 'tr' } },
             { label: '← 좌중앙', pos: { anchor: 'ml' } },
@@ -3685,17 +3790,26 @@ class RisuHelperApp {
             const cur = this.settings.floatingChipPos;
             const isActive = preset.pos === null
               ? (!cur || cur.anchor === 'br')
-              : (cur?.anchor === preset.pos.anchor);
+              : preset.pos.edge === 'right'
+                ? (cur?.edge === 'right')
+                : (cur?.anchor === preset.pos.anchor);
             return h(doc, 'button', {
               class: `rh-btn${isActive ? ' primary' : ''}`,
               onclick: async () => {
                 this.settings.floatingChipPos = preset.pos;
                 await this.saveSettings();
                 await this.tracker.setChipPosition(preset.pos);
-                this.showToast(`플로팅 버튼을 ${preset.label} 위치로 옮겼습니다.`);
+                this.showToast(
+                  preset.pos?.edge === 'right'
+                    ? '플로팅 버튼을 오른쪽 벽에 붙였습니다. (왼쪽으로 끌어내면 떨어집니다)'
+                    : `플로팅 버튼을 ${preset.label} 위치로 옮겼습니다.`
+                );
               },
             }, preset.label);
           })
+        ),
+        h(doc, 'span', { style: 'font-size:11px;color:var(--rh-muted);margin-top:2px;' },
+          '오른쪽 가장자리로 드래그하면 슬림 탭으로 착 붙고, 왼쪽으로 끌어내면 다시 떨어집니다. · 한 번 클릭: 메인 화면 · 두 번 빠르게 클릭: 빠른 질문 위젯'
         )
       )
     );
@@ -3722,6 +3836,11 @@ class RisuHelperApp {
         )
       ),
       h(doc, 'div', { class: 'rh-actions' },
+        h(doc, 'button', {
+          class: 'rh-btn',
+          title: 'Spotlight형 빠른 AI 질문 미니 바 열기 (플로팅 버튼 더블클릭)',
+          onclick: () => this.openQuickAsk(),
+        }, '⚡ 빠른 질문'),
         h(doc, 'button', {
           class: `rh-btn${this.conversationsPanelOpen ? ' primary' : ''}`,
           onclick: () => {
@@ -4556,7 +4675,282 @@ class RisuHelperApp {
     );
   }
 
+  renderQuickAskWidget() {
+    const doc = this.doc;
+    this._streamingBody = null;
+    const prevQuickInput = doc.querySelector('.rh-quick-input')?.value ?? this.quickAskInput ?? '';
+    this.quickAskInput = prevQuickInput;
+    const prevQuickScroll = doc.querySelector('.rh-quick-results')?.scrollTop ?? null;
+    doc.body.textContent = '';
+
+    const ctx = this.getEffectiveContext();
+    const quickPrompts = getQuickPromptsForContext(ctx).slice(0, 4);
+    const sessionMsgs = (this.quickAskTurnIndex !== null && this.quickAskTurnIndex < this.messages.length)
+      ? this.messages.slice(this.quickAskTurnIndex)
+      : [];
+    const hasResults = sessionMsgs.length > 0;
+    const hasUndo = this.adapter.undoUnitCount() > 0;
+    const targetLabel = this.activeSnapshot?.label || ctx.labelText || '자유대화';
+    const modelLabel = this.presetState.mode === 'preset'
+      ? (this.presetState.preset ? `프리셋: ${this.presetState.preset.name}` : '프리셋')
+      : (this.settings.modelMode === 'submodel' ? '보조 모델' : '메인 모델');
+
+    const triggerQuickSubmit = () => {
+      const val = String(inputEl.value || '').trim();
+      if (!val || this.busy) return;
+      inputEl.value = '';
+      this.quickAskInput = '';
+      this.submitQuickAsk(val);
+    };
+
+    const inputEl = h(doc, 'input', {
+      type: 'text',
+      class: 'rh-quick-input',
+      enterkeyhint: 'send',
+      autocomplete: 'off',
+      placeholder: hasResults
+        ? '이어서 질문하거나 새 요청 입력... (Enter 전송)'
+        : 'RisuHelper에게 빠르게 질문·요청... (Enter 전송)',
+      value: prevQuickInput,
+      oninput: (e) => {
+        this.quickAskInput = e.target.value;
+      },
+      onkeydown: (e) => {
+        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+          e.preventDefault();
+          triggerQuickSubmit();
+        } else if (e.key === 'Escape' && !this.confirmDialog && !this.lightboxImage) {
+          e.preventDefault();
+          e.stopPropagation();
+          this.close();
+        }
+      },
+    });
+
+    const actionBtn = this.busy
+      ? h(doc, 'button', {
+          type: 'button',
+          class: 'rh-btn danger rh-quick-submit',
+          onclick: () => { this.currentJob?.stop?.('사용자가 요청을 중단했습니다.'); },
+        }, '중단')
+      : h(doc, 'button', {
+          type: 'button',
+          class: 'rh-btn primary rh-quick-submit',
+          onclick: triggerQuickSubmit,
+        }, '전송');
+
+    const topBar = h(doc, 'div', { class: 'rh-quick-bar' },
+      h(doc, 'div', { class: 'rh-quick-icon', 'aria-hidden': 'true' }, '✨'),
+      inputEl,
+      actionBtn
+    );
+
+    const metaBar = h(doc, 'div', { class: 'rh-quick-meta' },
+      h(doc, 'div', { class: 'rh-quick-meta-left' },
+        h(doc, 'span', { class: 'rh-pill detected rh-quick-target', title: `현재 대상: ${targetLabel}` }, `📍 ${targetLabel}`),
+        h(doc, 'span', { class: 'rh-pill' }, modelLabel)
+      ),
+      h(doc, 'div', { class: 'rh-quick-meta-actions' },
+        hasUndo && h(doc, 'button', {
+          type: 'button',
+          class: 'rh-btn',
+          onclick: () => this.undoLatest(),
+        }, `되돌리기 (${this.adapter.undoUnitCount()})`),
+        h(doc, 'button', {
+          type: 'button',
+          class: 'rh-btn rh-quick-to-main',
+          title: '전체 메인 패널로 전환합니다 (현재 대화 유지)',
+          onclick: () => this.switchQuickAskToMain(),
+        }, '메인 화면 ↗'),
+        h(doc, 'button', {
+          type: 'button',
+          class: 'rh-btn ghost rh-quick-close',
+          'aria-label': '닫기',
+          onclick: () => this.close(),
+        }, '✕')
+      )
+    );
+
+    let bodyEl;
+    if (!hasResults) {
+      bodyEl = quickPrompts.length > 0
+        ? h(doc, 'div', { class: 'rh-quick-suggestions' },
+            ...quickPrompts.map(q =>
+              h(doc, 'button', {
+                type: 'button',
+                class: 'rh-chip',
+                onclick: () => this.submitQuickAsk(q.prompt),
+              }, q.label)
+            )
+          )
+        : null;
+    } else {
+      const resultsEl = h(doc, 'div', { class: 'rh-quick-results' });
+      for (let i = 0; i < sessionMsgs.length; i++) {
+        const msg = sessionMsgs[i];
+        const isLastMsg = i === sessionMsgs.length - 1;
+        const msgWrap = h(doc, 'div', { class: `rh-msg ${msg.role}` });
+        if (msg.role === 'user') {
+          msgWrap.appendChild(
+            h(doc, 'div', { class: 'rh-bubble' },
+              h(doc, 'div', { class: 'rh-user-text' }, msg.content)
+            )
+          );
+        } else {
+          const bubble = h(doc, 'div', { class: 'rh-bubble' });
+          let barLeft;
+          if (msg.streaming) {
+            barLeft = h(doc, 'span', { class: 'rh-msg-badge' }, h(doc, 'span', { class: 'rh-streaming-dot' }), msg.progressLabel || '응답 생성 중...');
+          } else if (msg.error) {
+            barLeft = h(doc, 'span', { class: 'rh-msg-badge' }, '오류');
+          } else {
+            const baseLabel = msg.rawView ? 'RisuHelper · 원문' : 'RisuHelper';
+            let metaSpan = null;
+            if (msg.loopMeta) {
+              const m = msg.loopMeta;
+              const parts = [`호출 ${m.callsUsed}/${m.maxCalls}`];
+              if (m.toolRuns?.length > 0) parts.push(`읽기 도구 ${m.toolRuns.length}건`);
+              metaSpan = h(doc, 'span', { class: 'rh-msg-meta' }, ` · ${parts.join(' · ')}`);
+            }
+            barLeft = h(doc, 'span', { class: 'rh-msg-badge' }, baseLabel, metaSpan);
+          }
+
+          const barActionButtons = [];
+          if (!msg.error && !msg.streaming && msg.content) {
+            barActionButtons.push(
+              h(doc, 'button', {
+                class: `rh-msg-act${msg.rawView ? ' active' : ''}`,
+                type: 'button',
+                onclick: () => {
+                  msg.rawView = !msg.rawView;
+                  this.render();
+                },
+              }, msg.rawView ? '서식 보기' : '원문 보기'),
+              h(doc, 'button', {
+                class: 'rh-msg-act',
+                type: 'button',
+                onclick: () => this.copyText(msg.content),
+              }, '복사')
+            );
+          }
+          if (!msg.streaming && isLastMsg) {
+            barActionButtons.push(
+              h(doc, 'button', {
+                class: 'rh-msg-act',
+                type: 'button',
+                onclick: () => this.switchQuickAskToMain(),
+              }, '메인에서 이어가기 ↗')
+            );
+          }
+
+          bubble.appendChild(
+            h(doc, 'div', { class: 'rh-msg-bar' },
+              barLeft,
+              barActionButtons.length > 0 ? h(doc, 'div', { class: 'rh-msg-actions' }, ...barActionButtons) : null
+            )
+          );
+
+          const body = h(doc, 'div', { class: 'rh-msg-body' });
+          if (msg.streaming) this._streamingBody = { msg, el: body };
+          if (msg.error) {
+            body.appendChild(h(doc, 'div', { class: 'rh-banner error' }, `오류: ${msg.error}`));
+            if (isLastMsg && !this.busy) {
+              body.appendChild(
+                h(doc, 'div', { class: 'rh-error-actions' },
+                  h(doc, 'button', {
+                    type: 'button',
+                    class: 'rh-btn primary rh-btn-retry-failed',
+                    onclick: () => this.retryFailedLastTurn(),
+                  }, '↻ 바로 재시도')
+                )
+              );
+            }
+          } else if (msg.rawView) {
+            body.appendChild(h(doc, 'pre', { class: 'rh-raw-pre' }, msg.content));
+          } else {
+            renderMarkdown(doc, body, msg.content, {
+              onCopy: (codeText) => this.copyText(codeText),
+            });
+          }
+          bubble.appendChild(body);
+          msgWrap.appendChild(bubble);
+
+          for (const err of msg.parseErrors || []) {
+            msgWrap.appendChild(h(doc, 'div', { class: 'rh-banner error' }, `제안 블록 파싱 실패: ${err.error}`));
+          }
+          const applicable = this.applicableProposals(msg);
+          const showApplyAll = applicable.length >= 2 &&
+            !applicable.every(item => (item.pinnedTarget?.targetKind || item.preview?.target?.targetKind) === 'chat_input');
+          if (showApplyAll || msg.groupId) {
+            msgWrap.appendChild(
+              h(doc, 'div', { class: 'rh-row', style: 'gap:6px;flex-wrap:wrap;' },
+                showApplyAll && h(doc, 'button', {
+                  class: 'rh-btn primary',
+                  disabled: this.busy || this.applyingGroup,
+                  onclick: () => this.applyAllProposals(msg),
+                }, `모두 적용 (${applicable.length})`),
+                msg.groupId && h(doc, 'button', {
+                  class: 'rh-btn ok',
+                  onclick: () => this.commitUndoHistory({ groupId: msg.groupId }),
+                }, '✓ 묶음 확정'),
+                msg.groupId && h(doc, 'button', {
+                  class: 'rh-btn danger',
+                  onclick: () => this.undoProposalGroup(msg),
+                }, '묶음 되돌리기')
+              )
+            );
+          }
+          for (const item of msg.proposals || []) {
+            msgWrap.appendChild(this.renderProposalCard(item));
+          }
+        }
+        resultsEl.appendChild(msgWrap);
+      }
+      bodyEl = resultsEl;
+    }
+
+    const footerEl = h(doc, 'div', { class: 'rh-quick-footer' },
+      h(doc, 'span', {}, 'Enter 전송 · Esc 닫기 · 바깥 클릭으로 닫기'),
+      h(doc, 'span', {}, '대화 내역은 메인 화면에 자동 저장됩니다')
+    );
+
+    const card = h(doc, 'section', {
+      class: 'rh-quick-card',
+      role: 'dialog',
+      'aria-label': 'RisuHelper 빠른 질문 위젯',
+      onclick: (e) => e.stopPropagation(),
+    },
+      topBar,
+      metaBar,
+      bodyEl,
+      footerEl
+    );
+
+    const shell = h(doc, 'div', {
+      class: 'rh-shell rh-quick-shell',
+      onclick: () => this.close(),
+    },
+      card,
+      this.confirmDialog && this.renderConfirmDialog()
+    );
+
+    doc.body.appendChild(shell);
+
+    if (this.toastText) {
+      doc.body.appendChild(h(doc, 'div', { class: 'rh-toast' }, this.toastText));
+    }
+
+    if (prevQuickScroll !== null) {
+      const nextResults = doc.querySelector('.rh-quick-results');
+      if (nextResults) nextResults.scrollTop = prevQuickScroll;
+    }
+  }
+
   render() {
+    if (this.quickAskOpen) {
+      this.renderQuickAskWidget();
+      return;
+    }
     const doc = this.doc;
     this._streamingBody = null;
     const prevInput = doc.querySelector('.rh-composer-input')?.value ?? '';
@@ -5372,6 +5766,7 @@ class RisuHelperApp {
 
   async destroy() {
     this._destroyed = true;
+    this._unbindQuickAskKeys();
     this._closeConfirm(false, { render: false });
     clearTimeout(this.toastTimer);
     if (this._undoSaveTimer) {
