@@ -1611,12 +1611,58 @@ const MIN_DOCK_VIEWPORT_PX = 960;
 const DEFAULT_DOCK_WIDTH = 420;
 const MIN_DOCK_WIDTH = 320;
 const MAX_DOCK_WIDTH = 640;
+const DEFAULT_QUICK_WIDGET_W = 500;
+const MIN_QUICK_WIDGET_W = 280;
+const MAX_QUICK_WIDGET_W = 580;
+const MIN_QUICK_WIDGET_H = 104;
+const MAX_QUICK_WIDGET_H = 560;
+
+function normalizeQuickWidgetPos(pos) {
+  if (!pos || typeof pos !== 'object') return null;
+  if (Number.isFinite(pos.left) && Number.isFinite(pos.top)) {
+    return { left: Math.round(pos.left), top: Math.round(pos.top) };
+  }
+  return null;
+}
+
+function clampQuickWidgetRect({ pos = null, width = null, height = null, viewW = 1024, viewH = 768 } = {}) {
+  const safeViewW = Math.max(300, Math.round(Number(viewW) || 1024));
+  const safeViewH = Math.max(320, Math.round(Number(viewH) || 768));
+  const isNarrow = safeViewW < 600;
+  const maxW = Math.max(MIN_QUICK_WIDGET_W, Math.min(MAX_QUICK_WIDGET_W, safeViewW - (isNarrow ? 16 : 32)));
+  const wantW = Number.isFinite(width) && width > 0
+    ? width
+    : (isNarrow ? maxW : Math.min(DEFAULT_QUICK_WIDGET_W, maxW));
+  const w = Math.max(MIN_QUICK_WIDGET_W, Math.min(maxW, Math.round(wantW)));
+
+  const maxH = Math.max(MIN_QUICK_WIDGET_H, Math.min(MAX_QUICK_WIDGET_H, safeViewH - 24));
+  const wantH = Number.isFinite(height) && height > 0 ? height : 172;
+  const h = Math.max(MIN_QUICK_WIDGET_H, Math.min(maxH, Math.round(wantH)));
+
+  const norm = normalizeQuickWidgetPos(pos);
+  const defaultLeft = Math.max(8, Math.round((safeViewW - w) / 2));
+  const defaultTop = isNarrow ? 12 : Math.max(16, Math.min(76, Math.round(safeViewH * 0.08)));
+  const rawLeft = norm ? norm.left : defaultLeft;
+  const rawTop = norm ? norm.top : defaultTop;
+
+  const maxLeft = Math.max(8, safeViewW - w - 8);
+  const maxTop = Math.max(8, safeViewH - h - 8);
+  return {
+    left: Math.max(8, Math.min(maxLeft, Math.round(rawLeft))),
+    top: Math.max(8, Math.min(maxTop, Math.round(rawTop))),
+    width: w,
+    height: h,
+    viewW: safeViewW,
+    viewH: safeViewH,
+  };
+}
 
 /**
  * Manages allowed Plugin v3 rootDoc listeners (pointer/touch/mouse/click/keyup) to cache the latest
  * focused context BEFORE a user clicks the plugin button, renders a draggable floating chip
  * (with PC & mobile right-wall magnetic attach/detach and single/double click gestures),
- * and manages optional PC right-side docking so RisuAI remains interactive alongside RisuHelper.
+ * manages optional PC right-side docking, and manages a non-blocking movable floating Quick-Ask
+ * widget iframe so RisuAI remains 100% interactive alongside RisuHelper.
  */
 class FocusTracker {
   constructor(api, options = {}) {
@@ -1649,6 +1695,7 @@ class FocusTracker {
     this._longPressTimer = null;
     this._pendingClickTimer = null;
     this._suppressClickUntil = 0;
+    this._suppressScanUntil = 0;
     this._cachedViewport = null;
     this._cachedChipRect = null;
     this._lastFloatingSize = null;
@@ -1662,6 +1709,11 @@ class FocusTracker {
     this._isDocked = false;
     this._dockWidth = DEFAULT_DOCK_WIDTH;
     this._chipHiddenForDock = false;
+    this._isQuickFloating = false;
+    this._floatingRect = null;
+    this._floatingStyleInFlight = false;
+    this._pendingFloatingRect = null;
+    this._widgetDrag = null;
   }
 
   async _getViewportSize() {
@@ -1752,6 +1804,10 @@ class FocusTracker {
       for (const moveEvt of ['pointermove', 'touchmove', 'mousemove']) {
         try {
           const id = await rootDoc.addEventListener(moveEvt, (e) => {
+            if (this._widgetDrag?.onHostMove) {
+              this._widgetDrag.onHostMove(e, moveEvt);
+              return;
+            }
             this._handlePointerMove(e, moveEvt);
           });
           if (id) this.listenerIds.push({ type: moveEvt, id });
@@ -1761,6 +1817,10 @@ class FocusTracker {
       for (const endEvt of ['pointerup', 'touchend', 'mouseup', 'pointercancel', 'touchcancel']) {
         try {
           const id = await rootDoc.addEventListener(endEvt, () => {
+            if (this._widgetDrag?.onHostEnd) {
+              this._widgetDrag.onHostEnd(endEvt);
+              return;
+            }
             this._handlePointerEnd(endEvt);
           });
           if (id) this.listenerIds.push({ type: endEvt, id });
@@ -1770,7 +1830,7 @@ class FocusTracker {
       for (const evt of ['pointerup', 'click', 'keyup']) {
         try {
           const id = await rootDoc.addEventListener(evt, () => {
-            if (this._drag?.moved || this._dragHandled || Date.now() < this._suppressClickUntil) return;
+            if (this._widgetDrag || this._drag?.active || this._drag?.moved || Date.now() < this._suppressScanUntil) return;
             this.scheduleScan();
           });
           if (id) this.listenerIds.push({ type: evt, id });
@@ -1956,7 +2016,9 @@ class FocusTracker {
     const canProbeWin = Boolean(localWin && Number.isFinite(localWin.innerWidth) && localWin.innerWidth > 0);
     if (canProbeWin) {
       const origLocalW = localWin.innerWidth;
-      const testWidth = Math.abs(origLocalW - probeWidth) < 16 ? probeWidth + 24 : probeWidth;
+      const testWidth = Math.abs(origLocalW - probeWidth) < 20
+        ? Math.max(180, probeWidth - 24)
+        : probeWidth;
       for (const cand of candidates) {
         let origStyleW = '';
         try {
@@ -2038,14 +2100,20 @@ class FocusTracker {
       await frame.setStyle('top', '0px');
       await frame.setStyle('left', 'auto');
       await frame.setStyle('right', '0px');
+      await frame.setStyle('bottom', '');
       await frame.setStyle('width', `${dockW}px`);
       await frame.setStyle('height', '100%');
       await frame.setStyle('border', 'none');
       await frame.setStyle('borderLeft', '1px solid rgba(161, 161, 170, 0.28)');
+      await frame.setStyle('borderRadius', '');
       await frame.setStyle('boxShadow', '-8px 0 28px rgba(0, 0, 0, 0.32)');
+      await frame.setStyle('overflow', '');
     } catch {
       return { ok: false, reason: '도킹 스타일을 적용하지 못했습니다.' };
     }
+    this._isQuickFloating = false;
+    this._floatingRect = null;
+    this._pendingFloatingRect = null;
 
     if (pushLayout) {
       try {
@@ -2088,21 +2156,199 @@ class FocusTracker {
 
     if (this._dockFrame && typeof this._dockFrame.setStyle === 'function') {
       try {
+        await this._dockFrame.setStyle('top', '0px');
         await this._dockFrame.setStyle('left', '0');
         await this._dockFrame.setStyle('right', '');
+        await this._dockFrame.setStyle('bottom', '');
         await this._dockFrame.setStyle('width', '100%');
+        await this._dockFrame.setStyle('height', '100%');
         await this._dockFrame.setStyle('borderLeft', '');
+        await this._dockFrame.setStyle('borderRadius', '');
         await this._dockFrame.setStyle('boxShadow', '');
+        await this._dockFrame.setStyle('overflow', '');
       } catch (err) { noteDetectError(err); }
     }
 
     const wasHiddenForDock = this._chipHiddenForDock;
     this._isDocked = false;
     this._chipHiddenForDock = false;
+    this._isQuickFloating = false;
+    this._floatingRect = null;
+    this._pendingFloatingRect = null;
 
     if (restoreChip && wasHiddenForDock && this.showFloatingChip && this.enabled && !this.chipEl) {
       await this.mountFloatingChip();
       if (this.lastContext) await this.updateChipLabel(this.lastContext);
+    }
+  }
+
+  setExternalWidgetDrag(handlers = null) {
+    this._widgetDrag = handlers && typeof handlers === 'object' ? handlers : null;
+  }
+
+  async _applyFloatingWidgetRect(rect) {
+    if (!this._dockFrame || typeof this._dockFrame.setStyle !== 'function' || !rect) return;
+    try {
+      await this._dockFrame.setStyle('left', `${Math.round(rect.left)}px`);
+      await this._dockFrame.setStyle('top', `${Math.round(rect.top)}px`);
+      await this._dockFrame.setStyle('width', `${Math.round(rect.width)}px`);
+      await this._dockFrame.setStyle('height', `${Math.round(rect.height)}px`);
+    } catch (err) { noteDetectError(err); }
+  }
+
+  queueFloatingWidgetRect({ left, top, width = null, height = null } = {}) {
+    if (!this._isQuickFloating || !this._dockFrame) return null;
+    const view = this._cachedViewport || {
+      width: this._floatingRect?.viewW || 1024,
+      height: this._floatingRect?.viewH || 768,
+    };
+    const next = clampQuickWidgetRect({
+      pos: { left, top },
+      width: Number.isFinite(width) && width > 0 ? width : this._floatingRect?.width,
+      height: Number.isFinite(height) && height > 0 ? height : this._floatingRect?.height,
+      viewW: view.width,
+      viewH: view.height,
+    });
+    this._floatingRect = next;
+    this._pendingFloatingRect = next;
+    if (!this._floatingStyleInFlight) {
+      this._drainFloatingRectQueue();
+    }
+    return next;
+  }
+
+  async _drainFloatingRectQueue() {
+    this._floatingStyleInFlight = true;
+    try {
+      while (this._pendingFloatingRect) {
+        const next = this._pendingFloatingRect;
+        this._pendingFloatingRect = null;
+        await this._applyFloatingWidgetRect(next);
+      }
+    } finally {
+      this._floatingStyleInFlight = false;
+    }
+  }
+
+  async commitFloatingWidgetRect({ left, top, width = null, height = null } = {}) {
+    if (!this._isQuickFloating || !this._dockFrame) return null;
+    const view = this._cachedViewport || await this._getViewportSize();
+    const next = clampQuickWidgetRect({
+      pos: { left, top },
+      width: Number.isFinite(width) && width > 0 ? width : this._floatingRect?.width,
+      height: Number.isFinite(height) && height > 0 ? height : this._floatingRect?.height,
+      viewW: view.width,
+      viewH: view.height,
+    });
+    this._floatingRect = next;
+    this._pendingFloatingRect = null;
+    await this._applyFloatingWidgetRect(next);
+    return next;
+  }
+
+  /**
+   * Sizes and positions RisuHelper's own plugin iframe as a compact, draggable floating window
+   * on BOTH PC and Mobile so RisuAI stays unblurred and 100% interactive alongside the widget.
+   */
+  async applyFloatingWidget({
+    pos = null,
+    width = null,
+    height = 172,
+    beforeVisibleIndices = null,
+    localWin = null,
+  } = {}) {
+    if (!this.rootDoc) {
+      if (typeof this.api?.getRootDocument === 'function') {
+        try { this.rootDoc = await this.api.getRootDocument(); } catch (err) { noteDetectError(err); }
+      }
+    }
+    if (!this.rootDoc) {
+      return { ok: false, reason: 'mainDom 권한이 없어 독립 플로팅 위젯 창을 띄울 수 없습니다.' };
+    }
+
+    await this._restoreMainLayout();
+    this._isDocked = false;
+
+    const view = await this._getViewportSize();
+    const rect = clampQuickWidgetRect({
+      pos,
+      width,
+      height,
+      viewW: view.width,
+      viewH: view.height,
+    });
+
+    const frame = await this._findOwnIframe(beforeVisibleIndices, rect.width, localWin);
+    if (!frame) {
+      return { ok: false, reason: '플러그인 컨테이너를 식별하지 못했습니다.' };
+    }
+
+    try {
+      await frame.setStyle('position', 'fixed');
+      await frame.setStyle('top', `${rect.top}px`);
+      await frame.setStyle('left', `${rect.left}px`);
+      await frame.setStyle('right', 'auto');
+      await frame.setStyle('bottom', 'auto');
+      await frame.setStyle('width', `${rect.width}px`);
+      await frame.setStyle('height', `${rect.height}px`);
+      await frame.setStyle('border', 'none');
+      await frame.setStyle('borderLeft', '');
+      await frame.setStyle('borderRadius', '16px');
+      await frame.setStyle('boxShadow', '0 18px 48px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(161, 161, 170, 0.28)');
+      await frame.setStyle('overflow', 'hidden');
+    } catch {
+      return { ok: false, reason: '플로팅 위젯 스타일을 적용하지 못했습니다.' };
+    }
+
+    this._isQuickFloating = true;
+    this._floatingRect = rect;
+    this._pendingFloatingRect = null;
+    return { ok: true, rect };
+  }
+
+  async resizeFloatingWidget(height) {
+    if (!this._isQuickFloating || !this._dockFrame || !this._floatingRect) return null;
+    const view = await this._getViewportSize();
+    const next = clampQuickWidgetRect({
+      pos: { left: this._floatingRect.left, top: this._floatingRect.top },
+      width: this._floatingRect.width,
+      height,
+      viewW: view.width,
+      viewH: view.height,
+    });
+    if (
+      Math.abs(next.height - this._floatingRect.height) < 6 &&
+      Math.abs(next.top - this._floatingRect.top) < 2 &&
+      Math.abs(next.left - this._floatingRect.left) < 2
+    ) {
+      return this._floatingRect;
+    }
+    this._floatingRect = next;
+    this._pendingFloatingRect = null;
+    await this._applyFloatingWidgetRect(next);
+    return next;
+  }
+
+  async releaseFloatingWidget() {
+    this._widgetDrag = null;
+    this._pendingFloatingRect = null;
+    const wasFloating = this._isQuickFloating;
+    this._isQuickFloating = false;
+    this._floatingRect = null;
+
+    if (wasFloating && this._dockFrame && typeof this._dockFrame.setStyle === 'function') {
+      try {
+        await this._dockFrame.setStyle('top', '0px');
+        await this._dockFrame.setStyle('left', '0');
+        await this._dockFrame.setStyle('right', '');
+        await this._dockFrame.setStyle('bottom', '');
+        await this._dockFrame.setStyle('width', '100%');
+        await this._dockFrame.setStyle('height', '100%');
+        await this._dockFrame.setStyle('borderLeft', '');
+        await this._dockFrame.setStyle('borderRadius', '');
+        await this._dockFrame.setStyle('boxShadow', '');
+        await this._dockFrame.setStyle('overflow', '');
+      } catch (err) { noteDetectError(err); }
     }
   }
 
@@ -2409,6 +2655,7 @@ class FocusTracker {
 
       this._dragHandled = true;
       this._suppressClickUntil = now + 450;
+      this._suppressScanUntil = now + 80;
       this.chipPos = finalPos;
       this._cachedChipRect = finalPos.edge === 'right'
         ? {
@@ -2432,12 +2679,14 @@ class FocusTracker {
     if (sourceEvt === 'pointercancel' || sourceEvt === 'touchcancel') {
       this._dragHandled = true;
       this._suppressClickUntil = now + 250;
+      this._suppressScanUntil = now + 80;
       return;
     }
 
     const held = now - drag.startedAt;
     this._dragHandled = true;
     this._suppressClickUntil = now + 450;
+    this._suppressScanUntil = now + 80;
     if (held >= LONG_PRESS_MS) {
       await this._cycleChipSpot();
       return;
@@ -2637,6 +2886,7 @@ class FocusTracker {
     this._pendingStyleUpdate = null;
     this._cachedChipRect = null;
     this._lastAppliedChipText = '';
+    await this.releaseFloatingWidget();
     await this.releaseDock({ restoreChip: false });
     await this.unmountFloatingChip();
     if (this.rootDoc) {
@@ -2800,6 +3050,8 @@ export {
   FREE_TALK_LABEL,
   syncModuleEditorDom,
   normalizeChipPos,
+  normalizeQuickWidgetPos,
+  clampQuickWidgetRect,
   buildChipStyle,
   shouldSnapToRightWall,
   MIN_DOCK_VIEWPORT_PX,

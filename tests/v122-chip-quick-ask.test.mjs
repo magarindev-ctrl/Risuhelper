@@ -6,9 +6,12 @@ import assert from 'node:assert/strict';
 import {
   FocusTracker,
   normalizeChipPos,
+  normalizeQuickWidgetPos,
+  clampQuickWidgetRect,
   buildChipStyle,
   shouldSnapToRightWall,
 } from '../src/focus-detector.js';
+import { STYLES } from '../src/style.js';
 import { bootBundle, createMemoryStorage, proposalBlock, tick } from './helpers/boot-bundle.mjs';
 
 function createMockRootDoc({ width = 1280, height = 800, initialRect = { left: 600, top: 400, width: 148, height: 36 } } = {}) {
@@ -434,5 +437,373 @@ test('Bundled dist/risuhelper.js E2E: Quick-Ask closes via Escape & backdrop, an
   });
   assert.match(mock2.state.chipStyle, /right:0px;top:50%;transform:translateY\(-50%\);/, 'reloaded chip restores right-wall attachment');
   assert.equal(mock2.state.chipText, '‹\n✨');
+  await ui2.unload();
+});
+
+test('Quick-Ask CSS never blurs or dims RisuAI host, and FocusTracker floating widget iframe sizes, moves, resizes, and restores cleanly on PC & Mobile', async () => {
+  // 1. Verify Quick-Ask CSS uses zero dim and zero blur
+  const quickShellCss = STYLES.match(/\.rh-shell\.rh-quick-shell\s*\{[^}]*\}/);
+  assert.ok(quickShellCss, '.rh-shell.rh-quick-shell rule must exist');
+  assert.match(quickShellCss[0], /background:\s*transparent;/);
+  assert.match(quickShellCss[0], /backdrop-filter:\s*none;/);
+
+  // 2. Verify clampQuickWidgetRect on PC and Mobile
+  const pcRect = clampQuickWidgetRect({ pos: null, height: 168, viewW: 1440, viewH: 900 });
+  assert.equal(pcRect.width, 500);
+  assert.equal(pcRect.height, 168);
+  assert.equal(pcRect.left, 470);
+  const mobRect = clampQuickWidgetRect({ pos: { left: 999, top: 999 }, height: 172, viewW: 390, viewH: 844 });
+  assert.equal(mobRect.width, 374);
+  assert.equal(mobRect.left, 8);
+  assert.equal(mobRect.top, 844 - 172 - 8);
+  assert.deepEqual(normalizeQuickWidgetPos({ left: 42.6, top: 88.2 }), { left: 43, top: 88 });
+
+  // 3. Verify FocusTracker.applyFloatingWidget isolates own iframe (never touches other iframe or <main>) on BOTH PC & Mobile
+  const otherStyles = { display: 'block', width: '100%', height: '100%' };
+  const myStyles = { display: 'none', width: '100%', height: '100%' };
+  const mainStyles = { width: '', maxWidth: '' };
+  const myAttrs = {};
+  let viewportW = 1440;
+  let viewportH = 900;
+  const localWin = { innerWidth: 1440 };
+
+  const otherIframe = {
+    async getStyle(k) { return otherStyles[k] || ''; },
+    async setStyle(k, v) { otherStyles[k] = v; },
+    async setAttribute() {},
+  };
+  const myIframe = {
+    async getStyle(k) { return myStyles[k] || ''; },
+    async setStyle(k, v) {
+      myStyles[k] = v;
+      if (k === 'width') {
+        const px = parseInt(v, 10);
+        localWin.innerWidth = Number.isFinite(px) && String(v).endsWith('px') ? px : viewportW;
+      }
+    },
+    async setAttribute(k, v) { myAttrs[k] = v; },
+  };
+  const mainEl = {
+    async getStyle(k) { return mainStyles[k] || ''; },
+    async setStyle(k, v) { mainStyles[k] = v; },
+  };
+  const chipEl = {
+    async setAttribute() {},
+    async setStyleAttribute() {},
+    async setTextContent() {},
+    async getBoundingClientRect() { return { left: 1200, top: 700, width: 140, height: 36 }; },
+    async addEventListener() { return 'id'; },
+    async removeEventListener() {},
+    async remove() {},
+  };
+  const rootDoc = {
+    async getBoundingClientRect() { return { width: viewportW, height: viewportH, top: 0, left: 0 }; },
+    async querySelector(sel) {
+      if (sel === 'body') return { async appendChild() {} };
+      if (sel === 'main') return mainEl;
+      if (sel.includes('x-risuhelper-frame') && myAttrs['x-risuhelper-frame'] === '1') return myIframe;
+      return null;
+    },
+    async querySelectorAll(sel) {
+      if (sel === 'iframe') {
+        const list = [otherIframe, myIframe];
+        return { async length() { return list.length; }, async at(i) { return list[i]; } };
+      }
+      return { async length() { return 0; }, async at() { return null; } };
+    },
+    async createElement() { return chipEl; },
+    async addEventListener() { return 'l1'; },
+    async removeEventListener() {},
+  };
+
+  const tracker = new FocusTracker({ async getRootDocument() { return rootDoc; } }, { showFloatingChip: true });
+  assert.equal(await tracker.start(), true);
+
+  const beforeVisible = await tracker.snapshotVisibleIframes();
+  myStyles.display = 'block';
+  const pcFloat = await tracker.applyFloatingWidget({
+    pos: { left: 120, top: 80 },
+    height: 170,
+    beforeVisibleIndices: beforeVisible,
+    localWin,
+  });
+  assert.equal(pcFloat.ok, true);
+  assert.equal(myStyles.left, '120px');
+  assert.equal(myStyles.top, '80px');
+  assert.equal(myStyles.width, '500px');
+  assert.equal(myStyles.height, '170px');
+  assert.equal(myStyles.borderRadius, '16px');
+  assert.equal(otherStyles.width, '100%', 'other plugin iframe untouched');
+  assert.equal(mainStyles.width, '', '<main> layout untouched so RisuAI stays unshifted and usable');
+
+  // Move floating widget near bottom, then resize taller -> top auto-clamps inside viewport!
+  await tracker.commitFloatingWidgetRect({ left: 200, top: 700 });
+  assert.equal(myStyles.left, '200px');
+  assert.equal(myStyles.top, '700px');
+  await tracker.resizeFloatingWidget(420);
+  assert.equal(myStyles.height, '420px');
+  assert.equal(parseInt(myStyles.top, 10), 900 - 420 - 8, 'expanding height near bottom shifts top up to stay visible');
+
+  // Works on Mobile viewport (390x844) too!
+  viewportW = 390;
+  viewportH = 844;
+  const mobFloat = await tracker.applyFloatingWidget({ pos: null, height: 168, localWin });
+  assert.equal(mobFloat.ok, true);
+  assert.equal(myStyles.width, '374px');
+  assert.equal(myStyles.top, '12px');
+
+  // Releasing restores full-screen clean iframe geometry
+  await tracker.releaseFloatingWidget();
+  assert.equal(myStyles.width, '100%');
+  assert.equal(myStyles.height, '100%');
+  assert.equal(myStyles.left, '0');
+  assert.equal(myStyles.top, '0px');
+  assert.equal(myStyles.borderRadius, '');
+  assert.equal(myStyles.boxShadow, '');
+
+  await tracker.stop();
+});
+
+test('Bundled dist/risuhelper.js E2E: Quick-Ask opens as non-blocking movable floating iframe, live-syncs RisuAI focus, drags via bar & host, resizes on reply, and persists position across reload', async () => {
+  const storage = createMemoryStorage();
+  const state = {
+    character: {
+      chaId: 'char-float-1',
+      name: '동시사용테스트',
+      desc: '원본 설명',
+      firstMessage: '원본 첫 메시지',
+      globalLore: [],
+      customscript: [],
+      triggerscript: [],
+      chats: [{ message: [] }],
+    },
+  };
+
+  function createHostEnv({ width = 1280, height = 800 } = {}) {
+    const docListeners = new Map();
+    const chipListeners = new Map();
+    let nextId = 1;
+    const myStyles = { display: 'none', width: '100%', height: '100%', left: '0', top: '0px' };
+    const otherStyles = { display: 'block', width: '100%', height: '100%' };
+    const myAttrs = {};
+    let currentFocused = null;
+
+    const myIframe = {
+      async getStyle(k) { return myStyles[k] || ''; },
+      async setStyle(k, v) { myStyles[k] = v; },
+      async setAttribute(k, v) { myAttrs[k] = v; },
+    };
+    const otherIframe = {
+      async getStyle(k) { return otherStyles[k] || ''; },
+      async setStyle(k, v) { otherStyles[k] = v; },
+      async setAttribute() {},
+    };
+    const chipNode = {
+      attrs: {},
+      async setAttribute(k, v) { this.attrs[k] = v; },
+      async setStyleAttribute() {},
+      async setTextContent() {},
+      async getBoundingClientRect() { return { left: 1120, top: 690, width: 140, height: 36 }; },
+      async addEventListener(evt, fn) {
+        chipListeners.set(evt, fn);
+        return `chip-${evt}-${nextId++}`;
+      },
+      async removeEventListener() {},
+      async remove() {},
+    };
+
+    const makeFocusedTextarea = (placeholder) => {
+      const parentNode = {
+        async nodeName() { return 'DIV'; },
+        async getOuterHTML() { return '<div></div>'; },
+        async textContent() { return ''; },
+        async innerText() { return ''; },
+        async getClassName() { return ''; },
+        async getParent() { return null; },
+        async getChildren() { return { async length() { return 1; }, async at() { return ta; } }; },
+        async querySelector() { return null; },
+      };
+      const ta = {
+        async nodeName() { return 'TEXTAREA'; },
+        async getOuterHTML() { return `<textarea placeholder="${placeholder}"></textarea>`; },
+        async textContent() { return ''; },
+        async innerText() { return ''; },
+        async getClassName() { return ''; },
+        async getParent() { return parentNode; },
+        async getChildren() { return { async length() { return 0; }, async at() { return null; } }; },
+        async querySelector() { return null; },
+      };
+      return ta;
+    };
+
+    const rootDoc = {
+      async getBoundingClientRect() { return { width, height, top: 0, left: 0 }; },
+      async querySelector(sel) {
+        if (sel === 'body') return { async appendChild() {} };
+        if (sel.includes('x-risuhelper-frame') && myAttrs['x-risuhelper-frame'] === '1') return myIframe;
+        if (sel.includes(':focus')) return currentFocused;
+        return null;
+      },
+      async querySelectorAll(sel) {
+        if (sel === 'iframe') {
+          const list = [otherIframe, myIframe];
+          return { async length() { return list.length; }, async at(i) { return list[i]; } };
+        }
+        return { async length() { return 0; }, async at() { return null; } };
+      },
+      async createElement() { return chipNode; },
+      async addEventListener(type, fn) {
+        const id = `doc-${type}-${nextId++}`;
+        docListeners.set(id, { type, fn });
+        return id;
+      },
+      async removeEventListener(_type, id) { docListeners.delete(id); },
+    };
+
+    const fireDoc = (type, ev = {}) => {
+      for (const entry of docListeners.values()) {
+        if (entry.type === type) entry.fn({ type, ...ev });
+      }
+    };
+    const fireChip = (type, ev = {}) => {
+      const fn = chipListeners.get(type);
+      if (fn) fn({ type, ...ev });
+    };
+
+    return {
+      rootDoc,
+      myStyles,
+      otherStyles,
+      fireDoc,
+      fireChip,
+      setFocusedPlaceholder(ph) {
+        currentFocused = ph ? makeFocusedTextarea(ph) : null;
+      },
+      extraApi: {
+        async getRootDocument() { return rootDoc; },
+        async showContainer() { myStyles.display = 'block'; },
+        async hideContainer() { myStyles.display = 'none'; },
+      },
+    };
+  }
+
+  const host1 = createHostEnv();
+  host1.setFocusedPlaceholder('First Message');
+  const ui1 = await bootBundle({
+    state,
+    storage,
+    runLLMModel: async () => '동시 사용 응답입니다!',
+    extraApi: host1.extraApi,
+  });
+
+  // Close initial main panel so iframe returns to hidden before double-clicking chip
+  await ui1.click('닫기');
+  assert.equal(host1.myStyles.display, 'none');
+
+  // 1. Double-click floating chip -> opens compact floating iframe without covering RisuAI!
+  host1.fireChip('pointerdown', { clientX: 1150, clientY: 705, button: 0 });
+  host1.fireDoc('pointerup', { clientX: 1150, clientY: 705 });
+  await tick(40);
+  host1.fireChip('pointerdown', { clientX: 1150, clientY: 705, button: 0 });
+  host1.fireDoc('pointerup', { clientX: 1150, clientY: 705 });
+  await ui1.waitFor(
+    () => String(ui1.doc.querySelector('.rh-quick-card')?.className || '').includes('floating'),
+    'floating Quick-Ask card'
+  );
+
+  assert.equal(host1.myStyles.width, '500px', 'iframe resized to compact widget width');
+  assert.ok(parseInt(host1.myStyles.height, 10) <= 220, 'initial iframe height is compact so RisuAI remains open');
+  assert.equal(host1.myStyles.borderRadius, '16px');
+  assert.equal(host1.otherStyles.width, '100%', 'other plugin iframe untouched');
+  assert.ok(ui1.doc.querySelector('.rh-live-dot'), 'shows live RisuAI sync indicator');
+  assert.match(ui1.doc.querySelector('.rh-quick-target').textContent, /첫 메시지/);
+
+  // 2. Simultaneously click a different RisuAI field while Quick-Ask is open -> live target updates without closing!
+  await tick(90);
+  host1.setFocusedPlaceholder('Description');
+  host1.fireDoc('click');
+  await ui1.waitFor(
+    () => /설명/.test(ui1.doc.querySelector('.rh-quick-target')?.textContent || ''),
+    'live target update while floating widget is open'
+  );
+  assert.ok(
+    String(ui1.doc.querySelector('.rh-quick-card')?.className || '').includes('floating'),
+    'widget stays open while using RisuAI'
+  );
+
+  // 3. Drag the widget via .rh-quick-drag-bar using screenX/screenY -> moves iframe smoothly & persists quickAskPos!
+  const startLeft = parseInt(host1.myStyles.left, 10);
+  const startTop = parseInt(host1.myStyles.top, 10);
+  const dragBar = ui1.doc.querySelector('.rh-quick-drag-bar');
+  assert.ok(dragBar, '.rh-quick-drag-bar must exist');
+  for (const fn of dragBar.listeners.get('pointerdown') || []) {
+    fn({ type: 'pointerdown', clientX: 40, clientY: 14, screenX: 500, screenY: 200, button: 0, stopPropagation() {} });
+  }
+  ui1.doc.dispatchEvent('pointermove', { type: 'pointermove', clientX: 40, clientY: 14, screenX: 640, screenY: 310, buttons: 1 });
+  await tick(20);
+  ui1.doc.dispatchEvent('pointerup', { type: 'pointerup', clientX: 40, clientY: 14, screenX: 640, screenY: 310 });
+  await tick(30);
+
+  assert.equal(parseInt(host1.myStyles.left, 10), startLeft + 140);
+  assert.equal(parseInt(host1.myStyles.top, 10), startTop + 110);
+
+  // 4. Also verify host-side rootDoc drag continuation (when mouse escapes outside iframe)
+  const leftBeforeHostDrag = parseInt(host1.myStyles.left, 10);
+  const topBeforeHostDrag = parseInt(host1.myStyles.top, 10);
+  for (const fn of dragBar.listeners.get('pointerdown') || []) {
+    fn({ type: 'pointerdown', clientX: 50, clientY: 15, screenX: 640, screenY: 310, button: 0, stopPropagation() {} });
+  }
+  host1.fireDoc('pointermove', { clientX: leftBeforeHostDrag + 50 - 80, clientY: topBeforeHostDrag + 15 + 40, buttons: 1 });
+  await tick(20);
+  host1.fireDoc('pointerup', { clientX: leftBeforeHostDrag + 50 - 80, clientY: topBeforeHostDrag + 15 + 40 });
+  await tick(30);
+
+  const movedLeft = leftBeforeHostDrag - 80;
+  const movedTop = topBeforeHostDrag + 40;
+  assert.equal(parseInt(host1.myStyles.left, 10), movedLeft);
+  assert.equal(parseInt(host1.myStyles.top, 10), movedTop);
+
+  const saved = JSON.parse(storage.data.risuhelper_state_v1);
+  assert.deepEqual(saved.quickAskPos, { left: movedLeft, top: movedTop });
+
+  // 5. Submitting a prompt automatically expands the floating iframe height to display the answer!
+  const quickInput = ui1.doc.querySelector('.rh-quick-input');
+  quickInput.value = '짧게 요약해줘';
+  for (const fn of quickInput.listeners.get('keydown') || []) {
+    fn({ key: 'Enter', isComposing: false, keyCode: 13, preventDefault() {}, stopPropagation() {} });
+  }
+  await ui1.waitFor(() => /동시 사용 응답입니다/.test(ui1.bodyText()), 'floating Quick-Ask reply');
+  await tick(20);
+  assert.ok(parseInt(host1.myStyles.height, 10) >= 280, 'floating iframe expands when answer renders');
+
+  // 6. Switching to Main panel restores fullscreen iframe cleanly
+  await ui1.click('메인 화면 ↗');
+  await ui1.waitFor(() => Boolean(ui1.doc.querySelector('.rh-drawer')), 'main drawer restored');
+  assert.equal(host1.myStyles.width, '100%');
+  assert.equal(host1.myStyles.height, '100%');
+  assert.equal(host1.myStyles.borderRadius, '');
+  await ui1.unload();
+
+  // 7. Reloading plugin restores the dragged widget position when opening Quick-Ask again!
+  const host2 = createHostEnv();
+  const ui2 = await bootBundle({
+    state,
+    storage,
+    runLLMModel: async () => 'ok',
+    extraApi: host2.extraApi,
+  });
+  await ui2.click('닫기');
+  host2.fireChip('pointerdown', { clientX: 1150, clientY: 705, button: 0 });
+  host2.fireDoc('pointerup', { clientX: 1150, clientY: 705 });
+  await tick(40);
+  host2.fireChip('pointerdown', { clientX: 1150, clientY: 705, button: 0 });
+  host2.fireDoc('pointerup', { clientX: 1150, clientY: 705 });
+  await ui2.waitFor(
+    () => String(ui2.doc.querySelector('.rh-quick-card')?.className || '').includes('floating'),
+    'reloaded floating Quick-Ask'
+  );
+
+  assert.equal(parseInt(host2.myStyles.left, 10), movedLeft, 'reloaded Quick-Ask restores saved left position');
+  assert.equal(parseInt(host2.myStyles.top, 10), movedTop, 'reloaded Quick-Ask restores saved top position');
   await ui2.unload();
 });

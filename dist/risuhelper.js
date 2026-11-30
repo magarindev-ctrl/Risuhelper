@@ -1,21 +1,21 @@
 //@name risuhelper
 //@display-name RisuHelper
 //@api 3.0
-//@version 1.2.2
+//@version 1.2.3
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Risuhelper/main/dist/risuhelper.js
 //@link https://github.com/magarindev-ctrl/Risuhelper RisuHelper GitHub
 
 /*
- * RisuHelper v1.2.2 — RisuAI Plugin API v3
+ * RisuHelper v1.2.3 — RisuAI Plugin API v3
  * License: GPL-3.0-only
  * https://github.com/magarindev-ctrl/Risuhelper
  */
 (() => {
   'use strict';
-  const __RISUHELPER_VERSION__ = "1.2.2";
+  const __RISUHELPER_VERSION__ = "1.2.3";
   const __modules = {
   "src/version.js"(__require, __exports) {
-const VERSION = '1.2.2';
+const VERSION = '1.2.3';
 const PLUGIN_NAME = 'risuhelper';
 const STORAGE_KEY = 'risuhelper_state_v1';
 const PRESET_STORAGE_KEY = 'risuhelper_preset_v1';
@@ -2318,36 +2318,55 @@ html, body {
   flex-wrap: wrap;
 }
 
-/* Spotlight-style Quick-Ask Widget (floating chip double-click, PC & Mobile) */
+/* Non-blocking Movable Floating Quick-Ask Widget (PC & Mobile, zero host blur/dim) */
 .rh-shell.rh-quick-shell {
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: flex-start;
-  padding: min(14vh, 108px) 16px 24px;
-  background: var(--rh-backdrop);
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
+  padding: 16px;
+  background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.rh-shell.rh-quick-shell.floating {
+  align-items: stretch;
+  justify-content: stretch;
+  padding: 0;
 }
 
 .rh-quick-card {
   position: relative;
-  width: min(580px, 100%);
+  width: min(520px, calc(100vw - 24px));
   max-height: calc(100% - 8px);
   background: var(--rh-panel);
   border: 1px solid var(--rh-border);
   border-radius: 16px;
-  box-shadow: 0 22px 60px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.04);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.44), 0 0 0 1px rgba(255, 255, 255, 0.05);
   display: flex;
   flex-direction: column;
   overflow: hidden;
   animation: rh-quick-pop 140ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
+.rh-quick-card.floating {
+  width: 100%;
+  height: 100%;
+  max-height: 100%;
+  box-shadow: none;
+  border-radius: 16px;
+}
+
+.rh-quick-card.positioned {
+  position: fixed;
+  margin: 0;
+}
+
 @keyframes rh-quick-pop {
   from {
     opacity: 0;
-    transform: translateY(-8px) scale(0.985);
+    transform: translateY(-6px) scale(0.985);
   }
   to {
     opacity: 1;
@@ -2355,26 +2374,86 @@ html, body {
   }
 }
 
+.rh-quick-drag-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 10px;
+  background: var(--rh-surface);
+  border-bottom: 1px solid var(--rh-border);
+  font-size: 11.5px;
+  color: var(--rh-muted);
+  flex-shrink: 0;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.rh-quick-card.dragging .rh-quick-drag-bar,
+.rh-quick-drag-bar:active {
+  cursor: grabbing;
+}
+
+.rh-quick-drag-left {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+
+.rh-quick-grip {
+  font-size: 13px;
+  line-height: 1;
+  color: var(--rh-muted);
+  opacity: 0.8;
+  letter-spacing: -1px;
+  flex-shrink: 0;
+}
+
+.rh-quick-target {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rh-quick-drag-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  cursor: default;
+}
+
+.rh-quick-drag-actions .rh-btn {
+  padding: 2px 7px;
+  font-size: 11px;
+}
+
 .rh-quick-bar {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 10px 12px;
+  padding: 8px 10px;
   background: var(--rh-bg);
   border-bottom: 1px solid var(--rh-border);
   flex-shrink: 0;
 }
 
 .rh-quick-icon {
-  width: 28px;
-  height: 28px;
+  width: 26px;
+  height: 26px;
   border-radius: 8px;
   background: var(--rh-accent);
   color: #fff;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 14px;
+  font-size: 13px;
   flex-shrink: 0;
 }
 
@@ -2385,9 +2464,9 @@ html, body {
   background: transparent;
   color: var(--rh-text);
   font-family: var(--rh-font);
-  font-size: 15px;
+  font-size: 14.5px;
   line-height: 1.4;
-  padding: 4px 2px;
+  padding: 3px 2px;
   outline: none;
 }
 
@@ -2397,58 +2476,21 @@ html, body {
 
 .rh-quick-submit {
   flex-shrink: 0;
-  padding: 6px 12px;
-}
-
-.rh-quick-meta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  flex-wrap: wrap;
-  padding: 6px 12px;
-  background: var(--rh-surface);
-  border-bottom: 1px solid var(--rh-border);
-  font-size: 11.5px;
-  color: var(--rh-muted);
-  flex-shrink: 0;
-}
-
-.rh-quick-meta-left {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  flex: 1;
-  flex-wrap: wrap;
-}
-
-.rh-quick-target {
-  max-width: 260px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.rh-quick-meta-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
-}
-
-.rh-quick-meta-actions .rh-btn {
-  padding: 3px 8px;
-  font-size: 11px;
+  padding: 5px 11px;
 }
 
 .rh-quick-suggestions {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  padding: 10px 12px;
+  padding: 8px 10px;
   background: var(--rh-panel);
   flex-shrink: 0;
+}
+
+.rh-quick-suggestions .rh-chip {
+  padding: 4px 9px;
+  font-size: 11.5px;
 }
 
 .rh-quick-results {
@@ -2456,28 +2498,15 @@ html, body {
   min-height: 0;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
-  padding: 12px;
+  padding: 10px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   background: var(--rh-panel);
 }
 
-.rh-quick-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 12px;
-  background: var(--rh-bg);
-  border-top: 1px solid var(--rh-border);
-  font-size: 11px;
-  color: var(--rh-muted);
-  flex-shrink: 0;
-}
-
 @media (max-width: 839px) {
-  .rh-shell.rh-quick-shell {
+  .rh-shell.rh-quick-shell:not(.floating) {
     align-items: center;
     justify-content: flex-start;
     padding: max(10px, env(safe-area-inset-top)) 10px 10px;
@@ -2489,10 +2518,7 @@ html, body {
     font-size: 16px;
   }
   .rh-quick-target {
-    max-width: 170px;
-  }
-  .rh-quick-footer {
-    display: none;
+    max-width: 155px;
   }
 }
 `;
@@ -4114,12 +4140,58 @@ const MIN_DOCK_VIEWPORT_PX = 960;
 const DEFAULT_DOCK_WIDTH = 420;
 const MIN_DOCK_WIDTH = 320;
 const MAX_DOCK_WIDTH = 640;
+const DEFAULT_QUICK_WIDGET_W = 500;
+const MIN_QUICK_WIDGET_W = 280;
+const MAX_QUICK_WIDGET_W = 580;
+const MIN_QUICK_WIDGET_H = 104;
+const MAX_QUICK_WIDGET_H = 560;
+
+function normalizeQuickWidgetPos(pos) {
+  if (!pos || typeof pos !== 'object') return null;
+  if (Number.isFinite(pos.left) && Number.isFinite(pos.top)) {
+    return { left: Math.round(pos.left), top: Math.round(pos.top) };
+  }
+  return null;
+}
+
+function clampQuickWidgetRect({ pos = null, width = null, height = null, viewW = 1024, viewH = 768 } = {}) {
+  const safeViewW = Math.max(300, Math.round(Number(viewW) || 1024));
+  const safeViewH = Math.max(320, Math.round(Number(viewH) || 768));
+  const isNarrow = safeViewW < 600;
+  const maxW = Math.max(MIN_QUICK_WIDGET_W, Math.min(MAX_QUICK_WIDGET_W, safeViewW - (isNarrow ? 16 : 32)));
+  const wantW = Number.isFinite(width) && width > 0
+    ? width
+    : (isNarrow ? maxW : Math.min(DEFAULT_QUICK_WIDGET_W, maxW));
+  const w = Math.max(MIN_QUICK_WIDGET_W, Math.min(maxW, Math.round(wantW)));
+
+  const maxH = Math.max(MIN_QUICK_WIDGET_H, Math.min(MAX_QUICK_WIDGET_H, safeViewH - 24));
+  const wantH = Number.isFinite(height) && height > 0 ? height : 172;
+  const h = Math.max(MIN_QUICK_WIDGET_H, Math.min(maxH, Math.round(wantH)));
+
+  const norm = normalizeQuickWidgetPos(pos);
+  const defaultLeft = Math.max(8, Math.round((safeViewW - w) / 2));
+  const defaultTop = isNarrow ? 12 : Math.max(16, Math.min(76, Math.round(safeViewH * 0.08)));
+  const rawLeft = norm ? norm.left : defaultLeft;
+  const rawTop = norm ? norm.top : defaultTop;
+
+  const maxLeft = Math.max(8, safeViewW - w - 8);
+  const maxTop = Math.max(8, safeViewH - h - 8);
+  return {
+    left: Math.max(8, Math.min(maxLeft, Math.round(rawLeft))),
+    top: Math.max(8, Math.min(maxTop, Math.round(rawTop))),
+    width: w,
+    height: h,
+    viewW: safeViewW,
+    viewH: safeViewH,
+  };
+}
 
 /**
  * Manages allowed Plugin v3 rootDoc listeners (pointer/touch/mouse/click/keyup) to cache the latest
  * focused context BEFORE a user clicks the plugin button, renders a draggable floating chip
  * (with PC & mobile right-wall magnetic attach/detach and single/double click gestures),
- * and manages optional PC right-side docking so RisuAI remains interactive alongside RisuHelper.
+ * manages optional PC right-side docking, and manages a non-blocking movable floating Quick-Ask
+ * widget iframe so RisuAI remains 100% interactive alongside RisuHelper.
  */
 class FocusTracker {
   constructor(api, options = {}) {
@@ -4152,6 +4224,7 @@ class FocusTracker {
     this._longPressTimer = null;
     this._pendingClickTimer = null;
     this._suppressClickUntil = 0;
+    this._suppressScanUntil = 0;
     this._cachedViewport = null;
     this._cachedChipRect = null;
     this._lastFloatingSize = null;
@@ -4165,6 +4238,11 @@ class FocusTracker {
     this._isDocked = false;
     this._dockWidth = DEFAULT_DOCK_WIDTH;
     this._chipHiddenForDock = false;
+    this._isQuickFloating = false;
+    this._floatingRect = null;
+    this._floatingStyleInFlight = false;
+    this._pendingFloatingRect = null;
+    this._widgetDrag = null;
   }
 
   async _getViewportSize() {
@@ -4255,6 +4333,10 @@ class FocusTracker {
       for (const moveEvt of ['pointermove', 'touchmove', 'mousemove']) {
         try {
           const id = await rootDoc.addEventListener(moveEvt, (e) => {
+            if (this._widgetDrag?.onHostMove) {
+              this._widgetDrag.onHostMove(e, moveEvt);
+              return;
+            }
             this._handlePointerMove(e, moveEvt);
           });
           if (id) this.listenerIds.push({ type: moveEvt, id });
@@ -4264,6 +4346,10 @@ class FocusTracker {
       for (const endEvt of ['pointerup', 'touchend', 'mouseup', 'pointercancel', 'touchcancel']) {
         try {
           const id = await rootDoc.addEventListener(endEvt, () => {
+            if (this._widgetDrag?.onHostEnd) {
+              this._widgetDrag.onHostEnd(endEvt);
+              return;
+            }
             this._handlePointerEnd(endEvt);
           });
           if (id) this.listenerIds.push({ type: endEvt, id });
@@ -4273,7 +4359,7 @@ class FocusTracker {
       for (const evt of ['pointerup', 'click', 'keyup']) {
         try {
           const id = await rootDoc.addEventListener(evt, () => {
-            if (this._drag?.moved || this._dragHandled || Date.now() < this._suppressClickUntil) return;
+            if (this._widgetDrag || this._drag?.active || this._drag?.moved || Date.now() < this._suppressScanUntil) return;
             this.scheduleScan();
           });
           if (id) this.listenerIds.push({ type: evt, id });
@@ -4459,7 +4545,9 @@ class FocusTracker {
     const canProbeWin = Boolean(localWin && Number.isFinite(localWin.innerWidth) && localWin.innerWidth > 0);
     if (canProbeWin) {
       const origLocalW = localWin.innerWidth;
-      const testWidth = Math.abs(origLocalW - probeWidth) < 16 ? probeWidth + 24 : probeWidth;
+      const testWidth = Math.abs(origLocalW - probeWidth) < 20
+        ? Math.max(180, probeWidth - 24)
+        : probeWidth;
       for (const cand of candidates) {
         let origStyleW = '';
         try {
@@ -4541,14 +4629,20 @@ class FocusTracker {
       await frame.setStyle('top', '0px');
       await frame.setStyle('left', 'auto');
       await frame.setStyle('right', '0px');
+      await frame.setStyle('bottom', '');
       await frame.setStyle('width', `${dockW}px`);
       await frame.setStyle('height', '100%');
       await frame.setStyle('border', 'none');
       await frame.setStyle('borderLeft', '1px solid rgba(161, 161, 170, 0.28)');
+      await frame.setStyle('borderRadius', '');
       await frame.setStyle('boxShadow', '-8px 0 28px rgba(0, 0, 0, 0.32)');
+      await frame.setStyle('overflow', '');
     } catch {
       return { ok: false, reason: '도킹 스타일을 적용하지 못했습니다.' };
     }
+    this._isQuickFloating = false;
+    this._floatingRect = null;
+    this._pendingFloatingRect = null;
 
     if (pushLayout) {
       try {
@@ -4591,21 +4685,199 @@ class FocusTracker {
 
     if (this._dockFrame && typeof this._dockFrame.setStyle === 'function') {
       try {
+        await this._dockFrame.setStyle('top', '0px');
         await this._dockFrame.setStyle('left', '0');
         await this._dockFrame.setStyle('right', '');
+        await this._dockFrame.setStyle('bottom', '');
         await this._dockFrame.setStyle('width', '100%');
+        await this._dockFrame.setStyle('height', '100%');
         await this._dockFrame.setStyle('borderLeft', '');
+        await this._dockFrame.setStyle('borderRadius', '');
         await this._dockFrame.setStyle('boxShadow', '');
+        await this._dockFrame.setStyle('overflow', '');
       } catch (err) { noteDetectError(err); }
     }
 
     const wasHiddenForDock = this._chipHiddenForDock;
     this._isDocked = false;
     this._chipHiddenForDock = false;
+    this._isQuickFloating = false;
+    this._floatingRect = null;
+    this._pendingFloatingRect = null;
 
     if (restoreChip && wasHiddenForDock && this.showFloatingChip && this.enabled && !this.chipEl) {
       await this.mountFloatingChip();
       if (this.lastContext) await this.updateChipLabel(this.lastContext);
+    }
+  }
+
+  setExternalWidgetDrag(handlers = null) {
+    this._widgetDrag = handlers && typeof handlers === 'object' ? handlers : null;
+  }
+
+  async _applyFloatingWidgetRect(rect) {
+    if (!this._dockFrame || typeof this._dockFrame.setStyle !== 'function' || !rect) return;
+    try {
+      await this._dockFrame.setStyle('left', `${Math.round(rect.left)}px`);
+      await this._dockFrame.setStyle('top', `${Math.round(rect.top)}px`);
+      await this._dockFrame.setStyle('width', `${Math.round(rect.width)}px`);
+      await this._dockFrame.setStyle('height', `${Math.round(rect.height)}px`);
+    } catch (err) { noteDetectError(err); }
+  }
+
+  queueFloatingWidgetRect({ left, top, width = null, height = null } = {}) {
+    if (!this._isQuickFloating || !this._dockFrame) return null;
+    const view = this._cachedViewport || {
+      width: this._floatingRect?.viewW || 1024,
+      height: this._floatingRect?.viewH || 768,
+    };
+    const next = clampQuickWidgetRect({
+      pos: { left, top },
+      width: Number.isFinite(width) && width > 0 ? width : this._floatingRect?.width,
+      height: Number.isFinite(height) && height > 0 ? height : this._floatingRect?.height,
+      viewW: view.width,
+      viewH: view.height,
+    });
+    this._floatingRect = next;
+    this._pendingFloatingRect = next;
+    if (!this._floatingStyleInFlight) {
+      this._drainFloatingRectQueue();
+    }
+    return next;
+  }
+
+  async _drainFloatingRectQueue() {
+    this._floatingStyleInFlight = true;
+    try {
+      while (this._pendingFloatingRect) {
+        const next = this._pendingFloatingRect;
+        this._pendingFloatingRect = null;
+        await this._applyFloatingWidgetRect(next);
+      }
+    } finally {
+      this._floatingStyleInFlight = false;
+    }
+  }
+
+  async commitFloatingWidgetRect({ left, top, width = null, height = null } = {}) {
+    if (!this._isQuickFloating || !this._dockFrame) return null;
+    const view = this._cachedViewport || await this._getViewportSize();
+    const next = clampQuickWidgetRect({
+      pos: { left, top },
+      width: Number.isFinite(width) && width > 0 ? width : this._floatingRect?.width,
+      height: Number.isFinite(height) && height > 0 ? height : this._floatingRect?.height,
+      viewW: view.width,
+      viewH: view.height,
+    });
+    this._floatingRect = next;
+    this._pendingFloatingRect = null;
+    await this._applyFloatingWidgetRect(next);
+    return next;
+  }
+
+  /**
+   * Sizes and positions RisuHelper's own plugin iframe as a compact, draggable floating window
+   * on BOTH PC and Mobile so RisuAI stays unblurred and 100% interactive alongside the widget.
+   */
+  async applyFloatingWidget({
+    pos = null,
+    width = null,
+    height = 172,
+    beforeVisibleIndices = null,
+    localWin = null,
+  } = {}) {
+    if (!this.rootDoc) {
+      if (typeof this.api?.getRootDocument === 'function') {
+        try { this.rootDoc = await this.api.getRootDocument(); } catch (err) { noteDetectError(err); }
+      }
+    }
+    if (!this.rootDoc) {
+      return { ok: false, reason: 'mainDom 권한이 없어 독립 플로팅 위젯 창을 띄울 수 없습니다.' };
+    }
+
+    await this._restoreMainLayout();
+    this._isDocked = false;
+
+    const view = await this._getViewportSize();
+    const rect = clampQuickWidgetRect({
+      pos,
+      width,
+      height,
+      viewW: view.width,
+      viewH: view.height,
+    });
+
+    const frame = await this._findOwnIframe(beforeVisibleIndices, rect.width, localWin);
+    if (!frame) {
+      return { ok: false, reason: '플러그인 컨테이너를 식별하지 못했습니다.' };
+    }
+
+    try {
+      await frame.setStyle('position', 'fixed');
+      await frame.setStyle('top', `${rect.top}px`);
+      await frame.setStyle('left', `${rect.left}px`);
+      await frame.setStyle('right', 'auto');
+      await frame.setStyle('bottom', 'auto');
+      await frame.setStyle('width', `${rect.width}px`);
+      await frame.setStyle('height', `${rect.height}px`);
+      await frame.setStyle('border', 'none');
+      await frame.setStyle('borderLeft', '');
+      await frame.setStyle('borderRadius', '16px');
+      await frame.setStyle('boxShadow', '0 18px 48px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(161, 161, 170, 0.28)');
+      await frame.setStyle('overflow', 'hidden');
+    } catch {
+      return { ok: false, reason: '플로팅 위젯 스타일을 적용하지 못했습니다.' };
+    }
+
+    this._isQuickFloating = true;
+    this._floatingRect = rect;
+    this._pendingFloatingRect = null;
+    return { ok: true, rect };
+  }
+
+  async resizeFloatingWidget(height) {
+    if (!this._isQuickFloating || !this._dockFrame || !this._floatingRect) return null;
+    const view = await this._getViewportSize();
+    const next = clampQuickWidgetRect({
+      pos: { left: this._floatingRect.left, top: this._floatingRect.top },
+      width: this._floatingRect.width,
+      height,
+      viewW: view.width,
+      viewH: view.height,
+    });
+    if (
+      Math.abs(next.height - this._floatingRect.height) < 6 &&
+      Math.abs(next.top - this._floatingRect.top) < 2 &&
+      Math.abs(next.left - this._floatingRect.left) < 2
+    ) {
+      return this._floatingRect;
+    }
+    this._floatingRect = next;
+    this._pendingFloatingRect = null;
+    await this._applyFloatingWidgetRect(next);
+    return next;
+  }
+
+  async releaseFloatingWidget() {
+    this._widgetDrag = null;
+    this._pendingFloatingRect = null;
+    const wasFloating = this._isQuickFloating;
+    this._isQuickFloating = false;
+    this._floatingRect = null;
+
+    if (wasFloating && this._dockFrame && typeof this._dockFrame.setStyle === 'function') {
+      try {
+        await this._dockFrame.setStyle('top', '0px');
+        await this._dockFrame.setStyle('left', '0');
+        await this._dockFrame.setStyle('right', '');
+        await this._dockFrame.setStyle('bottom', '');
+        await this._dockFrame.setStyle('width', '100%');
+        await this._dockFrame.setStyle('height', '100%');
+        await this._dockFrame.setStyle('borderLeft', '');
+        await this._dockFrame.setStyle('borderRadius', '');
+        await this._dockFrame.setStyle('boxShadow', '');
+        await this._dockFrame.setStyle('overflow', '');
+      } catch (err) { noteDetectError(err); }
     }
   }
 
@@ -4912,6 +5184,7 @@ class FocusTracker {
 
       this._dragHandled = true;
       this._suppressClickUntil = now + 450;
+      this._suppressScanUntil = now + 80;
       this.chipPos = finalPos;
       this._cachedChipRect = finalPos.edge === 'right'
         ? {
@@ -4935,12 +5208,14 @@ class FocusTracker {
     if (sourceEvt === 'pointercancel' || sourceEvt === 'touchcancel') {
       this._dragHandled = true;
       this._suppressClickUntil = now + 250;
+      this._suppressScanUntil = now + 80;
       return;
     }
 
     const held = now - drag.startedAt;
     this._dragHandled = true;
     this._suppressClickUntil = now + 450;
+    this._suppressScanUntil = now + 80;
     if (held >= LONG_PRESS_MS) {
       await this._cycleChipSpot();
       return;
@@ -5140,6 +5415,7 @@ class FocusTracker {
     this._pendingStyleUpdate = null;
     this._cachedChipRect = null;
     this._lastAppliedChipText = '';
+    await this.releaseFloatingWidget();
     await this.releaseDock({ restoreChip: false });
     await this.unmountFloatingChip();
     if (this.rootDoc) {
@@ -5302,6 +5578,8 @@ async function syncModuleEditorDom(rootDoc, { targetKind, fieldKey, loreIndex, r
   __exports.FREE_TALK_LABEL = FREE_TALK_LABEL;
   __exports.syncModuleEditorDom = syncModuleEditorDom;
   __exports.normalizeChipPos = normalizeChipPos;
+  __exports.normalizeQuickWidgetPos = normalizeQuickWidgetPos;
+  __exports.clampQuickWidgetRect = clampQuickWidgetRect;
   __exports.buildChipStyle = buildChipStyle;
   __exports.shouldSnapToRightWall = shouldSnapToRightWall;
   __exports.MIN_DOCK_VIEWPORT_PX = MIN_DOCK_VIEWPORT_PX;
@@ -29994,7 +30272,7 @@ async function compactConversationMessages({
   "src/ui.js"(__require, __exports) {
 const { VERSION, STORAGE_KEY, PRESET_STORAGE_KEY, UNDO_STORAGE_KEY, CONVERSATIONS_STORAGE_KEY, DEFAULT_MAX_CONTENT_CHARS, MAX_CONTENT_CHAR_OPTIONS, LARGE_TARGET_OUTLINE_THRESHOLD, DEFAULT_MAX_REQUEST_CHARS, MAX_REQUEST_CHAR_OPTIONS, DEFAULT_PIPELINE_LIMITS, PIPELINE_CALL_LIMIT_OPTIONS, DEFAULT_AUTO_COMPACT, DEFAULT_COMPACT_THRESHOLD_CHARS, COMPACT_THRESHOLD_CHAR_OPTIONS, DEFAULT_COMPACT_THRESHOLD_MESSAGES, DEFAULT_COMPACT_KEEP_RECENT, CHAR_FIELD_META, MODULE_FIELD_META, CONFIG_FIELD_META, SCREEN_LABELS } = __require("src/version.js");
 const { STYLES } = __require("src/style.js");
-const { FocusTracker, normalizeChipPos, MIN_DOCK_VIEWPORT_PX } = __require("src/focus-detector.js");
+const { FocusTracker, normalizeChipPos, normalizeQuickWidgetPos, clampQuickWidgetRect, MIN_DOCK_VIEWPORT_PX } = __require("src/focus-detector.js");
 const { HostAdapter, resolveModuleIndex, summarizeLoreList, buildShownItemKey } = __require("src/host-adapter.js");
 const { callRisuModel, buildConversationMessages, findUnknownProposalKeys, DELETE_ACTIONS, requiresConfirmation } = __require("src/llm.js");
 const { runAgentLoop, normalizeMaxCalls } = __require("src/agent-loop.js");
@@ -30029,6 +30307,7 @@ const DEFAULT_SETTINGS = {
   showDetectDiagnostics: false,
   autoFillModuleEditor: false,
   floatingChipPos: null,
+  quickAskPos: null,
   dockMode: false,
   autoOpenDocked: false,
   dockPushLayout: true,
@@ -30141,10 +30420,12 @@ class RisuHelperApp {
 
     this.isOpen = false;
     this.isDocked = false;
+    this.isQuickFloating = false;
     this.quickAskOpen = false;
     this.quickAskInput = '';
     this.quickAskTurnIndex = null;
     this._quickAskKeyHandler = null;
+    this._quickDrag = null;
     this.syncPanelMode();
     this.menuOpen = false;
     this.settingsOpen = false;
@@ -30385,6 +30666,7 @@ class RisuHelperApp {
     const win = this.doc.defaultView;
     if (!win?.visualViewport) return;
     this.viewportHandler = () => {
+      if (this.isQuickFloating) return;
       const shell = this.doc.querySelector('.rh-shell');
       if (!shell) return;
       shell.style.height = `${win.visualViewport.height}px`;
@@ -31247,9 +31529,242 @@ class RisuHelperApp {
     } catch {}
   }
 
+  _computeDesiredQuickAskHeight() {
+    const sessionMsgs = (this.quickAskTurnIndex !== null && this.quickAskTurnIndex < this.messages.length)
+      ? this.messages.slice(this.quickAskTurnIndex)
+      : [];
+    const hasResults = sessionMsgs.length > 0;
+    const hasProposals = sessionMsgs.some(m => (m.proposals || []).length > 0);
+    const hasSuggestions = !hasResults && getQuickPromptsForContext(this.getEffectiveContext()).length > 0;
+
+    let desired;
+    if (hasResults) {
+      desired = hasProposals ? 440 : 360;
+      try {
+        const card = this.doc.querySelector('.rh-quick-card');
+        const results = this.doc.querySelector('.rh-quick-results');
+        if (card && results && Number.isFinite(results.scrollHeight) && results.scrollHeight > 0) {
+          const measured = 96 + results.scrollHeight + 18;
+          desired = Math.max(220, Math.min(480, measured));
+        }
+      } catch {}
+    } else {
+      desired = hasSuggestions ? 168 : 108;
+      try {
+        const card = this.doc.querySelector('.rh-quick-card');
+        if (card && Number.isFinite(card.scrollHeight) && card.scrollHeight >= 80 && card.scrollHeight <= 240) {
+          desired = card.scrollHeight + 4;
+        }
+      } catch {}
+    }
+    if (this.confirmDialog) {
+      desired = Math.max(desired, 280);
+    }
+    return Math.round(desired);
+  }
+
+  _syncQuickAskFrameSize() {
+    if (!this.quickAskOpen || !this.isQuickFloating) return;
+    const targetH = this._computeDesiredQuickAskHeight();
+    this.tracker.resizeFloatingWidget(targetH).catch(() => {});
+  }
+
+  _startQuickWidgetDrag(e) {
+    if (!this.quickAskOpen) return;
+    if (e?.button === 1 || e?.button === 2) return;
+    if (this._quickDrag?.active) return;
+
+    const src = e?.touches?.[0] ?? e?.changedTouches?.[0] ?? e;
+    const clientX = Number(src?.clientX);
+    const clientY = Number(src?.clientY);
+    if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return;
+
+    const startScreenX = Number.isFinite(src?.screenX) ? Number(src.screenX) : null;
+    const startScreenY = Number.isFinite(src?.screenY) ? Number(src.screenY) : null;
+
+    const win = this.doc.defaultView;
+    const card = this.doc.querySelector('.rh-quick-card');
+    let originLeft = 16;
+    let originTop = 16;
+    let width = 500;
+    let height = 172;
+    let viewW = Number(win?.innerWidth) > 0 ? win.innerWidth : 1024;
+    let viewH = Number(win?.innerHeight) > 0 ? win.innerHeight : 768;
+
+    if (this.isQuickFloating && this.tracker._floatingRect) {
+      originLeft = this.tracker._floatingRect.left;
+      originTop = this.tracker._floatingRect.top;
+      width = this.tracker._floatingRect.width;
+      height = this.tracker._floatingRect.height;
+      viewW = this.tracker._floatingRect.viewW || viewW;
+      viewH = this.tracker._floatingRect.viewH || viewH;
+    } else {
+      const cardRect = typeof card?.getBoundingClientRect === 'function' ? card.getBoundingClientRect() : null;
+      const fallback = clampQuickWidgetRect({
+        pos: this.settings.quickAskPos,
+        width: cardRect?.width > 0 ? cardRect.width : null,
+        height: cardRect?.height > 0 ? cardRect.height : this._computeDesiredQuickAskHeight(),
+        viewW,
+        viewH,
+      });
+      originLeft = Number.isFinite(cardRect?.left) && cardRect.width > 0 ? Math.round(cardRect.left) : fallback.left;
+      originTop = Number.isFinite(cardRect?.top) && cardRect.height > 0 ? Math.round(cardRect.top) : fallback.top;
+      width = fallback.width;
+      height = fallback.height;
+    }
+
+    try {
+      if (e?.pointerId !== undefined && typeof e?.currentTarget?.setPointerCapture === 'function') {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      }
+    } catch {}
+    if (card) toggleElementClass(card, 'dragging', true);
+
+    const drag = {
+      active: true,
+      moved: false,
+      originLeft,
+      originTop,
+      lastLeft: originLeft,
+      lastTop: originTop,
+      width,
+      height,
+      viewW,
+      viewH,
+      startClientX: clientX,
+      startClientY: clientY,
+      startScreenX,
+      startScreenY,
+      startHostX: originLeft + clientX,
+      startHostY: originTop + clientY,
+      listeners: [],
+    };
+    this._quickDrag = drag;
+
+    const applyMove = (nextLeft, nextTop) => {
+      if (Math.hypot(nextLeft - drag.originLeft, nextTop - drag.originTop) < 3 && !drag.moved) return;
+      drag.moved = true;
+      if (this.isQuickFloating) {
+        const clamped = this.tracker.queueFloatingWidgetRect({ left: nextLeft, top: nextTop });
+        if (clamped) {
+          drag.lastLeft = clamped.left;
+          drag.lastTop = clamped.top;
+        }
+      } else {
+        const clamped = clampQuickWidgetRect({
+          pos: { left: nextLeft, top: nextTop },
+          width: drag.width,
+          height: drag.height,
+          viewW: drag.viewW,
+          viewH: drag.viewH,
+        });
+        drag.lastLeft = clamped.left;
+        drag.lastTop = clamped.top;
+        const curCard = this.doc.querySelector('.rh-quick-card');
+        if (curCard) {
+          toggleElementClass(curCard, 'positioned', true);
+          curCard.style.left = `${clamped.left}px`;
+          curCard.style.top = `${clamped.top}px`;
+        }
+      }
+    };
+
+    const onLocalMove = (ev) => {
+      if (!drag.active || this._quickDrag !== drag) return;
+      if ((ev?.type === 'mousemove' || ev?.type === 'pointermove') && typeof ev?.buttons === 'number' && ev.buttons === 0) {
+        this._endQuickWidgetDrag({ commit: true });
+        return;
+      }
+      const s = ev?.touches?.[0] ?? ev?.changedTouches?.[0] ?? ev;
+      let dx;
+      let dy;
+      if (
+        this.isQuickFloating &&
+        drag.startScreenX !== null &&
+        drag.startScreenY !== null &&
+        Number.isFinite(s?.screenX) &&
+        Number.isFinite(s?.screenY)
+      ) {
+        dx = Number(s.screenX) - drag.startScreenX;
+        dy = Number(s.screenY) - drag.startScreenY;
+      } else {
+        const cx = Number(s?.clientX);
+        const cy = Number(s?.clientY);
+        if (!Number.isFinite(cx) || !Number.isFinite(cy)) return;
+        dx = cx - drag.startClientX;
+        dy = cy - drag.startClientY;
+      }
+      applyMove(drag.originLeft + dx, drag.originTop + dy);
+    };
+
+    const onLocalEnd = () => {
+      if (!drag.active || this._quickDrag !== drag) return;
+      this._endQuickWidgetDrag({ commit: true });
+    };
+
+    const target = win && typeof win.addEventListener === 'function' ? win : this.doc;
+    if (typeof target?.addEventListener === 'function') {
+      for (const evt of ['pointermove', 'touchmove', 'mousemove']) {
+        target.addEventListener(evt, onLocalMove);
+        drag.listeners.push({ target, evt, fn: onLocalMove });
+      }
+      for (const evt of ['pointerup', 'touchend', 'mouseup', 'pointercancel', 'touchcancel']) {
+        target.addEventListener(evt, onLocalEnd);
+        drag.listeners.push({ target, evt, fn: onLocalEnd });
+      }
+    }
+
+    if (this.isQuickFloating && typeof this.tracker?.setExternalWidgetDrag === 'function') {
+      this.tracker.setExternalWidgetDrag({
+        onHostMove: (ev, moveEvt) => {
+          if (!drag.active || this._quickDrag !== drag) return;
+          if ((moveEvt === 'mousemove' || moveEvt === 'pointermove') && typeof ev?.buttons === 'number' && ev.buttons === 0) {
+            this._endQuickWidgetDrag({ commit: true });
+            return;
+          }
+          const s = ev?.touches?.[0] ?? ev?.changedTouches?.[0] ?? ev;
+          const hx = Number(s?.clientX);
+          const hy = Number(s?.clientY);
+          if (!Number.isFinite(hx) || !Number.isFinite(hy)) return;
+          applyMove(drag.originLeft + (hx - drag.startHostX), drag.originTop + (hy - drag.startHostY));
+        },
+        onHostEnd: () => {
+          if (!drag.active || this._quickDrag !== drag) return;
+          this._endQuickWidgetDrag({ commit: true });
+        },
+      });
+    }
+  }
+
+  async _endQuickWidgetDrag({ commit = true } = {}) {
+    const drag = this._quickDrag;
+    if (!drag) return;
+    drag.active = false;
+    this._quickDrag = null;
+    for (const { target, evt, fn } of drag.listeners || []) {
+      try { target?.removeEventListener?.(evt, fn); } catch {}
+    }
+    if (typeof this.tracker?.setExternalWidgetDrag === 'function') {
+      this.tracker.setExternalWidgetDrag(null);
+    }
+    const card = this.doc.querySelector('.rh-quick-card');
+    if (card) toggleElementClass(card, 'dragging', false);
+
+    if (commit && drag.moved) {
+      let finalPos = { left: Math.round(drag.lastLeft), top: Math.round(drag.lastTop) };
+      if (this.isQuickFloating) {
+        const committed = await this.tracker.commitFloatingWidgetRect(finalPos);
+        if (committed) finalPos = { left: committed.left, top: committed.top };
+      }
+      this.settings.quickAskPos = normalizeQuickWidgetPos(finalPos);
+      await this.saveSettings();
+    }
+  }
+
   async openQuickAsk() {
+    await this._endQuickWidgetDrag({ commit: false });
     if (this.isDocked) {
-      await this.tracker.releaseDock({ restoreChip: false });
+      await this.tracker.releaseDock({ restoreChip: true });
       this.isDocked = false;
     }
     this.isOpen = true;
@@ -31262,16 +31777,28 @@ class RisuHelperApp {
     this.presetPanelOpen = false;
     this.conversationsPanelOpen = false;
     this.extensionsPanelOpen = false;
-    this.syncPanelMode();
     await this.syncHostTheme();
     await this._ensureDuskInteropHost().catch(() => {});
-    if (this.tracker.enabled) {
-      await this.tracker.onPanelOpen('overlay');
+    if (!this.tracker.enabled) {
+      await this.tracker.start().catch(() => false);
     }
-    this._lastLiveFocusSig = this._focusSignature(this.detectedContext);
+    const beforeVisible = await this.tracker.snapshotVisibleIframes();
     if (typeof this.api.showContainer === 'function') {
       await this.api.showContainer('fullscreen');
     }
+    const initHeight = this._computeDesiredQuickAskHeight();
+    const floatRes = await this.tracker.applyFloatingWidget({
+      pos: this.settings.quickAskPos,
+      height: initHeight,
+      beforeVisibleIndices: beforeVisible,
+      localWin: this.doc.defaultView,
+    });
+    this.isQuickFloating = Boolean(floatRes.ok);
+    this.syncPanelMode();
+    if (this.tracker.enabled) {
+      await this.tracker.onPanelOpen(this.isQuickFloating ? 'docked' : 'overlay');
+    }
+    this._lastLiveFocusSig = this._focusSignature(this.detectedContext);
     this._bindQuickAskKeys();
     await this.refreshContextSnapshot({ forceChatList: true });
     this.render();
@@ -31279,7 +31806,12 @@ class RisuHelperApp {
   }
 
   async switchQuickAskToMain() {
+    await this._endQuickWidgetDrag({ commit: false });
     this._unbindQuickAskKeys();
+    if (this.isQuickFloating) {
+      await this.tracker.releaseFloatingWidget();
+      this.isQuickFloating = false;
+    }
     this.quickAskOpen = false;
     this.quickAskInput = '';
     this.quickAskTurnIndex = null;
@@ -31299,7 +31831,12 @@ class RisuHelperApp {
   }
 
   async open({ forceDock = null } = {}) {
+    await this._endQuickWidgetDrag({ commit: false });
     this._unbindQuickAskKeys();
+    if (this.isQuickFloating) {
+      await this.tracker.releaseFloatingWidget();
+      this.isQuickFloating = false;
+    }
     this.quickAskOpen = false;
     this.quickAskInput = '';
     this.quickAskTurnIndex = null;
@@ -31358,10 +31895,13 @@ class RisuHelperApp {
   /** Tells the tracker whether the host is covered (overlay), usable beside us (docked) or alone. */
   syncPanelMode() {
     if (!this.tracker) return;
-    this.tracker.panelMode = !this.isOpen ? 'closed' : (this.isDocked ? 'docked' : 'overlay');
+    this.tracker.panelMode = !this.isOpen
+      ? 'closed'
+      : ((this.isDocked || this.isQuickFloating) ? 'docked' : 'overlay');
   }
 
   async close() {
+    await this._endQuickWidgetDrag({ commit: false });
     this._unbindQuickAskKeys();
     this._closeConfirm(false, { render: false });
     this.closeImageLightbox({ render: false });
@@ -31376,6 +31916,11 @@ class RisuHelperApp {
     this.editingSummary = false;
     this.isOpen = false;
     this.tracker.onPanelClose();
+    if (this.isQuickFloating) {
+      await this.tracker.releaseFloatingWidget();
+      this.isQuickFloating = false;
+      this.syncPanelMode();
+    }
     if (this.isDocked) {
       await this.tracker.releaseDock({ restoreChip: true });
       this.isDocked = false;
@@ -34680,18 +35225,27 @@ class RisuHelperApp {
           onclick: triggerQuickSubmit,
         }, '전송');
 
-    const topBar = h(doc, 'div', { class: 'rh-quick-bar' },
-      h(doc, 'div', { class: 'rh-quick-icon', 'aria-hidden': 'true' }, '✨'),
-      inputEl,
-      actionBtn
-    );
+    const stopDragBubble = (e) => e.stopPropagation();
 
-    const metaBar = h(doc, 'div', { class: 'rh-quick-meta' },
-      h(doc, 'div', { class: 'rh-quick-meta-left' },
+    const dragBar = h(doc, 'div', {
+      class: 'rh-quick-drag-bar',
+      title: '드래그하여 위젯 위치를 이동할 수 있습니다',
+      onpointerdown: (e) => this._startQuickWidgetDrag(e),
+      ontouchstart: (e) => this._startQuickWidgetDrag(e),
+      onmousedown: (e) => this._startQuickWidgetDrag(e),
+    },
+      h(doc, 'div', { class: 'rh-quick-drag-left' },
+        h(doc, 'span', { class: 'rh-quick-grip', 'aria-hidden': 'true' }, '⋮⋮'),
+        this.isQuickFloating && h(doc, 'span', { class: 'rh-live-dot', style: 'margin-right:0;', title: 'RisuAI 화면과 동시 사용 · 실시간 감지 활성' }),
         h(doc, 'span', { class: 'rh-pill detected rh-quick-target', title: `현재 대상: ${targetLabel}` }, `📍 ${targetLabel}`),
-        h(doc, 'span', { class: 'rh-pill' }, modelLabel)
+        h(doc, 'span', { class: 'rh-pill rh-hide-mobile' }, modelLabel)
       ),
-      h(doc, 'div', { class: 'rh-quick-meta-actions' },
+      h(doc, 'div', {
+        class: 'rh-quick-drag-actions',
+        onpointerdown: stopDragBubble,
+        ontouchstart: stopDragBubble,
+        onmousedown: stopDragBubble,
+      },
         hasUndo && h(doc, 'button', {
           type: 'button',
           class: 'rh-btn',
@@ -34710,6 +35264,12 @@ class RisuHelperApp {
           onclick: () => this.close(),
         }, '✕')
       )
+    );
+
+    const topBar = h(doc, 'div', { class: 'rh-quick-bar' },
+      h(doc, 'div', { class: 'rh-quick-icon', 'aria-hidden': 'true' }, '✨'),
+      inputEl,
+      actionBtn
     );
 
     let bodyEl;
@@ -34850,26 +35410,29 @@ class RisuHelperApp {
       bodyEl = resultsEl;
     }
 
-    const footerEl = h(doc, 'div', { class: 'rh-quick-footer' },
-      h(doc, 'span', {}, 'Enter 전송 · Esc 닫기 · 바깥 클릭으로 닫기'),
-      h(doc, 'span', {}, '대화 내역은 메인 화면에 자동 저장됩니다')
-    );
+    const fallbackPos = !this.isQuickFloating ? normalizeQuickWidgetPos(this.settings.quickAskPos) : null;
+    const cardClass = [
+      'rh-quick-card',
+      this.isQuickFloating ? 'floating' : '',
+      fallbackPos ? 'positioned' : '',
+      this._quickDrag?.active ? 'dragging' : '',
+    ].filter(Boolean).join(' ');
 
     const card = h(doc, 'section', {
-      class: 'rh-quick-card',
+      class: cardClass,
+      style: fallbackPos ? `left:${fallbackPos.left}px;top:${fallbackPos.top}px;` : null,
       role: 'dialog',
       'aria-label': 'RisuHelper 빠른 질문 위젯',
       onclick: (e) => e.stopPropagation(),
     },
+      dragBar,
       topBar,
-      metaBar,
-      bodyEl,
-      footerEl
+      bodyEl
     );
 
     const shell = h(doc, 'div', {
-      class: 'rh-shell rh-quick-shell',
-      onclick: () => this.close(),
+      class: `rh-shell rh-quick-shell${this.isQuickFloating ? ' floating' : ''}`,
+      onclick: this.isQuickFloating ? null : () => this.close(),
     },
       card,
       this.confirmDialog && this.renderConfirmDialog()
@@ -34885,6 +35448,8 @@ class RisuHelperApp {
       const nextResults = doc.querySelector('.rh-quick-results');
       if (nextResults) nextResults.scrollTop = prevQuickScroll;
     }
+
+    this._syncQuickAskFrameSize();
   }
 
   render() {
@@ -35707,6 +36272,7 @@ class RisuHelperApp {
 
   async destroy() {
     this._destroyed = true;
+    await this._endQuickWidgetDrag({ commit: false });
     this._unbindQuickAskKeys();
     this._closeConfirm(false, { render: false });
     clearTimeout(this.toastTimer);

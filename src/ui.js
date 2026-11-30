@@ -22,7 +22,13 @@ import {
   SCREEN_LABELS,
 } from './version.js';
 import { STYLES } from './style.js';
-import { FocusTracker, normalizeChipPos, MIN_DOCK_VIEWPORT_PX } from './focus-detector.js';
+import {
+  FocusTracker,
+  normalizeChipPos,
+  normalizeQuickWidgetPos,
+  clampQuickWidgetRect,
+  MIN_DOCK_VIEWPORT_PX,
+} from './focus-detector.js';
 import { HostAdapter, resolveModuleIndex, summarizeLoreList, buildShownItemKey } from './host-adapter.js';
 import { callRisuModel, buildConversationMessages, findUnknownProposalKeys, DELETE_ACTIONS, requiresConfirmation } from './llm.js';
 import { runAgentLoop, normalizeMaxCalls } from './agent-loop.js';
@@ -88,6 +94,7 @@ const DEFAULT_SETTINGS = {
   showDetectDiagnostics: false,
   autoFillModuleEditor: false,
   floatingChipPos: null,
+  quickAskPos: null,
   dockMode: false,
   autoOpenDocked: false,
   dockPushLayout: true,
@@ -200,10 +207,12 @@ class RisuHelperApp {
 
     this.isOpen = false;
     this.isDocked = false;
+    this.isQuickFloating = false;
     this.quickAskOpen = false;
     this.quickAskInput = '';
     this.quickAskTurnIndex = null;
     this._quickAskKeyHandler = null;
+    this._quickDrag = null;
     this.syncPanelMode();
     this.menuOpen = false;
     this.settingsOpen = false;
@@ -444,6 +453,7 @@ class RisuHelperApp {
     const win = this.doc.defaultView;
     if (!win?.visualViewport) return;
     this.viewportHandler = () => {
+      if (this.isQuickFloating) return;
       const shell = this.doc.querySelector('.rh-shell');
       if (!shell) return;
       shell.style.height = `${win.visualViewport.height}px`;
@@ -1306,9 +1316,242 @@ class RisuHelperApp {
     } catch {}
   }
 
+  _computeDesiredQuickAskHeight() {
+    const sessionMsgs = (this.quickAskTurnIndex !== null && this.quickAskTurnIndex < this.messages.length)
+      ? this.messages.slice(this.quickAskTurnIndex)
+      : [];
+    const hasResults = sessionMsgs.length > 0;
+    const hasProposals = sessionMsgs.some(m => (m.proposals || []).length > 0);
+    const hasSuggestions = !hasResults && getQuickPromptsForContext(this.getEffectiveContext()).length > 0;
+
+    let desired;
+    if (hasResults) {
+      desired = hasProposals ? 440 : 360;
+      try {
+        const card = this.doc.querySelector('.rh-quick-card');
+        const results = this.doc.querySelector('.rh-quick-results');
+        if (card && results && Number.isFinite(results.scrollHeight) && results.scrollHeight > 0) {
+          const measured = 96 + results.scrollHeight + 18;
+          desired = Math.max(220, Math.min(480, measured));
+        }
+      } catch {}
+    } else {
+      desired = hasSuggestions ? 168 : 108;
+      try {
+        const card = this.doc.querySelector('.rh-quick-card');
+        if (card && Number.isFinite(card.scrollHeight) && card.scrollHeight >= 80 && card.scrollHeight <= 240) {
+          desired = card.scrollHeight + 4;
+        }
+      } catch {}
+    }
+    if (this.confirmDialog) {
+      desired = Math.max(desired, 280);
+    }
+    return Math.round(desired);
+  }
+
+  _syncQuickAskFrameSize() {
+    if (!this.quickAskOpen || !this.isQuickFloating) return;
+    const targetH = this._computeDesiredQuickAskHeight();
+    this.tracker.resizeFloatingWidget(targetH).catch(() => {});
+  }
+
+  _startQuickWidgetDrag(e) {
+    if (!this.quickAskOpen) return;
+    if (e?.button === 1 || e?.button === 2) return;
+    if (this._quickDrag?.active) return;
+
+    const src = e?.touches?.[0] ?? e?.changedTouches?.[0] ?? e;
+    const clientX = Number(src?.clientX);
+    const clientY = Number(src?.clientY);
+    if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return;
+
+    const startScreenX = Number.isFinite(src?.screenX) ? Number(src.screenX) : null;
+    const startScreenY = Number.isFinite(src?.screenY) ? Number(src.screenY) : null;
+
+    const win = this.doc.defaultView;
+    const card = this.doc.querySelector('.rh-quick-card');
+    let originLeft = 16;
+    let originTop = 16;
+    let width = 500;
+    let height = 172;
+    let viewW = Number(win?.innerWidth) > 0 ? win.innerWidth : 1024;
+    let viewH = Number(win?.innerHeight) > 0 ? win.innerHeight : 768;
+
+    if (this.isQuickFloating && this.tracker._floatingRect) {
+      originLeft = this.tracker._floatingRect.left;
+      originTop = this.tracker._floatingRect.top;
+      width = this.tracker._floatingRect.width;
+      height = this.tracker._floatingRect.height;
+      viewW = this.tracker._floatingRect.viewW || viewW;
+      viewH = this.tracker._floatingRect.viewH || viewH;
+    } else {
+      const cardRect = typeof card?.getBoundingClientRect === 'function' ? card.getBoundingClientRect() : null;
+      const fallback = clampQuickWidgetRect({
+        pos: this.settings.quickAskPos,
+        width: cardRect?.width > 0 ? cardRect.width : null,
+        height: cardRect?.height > 0 ? cardRect.height : this._computeDesiredQuickAskHeight(),
+        viewW,
+        viewH,
+      });
+      originLeft = Number.isFinite(cardRect?.left) && cardRect.width > 0 ? Math.round(cardRect.left) : fallback.left;
+      originTop = Number.isFinite(cardRect?.top) && cardRect.height > 0 ? Math.round(cardRect.top) : fallback.top;
+      width = fallback.width;
+      height = fallback.height;
+    }
+
+    try {
+      if (e?.pointerId !== undefined && typeof e?.currentTarget?.setPointerCapture === 'function') {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      }
+    } catch {}
+    if (card) toggleElementClass(card, 'dragging', true);
+
+    const drag = {
+      active: true,
+      moved: false,
+      originLeft,
+      originTop,
+      lastLeft: originLeft,
+      lastTop: originTop,
+      width,
+      height,
+      viewW,
+      viewH,
+      startClientX: clientX,
+      startClientY: clientY,
+      startScreenX,
+      startScreenY,
+      startHostX: originLeft + clientX,
+      startHostY: originTop + clientY,
+      listeners: [],
+    };
+    this._quickDrag = drag;
+
+    const applyMove = (nextLeft, nextTop) => {
+      if (Math.hypot(nextLeft - drag.originLeft, nextTop - drag.originTop) < 3 && !drag.moved) return;
+      drag.moved = true;
+      if (this.isQuickFloating) {
+        const clamped = this.tracker.queueFloatingWidgetRect({ left: nextLeft, top: nextTop });
+        if (clamped) {
+          drag.lastLeft = clamped.left;
+          drag.lastTop = clamped.top;
+        }
+      } else {
+        const clamped = clampQuickWidgetRect({
+          pos: { left: nextLeft, top: nextTop },
+          width: drag.width,
+          height: drag.height,
+          viewW: drag.viewW,
+          viewH: drag.viewH,
+        });
+        drag.lastLeft = clamped.left;
+        drag.lastTop = clamped.top;
+        const curCard = this.doc.querySelector('.rh-quick-card');
+        if (curCard) {
+          toggleElementClass(curCard, 'positioned', true);
+          curCard.style.left = `${clamped.left}px`;
+          curCard.style.top = `${clamped.top}px`;
+        }
+      }
+    };
+
+    const onLocalMove = (ev) => {
+      if (!drag.active || this._quickDrag !== drag) return;
+      if ((ev?.type === 'mousemove' || ev?.type === 'pointermove') && typeof ev?.buttons === 'number' && ev.buttons === 0) {
+        this._endQuickWidgetDrag({ commit: true });
+        return;
+      }
+      const s = ev?.touches?.[0] ?? ev?.changedTouches?.[0] ?? ev;
+      let dx;
+      let dy;
+      if (
+        this.isQuickFloating &&
+        drag.startScreenX !== null &&
+        drag.startScreenY !== null &&
+        Number.isFinite(s?.screenX) &&
+        Number.isFinite(s?.screenY)
+      ) {
+        dx = Number(s.screenX) - drag.startScreenX;
+        dy = Number(s.screenY) - drag.startScreenY;
+      } else {
+        const cx = Number(s?.clientX);
+        const cy = Number(s?.clientY);
+        if (!Number.isFinite(cx) || !Number.isFinite(cy)) return;
+        dx = cx - drag.startClientX;
+        dy = cy - drag.startClientY;
+      }
+      applyMove(drag.originLeft + dx, drag.originTop + dy);
+    };
+
+    const onLocalEnd = () => {
+      if (!drag.active || this._quickDrag !== drag) return;
+      this._endQuickWidgetDrag({ commit: true });
+    };
+
+    const target = win && typeof win.addEventListener === 'function' ? win : this.doc;
+    if (typeof target?.addEventListener === 'function') {
+      for (const evt of ['pointermove', 'touchmove', 'mousemove']) {
+        target.addEventListener(evt, onLocalMove);
+        drag.listeners.push({ target, evt, fn: onLocalMove });
+      }
+      for (const evt of ['pointerup', 'touchend', 'mouseup', 'pointercancel', 'touchcancel']) {
+        target.addEventListener(evt, onLocalEnd);
+        drag.listeners.push({ target, evt, fn: onLocalEnd });
+      }
+    }
+
+    if (this.isQuickFloating && typeof this.tracker?.setExternalWidgetDrag === 'function') {
+      this.tracker.setExternalWidgetDrag({
+        onHostMove: (ev, moveEvt) => {
+          if (!drag.active || this._quickDrag !== drag) return;
+          if ((moveEvt === 'mousemove' || moveEvt === 'pointermove') && typeof ev?.buttons === 'number' && ev.buttons === 0) {
+            this._endQuickWidgetDrag({ commit: true });
+            return;
+          }
+          const s = ev?.touches?.[0] ?? ev?.changedTouches?.[0] ?? ev;
+          const hx = Number(s?.clientX);
+          const hy = Number(s?.clientY);
+          if (!Number.isFinite(hx) || !Number.isFinite(hy)) return;
+          applyMove(drag.originLeft + (hx - drag.startHostX), drag.originTop + (hy - drag.startHostY));
+        },
+        onHostEnd: () => {
+          if (!drag.active || this._quickDrag !== drag) return;
+          this._endQuickWidgetDrag({ commit: true });
+        },
+      });
+    }
+  }
+
+  async _endQuickWidgetDrag({ commit = true } = {}) {
+    const drag = this._quickDrag;
+    if (!drag) return;
+    drag.active = false;
+    this._quickDrag = null;
+    for (const { target, evt, fn } of drag.listeners || []) {
+      try { target?.removeEventListener?.(evt, fn); } catch {}
+    }
+    if (typeof this.tracker?.setExternalWidgetDrag === 'function') {
+      this.tracker.setExternalWidgetDrag(null);
+    }
+    const card = this.doc.querySelector('.rh-quick-card');
+    if (card) toggleElementClass(card, 'dragging', false);
+
+    if (commit && drag.moved) {
+      let finalPos = { left: Math.round(drag.lastLeft), top: Math.round(drag.lastTop) };
+      if (this.isQuickFloating) {
+        const committed = await this.tracker.commitFloatingWidgetRect(finalPos);
+        if (committed) finalPos = { left: committed.left, top: committed.top };
+      }
+      this.settings.quickAskPos = normalizeQuickWidgetPos(finalPos);
+      await this.saveSettings();
+    }
+  }
+
   async openQuickAsk() {
+    await this._endQuickWidgetDrag({ commit: false });
     if (this.isDocked) {
-      await this.tracker.releaseDock({ restoreChip: false });
+      await this.tracker.releaseDock({ restoreChip: true });
       this.isDocked = false;
     }
     this.isOpen = true;
@@ -1321,16 +1564,28 @@ class RisuHelperApp {
     this.presetPanelOpen = false;
     this.conversationsPanelOpen = false;
     this.extensionsPanelOpen = false;
-    this.syncPanelMode();
     await this.syncHostTheme();
     await this._ensureDuskInteropHost().catch(() => {});
-    if (this.tracker.enabled) {
-      await this.tracker.onPanelOpen('overlay');
+    if (!this.tracker.enabled) {
+      await this.tracker.start().catch(() => false);
     }
-    this._lastLiveFocusSig = this._focusSignature(this.detectedContext);
+    const beforeVisible = await this.tracker.snapshotVisibleIframes();
     if (typeof this.api.showContainer === 'function') {
       await this.api.showContainer('fullscreen');
     }
+    const initHeight = this._computeDesiredQuickAskHeight();
+    const floatRes = await this.tracker.applyFloatingWidget({
+      pos: this.settings.quickAskPos,
+      height: initHeight,
+      beforeVisibleIndices: beforeVisible,
+      localWin: this.doc.defaultView,
+    });
+    this.isQuickFloating = Boolean(floatRes.ok);
+    this.syncPanelMode();
+    if (this.tracker.enabled) {
+      await this.tracker.onPanelOpen(this.isQuickFloating ? 'docked' : 'overlay');
+    }
+    this._lastLiveFocusSig = this._focusSignature(this.detectedContext);
     this._bindQuickAskKeys();
     await this.refreshContextSnapshot({ forceChatList: true });
     this.render();
@@ -1338,7 +1593,12 @@ class RisuHelperApp {
   }
 
   async switchQuickAskToMain() {
+    await this._endQuickWidgetDrag({ commit: false });
     this._unbindQuickAskKeys();
+    if (this.isQuickFloating) {
+      await this.tracker.releaseFloatingWidget();
+      this.isQuickFloating = false;
+    }
     this.quickAskOpen = false;
     this.quickAskInput = '';
     this.quickAskTurnIndex = null;
@@ -1358,7 +1618,12 @@ class RisuHelperApp {
   }
 
   async open({ forceDock = null } = {}) {
+    await this._endQuickWidgetDrag({ commit: false });
     this._unbindQuickAskKeys();
+    if (this.isQuickFloating) {
+      await this.tracker.releaseFloatingWidget();
+      this.isQuickFloating = false;
+    }
     this.quickAskOpen = false;
     this.quickAskInput = '';
     this.quickAskTurnIndex = null;
@@ -1417,10 +1682,13 @@ class RisuHelperApp {
   /** Tells the tracker whether the host is covered (overlay), usable beside us (docked) or alone. */
   syncPanelMode() {
     if (!this.tracker) return;
-    this.tracker.panelMode = !this.isOpen ? 'closed' : (this.isDocked ? 'docked' : 'overlay');
+    this.tracker.panelMode = !this.isOpen
+      ? 'closed'
+      : ((this.isDocked || this.isQuickFloating) ? 'docked' : 'overlay');
   }
 
   async close() {
+    await this._endQuickWidgetDrag({ commit: false });
     this._unbindQuickAskKeys();
     this._closeConfirm(false, { render: false });
     this.closeImageLightbox({ render: false });
@@ -1435,6 +1703,11 @@ class RisuHelperApp {
     this.editingSummary = false;
     this.isOpen = false;
     this.tracker.onPanelClose();
+    if (this.isQuickFloating) {
+      await this.tracker.releaseFloatingWidget();
+      this.isQuickFloating = false;
+      this.syncPanelMode();
+    }
     if (this.isDocked) {
       await this.tracker.releaseDock({ restoreChip: true });
       this.isDocked = false;
@@ -4739,18 +5012,27 @@ class RisuHelperApp {
           onclick: triggerQuickSubmit,
         }, '전송');
 
-    const topBar = h(doc, 'div', { class: 'rh-quick-bar' },
-      h(doc, 'div', { class: 'rh-quick-icon', 'aria-hidden': 'true' }, '✨'),
-      inputEl,
-      actionBtn
-    );
+    const stopDragBubble = (e) => e.stopPropagation();
 
-    const metaBar = h(doc, 'div', { class: 'rh-quick-meta' },
-      h(doc, 'div', { class: 'rh-quick-meta-left' },
+    const dragBar = h(doc, 'div', {
+      class: 'rh-quick-drag-bar',
+      title: '드래그하여 위젯 위치를 이동할 수 있습니다',
+      onpointerdown: (e) => this._startQuickWidgetDrag(e),
+      ontouchstart: (e) => this._startQuickWidgetDrag(e),
+      onmousedown: (e) => this._startQuickWidgetDrag(e),
+    },
+      h(doc, 'div', { class: 'rh-quick-drag-left' },
+        h(doc, 'span', { class: 'rh-quick-grip', 'aria-hidden': 'true' }, '⋮⋮'),
+        this.isQuickFloating && h(doc, 'span', { class: 'rh-live-dot', style: 'margin-right:0;', title: 'RisuAI 화면과 동시 사용 · 실시간 감지 활성' }),
         h(doc, 'span', { class: 'rh-pill detected rh-quick-target', title: `현재 대상: ${targetLabel}` }, `📍 ${targetLabel}`),
-        h(doc, 'span', { class: 'rh-pill' }, modelLabel)
+        h(doc, 'span', { class: 'rh-pill rh-hide-mobile' }, modelLabel)
       ),
-      h(doc, 'div', { class: 'rh-quick-meta-actions' },
+      h(doc, 'div', {
+        class: 'rh-quick-drag-actions',
+        onpointerdown: stopDragBubble,
+        ontouchstart: stopDragBubble,
+        onmousedown: stopDragBubble,
+      },
         hasUndo && h(doc, 'button', {
           type: 'button',
           class: 'rh-btn',
@@ -4769,6 +5051,12 @@ class RisuHelperApp {
           onclick: () => this.close(),
         }, '✕')
       )
+    );
+
+    const topBar = h(doc, 'div', { class: 'rh-quick-bar' },
+      h(doc, 'div', { class: 'rh-quick-icon', 'aria-hidden': 'true' }, '✨'),
+      inputEl,
+      actionBtn
     );
 
     let bodyEl;
@@ -4909,26 +5197,29 @@ class RisuHelperApp {
       bodyEl = resultsEl;
     }
 
-    const footerEl = h(doc, 'div', { class: 'rh-quick-footer' },
-      h(doc, 'span', {}, 'Enter 전송 · Esc 닫기 · 바깥 클릭으로 닫기'),
-      h(doc, 'span', {}, '대화 내역은 메인 화면에 자동 저장됩니다')
-    );
+    const fallbackPos = !this.isQuickFloating ? normalizeQuickWidgetPos(this.settings.quickAskPos) : null;
+    const cardClass = [
+      'rh-quick-card',
+      this.isQuickFloating ? 'floating' : '',
+      fallbackPos ? 'positioned' : '',
+      this._quickDrag?.active ? 'dragging' : '',
+    ].filter(Boolean).join(' ');
 
     const card = h(doc, 'section', {
-      class: 'rh-quick-card',
+      class: cardClass,
+      style: fallbackPos ? `left:${fallbackPos.left}px;top:${fallbackPos.top}px;` : null,
       role: 'dialog',
       'aria-label': 'RisuHelper 빠른 질문 위젯',
       onclick: (e) => e.stopPropagation(),
     },
+      dragBar,
       topBar,
-      metaBar,
-      bodyEl,
-      footerEl
+      bodyEl
     );
 
     const shell = h(doc, 'div', {
-      class: 'rh-shell rh-quick-shell',
-      onclick: () => this.close(),
+      class: `rh-shell rh-quick-shell${this.isQuickFloating ? ' floating' : ''}`,
+      onclick: this.isQuickFloating ? null : () => this.close(),
     },
       card,
       this.confirmDialog && this.renderConfirmDialog()
@@ -4944,6 +5235,8 @@ class RisuHelperApp {
       const nextResults = doc.querySelector('.rh-quick-results');
       if (nextResults) nextResults.scrollTop = prevQuickScroll;
     }
+
+    this._syncQuickAskFrameSize();
   }
 
   render() {
@@ -5766,6 +6059,7 @@ class RisuHelperApp {
 
   async destroy() {
     this._destroyed = true;
+    await this._endQuickWidgetDrag({ commit: false });
     this._unbindQuickAskKeys();
     this._closeConfirm(false, { render: false });
     clearTimeout(this.toastTimer);
