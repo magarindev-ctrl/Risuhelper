@@ -563,6 +563,52 @@ async function runStagedPipeline({
     }
   };
 
+  // 0. Guard: if prior discovery/continuation calls already reached limits.maxTotalCalls,
+  // abort immediately with an honest budget notice instead of executing 0 steps and reporting success.
+  if (callsUsed >= limits.maxTotalCalls) {
+    const budgetMsg =
+      `계획형 파이프라인 최대 호출 한도(${limits.maxTotalCalls}회)에 이미 도달해(현재 ${callsUsed}회 사용) ` +
+      'Step 2/Step 3을 실행할 수 없습니다. 설정의 "계획형 파이프라인 최대 호출"을 늘리거나 대상을 좁혀 다시 요청해 주세요.';
+    return {
+      rawReply: '',
+      parsed: {
+        prose: `⚠️ **계획형 파이프라인 중단** (${plan.goal})\n- ${budgetMsg}`,
+        proposals: [],
+        errors: [],
+        toolCalls: [],
+        toolErrors: [],
+        plan,
+        planErrors: [],
+      },
+      previewedProposals: [],
+      pinnedCtx: livePinnedCtx,
+      callsUsed,
+      maxCalls: limits.maxTotalCalls,
+      totalPromptChars,
+      steps,
+      toolRuns,
+      repairedCount: 0,
+      repairHistory: [],
+      loadedSkillIds: [],
+      fieldsShownFull: [...livePinnedCtx.fieldsShownFull],
+      greetingsShownFull: [...livePinnedCtx.greetingsShownFull],
+      itemsShownFull: [...livePinnedCtx.itemsShownFull],
+      pipeline: {
+        used: true,
+        mode: plan.mode,
+        goal: plan.goal,
+        cancelled: false,
+        partial: true,
+        abortedError: budgetMsg,
+        step2Executed: 0,
+        step3Executed: 0,
+        plannedStep2: Array.isArray(plan.step2Tasks) ? plan.step2Tasks.length : 0,
+        plannedStep3: Array.isArray(plan.step3Tasks) ? plan.step3Tasks.length : (plan.step3Estimate || 0),
+        rollingSummaryChars: rollingSummary.length,
+      },
+    };
+  }
+
   // 1. Resolve target & deterministic chunks for `chunked_rewrite`
   let targetInfo = null;
   let chunks = [];
@@ -589,6 +635,9 @@ async function runStagedPipeline({
   // Reserve budget so Step 2 cannot starve all of Step 3 when Step 3 count is already known
   if (plan.mode === 'chunked_rewrite' && step2Tasks.length + chunks.length > maxRemainingAfterStep1) {
     step2Tasks = step2Tasks.slice(0, Math.max(0, maxRemainingAfterStep1 - chunks.length));
+  }
+  if (plan.mode === 'batch_proposals' && step3Tasks.length > 0 && step2Tasks.length + step3Tasks.length > maxRemainingAfterStep1) {
+    step2Tasks = step2Tasks.slice(0, Math.max(0, maxRemainingAfterStep1 - Math.min(step3Tasks.length, maxRemainingAfterStep1)));
   }
 
   const initialEstimatedStep3 = plan.mode === 'chunked_rewrite'
@@ -943,6 +992,17 @@ async function runStagedPipeline({
 
   // 5. Compose concise Korean summary prose
   const plannedStep3Total = plan.mode === 'chunked_rewrite' ? chunks.length : step3Tasks.length;
+  const zeroStep3DueToBudget = !abortedError && plan.mode === 'batch_proposals' && remainingForStep3 <= 0 && (
+    (Array.isArray(dynamicStep3FromStep2) && dynamicStep3FromStep2.length > 0) ||
+    (Array.isArray(plan.step3Tasks) && plan.step3Tasks.length > 0)
+  );
+  if (zeroStep3DueToBudget) {
+    partial = true;
+    abortedError = `최대 파이프라인 호출 한도(${limits.maxTotalCalls}회)에 도달해 Step 3 제안 생성 단계를 실행하지 못했습니다. 설정의 "계획형 파이프라인 최대 호출"을 늘려 다시 시도해 주세요.`;
+  } else if (!partial && !abortedError && step2Executed === 0 && step3Executed === 0) {
+    partial = true;
+    abortedError = '실행 가능한 Step 2/Step 3 작업이 없어 파이프라인이 실행되지 않았습니다.';
+  }
   const proseParts = [];
   if (partial || abortedError) {
     proseParts.push(

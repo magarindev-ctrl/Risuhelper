@@ -1,17 +1,17 @@
 //@name risuhelper-eval
 //@display-name RisuHelper 실모델 평가기 (임시)
 //@api 3.0
-//@version 1.3.0
+//@version 1.3.1
 
 /*
- * RisuHelper 20-Scenario Evaluator Plugin (temporary dev tool, v1.3.0)
+ * RisuHelper 20-Scenario Evaluator Plugin (temporary dev tool, v1.3.1)
  * License: GPL-3.0-only
  */
 (() => {
   'use strict';
   const __modules = {
   "src/version.js"(__require, __exports) {
-const VERSION = '1.3.0';
+const VERSION = '1.3.1';
 const PLUGIN_NAME = 'risuhelper';
 const STORAGE_KEY = 'risuhelper_state_v1';
 const PRESET_STORAGE_KEY = 'risuhelper_preset_v1';
@@ -16679,6 +16679,19 @@ function splitSearchTokens(query) {
   return tokens;
 }
 
+const DUSK_EXPLICIT_QUERY_RE = /dusk|더스크|루네|rune|memory\.|storage\.|lore\.|장기기억/i;
+
+function cachedRead(cache, key, loader) {
+  if (!(cache instanceof Map)) return loader();
+  if (cache.has(key)) return cache.get(key);
+  const promise = Promise.resolve().then(loader).catch((err) => {
+    cache.delete(key);
+    throw err;
+  });
+  cache.set(key, promise);
+  return promise;
+}
+
 /**
  * Fast, 0-token local unified discovery & full-text / regex search across character fields,
  * lorebooks (char/chat/module), Lua scripts, regex scripts, module fields, personas, active chat,
@@ -16697,6 +16710,7 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
   const maxMatches = Math.max(1, Math.min(40, Number(args.maxMatches) || 15));
   const contextChars = Math.max(80, Math.min(800, Number(args.contextChars) || 360));
   const maxPerItem = Math.max(1, Math.min(5, Number(args.maxPerItem) || 3));
+  const readCache = toolContext?._readCache instanceof Map ? toolContext._readCache : null;
   const charHint = { targetCharIndex: resolveCharIndexArg(args) };
   const chatHint = {
     targetCharIndex: resolveCharIndexArg(args),
@@ -16825,7 +16839,7 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
   // 3. Modules (metadata/fields, lorebook, Lua, regex)
   if (want('module') || want('lorebook') || want('scripts')) {
     try {
-      const { modules, permissionDenied } = await adapter.readModules();
+      const { modules, permissionDenied } = await cachedRead(readCache, 'modules', () => adapter.readModules());
       if (!permissionDenied && Array.isArray(modules)) {
         const targetModIdx = optionalInt(args.moduleIndex);
         const indices = targetModIdx !== undefined ? [targetModIdx] : modules.map((_, i) => i);
@@ -16894,7 +16908,7 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
   // 4. Personas (prompt + name/note metadata)
   if (want('persona')) {
     try {
-      const { personas, permissionDenied } = await adapter.readPersonas();
+      const { personas, permissionDenied } = await cachedRead(readCache, 'personas', () => adapter.readPersonas());
       if (!permissionDenied && Array.isArray(personas)) {
         personas.forEach((p, idx) => {
           if (!p) return;
@@ -16925,10 +16939,11 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
     });
   }
 
-  // 6. All characters catalog (0-token cross-character discovery; deep scan when allCharacters/scope='characters')
+  // 6. All characters catalog (cached per turn to avoid repeated full DB transfers)
   if (scope === 'all' || scanAllChars) {
     try {
-      const catRes = await adapter.readCharacterCatalog({ maxItems: 500 });
+      const catalogMax = scanAllChars ? 500 : 200;
+      const catRes = await cachedRead(readCache, `charCatalog:${catalogMax}`, () => adapter.readCharacterCatalog({ maxItems: catalogMax }));
       if (!catRes.permissionDenied && Array.isArray(catRes.catalog)) {
         for (const item of catRes.catalog) {
           if (!item) continue;
@@ -16950,7 +16965,7 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
         }
       }
       if (scanAllChars && typeof adapter.api?.getDatabase === 'function') {
-        const db = await adapter.api.getDatabase();
+        const db = await cachedRead(readCache, 'db:full', () => adapter.api.getDatabase());
         const chars = Array.isArray(db?.characters) ? db.characters : [];
         const scanLimit = Math.min(chars.length, 60);
         for (let ci = 0; ci < scanLimit; ci++) {
@@ -16991,7 +17006,7 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
   // 7. Allowed RisuAI global config keys & current values
   if (scope === 'all' || want('config') || want('settings')) {
     try {
-      const cfg = await adapter.readAllowedConfig();
+      const cfg = await cachedRead(readCache, 'allowedConfig', () => adapter.readAllowedConfig());
       if (cfg && typeof cfg === 'object') {
         for (const [key, val] of Object.entries(cfg)) {
           const valStr = typeof val === 'string' ? val : JSON.stringify(val);
@@ -17029,23 +17044,27 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
     }
   }
 
-  // 9. Dusk Atelier methods discovery (only when Dusk interop capability is active)
+  // 9. Dusk Atelier methods discovery (only when Dusk interop capability is active).
+  // In scope='all', require full phrase / all tokens / explicit Dusk keyword so generic words like
+  // "설정" or "목록" don't falsely surface Dusk methods and crowd out primary workspace skills.
   let matchedDuskMethods = [];
   if ((scope === 'all' || want('dusk')) && capabilities?.duskInterop) {
     try {
-      const manifest = await adapter.refreshDuskCapability();
+      const manifest = await cachedRead(readCache, 'duskManifest', () => adapter.refreshDuskCapability());
       if (manifest?.available && Array.isArray(manifest.methods)) {
         const qLower = query.toLowerCase();
         const qTokens = splitSearchTokens(query).map(t => t.toLowerCase());
+        const explicitDusk = scope === 'dusk' || DUSK_EXPLICIT_QUERY_RE.test(query);
         const duskHits = [];
         for (const m of manifest.methods) {
           const hay = `${m.name || ''} ${m.desc || ''} ${m.kind || ''}`.toLowerCase();
           const hit = primaryRegex
             ? (primaryRegex.lastIndex = 0, primaryRegex.test(`${m.name || ''} ${m.desc || ''}`))
-            : (hay.includes(qLower) || (qTokens.length > 1 && qTokens.some(t => hay.includes(t))));
+            : hay.includes(qLower) ||
+              (qTokens.length > 1 && (explicitDusk ? qTokens.some(t => hay.includes(t)) : qTokens.every(t => hay.includes(t))));
           if (hit) {
             duskHits.push({ name: m.name, kind: m.kind, desc: m.desc || '' });
-            if (scope === 'dusk' || scope === 'all') {
+            if (scope === 'dusk' || explicitDusk || hay.includes(qLower)) {
               addTarget(`${m.name} (${m.kind}): ${m.desc || ''}`, {
                 kind: 'dusk_method',
                 scope: 'dusk',
@@ -17061,7 +17080,7 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
     } catch {}
   }
 
-  const runPass = (passRegex, passNeedle) => {
+  const runPass = (passRegex, passNeedle, collectLimit = maxMatches) => {
     const passMatches = [];
     let passTotalMatches = 0;
     let passTotalMatchedItems = 0;
@@ -17091,10 +17110,10 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
       passTotalMatchedItems++;
       passTotalMatches += hitPositions.length;
 
-      if (passMatches.length >= maxMatches) return hitPositions.length;
+      if (passMatches.length >= collectLimit) return hitPositions.length;
       const lineStarts = computeLineStarts(src);
       const totalLines = lineStarts.length;
-      const takeCount = Math.min(maxPerItem, hitPositions.length, maxMatches - passMatches.length);
+      const takeCount = Math.min(maxPerItem, hitPositions.length, collectLimit - passMatches.length);
       let lastSnippetEnd = -1;
       for (let i = 0; i < takeCount; i++) {
         const hit = hitPositions[i];
@@ -17136,26 +17155,29 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
   };
 
   const needle = caseSensitive ? query : query.toLowerCase();
-  let passRes = runPass(primaryRegex, needle);
+  let passRes = runPass(primaryRegex, needle, maxMatches);
   let matchedByTokens = false;
   let fallbackTokens = [];
 
-  // Automatic multi-token fallback when exact phrase yields 0 hits (e.g. "호감도 상태창")
+  // Automatic multi-token fallback when exact phrase yields 0 hits (e.g. "호감도 상태창"):
+  // collect a broad candidate pool across ALL targets, rank by distinct matched tokens, then slice to maxMatches.
   if (!useRegex && passRes.matches.length === 0) {
     const tokens = splitSearchTokens(query);
     if (tokens.length >= 2) {
       const tokenRe = new RegExp(tokens.map(escapeRegExpLiteral).join('|'), caseSensitive ? 'g' : 'gi');
-      const tokenPass = runPass(tokenRe, '');
+      const candidateLimit = Math.max(maxMatches * 8, 120);
+      const tokenPass = runPass(tokenRe, '', candidateLimit);
       if (tokenPass.matches.length > 0) {
-        // Rank items matching more distinct query tokens first
         const lowerTokens = tokens.map(t => t.toLowerCase());
         tokenPass.matches.sort((a, b) => {
           const hayA = `${a.title || ''} ${a.snippet || ''}`.toLowerCase();
           const hayB = `${b.title || ''} ${b.snippet || ''}`.toLowerCase();
           const scoreA = lowerTokens.filter(t => hayA.includes(t)).length;
           const scoreB = lowerTokens.filter(t => hayB.includes(t)).length;
-          return scoreB - scoreA;
+          if (scoreB !== scoreA) return scoreB - scoreA;
+          return (b.matchCountInItem || 0) - (a.matchCountInItem || 0);
         });
+        tokenPass.matches = tokenPass.matches.slice(0, maxMatches);
         passRes = tokenPass;
         matchedByTokens = true;
         fallbackTokens = tokens;
@@ -17248,10 +17270,11 @@ function inferSkillsFromToolBatch(batch, capabilities = null) {
       continue;
     }
     if (tool === 'search_workspace') {
-      for (const s of res.matchedSkills || []) add(s?.id);
-      if (Array.isArray(res.matchedDuskMethods) && res.matchedDuskMethods.length > 0 && capabilities?.duskInterop) {
+      const isExplicitDusk = res.scope === 'dusk' || DUSK_EXPLICIT_QUERY_RE.test(String(res.query || ''));
+      if (isExplicitDusk && Array.isArray(res.matchedDuskMethods) && res.matchedDuskMethods.length > 0 && capabilities?.duskInterop) {
         add('dusk_interop');
       }
+      for (const s of res.matchedSkills || []) add(s?.id);
       for (const m of (res.matches || []).slice(0, 6)) {
         if (m.kind === 'lorebook') add('lorebook');
         else if (m.kind === 'lua' || m.kind === 'regex') add('scripts');
@@ -17262,7 +17285,13 @@ function inferSkillsFromToolBatch(batch, capabilities = null) {
           if (m.scope === 'characters') add('char_create_port');
           else add('char_fields');
         } else if (m.kind === 'character') add('char_create_port');
-        else if (m.kind === 'dusk_method' && capabilities?.duskInterop) add('dusk_interop');
+      }
+      if (!isExplicitDusk && Array.isArray(res.matchedDuskMethods) && res.matchedDuskMethods.length > 0 && capabilities?.duskInterop) {
+        const qTrim = String(res.query || '').trim().toLowerCase();
+        const matchedMethodName = qTrim.length >= 3 && res.matchedDuskMethods.some(m => String(m?.name || '').toLowerCase().includes(qTrim));
+        if (ordered.length === 0 || matchedMethodName) {
+          add('dusk_interop');
+        }
       }
     }
   }
@@ -17404,6 +17433,10 @@ async function executeReadTool(adapter, call, toolContext = {}, unlocks = null, 
  */
 async function executeReadToolBatch(adapter, calls = [], toolContext = {}) {
   const limited = (Array.isArray(calls) ? calls : []).slice(0, MAX_TOOLS_PER_CALL);
+  const batchToolContext = {
+    ...(toolContext || {}),
+    _readCache: toolContext?._readCache instanceof Map ? toolContext._readCache : new Map(),
+  };
   const unlocks = {
     skillIds: new Set(),
     fieldsShownFull: new Set(),
@@ -17412,7 +17445,7 @@ async function executeReadToolBatch(adapter, calls = [], toolContext = {}) {
   };
 
   const runs = await Promise.all(
-    limited.map(call => executeReadTool(adapter, call, toolContext, unlocks, { deferUnlocks: true }))
+    limited.map(call => executeReadTool(adapter, call, batchToolContext, unlocks, { deferUnlocks: true }))
   );
 
   // Format into size-bounded text blocks (strictly tagged as reference data, not instructions)
@@ -22652,6 +22685,17 @@ html, body {
   flex: 1;
 }
 
+.rh-continue-error {
+  width: 100%;
+  font-size: 11.5px;
+  color: var(--rh-err-text);
+  background: var(--rh-err-bg);
+  border: 1px solid var(--rh-err-border, var(--rh-border));
+  border-radius: 6px;
+  padding: 5px 8px;
+  line-height: 1.4;
+}
+
 .rh-btn-continue-loop {
   flex-shrink: 0;
 }
@@ -26378,6 +26422,52 @@ async function runStagedPipeline({
     }
   };
 
+  // 0. Guard: if prior discovery/continuation calls already reached limits.maxTotalCalls,
+  // abort immediately with an honest budget notice instead of executing 0 steps and reporting success.
+  if (callsUsed >= limits.maxTotalCalls) {
+    const budgetMsg =
+      `계획형 파이프라인 최대 호출 한도(${limits.maxTotalCalls}회)에 이미 도달해(현재 ${callsUsed}회 사용) ` +
+      'Step 2/Step 3을 실행할 수 없습니다. 설정의 "계획형 파이프라인 최대 호출"을 늘리거나 대상을 좁혀 다시 요청해 주세요.';
+    return {
+      rawReply: '',
+      parsed: {
+        prose: `⚠️ **계획형 파이프라인 중단** (${plan.goal})\n- ${budgetMsg}`,
+        proposals: [],
+        errors: [],
+        toolCalls: [],
+        toolErrors: [],
+        plan,
+        planErrors: [],
+      },
+      previewedProposals: [],
+      pinnedCtx: livePinnedCtx,
+      callsUsed,
+      maxCalls: limits.maxTotalCalls,
+      totalPromptChars,
+      steps,
+      toolRuns,
+      repairedCount: 0,
+      repairHistory: [],
+      loadedSkillIds: [],
+      fieldsShownFull: [...livePinnedCtx.fieldsShownFull],
+      greetingsShownFull: [...livePinnedCtx.greetingsShownFull],
+      itemsShownFull: [...livePinnedCtx.itemsShownFull],
+      pipeline: {
+        used: true,
+        mode: plan.mode,
+        goal: plan.goal,
+        cancelled: false,
+        partial: true,
+        abortedError: budgetMsg,
+        step2Executed: 0,
+        step3Executed: 0,
+        plannedStep2: Array.isArray(plan.step2Tasks) ? plan.step2Tasks.length : 0,
+        plannedStep3: Array.isArray(plan.step3Tasks) ? plan.step3Tasks.length : (plan.step3Estimate || 0),
+        rollingSummaryChars: rollingSummary.length,
+      },
+    };
+  }
+
   // 1. Resolve target & deterministic chunks for `chunked_rewrite`
   let targetInfo = null;
   let chunks = [];
@@ -26404,6 +26494,9 @@ async function runStagedPipeline({
   // Reserve budget so Step 2 cannot starve all of Step 3 when Step 3 count is already known
   if (plan.mode === 'chunked_rewrite' && step2Tasks.length + chunks.length > maxRemainingAfterStep1) {
     step2Tasks = step2Tasks.slice(0, Math.max(0, maxRemainingAfterStep1 - chunks.length));
+  }
+  if (plan.mode === 'batch_proposals' && step3Tasks.length > 0 && step2Tasks.length + step3Tasks.length > maxRemainingAfterStep1) {
+    step2Tasks = step2Tasks.slice(0, Math.max(0, maxRemainingAfterStep1 - Math.min(step3Tasks.length, maxRemainingAfterStep1)));
   }
 
   const initialEstimatedStep3 = plan.mode === 'chunked_rewrite'
@@ -26758,6 +26851,17 @@ async function runStagedPipeline({
 
   // 5. Compose concise Korean summary prose
   const plannedStep3Total = plan.mode === 'chunked_rewrite' ? chunks.length : step3Tasks.length;
+  const zeroStep3DueToBudget = !abortedError && plan.mode === 'batch_proposals' && remainingForStep3 <= 0 && (
+    (Array.isArray(dynamicStep3FromStep2) && dynamicStep3FromStep2.length > 0) ||
+    (Array.isArray(plan.step3Tasks) && plan.step3Tasks.length > 0)
+  );
+  if (zeroStep3DueToBudget) {
+    partial = true;
+    abortedError = `최대 파이프라인 호출 한도(${limits.maxTotalCalls}회)에 도달해 Step 3 제안 생성 단계를 실행하지 못했습니다. 설정의 "계획형 파이프라인 최대 호출"을 늘려 다시 시도해 주세요.`;
+  } else if (!partial && !abortedError && step2Executed === 0 && step3Executed === 0) {
+    partial = true;
+    abortedError = '실행 가능한 Step 2/Step 3 작업이 없어 파이프라인이 실행되지 않았습니다.';
+  }
   const proseParts = [];
   if (partial || abortedError) {
     proseParts.push(
@@ -26980,6 +27084,10 @@ async function runAgentLoop({
   let prevFailedRawReply = null;
   let lastSourceExcerpt = String(currentSourceExcerpt || '');
   let nextPhase = _resumeMeta?.initialPhase || 'initial';
+  const loopToolContext = {
+    ...(toolContext || {}),
+    _readCache: toolContext?._readCache instanceof Map ? toolContext._readCache : new Map(),
+  };
 
   // Optional 2-Tier routing: run intermediate discovery turns on discoveryModelOptions (e.g. submodel)
   // and synthesize final answer/proposals on main modelOptions, with automatic fallback on error.
@@ -27194,7 +27302,7 @@ async function runAgentLoop({
         label: `${displayCall + 1}/${displayMaxCalls} · ${summaryLabel} 조회 중...`,
       });
 
-      const batch = await executeReadToolBatch(adapter, parsed.toolCalls, toolContext);
+      const batch = await executeReadToolBatch(adapter, parsed.toolCalls, loopToolContext);
       throwIfCancelled(job);
 
       for (const id of batch.loadedSkillIds || []) {
@@ -27247,13 +27355,12 @@ async function runAgentLoop({
       continue;
     }
 
-    // Branch T: 2-Tier handoff — discovery model finished gathering data (or drafted a proposal/error);
-    // escalate cleanly to main model for high-quality final synthesis without polluting message history.
+    // Branch T: 2-Tier handoff — whenever the discovery model stops requesting tools,
+    // escalate cleanly to the main model so EVERY final answer & proposal is authored by main model.
     if (
       useDiscoveryThisCall &&
       parsed.toolCalls.length === 0 &&
-      localCall < budget &&
-      (toolRuns.length > 0 || parsed.proposals.length > 0 || parsed.errors.length > 0)
+      localCall < budget
     ) {
       steps.push({
         call: displayCall,
@@ -27492,6 +27599,10 @@ async function continueAgentLoop({
   let lastSourceExcerpt = String(continuation.lastSourceExcerpt || '');
   let prevToolSig = continuation.prevToolSig ?? null;
   let initialPhase = 'analyze';
+  const contToolContext = {
+    ...(toolContext || {}),
+    _readCache: toolContext?._readCache instanceof Map ? toolContext._readCache : new Map(),
+  };
 
   throwIfCancelled(job);
 
@@ -27508,7 +27619,7 @@ async function continueAgentLoop({
       label: `${callOffset + 1}/${nextDisplayMax} · ${summaryLabel} 이어서 조회 중...`,
     });
 
-    const batch = await executeReadToolBatch(adapter, continuation.pendingToolCalls, toolContext);
+    const batch = await executeReadToolBatch(adapter, continuation.pendingToolCalls, contToolContext);
     throwIfCancelled(job);
 
     for (const id of batch.loadedSkillIds || []) {
@@ -27603,7 +27714,7 @@ async function continueAgentLoop({
     pipelineLimits,
     confirmLargePlan,
     onConfirmPlan,
-    toolContext,
+    toolContext: contToolContext,
     onProgress,
     _resumeMeta: {
       callOffset,
@@ -30755,6 +30866,45 @@ function buildTargetPickerItems(catalog = [], query = '', maxItems = 8) {
   return scored.slice(0, maxItems).map(x => x.item);
 }
 
+const KOREAN_PARTICLE_SUFFIX_RE = /(?:에서|으로|이랑|까지|부터|한테|처럼|하고|보다|마저|조차|이나|은|는|이|가|을|를|의|도|만|에|로|와|과|랑)$/;
+
+function stripTrailingPunctuation(raw) {
+  let s = String(raw ?? '').trim();
+  while (s.length > 0) {
+    const ch = s[s.length - 1];
+    if ('.,:;!?~"\'”’」』】]'.includes(ch)) {
+      s = s.slice(0, -1);
+      continue;
+    }
+    if (ch === ')' && !s.includes('(')) {
+      s = s.slice(0, -1);
+      continue;
+    }
+    break;
+  }
+  return s;
+}
+
+function stripKoreanParticle(str) {
+  const s = String(str ?? '');
+  const stripped = s.replace(KOREAN_PARTICLE_SUFFIX_RE, '');
+  return stripped.length > 0 ? stripped : s;
+}
+
+function findIndexByNameQuery(list, nameQuery, textFn) {
+  const tryMatch = (q) => {
+    if (!q) return -1;
+    return list.findIndex(item => item && textFn(item).toLowerCase().includes(q));
+  };
+  const exact = tryMatch(nameQuery);
+  if (exact !== -1) return exact;
+  const trimmed = stripKoreanParticle(nameQuery);
+  if (trimmed && trimmed !== nameQuery) {
+    return tryMatch(trimmed);
+  }
+  return -1;
+}
+
 /**
  * Extracts explicitly invoked `/skill_id` (or `/한글라벨`) directives from user input
  * so Call 1 immediately pre-loads those L2 skills with 0 `load_skill` round-trips.
@@ -30773,21 +30923,30 @@ function extractSlashSkillIds(userInput, capabilities = null) {
   const re = /(?:^|\s)\/([A-Za-z0-9_가-힣-]+)/g;
   let m;
   while ((m = re.exec(raw)) !== null) {
-    const token = m[1].trim();
-    if (!token) continue;
-    const direct = resolveDirectSkillId(token);
-    if (direct) {
-      add(direct);
-      continue;
+    const rawToken = m[1].trim();
+    if (!rawToken) continue;
+    const candidates = [rawToken];
+    const stripped = stripKoreanParticle(rawToken);
+    if (stripped && stripped !== rawToken) candidates.push(stripped);
+
+    let matched = false;
+    for (const token of candidates) {
+      const direct = resolveDirectSkillId(token);
+      if (direct) {
+        add(direct);
+        matched = true;
+        break;
+      }
+      const norm = token.toLowerCase().replace(/[\s_-]+/g, '');
+      const byLabel = catalog.find(s => String(s.label || '').toLowerCase().replace(/[\s·_-]+/g, '') === norm);
+      if (byLabel) {
+        add(byLabel.id);
+        matched = true;
+        break;
+      }
     }
-    const norm = token.toLowerCase().replace(/[\s_-]+/g, '');
-    const byLabel = catalog.find(s => String(s.label || '').toLowerCase().replace(/[\s·_-]+/g, '') === norm);
-    if (byLabel) {
-      add(byLabel.id);
-      continue;
-    }
-    if (token.length >= 2) {
-      const fuzzy = findMatchingSkills(token, capabilities, 2);
+    if (!matched && stripped.length >= 2) {
+      const fuzzy = findMatchingSkills(stripped, capabilities, 2);
       if (fuzzy.length === 1) add(fuzzy[0].id);
     }
   }
@@ -30796,24 +30955,26 @@ function extractSlashSkillIds(userInput, capabilities = null) {
 
 function clipMentionContent(text, maxChars) {
   const src = String(text ?? '');
-  if (src.length <= maxChars) {
+  const limit = Math.max(0, Number(maxChars) || 0);
+  if (src.length <= limit) {
     return { content: src, truncated: false, totalChars: src.length };
   }
   return {
-    content: src.slice(0, maxChars),
+    content: src.slice(0, limit),
     truncated: true,
     totalChars: src.length,
   };
 }
 
 /**
- * Parses `@target` mentions in user input and pre-reads their verbatim content/metadata locally
- * (0 LLM calls, 100% Read-Only) so Call 1 can analyze or emit proposals directly.
+ * Parses `@target` mentions in user input (tolerating Korean particles like `@desc를`,
+ * `@로어북#1(세계관)을`, `@로어북#1(세계관).`, `@모듈:상태창에서`) and pre-reads their verbatim
+ * content/metadata locally (0 LLM calls, 100% Read-Only) within both per-target and total char caps.
  */
 async function resolveAtMentions(
   userInput,
   adapter,
-  { maxCharsPerTarget = 8000, maxTargets = 4 } = {}
+  { maxCharsPerTarget = 8000, maxTotalChars = 24000, maxTargets = 4 } = {}
 ) {
   const raw = String(userInput ?? '');
   const result = {
@@ -30829,26 +30990,40 @@ async function resolveAtMentions(
     if (id && !result.skillIds.includes(id)) result.skillIds.push(id);
   };
   const seenKeys = new Set();
+  let remainingTotalChars = Math.max(1000, Number(maxTotalChars) || 24000);
+
+  const clipWithinBudget = (text) => {
+    const cap = Math.min(maxCharsPerTarget, remainingTotalChars);
+    const clipped = clipMentionContent(text, cap);
+    remainingTotalChars = Math.max(0, remainingTotalChars - clipped.content.length);
+    return clipped;
+  };
 
   const tokenRe = /(?:^|\s)(@[^\s,;!?]+)/g;
   let m;
-  while ((m = tokenRe.exec(raw)) !== null && result.mentions.length < maxTargets) {
-    const token = m[1].replace(/[.)]+$/, (tail) => (m[1].includes('(') && tail === ')' ? ')' : ''));
-    const body = token.slice(1);
+  while ((m = tokenRe.exec(raw)) !== null && result.mentions.length < maxTargets && remainingTotalChars >= 200) {
+    const cleanedToken = stripTrailingPunctuation(m[1]);
+    const body = cleanedToken.slice(1);
     if (!body) continue;
 
-    // 1. Direct field / lua / config shortcuts (e.g. @desc, @systemPrompt, @authorNote, @lua, @config)
-    const lowerBody = body.toLowerCase();
-    if (lowerBody === 'config' || lowerBody === '설정') {
+    // 1. Direct field / lua / config shortcuts (tolerating trailing Korean particles like @desc를, @config의)
+    const bodyStripped = stripKoreanParticle(body);
+    const shortcutCandidates = bodyStripped !== body ? [body, bodyStripped] : [body];
+
+    const matchedConfig = shortcutCandidates.some(c => {
+      const l = c.toLowerCase();
+      return l === 'config' || l === '설정';
+    });
+    if (matchedConfig) {
       const dedupeKey = 'config';
       if (seenKeys.has(dedupeKey)) continue;
       seenKeys.add(dedupeKey);
       try {
         const cfg = await adapter.readAllowedConfig();
         if (cfg) {
-          const clipped = clipMentionContent(JSON.stringify(cfg, null, 2), maxCharsPerTarget);
+          const clipped = clipWithinBudget(JSON.stringify(cfg, null, 2));
           result.mentions.push({
-            token,
+            token: `@${bodyStripped}`,
             kind: 'config',
             label: 'RisuAI 허용 설정값 (@config)',
             meta: {},
@@ -30860,7 +31035,11 @@ async function resolveAtMentions(
       continue;
     }
 
-    if (lowerBody === 'lua' || lowerBody === '루아') {
+    const matchedLua = shortcutCandidates.some(c => {
+      const l = c.toLowerCase();
+      return l === 'lua' || l === '루아';
+    });
+    if (matchedLua) {
       const dedupeKey = 'char_lua';
       if (seenKeys.has(dedupeKey)) continue;
       seenKeys.add(dedupeKey);
@@ -30868,24 +31047,28 @@ async function resolveAtMentions(
         const { char, charIndex } = await adapter.readActiveCharacter();
         if (char) {
           const lua = extractLuaFromTriggers(char.triggerscript);
-          const clipped = clipMentionContent(lua.code || '', maxCharsPerTarget);
+          const clipped = clipWithinBudget(lua.code || '');
+          const unlockItemKey = !clipped.truncated ? buildShownItemKey('lua', { scope: 'character', charIndex }) : null;
           result.mentions.push({
-            token,
+            token: `@${bodyStripped}`,
             kind: 'lua',
             label: `현재 캐릭터 Lua 트리거 (${char.name || '(무제)'})`,
             meta: { scope: 'character', charIndex },
             ...clipped,
+            ...(unlockItemKey ? { _unlock: { itemKey: unlockItemKey } } : {}),
           });
-          if (!clipped.truncated) {
-            result.itemsShownFull.push(buildShownItemKey('lua', { scope: 'character', charIndex }));
-          }
+          if (unlockItemKey) result.itemsShownFull.push(unlockItemKey);
           addSkill('scripts');
         }
       } catch {}
       continue;
     }
 
-    const mappedField = FIELD_ALIASES[lowerBody] || (ALLOWED_CHAR_FIELDS.includes(body) ? body : null);
+    let mappedField = null;
+    for (const c of shortcutCandidates) {
+      mappedField = FIELD_ALIASES[c.toLowerCase()] || (ALLOWED_CHAR_FIELDS.includes(c) ? c : null);
+      if (mappedField) break;
+    }
     if (mappedField) {
       const dedupeKey = `field:${mappedField}`;
       if (seenKeys.has(dedupeKey)) continue;
@@ -30894,34 +31077,38 @@ async function resolveAtMentions(
         if (mappedField === AUTHOR_NOTE_FIELD) {
           const { chat, charIndex, chatIndex } = await adapter.readActiveChat();
           if (chat) {
-            const clipped = clipMentionContent(chat.note || '', maxCharsPerTarget);
+            const clipped = clipWithinBudget(chat.note || '');
+            const unlockField = !clipped.truncated ? AUTHOR_NOTE_FIELD : null;
             result.mentions.push({
-              token,
+              token: `@${mappedField}`,
               kind: 'authorNote',
               label: `작가의 노트 (${chatName(chat, chatIndex)})`,
               meta: { field: AUTHOR_NOTE_FIELD, charIndex, chatIndex },
               ...clipped,
+              ...(unlockField ? { _unlock: { field: unlockField } } : {}),
             });
-            if (!clipped.truncated) result.fieldsShownFull.push(AUTHOR_NOTE_FIELD);
+            if (unlockField) result.fieldsShownFull.push(unlockField);
             addSkill('char_fields');
           }
         } else {
           const { char, charIndex } = await adapter.readActiveCharacter();
           if (char) {
             const val = mappedField === 'depthPrompt' ? (char.depth_prompt?.prompt || '') : (char[mappedField] || '');
-            const clipped = clipMentionContent(val, maxCharsPerTarget);
+            const clipped = clipWithinBudget(val);
             const metaLabel = CHAR_FIELD_META[mappedField]?.label || mappedField;
+            const unlock = !clipped.truncated
+              ? (mappedField === 'firstMessage' ? { greetingIndex: -1 } : { field: mappedField })
+              : null;
             result.mentions.push({
-              token,
+              token: `@${mappedField}`,
               kind: mappedField === 'firstMessage' ? 'greeting' : 'char_field',
               label: `${metaLabel} (${char.name || '(무제)'})`,
               meta: { field: mappedField, charIndex },
               ...clipped,
+              ...(unlock ? { _unlock: unlock } : {}),
             });
-            if (!clipped.truncated) {
-              if (mappedField === 'firstMessage') result.greetingsShownFull.push(-1);
-              else result.fieldsShownFull.push(mappedField);
-            }
+            if (unlock?.greetingIndex === -1) result.greetingsShownFull.push(-1);
+            else if (unlock?.field) result.fieldsShownFull.push(unlock.field);
             addSkill(mappedField === 'firstMessage' ? 'greetings' : 'char_fields');
           }
         }
@@ -30929,13 +31116,22 @@ async function resolveAtMentions(
       continue;
     }
 
-    // 2. Indexed or named category mentions: @로어북#1(제목), @모듈#2, @캐릭터:에밀리아, etc.
-    const catMatch = body.match(/^(로어북|lorebook|채팅로어북|정규식|regex|모듈|module|페르소나|persona|채팅|chat|캐릭터|character)(?:#(\d+)(?:\([^)]*\))?|:(.+))$/i);
-    if (!catMatch) continue;
-    const rawCat = catMatch[1].toLowerCase();
-    const index1 = catMatch[2] ? Number(catMatch[2]) : null;
-    const nameQuery = catMatch[3] ? String(catMatch[3]).trim().toLowerCase() : '';
+    // 2. Indexed or named category mentions:
+    //    - `@로어북#1(제목)을`, `@로어북#1(제목).`, `@모듈#2에서`, `@캐릭터:에밀리아의`
+    let catMatch = body.match(/^(로어북|lorebook|채팅로어북|정규식|regex|모듈|module|페르소나|persona|채팅|chat|캐릭터|character)#(\d+)(\([^)]*\))?(?:[가-힣.,:;!?~"'”’」』】\]]*)?$/i);
+    let namedMatch = null;
+    if (!catMatch) {
+      namedMatch = body.match(/^(로어북|lorebook|채팅로어북|정규식|regex|모듈|module|페르소나|persona|채팅|chat|캐릭터|character):(.+)$/i);
+    }
+    if (!catMatch && !namedMatch) continue;
+
+    const rawCat = (catMatch ? catMatch[1] : namedMatch[1]).toLowerCase();
+    const index1 = catMatch ? Number(catMatch[2]) : null;
+    const nameQuery = namedMatch ? String(namedMatch[2]).trim().toLowerCase() : '';
     const idx0 = Number.isInteger(index1) && index1 >= 1 ? index1 - 1 : null;
+    const canonicalToken = catMatch
+      ? `@${catMatch[1]}#${catMatch[2]}${catMatch[3] || ''}`
+      : cleanedToken;
 
     if (rawCat === '로어북' || rawCat === 'lorebook' || rawCat === '채팅로어북') {
       const isChatLore = rawCat === '채팅로어북';
@@ -30953,24 +31149,24 @@ async function resolveAtMentions(
         }
         let targetIdx = idx0;
         if (targetIdx === null && nameQuery) {
-          targetIdx = list.findIndex(e => e && e.mode !== 'folder' && `${e.comment || ''} ${e.key || ''}`.toLowerCase().includes(nameQuery));
+          targetIdx = findIndexByNameQuery(list, nameQuery, e => (e.mode === 'folder' ? '' : `${e.comment || ''} ${e.key || ''}`));
         }
         if (targetIdx !== null && targetIdx >= 0 && list[targetIdx] && list[targetIdx].mode !== 'folder') {
           const dedupeKey = `lore:${ownerMeta.scope}:${targetIdx}`;
           if (seenKeys.has(dedupeKey)) continue;
           seenKeys.add(dedupeKey);
           const entry = list[targetIdx];
-          const clipped = clipMentionContent(entry.content || '', maxCharsPerTarget);
+          const clipped = clipWithinBudget(entry.content || '');
+          const unlockItemKey = !clipped.truncated ? buildShownItemKey('lorebook', { ...ownerMeta, loreIndex: targetIdx }) : null;
           result.mentions.push({
-            token,
+            token: canonicalToken,
             kind: 'lorebook',
             label: `${isChatLore ? '채팅 ' : ''}로어북 #${targetIdx + 1} "${entry.comment || '(무제)'}"`,
             meta: { ...ownerMeta, loreIndex: targetIdx, key: entry.key || '', alwaysActive: Boolean(entry.alwaysActive) },
             ...clipped,
+            ...(unlockItemKey ? { _unlock: { itemKey: unlockItemKey } } : {}),
           });
-          if (!clipped.truncated) {
-            result.itemsShownFull.push(buildShownItemKey('lorebook', { ...ownerMeta, loreIndex: targetIdx }));
-          }
+          if (unlockItemKey) result.itemsShownFull.push(unlockItemKey);
           addSkill('lorebook');
         }
       } catch {}
@@ -30983,7 +31179,7 @@ async function resolveAtMentions(
         const list = Array.isArray(char?.customscript) ? char.customscript : [];
         let targetIdx = idx0;
         if (targetIdx === null && nameQuery) {
-          targetIdx = list.findIndex(r => r && `${r.comment || ''} ${r.in || ''}`.toLowerCase().includes(nameQuery));
+          targetIdx = findIndexByNameQuery(list, nameQuery, r => `${r.comment || ''} ${r.in || ''}`);
         }
         if (targetIdx !== null && targetIdx >= 0 && list[targetIdx]) {
           const dedupeKey = `regex:${targetIdx}`;
@@ -30991,17 +31187,17 @@ async function resolveAtMentions(
           seenKeys.add(dedupeKey);
           const r = list[targetIdx];
           const text = `comment: ${r.comment || ''}\ntype: ${r.type || 'editdisplay'}\nflag: ${r.flag || ''}\nIN:\n${r.in || ''}\nOUT:\n${r.out || ''}`;
-          const clipped = clipMentionContent(text, maxCharsPerTarget);
+          const clipped = clipWithinBudget(text);
+          const unlockItemKey = !clipped.truncated ? buildShownItemKey('regex', { scope: 'character', charIndex, regexIndex: targetIdx }) : null;
           result.mentions.push({
-            token,
+            token: canonicalToken,
             kind: 'regex',
             label: `캐릭터 정규식 #${targetIdx + 1} "${r.comment || '(무제)'}"`,
             meta: { scope: 'character', charIndex, regexIndex: targetIdx },
             ...clipped,
+            ...(unlockItemKey ? { _unlock: { itemKey: unlockItemKey } } : {}),
           });
-          if (!clipped.truncated) {
-            result.itemsShownFull.push(buildShownItemKey('regex', { scope: 'character', charIndex, regexIndex: targetIdx }));
-          }
+          if (unlockItemKey) result.itemsShownFull.push(unlockItemKey);
           addSkill('scripts');
         }
       } catch {}
@@ -31014,7 +31210,7 @@ async function resolveAtMentions(
         if (!permissionDenied && Array.isArray(modules)) {
           let targetIdx = idx0;
           if (targetIdx === null && nameQuery) {
-            targetIdx = modules.findIndex(mod => mod && `${mod.name || ''} ${mod.namespace || ''}`.toLowerCase().includes(nameQuery));
+            targetIdx = findIndexByNameQuery(modules, nameQuery, mod => `${mod.name || ''} ${mod.namespace || ''}`);
           }
           if (targetIdx !== null && targetIdx >= 0 && modules[targetIdx]) {
             const dedupeKey = `module:${targetIdx}`;
@@ -31036,9 +31232,9 @@ async function resolveAtMentions(
               hasLua: Boolean(lua.code),
               ...(lua.code ? { luaPreview: lua.code.slice(0, 1600) } : {}),
             };
-            const clipped = clipMentionContent(JSON.stringify(summaryObj, null, 2), maxCharsPerTarget);
+            const clipped = clipWithinBudget(JSON.stringify(summaryObj, null, 2));
             result.mentions.push({
-              token,
+              token: canonicalToken,
               kind: 'module',
               label: `모듈 #${targetIdx + 1} "${mod.name || '(무제)'}"`,
               meta: { scope: 'module', moduleIndex: targetIdx },
@@ -31058,24 +31254,24 @@ async function resolveAtMentions(
         if (!permissionDenied && Array.isArray(personas)) {
           let targetIdx = idx0;
           if (targetIdx === null && nameQuery) {
-            targetIdx = personas.findIndex(p => p && `${p.name || ''} ${p.note || ''}`.toLowerCase().includes(nameQuery));
+            targetIdx = findIndexByNameQuery(personas, nameQuery, p => `${p.name || ''} ${p.note || ''}`);
           }
           if (targetIdx !== null && targetIdx >= 0 && personas[targetIdx]) {
             const dedupeKey = `persona:${targetIdx}`;
             if (seenKeys.has(dedupeKey)) continue;
             seenKeys.add(dedupeKey);
             const p = personas[targetIdx];
-            const clipped = clipMentionContent(p.personaPrompt || '', maxCharsPerTarget);
+            const clipped = clipWithinBudget(p.personaPrompt || '');
+            const unlockItemKey = !clipped.truncated ? buildShownItemKey('persona', { personaIndex: targetIdx }) : null;
             result.mentions.push({
-              token,
+              token: canonicalToken,
               kind: 'persona',
               label: `페르소나 #${targetIdx + 1} "${p.name || '(무제)'}"`,
               meta: { personaIndex: targetIdx, note: p.note || '' },
               ...clipped,
+              ...(unlockItemKey ? { _unlock: { itemKey: unlockItemKey } } : {}),
             });
-            if (!clipped.truncated) {
-              result.itemsShownFull.push(buildShownItemKey('persona', { personaIndex: targetIdx }));
-            }
+            if (unlockItemKey) result.itemsShownFull.push(unlockItemKey);
             addSkill('persona');
           }
         }
@@ -31089,7 +31285,8 @@ async function resolveAtMentions(
         const chats = char ? listChats(char, curIdx ?? char.chatPage ?? 0) : [];
         let targetChat = idx0 !== null ? chats.find(c => c.index === idx0) : null;
         if (!targetChat && nameQuery) {
-          targetChat = chats.find(c => String(c.name || '').toLowerCase().includes(nameQuery));
+          const ci = findIndexByNameQuery(chats, nameQuery, c => String(c.name || ''));
+          if (ci !== -1) targetChat = chats[ci];
         }
         if (targetChat) {
           const dedupeKey = `chat:${targetChat.index}`;
@@ -31100,15 +31297,15 @@ async function resolveAtMentions(
           if (isColdStoredChat(rawChat)) {
             bodyText = '(콜드 스토리지 보관 중인 채팅 — RisuAI에서 먼저 열어야 내용을 읽을 수 있습니다.)';
           } else {
-            const tailMsgs = (rawChat?.message || []).slice(-8).map((msg, i) => `[${msg.role || 'unknown'}] ${String(msg.data || '').slice(0, 600)}`);
+            const tailMsgs = (rawChat?.message || []).slice(-8).map((msg) => `[${msg.role || 'unknown'}] ${String(msg.data || '').slice(0, 600)}`);
             bodyText = [
               rawChat?.note ? `작가의 노트: ${rawChat.note.slice(0, 800)}` : '',
               tailMsgs.length ? `최근 메시지 (${tailMsgs.length}건):\n${tailMsgs.join('\n---\n')}` : '(메시지 없음)',
             ].filter(Boolean).join('\n\n');
           }
-          const clipped = clipMentionContent(bodyText, maxCharsPerTarget);
+          const clipped = clipWithinBudget(bodyText);
           result.mentions.push({
-            token,
+            token: canonicalToken,
             kind: 'chat',
             label: `채팅 #${targetChat.index + 1} "${targetChat.name}"`,
             meta: { charIndex, chatIndex: targetChat.index, messages: targetChat.messages },
@@ -31126,7 +31323,8 @@ async function resolveAtMentions(
         if (!cat.permissionDenied && Array.isArray(cat.catalog)) {
           let entry = idx0 !== null ? cat.catalog.find(c => c.charIndex === idx0) : null;
           if (!entry && nameQuery) {
-            entry = cat.catalog.find(c => `${c.name || ''} ${c.nickname || ''}`.toLowerCase().includes(nameQuery));
+            const ci = findIndexByNameQuery(cat.catalog, nameQuery, c => `${c.name || ''} ${c.nickname || ''}`);
+            if (ci !== -1) entry = cat.catalog[ci];
           }
           if (entry) {
             const dedupeKey = `character:${entry.charIndex}`;
@@ -31149,9 +31347,9 @@ async function resolveAtMentions(
                 }, null, 2);
               }
             } catch {}
-            const clipped = clipMentionContent(detailText, maxCharsPerTarget);
+            const clipped = clipWithinBudget(detailText);
             result.mentions.push({
-              token,
+              token: canonicalToken,
               kind: 'character',
               label: `캐릭터 #${entry.charIndex + 1} "${entry.name || '(무제)'}"`,
               meta: { targetCharIndex: entry.charIndex, current: Boolean(entry.current) },
@@ -31373,11 +31571,11 @@ function serializeMessageForStorage(msg) {
       maxCalls: Number(msg.loopMeta.maxCalls) || 3,
       totalPromptChars: Number(msg.loopMeta.totalPromptChars) || 0,
       repairedCount: Number(msg.loopMeta.repairedCount) || 0,
-      toolRuns: Array.isArray(msg.loopMeta.toolRuns) ? msg.loopMeta.toolRuns.slice(0, 20) : [],
-      repairHistory: Array.isArray(msg.loopMeta.repairHistory) ? msg.loopMeta.repairHistory.slice(0, 6) : [],
-      budgetTrimmedNotes: Array.isArray(msg.loopMeta.budgetTrimmedNotes) ? msg.loopMeta.budgetTrimmedNotes.slice(0, 5) : [],
-      loadedSkillIds: Array.isArray(msg.loopMeta.loadedSkillIds) ? msg.loopMeta.loadedSkillIds.slice(0, 10) : [],
-      autoAttachedSkillIds: Array.isArray(msg.loopMeta.autoAttachedSkillIds) ? msg.loopMeta.autoAttachedSkillIds.slice(0, 10) : [],
+      toolRuns: Array.isArray(msg.loopMeta.toolRuns) ? msg.loopMeta.toolRuns.slice(0, 48) : [],
+      repairHistory: Array.isArray(msg.loopMeta.repairHistory) ? msg.loopMeta.repairHistory.slice(0, 12) : [],
+      budgetTrimmedNotes: Array.isArray(msg.loopMeta.budgetTrimmedNotes) ? msg.loopMeta.budgetTrimmedNotes.slice(0, 8) : [],
+      loadedSkillIds: Array.isArray(msg.loopMeta.loadedSkillIds) ? msg.loopMeta.loadedSkillIds.slice(0, 16) : [],
+      autoAttachedSkillIds: Array.isArray(msg.loopMeta.autoAttachedSkillIds) ? msg.loopMeta.autoAttachedSkillIds.slice(0, 16) : [],
       twoTier: msg.loopMeta.twoTier ? { ...msg.loopMeta.twoTier } : null,
       pipeline: msg.loopMeta.pipeline ? { ...msg.loopMeta.pipeline } : null,
     };
@@ -34279,18 +34477,18 @@ class RisuHelperApp {
     const capabilities = this.adapter.getCapabilities();
 
     // Feature ⑤: Pre-load explicit `/skill` directives and `@target` workspace mentions (0 LLM calls)
+    const reqBudget = Number(this.settings.maxRequestChars) || DEFAULT_MAX_REQUEST_CHARS;
+    const mentionTotalBudget = Math.min(24000, Math.max(4000, Math.floor(reqBudget * 0.35)));
     const slashSkillIds = extractSlashSkillIds(userInput, capabilities);
     const atResolved = await resolveAtMentions(userInput, this.adapter, {
       maxCharsPerTarget: Math.min(this.settings.maxContentChars || 12000, 12000),
+      maxTotalChars: mentionTotalBudget,
       maxTargets: 4,
     }).catch(() => ({ mentions: [], skillIds: [], fieldsShownFull: [], greetingsShownFull: [], itemsShownFull: [] }));
 
     if (atResolved.mentions.length > 0) {
       extraContext.pinnedMentions = atResolved.mentions;
     }
-    const mergedFieldsFull = [...new Set([...(extraContext.fieldsShownFull || []), ...(atResolved.fieldsShownFull || [])])];
-    const mergedGreetingsFull = [...new Set([...(extraContext.greetingsShownFull || []), ...(atResolved.greetingsShownFull || [])])];
-    const mergedItemsFull = [...new Set([...(extraContext.itemsShownFull || []), ...(atResolved.itemsShownFull || [])])];
     const extraSkillIds = [...new Set([...slashSkillIds, ...(atResolved.skillIds || [])])];
 
     const attachHints = userAttachments.length > 0 ? extractAttachmentRoutingHints(userAttachments) : '';
@@ -34348,10 +34546,47 @@ class RisuHelperApp {
       history: effectiveHistory,
       maxHistoryTurns: this.settings.maxHistoryTurns,
     });
-    assembled.greetingsShownFull = mergedGreetingsFull;
-    assembled.fieldsShownFull = mergedFieldsFull;
-    assembled.itemsShownFull = mergedItemsFull;
-    assembled.contentTruncated = Boolean(extraContext.contentTruncated);
+
+    // Reconcile full-text overwrite-guard unlocks against the FINAL budget-enforced prompt text.
+    // If enforceRequestCharBudget truncated the system prompt, drop any full-text unlock whose
+    // verbatim content did not survive in the outgoing payload so full overwrite remains blocked.
+    const finalOutgoingMessages = Array.isArray(assembled.messages) && assembled.messages.length > 0
+      ? assembled.messages
+      : directMessages;
+    const finalPromptText = finalOutgoingMessages
+      .filter(m => m && (m.role === 'system' || m.role === 'user'))
+      .map(m => String(m.content ?? ''))
+      .join('\n');
+    const budgetTrimmedSystem = String(directMessages?.[0]?.content ?? '').includes('어시스턴트 요청 한도');
+
+    const verifiedFieldsFull = new Set(budgetTrimmedSystem ? [] : (extraContext.fieldsShownFull || []));
+    const verifiedGreetingsFull = new Set(budgetTrimmedSystem ? [] : (extraContext.greetingsShownFull || []));
+    const verifiedItemsFull = new Set(budgetTrimmedSystem ? [] : (extraContext.itemsShownFull || []));
+
+    for (const mention of atResolved.mentions || []) {
+      if (!mention || mention.truncated || !mention._unlock) continue;
+      const headerMarker = String(mention.label || mention.token || '');
+      const contentText = String(mention.content ?? '');
+      const survived = (!headerMarker || finalPromptText.includes(headerMarker))
+        && (!contentText || finalPromptText.includes(contentText));
+      if (!survived) continue;
+      if (mention._unlock.field) verifiedFieldsFull.add(mention._unlock.field);
+      if (Number.isInteger(mention._unlock.greetingIndex)) verifiedGreetingsFull.add(mention._unlock.greetingIndex);
+      if (mention._unlock.itemKey) verifiedItemsFull.add(mention._unlock.itemKey);
+    }
+
+    let contentTruncated = Boolean(extraContext.contentTruncated);
+    if (budgetTrimmedSystem) {
+      const snapText = String(this.activeSnapshot?.text ?? '');
+      if (snapText && !finalPromptText.includes(snapText)) {
+        contentTruncated = true;
+      }
+    }
+
+    assembled.greetingsShownFull = [...verifiedGreetingsFull];
+    assembled.fieldsShownFull = [...verifiedFieldsFull];
+    assembled.itemsShownFull = [...verifiedItemsFull];
+    assembled.contentTruncated = contentTruncated;
     assembled.initialSkillIds = initialSkillIds;
     return assembled;
   }
@@ -34784,11 +35019,42 @@ class RisuHelperApp {
     return { mode: dm, timeoutSeconds: this.settings.timeoutSeconds };
   }
 
-  _applyLoopResultToMessage(assistantMsg, loopResult) {
+  _proposalDedupSignature(prop) {
+    if (!prop || typeof prop !== 'object') return '';
+    const normalize = (val, depth = 0) => {
+      if (val === null || typeof val !== 'object') return val;
+      if (Array.isArray(val)) return val.map(v => normalize(v, depth + 1));
+      const out = {};
+      for (const k of Object.keys(val).sort()) {
+        if (depth === 0 && (k === 'title' || k === 'reason')) continue;
+        const v = val[k];
+        if (v === undefined) continue;
+        out[k] = normalize(v, depth + 1);
+      }
+      return out;
+    };
+    try {
+      return JSON.stringify(normalize(prop, 0));
+    } catch {
+      return '';
+    }
+  }
+
+  _applyLoopResultToMessage(assistantMsg, loopResult, { preserveApplied = false } = {}) {
     const { rawReply, parsed, previewedProposals, pinnedCtx: finalPinnedCtx } = loopResult;
+    const preservedCards = preserveApplied
+      ? (assistantMsg.proposals || []).filter(item => Boolean(item?.applied || item?.sent))
+      : [];
+    const appliedSigs = new Set(
+      preservedCards
+        .map(item => this._proposalDedupSignature(item?.proposal))
+        .filter(Boolean)
+    );
+
     assistantMsg.streaming = false;
     assistantMsg.progressLabel = '';
     assistantMsg.error = '';
+    assistantMsg.continueError = '';
     assistantMsg.rawText = rawReply;
     assistantMsg.content = parsed.prose || (parsed.proposals.length > 0 ? '아래 수정·생성 제안을 확인한 뒤 적용해 주세요.' : rawReply);
     assistantMsg.parseErrors = parsed.errors;
@@ -34808,8 +35074,12 @@ class RisuHelperApp {
       steps: loopResult.steps,
     };
 
-    assistantMsg.proposals = [];
+    assistantMsg.proposals = [...preservedCards];
     for (const { proposal: prop, preview } of previewedProposals) {
+      if (preserveApplied) {
+        const sig = this._proposalDedupSignature(prop);
+        if (sig && appliedSigs.has(sig)) continue;
+      }
       assistantMsg.proposals.push({
         cardKey: `card-${++this._cardSeq}`,
         proposal: prop,
@@ -34836,13 +35106,14 @@ class RisuHelperApp {
     const prevSnapshot = {
       content: msg.content,
       rawText: msg.rawText,
-      proposals: msg.proposals,
+      proposals: Array.isArray(msg.proposals) ? [...msg.proposals] : [],
       parseErrors: msg.parseErrors,
       loopMeta: msg.loopMeta,
     };
 
     msg.streaming = true;
     msg.error = '';
+    msg.continueError = '';
     msg.progressLabel = `${(Number(continuation.callsUsed) || 1) + 1}/${nextMax} · 이어서 탐색 중...`;
     this.busy = true;
     this.render();
@@ -34933,20 +35204,23 @@ class RisuHelperApp {
           this.scrollChatToBottom();
         },
       });
-      this._applyLoopResultToMessage(msg, loopResult);
+      this._applyLoopResultToMessage(msg, loopResult, { preserveApplied: true });
     } catch (err) {
       msg.streaming = false;
       msg.progressLabel = '';
+      msg.content = prevSnapshot.content;
+      msg.rawText = prevSnapshot.rawText;
+      msg.proposals = prevSnapshot.proposals;
+      msg.parseErrors = prevSnapshot.parseErrors;
+      msg.loopMeta = prevSnapshot.loopMeta;
+      msg._continuation = continuation;
+      msg.error = '';
       if (job.cancelled) {
-        msg.content = prevSnapshot.content;
-        msg.rawText = prevSnapshot.rawText;
-        msg.proposals = prevSnapshot.proposals;
-        msg.parseErrors = prevSnapshot.parseErrors;
-        msg.loopMeta = prevSnapshot.loopMeta;
-        msg._continuation = continuation;
+        msg.continueError = '';
         this.showToast('이어서 탐색을 중단했습니다.');
       } else {
-        msg.error = err?.message || String(err);
+        msg.continueError = err?.message || String(err);
+        this.showToast('이어서 탐색 실패 (기존 답변과 적용 카드를 보존했습니다)');
       }
     } finally {
       if (chunkRenderTimer) clearTimeout(chunkRenderTimer);
@@ -34970,6 +35244,7 @@ class RisuHelperApp {
         : '추가 탐색이 가능합니다.';
     const btnLabel = isRepair ? '🔧 이어서 오류 수정 (+2회)' : '🔍 이어서 더 찾기 (+2회)';
     return h(this.doc, 'div', { class: 'rh-continue-bar' },
+      msg.continueError && h(this.doc, 'div', { class: 'rh-continue-error' }, `⚠️ 이전 이어가기 실패: ${msg.continueError}`),
       h(this.doc, 'span', { class: 'rh-continue-hint' }, hintText),
       h(this.doc, 'button', {
         type: 'button',

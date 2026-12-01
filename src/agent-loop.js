@@ -163,6 +163,10 @@ async function runAgentLoop({
   let prevFailedRawReply = null;
   let lastSourceExcerpt = String(currentSourceExcerpt || '');
   let nextPhase = _resumeMeta?.initialPhase || 'initial';
+  const loopToolContext = {
+    ...(toolContext || {}),
+    _readCache: toolContext?._readCache instanceof Map ? toolContext._readCache : new Map(),
+  };
 
   // Optional 2-Tier routing: run intermediate discovery turns on discoveryModelOptions (e.g. submodel)
   // and synthesize final answer/proposals on main modelOptions, with automatic fallback on error.
@@ -377,7 +381,7 @@ async function runAgentLoop({
         label: `${displayCall + 1}/${displayMaxCalls} · ${summaryLabel} 조회 중...`,
       });
 
-      const batch = await executeReadToolBatch(adapter, parsed.toolCalls, toolContext);
+      const batch = await executeReadToolBatch(adapter, parsed.toolCalls, loopToolContext);
       throwIfCancelled(job);
 
       for (const id of batch.loadedSkillIds || []) {
@@ -430,13 +434,12 @@ async function runAgentLoop({
       continue;
     }
 
-    // Branch T: 2-Tier handoff — discovery model finished gathering data (or drafted a proposal/error);
-    // escalate cleanly to main model for high-quality final synthesis without polluting message history.
+    // Branch T: 2-Tier handoff — whenever the discovery model stops requesting tools,
+    // escalate cleanly to the main model so EVERY final answer & proposal is authored by main model.
     if (
       useDiscoveryThisCall &&
       parsed.toolCalls.length === 0 &&
-      localCall < budget &&
-      (toolRuns.length > 0 || parsed.proposals.length > 0 || parsed.errors.length > 0)
+      localCall < budget
     ) {
       steps.push({
         call: displayCall,
@@ -675,6 +678,10 @@ async function continueAgentLoop({
   let lastSourceExcerpt = String(continuation.lastSourceExcerpt || '');
   let prevToolSig = continuation.prevToolSig ?? null;
   let initialPhase = 'analyze';
+  const contToolContext = {
+    ...(toolContext || {}),
+    _readCache: toolContext?._readCache instanceof Map ? toolContext._readCache : new Map(),
+  };
 
   throwIfCancelled(job);
 
@@ -691,7 +698,7 @@ async function continueAgentLoop({
       label: `${callOffset + 1}/${nextDisplayMax} · ${summaryLabel} 이어서 조회 중...`,
     });
 
-    const batch = await executeReadToolBatch(adapter, continuation.pendingToolCalls, toolContext);
+    const batch = await executeReadToolBatch(adapter, continuation.pendingToolCalls, contToolContext);
     throwIfCancelled(job);
 
     for (const id of batch.loadedSkillIds || []) {
@@ -786,7 +793,7 @@ async function continueAgentLoop({
     pipelineLimits,
     confirmLargePlan,
     onConfirmPlan,
-    toolContext,
+    toolContext: contToolContext,
     onProgress,
     _resumeMeta: {
       callOffset,

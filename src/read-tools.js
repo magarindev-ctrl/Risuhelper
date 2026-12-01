@@ -1867,6 +1867,19 @@ function splitSearchTokens(query) {
   return tokens;
 }
 
+const DUSK_EXPLICIT_QUERY_RE = /dusk|더스크|루네|rune|memory\.|storage\.|lore\.|장기기억/i;
+
+function cachedRead(cache, key, loader) {
+  if (!(cache instanceof Map)) return loader();
+  if (cache.has(key)) return cache.get(key);
+  const promise = Promise.resolve().then(loader).catch((err) => {
+    cache.delete(key);
+    throw err;
+  });
+  cache.set(key, promise);
+  return promise;
+}
+
 /**
  * Fast, 0-token local unified discovery & full-text / regex search across character fields,
  * lorebooks (char/chat/module), Lua scripts, regex scripts, module fields, personas, active chat,
@@ -1885,6 +1898,7 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
   const maxMatches = Math.max(1, Math.min(40, Number(args.maxMatches) || 15));
   const contextChars = Math.max(80, Math.min(800, Number(args.contextChars) || 360));
   const maxPerItem = Math.max(1, Math.min(5, Number(args.maxPerItem) || 3));
+  const readCache = toolContext?._readCache instanceof Map ? toolContext._readCache : null;
   const charHint = { targetCharIndex: resolveCharIndexArg(args) };
   const chatHint = {
     targetCharIndex: resolveCharIndexArg(args),
@@ -2013,7 +2027,7 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
   // 3. Modules (metadata/fields, lorebook, Lua, regex)
   if (want('module') || want('lorebook') || want('scripts')) {
     try {
-      const { modules, permissionDenied } = await adapter.readModules();
+      const { modules, permissionDenied } = await cachedRead(readCache, 'modules', () => adapter.readModules());
       if (!permissionDenied && Array.isArray(modules)) {
         const targetModIdx = optionalInt(args.moduleIndex);
         const indices = targetModIdx !== undefined ? [targetModIdx] : modules.map((_, i) => i);
@@ -2082,7 +2096,7 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
   // 4. Personas (prompt + name/note metadata)
   if (want('persona')) {
     try {
-      const { personas, permissionDenied } = await adapter.readPersonas();
+      const { personas, permissionDenied } = await cachedRead(readCache, 'personas', () => adapter.readPersonas());
       if (!permissionDenied && Array.isArray(personas)) {
         personas.forEach((p, idx) => {
           if (!p) return;
@@ -2113,10 +2127,11 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
     });
   }
 
-  // 6. All characters catalog (0-token cross-character discovery; deep scan when allCharacters/scope='characters')
+  // 6. All characters catalog (cached per turn to avoid repeated full DB transfers)
   if (scope === 'all' || scanAllChars) {
     try {
-      const catRes = await adapter.readCharacterCatalog({ maxItems: 500 });
+      const catalogMax = scanAllChars ? 500 : 200;
+      const catRes = await cachedRead(readCache, `charCatalog:${catalogMax}`, () => adapter.readCharacterCatalog({ maxItems: catalogMax }));
       if (!catRes.permissionDenied && Array.isArray(catRes.catalog)) {
         for (const item of catRes.catalog) {
           if (!item) continue;
@@ -2138,7 +2153,7 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
         }
       }
       if (scanAllChars && typeof adapter.api?.getDatabase === 'function') {
-        const db = await adapter.api.getDatabase();
+        const db = await cachedRead(readCache, 'db:full', () => adapter.api.getDatabase());
         const chars = Array.isArray(db?.characters) ? db.characters : [];
         const scanLimit = Math.min(chars.length, 60);
         for (let ci = 0; ci < scanLimit; ci++) {
@@ -2179,7 +2194,7 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
   // 7. Allowed RisuAI global config keys & current values
   if (scope === 'all' || want('config') || want('settings')) {
     try {
-      const cfg = await adapter.readAllowedConfig();
+      const cfg = await cachedRead(readCache, 'allowedConfig', () => adapter.readAllowedConfig());
       if (cfg && typeof cfg === 'object') {
         for (const [key, val] of Object.entries(cfg)) {
           const valStr = typeof val === 'string' ? val : JSON.stringify(val);
@@ -2217,23 +2232,27 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
     }
   }
 
-  // 9. Dusk Atelier methods discovery (only when Dusk interop capability is active)
+  // 9. Dusk Atelier methods discovery (only when Dusk interop capability is active).
+  // In scope='all', require full phrase / all tokens / explicit Dusk keyword so generic words like
+  // "설정" or "목록" don't falsely surface Dusk methods and crowd out primary workspace skills.
   let matchedDuskMethods = [];
   if ((scope === 'all' || want('dusk')) && capabilities?.duskInterop) {
     try {
-      const manifest = await adapter.refreshDuskCapability();
+      const manifest = await cachedRead(readCache, 'duskManifest', () => adapter.refreshDuskCapability());
       if (manifest?.available && Array.isArray(manifest.methods)) {
         const qLower = query.toLowerCase();
         const qTokens = splitSearchTokens(query).map(t => t.toLowerCase());
+        const explicitDusk = scope === 'dusk' || DUSK_EXPLICIT_QUERY_RE.test(query);
         const duskHits = [];
         for (const m of manifest.methods) {
           const hay = `${m.name || ''} ${m.desc || ''} ${m.kind || ''}`.toLowerCase();
           const hit = primaryRegex
             ? (primaryRegex.lastIndex = 0, primaryRegex.test(`${m.name || ''} ${m.desc || ''}`))
-            : (hay.includes(qLower) || (qTokens.length > 1 && qTokens.some(t => hay.includes(t))));
+            : hay.includes(qLower) ||
+              (qTokens.length > 1 && (explicitDusk ? qTokens.some(t => hay.includes(t)) : qTokens.every(t => hay.includes(t))));
           if (hit) {
             duskHits.push({ name: m.name, kind: m.kind, desc: m.desc || '' });
-            if (scope === 'dusk' || scope === 'all') {
+            if (scope === 'dusk' || explicitDusk || hay.includes(qLower)) {
               addTarget(`${m.name} (${m.kind}): ${m.desc || ''}`, {
                 kind: 'dusk_method',
                 scope: 'dusk',
@@ -2249,7 +2268,7 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
     } catch {}
   }
 
-  const runPass = (passRegex, passNeedle) => {
+  const runPass = (passRegex, passNeedle, collectLimit = maxMatches) => {
     const passMatches = [];
     let passTotalMatches = 0;
     let passTotalMatchedItems = 0;
@@ -2279,10 +2298,10 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
       passTotalMatchedItems++;
       passTotalMatches += hitPositions.length;
 
-      if (passMatches.length >= maxMatches) return hitPositions.length;
+      if (passMatches.length >= collectLimit) return hitPositions.length;
       const lineStarts = computeLineStarts(src);
       const totalLines = lineStarts.length;
-      const takeCount = Math.min(maxPerItem, hitPositions.length, maxMatches - passMatches.length);
+      const takeCount = Math.min(maxPerItem, hitPositions.length, collectLimit - passMatches.length);
       let lastSnippetEnd = -1;
       for (let i = 0; i < takeCount; i++) {
         const hit = hitPositions[i];
@@ -2324,26 +2343,29 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
   };
 
   const needle = caseSensitive ? query : query.toLowerCase();
-  let passRes = runPass(primaryRegex, needle);
+  let passRes = runPass(primaryRegex, needle, maxMatches);
   let matchedByTokens = false;
   let fallbackTokens = [];
 
-  // Automatic multi-token fallback when exact phrase yields 0 hits (e.g. "호감도 상태창")
+  // Automatic multi-token fallback when exact phrase yields 0 hits (e.g. "호감도 상태창"):
+  // collect a broad candidate pool across ALL targets, rank by distinct matched tokens, then slice to maxMatches.
   if (!useRegex && passRes.matches.length === 0) {
     const tokens = splitSearchTokens(query);
     if (tokens.length >= 2) {
       const tokenRe = new RegExp(tokens.map(escapeRegExpLiteral).join('|'), caseSensitive ? 'g' : 'gi');
-      const tokenPass = runPass(tokenRe, '');
+      const candidateLimit = Math.max(maxMatches * 8, 120);
+      const tokenPass = runPass(tokenRe, '', candidateLimit);
       if (tokenPass.matches.length > 0) {
-        // Rank items matching more distinct query tokens first
         const lowerTokens = tokens.map(t => t.toLowerCase());
         tokenPass.matches.sort((a, b) => {
           const hayA = `${a.title || ''} ${a.snippet || ''}`.toLowerCase();
           const hayB = `${b.title || ''} ${b.snippet || ''}`.toLowerCase();
           const scoreA = lowerTokens.filter(t => hayA.includes(t)).length;
           const scoreB = lowerTokens.filter(t => hayB.includes(t)).length;
-          return scoreB - scoreA;
+          if (scoreB !== scoreA) return scoreB - scoreA;
+          return (b.matchCountInItem || 0) - (a.matchCountInItem || 0);
         });
+        tokenPass.matches = tokenPass.matches.slice(0, maxMatches);
         passRes = tokenPass;
         matchedByTokens = true;
         fallbackTokens = tokens;
@@ -2436,10 +2458,11 @@ function inferSkillsFromToolBatch(batch, capabilities = null) {
       continue;
     }
     if (tool === 'search_workspace') {
-      for (const s of res.matchedSkills || []) add(s?.id);
-      if (Array.isArray(res.matchedDuskMethods) && res.matchedDuskMethods.length > 0 && capabilities?.duskInterop) {
+      const isExplicitDusk = res.scope === 'dusk' || DUSK_EXPLICIT_QUERY_RE.test(String(res.query || ''));
+      if (isExplicitDusk && Array.isArray(res.matchedDuskMethods) && res.matchedDuskMethods.length > 0 && capabilities?.duskInterop) {
         add('dusk_interop');
       }
+      for (const s of res.matchedSkills || []) add(s?.id);
       for (const m of (res.matches || []).slice(0, 6)) {
         if (m.kind === 'lorebook') add('lorebook');
         else if (m.kind === 'lua' || m.kind === 'regex') add('scripts');
@@ -2450,7 +2473,13 @@ function inferSkillsFromToolBatch(batch, capabilities = null) {
           if (m.scope === 'characters') add('char_create_port');
           else add('char_fields');
         } else if (m.kind === 'character') add('char_create_port');
-        else if (m.kind === 'dusk_method' && capabilities?.duskInterop) add('dusk_interop');
+      }
+      if (!isExplicitDusk && Array.isArray(res.matchedDuskMethods) && res.matchedDuskMethods.length > 0 && capabilities?.duskInterop) {
+        const qTrim = String(res.query || '').trim().toLowerCase();
+        const matchedMethodName = qTrim.length >= 3 && res.matchedDuskMethods.some(m => String(m?.name || '').toLowerCase().includes(qTrim));
+        if (ordered.length === 0 || matchedMethodName) {
+          add('dusk_interop');
+        }
       }
     }
   }
@@ -2592,6 +2621,10 @@ async function executeReadTool(adapter, call, toolContext = {}, unlocks = null, 
  */
 async function executeReadToolBatch(adapter, calls = [], toolContext = {}) {
   const limited = (Array.isArray(calls) ? calls : []).slice(0, MAX_TOOLS_PER_CALL);
+  const batchToolContext = {
+    ...(toolContext || {}),
+    _readCache: toolContext?._readCache instanceof Map ? toolContext._readCache : new Map(),
+  };
   const unlocks = {
     skillIds: new Set(),
     fieldsShownFull: new Set(),
@@ -2600,7 +2633,7 @@ async function executeReadToolBatch(adapter, calls = [], toolContext = {}) {
   };
 
   const runs = await Promise.all(
-    limited.map(call => executeReadTool(adapter, call, toolContext, unlocks, { deferUnlocks: true }))
+    limited.map(call => executeReadTool(adapter, call, batchToolContext, unlocks, { deferUnlocks: true }))
   );
 
   // Format into size-bounded text blocks (strictly tagged as reference data, not instructions)

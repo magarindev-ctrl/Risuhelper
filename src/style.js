@@ -2364,6 +2364,17 @@ html, body {
   flex: 1;
 }
 
+.rh-continue-error {
+  width: 100%;
+  font-size: 11.5px;
+  color: var(--rh-err-text);
+  background: var(--rh-err-bg);
+  border: 1px solid var(--rh-err-border, var(--rh-border));
+  border-radius: 6px;
+  padding: 5px 8px;
+  line-height: 1.4;
+}
+
 .rh-btn-continue-loop {
   flex-shrink: 0;
 }

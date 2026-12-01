@@ -331,6 +331,45 @@ function buildTargetPickerItems(catalog = [], query = '', maxItems = 8) {
   return scored.slice(0, maxItems).map(x => x.item);
 }
 
+const KOREAN_PARTICLE_SUFFIX_RE = /(?:에서|으로|이랑|까지|부터|한테|처럼|하고|보다|마저|조차|이나|은|는|이|가|을|를|의|도|만|에|로|와|과|랑)$/;
+
+function stripTrailingPunctuation(raw) {
+  let s = String(raw ?? '').trim();
+  while (s.length > 0) {
+    const ch = s[s.length - 1];
+    if ('.,:;!?~"\'”’」』】]'.includes(ch)) {
+      s = s.slice(0, -1);
+      continue;
+    }
+    if (ch === ')' && !s.includes('(')) {
+      s = s.slice(0, -1);
+      continue;
+    }
+    break;
+  }
+  return s;
+}
+
+function stripKoreanParticle(str) {
+  const s = String(str ?? '');
+  const stripped = s.replace(KOREAN_PARTICLE_SUFFIX_RE, '');
+  return stripped.length > 0 ? stripped : s;
+}
+
+function findIndexByNameQuery(list, nameQuery, textFn) {
+  const tryMatch = (q) => {
+    if (!q) return -1;
+    return list.findIndex(item => item && textFn(item).toLowerCase().includes(q));
+  };
+  const exact = tryMatch(nameQuery);
+  if (exact !== -1) return exact;
+  const trimmed = stripKoreanParticle(nameQuery);
+  if (trimmed && trimmed !== nameQuery) {
+    return tryMatch(trimmed);
+  }
+  return -1;
+}
+
 /**
  * Extracts explicitly invoked `/skill_id` (or `/한글라벨`) directives from user input
  * so Call 1 immediately pre-loads those L2 skills with 0 `load_skill` round-trips.
@@ -349,21 +388,30 @@ function extractSlashSkillIds(userInput, capabilities = null) {
   const re = /(?:^|\s)\/([A-Za-z0-9_가-힣-]+)/g;
   let m;
   while ((m = re.exec(raw)) !== null) {
-    const token = m[1].trim();
-    if (!token) continue;
-    const direct = resolveDirectSkillId(token);
-    if (direct) {
-      add(direct);
-      continue;
+    const rawToken = m[1].trim();
+    if (!rawToken) continue;
+    const candidates = [rawToken];
+    const stripped = stripKoreanParticle(rawToken);
+    if (stripped && stripped !== rawToken) candidates.push(stripped);
+
+    let matched = false;
+    for (const token of candidates) {
+      const direct = resolveDirectSkillId(token);
+      if (direct) {
+        add(direct);
+        matched = true;
+        break;
+      }
+      const norm = token.toLowerCase().replace(/[\s_-]+/g, '');
+      const byLabel = catalog.find(s => String(s.label || '').toLowerCase().replace(/[\s·_-]+/g, '') === norm);
+      if (byLabel) {
+        add(byLabel.id);
+        matched = true;
+        break;
+      }
     }
-    const norm = token.toLowerCase().replace(/[\s_-]+/g, '');
-    const byLabel = catalog.find(s => String(s.label || '').toLowerCase().replace(/[\s·_-]+/g, '') === norm);
-    if (byLabel) {
-      add(byLabel.id);
-      continue;
-    }
-    if (token.length >= 2) {
-      const fuzzy = findMatchingSkills(token, capabilities, 2);
+    if (!matched && stripped.length >= 2) {
+      const fuzzy = findMatchingSkills(stripped, capabilities, 2);
       if (fuzzy.length === 1) add(fuzzy[0].id);
     }
   }
@@ -372,24 +420,26 @@ function extractSlashSkillIds(userInput, capabilities = null) {
 
 function clipMentionContent(text, maxChars) {
   const src = String(text ?? '');
-  if (src.length <= maxChars) {
+  const limit = Math.max(0, Number(maxChars) || 0);
+  if (src.length <= limit) {
     return { content: src, truncated: false, totalChars: src.length };
   }
   return {
-    content: src.slice(0, maxChars),
+    content: src.slice(0, limit),
     truncated: true,
     totalChars: src.length,
   };
 }
 
 /**
- * Parses `@target` mentions in user input and pre-reads their verbatim content/metadata locally
- * (0 LLM calls, 100% Read-Only) so Call 1 can analyze or emit proposals directly.
+ * Parses `@target` mentions in user input (tolerating Korean particles like `@desc를`,
+ * `@로어북#1(세계관)을`, `@로어북#1(세계관).`, `@모듈:상태창에서`) and pre-reads their verbatim
+ * content/metadata locally (0 LLM calls, 100% Read-Only) within both per-target and total char caps.
  */
 async function resolveAtMentions(
   userInput,
   adapter,
-  { maxCharsPerTarget = 8000, maxTargets = 4 } = {}
+  { maxCharsPerTarget = 8000, maxTotalChars = 24000, maxTargets = 4 } = {}
 ) {
   const raw = String(userInput ?? '');
   const result = {
@@ -405,26 +455,40 @@ async function resolveAtMentions(
     if (id && !result.skillIds.includes(id)) result.skillIds.push(id);
   };
   const seenKeys = new Set();
+  let remainingTotalChars = Math.max(1000, Number(maxTotalChars) || 24000);
+
+  const clipWithinBudget = (text) => {
+    const cap = Math.min(maxCharsPerTarget, remainingTotalChars);
+    const clipped = clipMentionContent(text, cap);
+    remainingTotalChars = Math.max(0, remainingTotalChars - clipped.content.length);
+    return clipped;
+  };
 
   const tokenRe = /(?:^|\s)(@[^\s,;!?]+)/g;
   let m;
-  while ((m = tokenRe.exec(raw)) !== null && result.mentions.length < maxTargets) {
-    const token = m[1].replace(/[.)]+$/, (tail) => (m[1].includes('(') && tail === ')' ? ')' : ''));
-    const body = token.slice(1);
+  while ((m = tokenRe.exec(raw)) !== null && result.mentions.length < maxTargets && remainingTotalChars >= 200) {
+    const cleanedToken = stripTrailingPunctuation(m[1]);
+    const body = cleanedToken.slice(1);
     if (!body) continue;
 
-    // 1. Direct field / lua / config shortcuts (e.g. @desc, @systemPrompt, @authorNote, @lua, @config)
-    const lowerBody = body.toLowerCase();
-    if (lowerBody === 'config' || lowerBody === '설정') {
+    // 1. Direct field / lua / config shortcuts (tolerating trailing Korean particles like @desc를, @config의)
+    const bodyStripped = stripKoreanParticle(body);
+    const shortcutCandidates = bodyStripped !== body ? [body, bodyStripped] : [body];
+
+    const matchedConfig = shortcutCandidates.some(c => {
+      const l = c.toLowerCase();
+      return l === 'config' || l === '설정';
+    });
+    if (matchedConfig) {
       const dedupeKey = 'config';
       if (seenKeys.has(dedupeKey)) continue;
       seenKeys.add(dedupeKey);
       try {
         const cfg = await adapter.readAllowedConfig();
         if (cfg) {
-          const clipped = clipMentionContent(JSON.stringify(cfg, null, 2), maxCharsPerTarget);
+          const clipped = clipWithinBudget(JSON.stringify(cfg, null, 2));
           result.mentions.push({
-            token,
+            token: `@${bodyStripped}`,
             kind: 'config',
             label: 'RisuAI 허용 설정값 (@config)',
             meta: {},
@@ -436,7 +500,11 @@ async function resolveAtMentions(
       continue;
     }
 
-    if (lowerBody === 'lua' || lowerBody === '루아') {
+    const matchedLua = shortcutCandidates.some(c => {
+      const l = c.toLowerCase();
+      return l === 'lua' || l === '루아';
+    });
+    if (matchedLua) {
       const dedupeKey = 'char_lua';
       if (seenKeys.has(dedupeKey)) continue;
       seenKeys.add(dedupeKey);
@@ -444,24 +512,28 @@ async function resolveAtMentions(
         const { char, charIndex } = await adapter.readActiveCharacter();
         if (char) {
           const lua = extractLuaFromTriggers(char.triggerscript);
-          const clipped = clipMentionContent(lua.code || '', maxCharsPerTarget);
+          const clipped = clipWithinBudget(lua.code || '');
+          const unlockItemKey = !clipped.truncated ? buildShownItemKey('lua', { scope: 'character', charIndex }) : null;
           result.mentions.push({
-            token,
+            token: `@${bodyStripped}`,
             kind: 'lua',
             label: `현재 캐릭터 Lua 트리거 (${char.name || '(무제)'})`,
             meta: { scope: 'character', charIndex },
             ...clipped,
+            ...(unlockItemKey ? { _unlock: { itemKey: unlockItemKey } } : {}),
           });
-          if (!clipped.truncated) {
-            result.itemsShownFull.push(buildShownItemKey('lua', { scope: 'character', charIndex }));
-          }
+          if (unlockItemKey) result.itemsShownFull.push(unlockItemKey);
           addSkill('scripts');
         }
       } catch {}
       continue;
     }
 
-    const mappedField = FIELD_ALIASES[lowerBody] || (ALLOWED_CHAR_FIELDS.includes(body) ? body : null);
+    let mappedField = null;
+    for (const c of shortcutCandidates) {
+      mappedField = FIELD_ALIASES[c.toLowerCase()] || (ALLOWED_CHAR_FIELDS.includes(c) ? c : null);
+      if (mappedField) break;
+    }
     if (mappedField) {
       const dedupeKey = `field:${mappedField}`;
       if (seenKeys.has(dedupeKey)) continue;
@@ -470,34 +542,38 @@ async function resolveAtMentions(
         if (mappedField === AUTHOR_NOTE_FIELD) {
           const { chat, charIndex, chatIndex } = await adapter.readActiveChat();
           if (chat) {
-            const clipped = clipMentionContent(chat.note || '', maxCharsPerTarget);
+            const clipped = clipWithinBudget(chat.note || '');
+            const unlockField = !clipped.truncated ? AUTHOR_NOTE_FIELD : null;
             result.mentions.push({
-              token,
+              token: `@${mappedField}`,
               kind: 'authorNote',
               label: `작가의 노트 (${chatName(chat, chatIndex)})`,
               meta: { field: AUTHOR_NOTE_FIELD, charIndex, chatIndex },
               ...clipped,
+              ...(unlockField ? { _unlock: { field: unlockField } } : {}),
             });
-            if (!clipped.truncated) result.fieldsShownFull.push(AUTHOR_NOTE_FIELD);
+            if (unlockField) result.fieldsShownFull.push(unlockField);
             addSkill('char_fields');
           }
         } else {
           const { char, charIndex } = await adapter.readActiveCharacter();
           if (char) {
             const val = mappedField === 'depthPrompt' ? (char.depth_prompt?.prompt || '') : (char[mappedField] || '');
-            const clipped = clipMentionContent(val, maxCharsPerTarget);
+            const clipped = clipWithinBudget(val);
             const metaLabel = CHAR_FIELD_META[mappedField]?.label || mappedField;
+            const unlock = !clipped.truncated
+              ? (mappedField === 'firstMessage' ? { greetingIndex: -1 } : { field: mappedField })
+              : null;
             result.mentions.push({
-              token,
+              token: `@${mappedField}`,
               kind: mappedField === 'firstMessage' ? 'greeting' : 'char_field',
               label: `${metaLabel} (${char.name || '(무제)'})`,
               meta: { field: mappedField, charIndex },
               ...clipped,
+              ...(unlock ? { _unlock: unlock } : {}),
             });
-            if (!clipped.truncated) {
-              if (mappedField === 'firstMessage') result.greetingsShownFull.push(-1);
-              else result.fieldsShownFull.push(mappedField);
-            }
+            if (unlock?.greetingIndex === -1) result.greetingsShownFull.push(-1);
+            else if (unlock?.field) result.fieldsShownFull.push(unlock.field);
             addSkill(mappedField === 'firstMessage' ? 'greetings' : 'char_fields');
           }
         }
@@ -505,13 +581,22 @@ async function resolveAtMentions(
       continue;
     }
 
-    // 2. Indexed or named category mentions: @로어북#1(제목), @모듈#2, @캐릭터:에밀리아, etc.
-    const catMatch = body.match(/^(로어북|lorebook|채팅로어북|정규식|regex|모듈|module|페르소나|persona|채팅|chat|캐릭터|character)(?:#(\d+)(?:\([^)]*\))?|:(.+))$/i);
-    if (!catMatch) continue;
-    const rawCat = catMatch[1].toLowerCase();
-    const index1 = catMatch[2] ? Number(catMatch[2]) : null;
-    const nameQuery = catMatch[3] ? String(catMatch[3]).trim().toLowerCase() : '';
+    // 2. Indexed or named category mentions:
+    //    - `@로어북#1(제목)을`, `@로어북#1(제목).`, `@모듈#2에서`, `@캐릭터:에밀리아의`
+    let catMatch = body.match(/^(로어북|lorebook|채팅로어북|정규식|regex|모듈|module|페르소나|persona|채팅|chat|캐릭터|character)#(\d+)(\([^)]*\))?(?:[가-힣.,:;!?~"'”’」』】\]]*)?$/i);
+    let namedMatch = null;
+    if (!catMatch) {
+      namedMatch = body.match(/^(로어북|lorebook|채팅로어북|정규식|regex|모듈|module|페르소나|persona|채팅|chat|캐릭터|character):(.+)$/i);
+    }
+    if (!catMatch && !namedMatch) continue;
+
+    const rawCat = (catMatch ? catMatch[1] : namedMatch[1]).toLowerCase();
+    const index1 = catMatch ? Number(catMatch[2]) : null;
+    const nameQuery = namedMatch ? String(namedMatch[2]).trim().toLowerCase() : '';
     const idx0 = Number.isInteger(index1) && index1 >= 1 ? index1 - 1 : null;
+    const canonicalToken = catMatch
+      ? `@${catMatch[1]}#${catMatch[2]}${catMatch[3] || ''}`
+      : cleanedToken;
 
     if (rawCat === '로어북' || rawCat === 'lorebook' || rawCat === '채팅로어북') {
       const isChatLore = rawCat === '채팅로어북';
@@ -529,24 +614,24 @@ async function resolveAtMentions(
         }
         let targetIdx = idx0;
         if (targetIdx === null && nameQuery) {
-          targetIdx = list.findIndex(e => e && e.mode !== 'folder' && `${e.comment || ''} ${e.key || ''}`.toLowerCase().includes(nameQuery));
+          targetIdx = findIndexByNameQuery(list, nameQuery, e => (e.mode === 'folder' ? '' : `${e.comment || ''} ${e.key || ''}`));
         }
         if (targetIdx !== null && targetIdx >= 0 && list[targetIdx] && list[targetIdx].mode !== 'folder') {
           const dedupeKey = `lore:${ownerMeta.scope}:${targetIdx}`;
           if (seenKeys.has(dedupeKey)) continue;
           seenKeys.add(dedupeKey);
           const entry = list[targetIdx];
-          const clipped = clipMentionContent(entry.content || '', maxCharsPerTarget);
+          const clipped = clipWithinBudget(entry.content || '');
+          const unlockItemKey = !clipped.truncated ? buildShownItemKey('lorebook', { ...ownerMeta, loreIndex: targetIdx }) : null;
           result.mentions.push({
-            token,
+            token: canonicalToken,
             kind: 'lorebook',
             label: `${isChatLore ? '채팅 ' : ''}로어북 #${targetIdx + 1} "${entry.comment || '(무제)'}"`,
             meta: { ...ownerMeta, loreIndex: targetIdx, key: entry.key || '', alwaysActive: Boolean(entry.alwaysActive) },
             ...clipped,
+            ...(unlockItemKey ? { _unlock: { itemKey: unlockItemKey } } : {}),
           });
-          if (!clipped.truncated) {
-            result.itemsShownFull.push(buildShownItemKey('lorebook', { ...ownerMeta, loreIndex: targetIdx }));
-          }
+          if (unlockItemKey) result.itemsShownFull.push(unlockItemKey);
           addSkill('lorebook');
         }
       } catch {}
@@ -559,7 +644,7 @@ async function resolveAtMentions(
         const list = Array.isArray(char?.customscript) ? char.customscript : [];
         let targetIdx = idx0;
         if (targetIdx === null && nameQuery) {
-          targetIdx = list.findIndex(r => r && `${r.comment || ''} ${r.in || ''}`.toLowerCase().includes(nameQuery));
+          targetIdx = findIndexByNameQuery(list, nameQuery, r => `${r.comment || ''} ${r.in || ''}`);
         }
         if (targetIdx !== null && targetIdx >= 0 && list[targetIdx]) {
           const dedupeKey = `regex:${targetIdx}`;
@@ -567,17 +652,17 @@ async function resolveAtMentions(
           seenKeys.add(dedupeKey);
           const r = list[targetIdx];
           const text = `comment: ${r.comment || ''}\ntype: ${r.type || 'editdisplay'}\nflag: ${r.flag || ''}\nIN:\n${r.in || ''}\nOUT:\n${r.out || ''}`;
-          const clipped = clipMentionContent(text, maxCharsPerTarget);
+          const clipped = clipWithinBudget(text);
+          const unlockItemKey = !clipped.truncated ? buildShownItemKey('regex', { scope: 'character', charIndex, regexIndex: targetIdx }) : null;
           result.mentions.push({
-            token,
+            token: canonicalToken,
             kind: 'regex',
             label: `캐릭터 정규식 #${targetIdx + 1} "${r.comment || '(무제)'}"`,
             meta: { scope: 'character', charIndex, regexIndex: targetIdx },
             ...clipped,
+            ...(unlockItemKey ? { _unlock: { itemKey: unlockItemKey } } : {}),
           });
-          if (!clipped.truncated) {
-            result.itemsShownFull.push(buildShownItemKey('regex', { scope: 'character', charIndex, regexIndex: targetIdx }));
-          }
+          if (unlockItemKey) result.itemsShownFull.push(unlockItemKey);
           addSkill('scripts');
         }
       } catch {}
@@ -590,7 +675,7 @@ async function resolveAtMentions(
         if (!permissionDenied && Array.isArray(modules)) {
           let targetIdx = idx0;
           if (targetIdx === null && nameQuery) {
-            targetIdx = modules.findIndex(mod => mod && `${mod.name || ''} ${mod.namespace || ''}`.toLowerCase().includes(nameQuery));
+            targetIdx = findIndexByNameQuery(modules, nameQuery, mod => `${mod.name || ''} ${mod.namespace || ''}`);
           }
           if (targetIdx !== null && targetIdx >= 0 && modules[targetIdx]) {
             const dedupeKey = `module:${targetIdx}`;
@@ -612,9 +697,9 @@ async function resolveAtMentions(
               hasLua: Boolean(lua.code),
               ...(lua.code ? { luaPreview: lua.code.slice(0, 1600) } : {}),
             };
-            const clipped = clipMentionContent(JSON.stringify(summaryObj, null, 2), maxCharsPerTarget);
+            const clipped = clipWithinBudget(JSON.stringify(summaryObj, null, 2));
             result.mentions.push({
-              token,
+              token: canonicalToken,
               kind: 'module',
               label: `모듈 #${targetIdx + 1} "${mod.name || '(무제)'}"`,
               meta: { scope: 'module', moduleIndex: targetIdx },
@@ -634,24 +719,24 @@ async function resolveAtMentions(
         if (!permissionDenied && Array.isArray(personas)) {
           let targetIdx = idx0;
           if (targetIdx === null && nameQuery) {
-            targetIdx = personas.findIndex(p => p && `${p.name || ''} ${p.note || ''}`.toLowerCase().includes(nameQuery));
+            targetIdx = findIndexByNameQuery(personas, nameQuery, p => `${p.name || ''} ${p.note || ''}`);
           }
           if (targetIdx !== null && targetIdx >= 0 && personas[targetIdx]) {
             const dedupeKey = `persona:${targetIdx}`;
             if (seenKeys.has(dedupeKey)) continue;
             seenKeys.add(dedupeKey);
             const p = personas[targetIdx];
-            const clipped = clipMentionContent(p.personaPrompt || '', maxCharsPerTarget);
+            const clipped = clipWithinBudget(p.personaPrompt || '');
+            const unlockItemKey = !clipped.truncated ? buildShownItemKey('persona', { personaIndex: targetIdx }) : null;
             result.mentions.push({
-              token,
+              token: canonicalToken,
               kind: 'persona',
               label: `페르소나 #${targetIdx + 1} "${p.name || '(무제)'}"`,
               meta: { personaIndex: targetIdx, note: p.note || '' },
               ...clipped,
+              ...(unlockItemKey ? { _unlock: { itemKey: unlockItemKey } } : {}),
             });
-            if (!clipped.truncated) {
-              result.itemsShownFull.push(buildShownItemKey('persona', { personaIndex: targetIdx }));
-            }
+            if (unlockItemKey) result.itemsShownFull.push(unlockItemKey);
             addSkill('persona');
           }
         }
@@ -665,7 +750,8 @@ async function resolveAtMentions(
         const chats = char ? listChats(char, curIdx ?? char.chatPage ?? 0) : [];
         let targetChat = idx0 !== null ? chats.find(c => c.index === idx0) : null;
         if (!targetChat && nameQuery) {
-          targetChat = chats.find(c => String(c.name || '').toLowerCase().includes(nameQuery));
+          const ci = findIndexByNameQuery(chats, nameQuery, c => String(c.name || ''));
+          if (ci !== -1) targetChat = chats[ci];
         }
         if (targetChat) {
           const dedupeKey = `chat:${targetChat.index}`;
@@ -676,15 +762,15 @@ async function resolveAtMentions(
           if (isColdStoredChat(rawChat)) {
             bodyText = '(콜드 스토리지 보관 중인 채팅 — RisuAI에서 먼저 열어야 내용을 읽을 수 있습니다.)';
           } else {
-            const tailMsgs = (rawChat?.message || []).slice(-8).map((msg, i) => `[${msg.role || 'unknown'}] ${String(msg.data || '').slice(0, 600)}`);
+            const tailMsgs = (rawChat?.message || []).slice(-8).map((msg) => `[${msg.role || 'unknown'}] ${String(msg.data || '').slice(0, 600)}`);
             bodyText = [
               rawChat?.note ? `작가의 노트: ${rawChat.note.slice(0, 800)}` : '',
               tailMsgs.length ? `최근 메시지 (${tailMsgs.length}건):\n${tailMsgs.join('\n---\n')}` : '(메시지 없음)',
             ].filter(Boolean).join('\n\n');
           }
-          const clipped = clipMentionContent(bodyText, maxCharsPerTarget);
+          const clipped = clipWithinBudget(bodyText);
           result.mentions.push({
-            token,
+            token: canonicalToken,
             kind: 'chat',
             label: `채팅 #${targetChat.index + 1} "${targetChat.name}"`,
             meta: { charIndex, chatIndex: targetChat.index, messages: targetChat.messages },
@@ -702,7 +788,8 @@ async function resolveAtMentions(
         if (!cat.permissionDenied && Array.isArray(cat.catalog)) {
           let entry = idx0 !== null ? cat.catalog.find(c => c.charIndex === idx0) : null;
           if (!entry && nameQuery) {
-            entry = cat.catalog.find(c => `${c.name || ''} ${c.nickname || ''}`.toLowerCase().includes(nameQuery));
+            const ci = findIndexByNameQuery(cat.catalog, nameQuery, c => `${c.name || ''} ${c.nickname || ''}`);
+            if (ci !== -1) entry = cat.catalog[ci];
           }
           if (entry) {
             const dedupeKey = `character:${entry.charIndex}`;
@@ -725,9 +812,9 @@ async function resolveAtMentions(
                 }, null, 2);
               }
             } catch {}
-            const clipped = clipMentionContent(detailText, maxCharsPerTarget);
+            const clipped = clipWithinBudget(detailText);
             result.mentions.push({
-              token,
+              token: canonicalToken,
               kind: 'character',
               label: `캐릭터 #${entry.charIndex + 1} "${entry.name || '(무제)'}"`,
               meta: { targetCharIndex: entry.charIndex, current: Boolean(entry.current) },

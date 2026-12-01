@@ -2434,18 +2434,18 @@ class RisuHelperApp {
     const capabilities = this.adapter.getCapabilities();
 
     // Feature ⑤: Pre-load explicit `/skill` directives and `@target` workspace mentions (0 LLM calls)
+    const reqBudget = Number(this.settings.maxRequestChars) || DEFAULT_MAX_REQUEST_CHARS;
+    const mentionTotalBudget = Math.min(24000, Math.max(4000, Math.floor(reqBudget * 0.35)));
     const slashSkillIds = extractSlashSkillIds(userInput, capabilities);
     const atResolved = await resolveAtMentions(userInput, this.adapter, {
       maxCharsPerTarget: Math.min(this.settings.maxContentChars || 12000, 12000),
+      maxTotalChars: mentionTotalBudget,
       maxTargets: 4,
     }).catch(() => ({ mentions: [], skillIds: [], fieldsShownFull: [], greetingsShownFull: [], itemsShownFull: [] }));
 
     if (atResolved.mentions.length > 0) {
       extraContext.pinnedMentions = atResolved.mentions;
     }
-    const mergedFieldsFull = [...new Set([...(extraContext.fieldsShownFull || []), ...(atResolved.fieldsShownFull || [])])];
-    const mergedGreetingsFull = [...new Set([...(extraContext.greetingsShownFull || []), ...(atResolved.greetingsShownFull || [])])];
-    const mergedItemsFull = [...new Set([...(extraContext.itemsShownFull || []), ...(atResolved.itemsShownFull || [])])];
     const extraSkillIds = [...new Set([...slashSkillIds, ...(atResolved.skillIds || [])])];
 
     const attachHints = userAttachments.length > 0 ? extractAttachmentRoutingHints(userAttachments) : '';
@@ -2503,10 +2503,47 @@ class RisuHelperApp {
       history: effectiveHistory,
       maxHistoryTurns: this.settings.maxHistoryTurns,
     });
-    assembled.greetingsShownFull = mergedGreetingsFull;
-    assembled.fieldsShownFull = mergedFieldsFull;
-    assembled.itemsShownFull = mergedItemsFull;
-    assembled.contentTruncated = Boolean(extraContext.contentTruncated);
+
+    // Reconcile full-text overwrite-guard unlocks against the FINAL budget-enforced prompt text.
+    // If enforceRequestCharBudget truncated the system prompt, drop any full-text unlock whose
+    // verbatim content did not survive in the outgoing payload so full overwrite remains blocked.
+    const finalOutgoingMessages = Array.isArray(assembled.messages) && assembled.messages.length > 0
+      ? assembled.messages
+      : directMessages;
+    const finalPromptText = finalOutgoingMessages
+      .filter(m => m && (m.role === 'system' || m.role === 'user'))
+      .map(m => String(m.content ?? ''))
+      .join('\n');
+    const budgetTrimmedSystem = String(directMessages?.[0]?.content ?? '').includes('어시스턴트 요청 한도');
+
+    const verifiedFieldsFull = new Set(budgetTrimmedSystem ? [] : (extraContext.fieldsShownFull || []));
+    const verifiedGreetingsFull = new Set(budgetTrimmedSystem ? [] : (extraContext.greetingsShownFull || []));
+    const verifiedItemsFull = new Set(budgetTrimmedSystem ? [] : (extraContext.itemsShownFull || []));
+
+    for (const mention of atResolved.mentions || []) {
+      if (!mention || mention.truncated || !mention._unlock) continue;
+      const headerMarker = String(mention.label || mention.token || '');
+      const contentText = String(mention.content ?? '');
+      const survived = (!headerMarker || finalPromptText.includes(headerMarker))
+        && (!contentText || finalPromptText.includes(contentText));
+      if (!survived) continue;
+      if (mention._unlock.field) verifiedFieldsFull.add(mention._unlock.field);
+      if (Number.isInteger(mention._unlock.greetingIndex)) verifiedGreetingsFull.add(mention._unlock.greetingIndex);
+      if (mention._unlock.itemKey) verifiedItemsFull.add(mention._unlock.itemKey);
+    }
+
+    let contentTruncated = Boolean(extraContext.contentTruncated);
+    if (budgetTrimmedSystem) {
+      const snapText = String(this.activeSnapshot?.text ?? '');
+      if (snapText && !finalPromptText.includes(snapText)) {
+        contentTruncated = true;
+      }
+    }
+
+    assembled.greetingsShownFull = [...verifiedGreetingsFull];
+    assembled.fieldsShownFull = [...verifiedFieldsFull];
+    assembled.itemsShownFull = [...verifiedItemsFull];
+    assembled.contentTruncated = contentTruncated;
     assembled.initialSkillIds = initialSkillIds;
     return assembled;
   }
@@ -2939,11 +2976,42 @@ class RisuHelperApp {
     return { mode: dm, timeoutSeconds: this.settings.timeoutSeconds };
   }
 
-  _applyLoopResultToMessage(assistantMsg, loopResult) {
+  _proposalDedupSignature(prop) {
+    if (!prop || typeof prop !== 'object') return '';
+    const normalize = (val, depth = 0) => {
+      if (val === null || typeof val !== 'object') return val;
+      if (Array.isArray(val)) return val.map(v => normalize(v, depth + 1));
+      const out = {};
+      for (const k of Object.keys(val).sort()) {
+        if (depth === 0 && (k === 'title' || k === 'reason')) continue;
+        const v = val[k];
+        if (v === undefined) continue;
+        out[k] = normalize(v, depth + 1);
+      }
+      return out;
+    };
+    try {
+      return JSON.stringify(normalize(prop, 0));
+    } catch {
+      return '';
+    }
+  }
+
+  _applyLoopResultToMessage(assistantMsg, loopResult, { preserveApplied = false } = {}) {
     const { rawReply, parsed, previewedProposals, pinnedCtx: finalPinnedCtx } = loopResult;
+    const preservedCards = preserveApplied
+      ? (assistantMsg.proposals || []).filter(item => Boolean(item?.applied || item?.sent))
+      : [];
+    const appliedSigs = new Set(
+      preservedCards
+        .map(item => this._proposalDedupSignature(item?.proposal))
+        .filter(Boolean)
+    );
+
     assistantMsg.streaming = false;
     assistantMsg.progressLabel = '';
     assistantMsg.error = '';
+    assistantMsg.continueError = '';
     assistantMsg.rawText = rawReply;
     assistantMsg.content = parsed.prose || (parsed.proposals.length > 0 ? '아래 수정·생성 제안을 확인한 뒤 적용해 주세요.' : rawReply);
     assistantMsg.parseErrors = parsed.errors;
@@ -2963,8 +3031,12 @@ class RisuHelperApp {
       steps: loopResult.steps,
     };
 
-    assistantMsg.proposals = [];
+    assistantMsg.proposals = [...preservedCards];
     for (const { proposal: prop, preview } of previewedProposals) {
+      if (preserveApplied) {
+        const sig = this._proposalDedupSignature(prop);
+        if (sig && appliedSigs.has(sig)) continue;
+      }
       assistantMsg.proposals.push({
         cardKey: `card-${++this._cardSeq}`,
         proposal: prop,
@@ -2991,13 +3063,14 @@ class RisuHelperApp {
     const prevSnapshot = {
       content: msg.content,
       rawText: msg.rawText,
-      proposals: msg.proposals,
+      proposals: Array.isArray(msg.proposals) ? [...msg.proposals] : [],
       parseErrors: msg.parseErrors,
       loopMeta: msg.loopMeta,
     };
 
     msg.streaming = true;
     msg.error = '';
+    msg.continueError = '';
     msg.progressLabel = `${(Number(continuation.callsUsed) || 1) + 1}/${nextMax} · 이어서 탐색 중...`;
     this.busy = true;
     this.render();
@@ -3088,20 +3161,23 @@ class RisuHelperApp {
           this.scrollChatToBottom();
         },
       });
-      this._applyLoopResultToMessage(msg, loopResult);
+      this._applyLoopResultToMessage(msg, loopResult, { preserveApplied: true });
     } catch (err) {
       msg.streaming = false;
       msg.progressLabel = '';
+      msg.content = prevSnapshot.content;
+      msg.rawText = prevSnapshot.rawText;
+      msg.proposals = prevSnapshot.proposals;
+      msg.parseErrors = prevSnapshot.parseErrors;
+      msg.loopMeta = prevSnapshot.loopMeta;
+      msg._continuation = continuation;
+      msg.error = '';
       if (job.cancelled) {
-        msg.content = prevSnapshot.content;
-        msg.rawText = prevSnapshot.rawText;
-        msg.proposals = prevSnapshot.proposals;
-        msg.parseErrors = prevSnapshot.parseErrors;
-        msg.loopMeta = prevSnapshot.loopMeta;
-        msg._continuation = continuation;
+        msg.continueError = '';
         this.showToast('이어서 탐색을 중단했습니다.');
       } else {
-        msg.error = err?.message || String(err);
+        msg.continueError = err?.message || String(err);
+        this.showToast('이어서 탐색 실패 (기존 답변과 적용 카드를 보존했습니다)');
       }
     } finally {
       if (chunkRenderTimer) clearTimeout(chunkRenderTimer);
@@ -3125,6 +3201,7 @@ class RisuHelperApp {
         : '추가 탐색이 가능합니다.';
     const btnLabel = isRepair ? '🔧 이어서 오류 수정 (+2회)' : '🔍 이어서 더 찾기 (+2회)';
     return h(this.doc, 'div', { class: 'rh-continue-bar' },
+      msg.continueError && h(this.doc, 'div', { class: 'rh-continue-error' }, `⚠️ 이전 이어가기 실패: ${msg.continueError}`),
       h(this.doc, 'span', { class: 'rh-continue-hint' }, hintText),
       h(this.doc, 'button', {
         type: 'button',
