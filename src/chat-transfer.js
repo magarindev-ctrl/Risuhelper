@@ -94,8 +94,8 @@ function summarizeChatList(chats) {
   };
 }
 
-const CHAT_NUMBER_BEFORE = /(\d+)\s*번\s*째?\s*(?:채팅|챗|chat)/gi;
-const CHAT_NUMBER_AFTER = /(?:채팅|챗|chat)\s*(?:#\s*(\d+)|(\d+)\s*번)/gi;
+const CHAT_NUMBER_BEFORE = /(?<!\d)(\d{1,6})\s*번\s*째?\s*(?:채팅|챗|chat)/gi;
+const CHAT_NUMBER_AFTER = /(?:채팅|챗|chat)\s*(?:#\s*(\d{1,6})|(\d{1,6})\s*번)/gi;
 
 /**
  * Which other chat a request names: by its exact name (overlapping shorter names are shadowed by

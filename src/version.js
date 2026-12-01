@@ -1,4 +1,4 @@
-const VERSION = '1.3.1';
+const VERSION = '1.3.2';
 const PLUGIN_NAME = 'risuhelper';
 const STORAGE_KEY = 'risuhelper_state_v1';
 const PRESET_STORAGE_KEY = 'risuhelper_preset_v1';
@@ -83,18 +83,22 @@ const CONFIG_FIELD_META = {
   guiHTML: { label: '설정 · 채팅 HTML (guiHTML)' },
 };
 
+// Single-request user prompt & assistant response 100,000-char support caps.
+const MAX_USER_INPUT_CHARS = 100000;
+const MAX_ASSISTANT_RESPONSE_CHARS = 100000;
 // How many characters of the target's original text are sent to the model. Longer originals are
 // truncated (and full overwrites of them blocked), so this is user-configurable in settings.
-const DEFAULT_MAX_CONTENT_CHARS = 60000;
+const DEFAULT_MAX_CONTENT_CHARS = 100000;
 const DEFAULT_GHOSTWRITE_CHAT_CHARS = 10000;
 const DEFAULT_GHOSTWRITE_MAX_MESSAGES = 12;
-const MAX_CONTENT_CHAR_OPTIONS = [24000, 60000, 120000, 300000];
+const MAX_CONTENT_CHAR_OPTIONS = [24000, 60000, 100000, 120000, 300000];
 // When Read-Only tools are enabled and the focused target exceeds this size, send a compact
-// outline + head/tail preview instead of re-sending 60K raw chars on every loop call.
+// outline + head/tail preview instead of re-sending 60K+ raw chars on every loop call.
 const LARGE_TARGET_OUTLINE_THRESHOLD = 12000;
 // Dedicated RisuHelper total request character budget (independent from RisuAI chat db.maxContext).
-const DEFAULT_MAX_REQUEST_CHARS = 80000;
-const MAX_REQUEST_CHAR_OPTIONS = [48000, 80000, 160000, 320000];
+// Default 120,000 chars allows a full 100,000-char user request + system prompt verbatim out of the box.
+const DEFAULT_MAX_REQUEST_CHARS = 120000;
+const MAX_REQUEST_CHAR_OPTIONS = [48000, 80000, 120000, 160000, 320000];
 // Hard safety ceilings for the dynamic 3-stage planned pipeline (Step 1 -> Step 2 0..N -> Step 3 0..M).
 const DEFAULT_PIPELINE_LIMITS = {
   maxStep2Calls: 6,
@@ -106,7 +110,7 @@ const PIPELINE_CALL_LIMIT_OPTIONS = [6, 12, 18, 24];
 // Saved conversation history & Antigravity-style long-chat compaction defaults.
 const DEFAULT_AUTO_COMPACT = true;
 const DEFAULT_COMPACT_THRESHOLD_CHARS = 16000;
-const COMPACT_THRESHOLD_CHAR_OPTIONS = [12000, 16000, 24000, 36000];
+const COMPACT_THRESHOLD_CHAR_OPTIONS = [12000, 16000, 24000, 36000, 120000];
 const DEFAULT_COMPACT_THRESHOLD_MESSAGES = 16;
 const DEFAULT_COMPACT_KEEP_RECENT = 4;
 const ALLOWED_CHAR_FIELDS = Object.keys(CHAR_FIELD_META);
@@ -133,6 +137,8 @@ export {
   UNDO_STORAGE_KEY,
   EXTENSIONS_STORAGE_KEY,
   CONVERSATIONS_STORAGE_KEY,
+  MAX_USER_INPUT_CHARS,
+  MAX_ASSISTANT_RESPONSE_CHARS,
   DEFAULT_MAX_CONTENT_CHARS,
   DEFAULT_GHOSTWRITE_CHAT_CHARS,
   DEFAULT_GHOSTWRITE_MAX_MESSAGES,

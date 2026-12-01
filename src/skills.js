@@ -322,7 +322,7 @@ const SKILL_DEFS = [
     triggers: {
       screens: [],
       targetKinds: [],
-      keywords: /이사|옮겨|가져와|이관|참조\s*채팅|\d+\s*번\s*채팅|채팅\s*#?\d+|이전\s*채팅|다른\s*채팅|콜드\s*스토리지|새\s*(?:채팅|대화|방)|신규\s*채팅|채팅(?:방)?\s*(?:생성|만들|추가|분리|새로|복사)|대화\s*(?:이사|분리|이어서)|세션\s*(?:분리|새로|이사)|회차\s*(?:분리|넘기|이사)|다음\s*회차|2부\s*채팅|백업\s*채팅|create_chat|import_chat/i,
+      keywords: /이사|옮겨|가져와|이관|참조\s*채팅|(?<!\d)\d{1,5}\s*번\s*채팅|채팅\s*#?\d+|이전\s*채팅|다른\s*채팅|콜드\s*스토리지|새\s*(?:채팅|대화|방)|신규\s*채팅|채팅(?:방)?\s*(?:생성|만들|추가|분리|새로|복사)|대화\s*(?:이사|분리|이어서)|세션\s*(?:분리|새로|이사)|회차\s*(?:분리|넘기|이사)|다음\s*회차|2부\s*채팅|백업\s*채팅|create_chat|import_chat/i,
       contextKeys: ['chatList', 'referenceChat'],
       freeTalkSchemaBaseline: false,
     },
@@ -544,7 +544,7 @@ const SKILL_DEFS = [
     triggers: {
       screens: [],
       targetKinds: [],
-      keywords: /더스크|dusk|아틀리에|atelier|da[\s_-]*interop|장기\s*기억|기억\s*(?:폴더|색인|위키|장면|관계도?|감정|호칭|게이지|검색|건강|검진|후보|병합|재시도|블록|상태|설정|실패|수정|패치)|인물\s*(?:위키|후보|프로필|관계도?)|루네(?:에게|한테|\s*물어)|memory\.(?:current|index|folder|patch|chats|people|person|wiki|scenes|relations|feelings|adult|world|gauges|personas|search|ask|block|health|candidates|candidate|mergeSplits|retry|fails|events|settings|status)|storage\.(?:keys|get|set)|lore\.(?:settings|saveSettings)|ai\.run|ui\.(?:open|toast)|control_dusk|read_dusk/i,
+      keywords: /더스크|dusk|아틀리에|atelier|da[\s_-]*interop|장기\s*기억|기억\s*(?:폴더|색인|위키|장면|관계도?|감정|호칭|게이지|검색|건강|검진|후보|병합|재시도|블록|상태|설정|실패|수정|패치|카드)|인물\s*(?:위키|후보|프로필|관계도?)|루네(?:에게|한테|\s*물어)?|장르\s*로어|버릇\s*교정|연애\s*범위|마음\s*충돌|채팅별\s*기억|캐시\s*(?:이어붙이기|진단|상자|맞춤)|프로바이더\s*애드온|memory\.(?:current|index|folder|patch|chats|people|person|wiki|scenes|relations|feelings|adult|world|gauges|personas|search|ask|block|health|candidates|candidate|mergeSplits|retry|fails|events|settings|status)|storage\.(?:keys|get|set)|lore\.(?:settings|saveSettings)|ai\.run|ui\.(?:open|toast)|control_dusk|read_dusk/i,
       contextKeys: [],
       freeTalkSchemaBaseline: false,
     },
@@ -670,8 +670,9 @@ function collectRoutingText(userInput = '', history = [], maxRecentUserTurns = 2
 const EXPLICIT_CHAR_CATALOG_RE =
   /포팅|다른\s*(?:캐릭터|봇)|타\s*(?:캐릭터|봇)|(?:캐릭터|봇)\s*목록|교차\s*포팅|port_from_character/i;
 const NAMED_CHAR_QUOTED_RE = /(?:이?라는|이?란)\s*(?:캐릭터|봇)/;
-const NAMED_CHAR_SOURCE_RE =
-  /([가-힣A-Za-z0-9_"'`」』]+)\s*(?:캐릭터|봇)(?:에서|에\s*있는|에\s*들어|의\s*(?:로어북|정규식|루아|lua|스크립트|설정|카드|정보)|쪽)/gi;
+const NAMED_CHAR_ANCHOR_RE =
+  /(?:캐릭터|봇)(?:에서|에\s*있는|에\s*들어|의\s*(?:로어북|정규식|루아|lua|스크립트|설정|카드|정보)|쪽)/gi;
+const NAMED_CHAR_TOKEN_CHAR_RE = /[가-힣A-Za-z0-9_"'`」』]/;
 const CURRENT_CHAR_PREFIX_RE =
   /^(?:이|현재|지금|해당|열린|열려있는|있는|선택된|켜진|활성|내|우리|새|신규|기존|본|원래|메인|같은|이쪽|여기|그룹|그룹챗|플레이어|유저|사용자|첫|두|세|네|각|모든|전체|위|아래)$/;
 const NON_CHAR_RESOURCE_PREFIX_RE =
@@ -680,14 +681,20 @@ const NON_CHAR_RESOURCE_PREFIX_RE =
 /**
  * Returns true when user text references another character/bot or asks for cross-character
  * lookup/porting, while avoiding false positives on current-character editing phrases.
+ * Strictly linear O(N) even on 100,000-char Korean inputs.
  */
 function wantsCharacterCatalog(text = '') {
   const s = String(text ?? '');
   if (!s.trim()) return false;
   if (EXPLICIT_CHAR_CATALOG_RE.test(s)) return true;
   if (NAMED_CHAR_QUOTED_RE.test(s)) return true;
-  for (const m of s.matchAll(NAMED_CHAR_SOURCE_RE)) {
-    const rawPrefix = String(m[1] || '').replace(/^["'`「『]+|["'`」』]+$/g, '');
+  if (!/(?:캐릭터|봇)/.test(s)) return false;
+  for (const m of s.matchAll(NAMED_CHAR_ANCHOR_RE)) {
+    let end = m.index;
+    while (end > 0 && /\s/.test(s[end - 1])) end--;
+    let start = end;
+    while (start > 0 && end - start < 80 && NAMED_CHAR_TOKEN_CHAR_RE.test(s[start - 1])) start--;
+    const rawPrefix = s.slice(start, end).replace(/^["'`「『]+|["'`」』]+$/g, '');
     if (!rawPrefix) continue;
     if (CURRENT_CHAR_PREFIX_RE.test(rawPrefix)) continue;
     if (NON_CHAR_RESOURCE_PREFIX_RE.test(rawPrefix)) continue;

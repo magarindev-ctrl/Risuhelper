@@ -1810,8 +1810,21 @@ async function runReadDusk(adapter, args = {}, toolContext = {}) {
 
   const callParams = Object.keys(mergedParams).length > 0 ? mergedParams : null;
   const rawResult = await adapter.dusk.call(method, callParams, { isCancelled: toolContext?.isCancelled });
+  let normalizedResult = rawResult;
+  // Dusk v2.3.0 / 장기기억 1.0.0 splits embedding vector caches into many sharded keys (e.g. `.vec.`, `.m`, shard suffixes).
+  // Ordering config/state keys ahead of vector shard keys ensures maxChars clipping never hides real setting keys.
+  if (method === 'storage.keys' && Array.isArray(rawResult) && rawResult.length > 1) {
+    const isVecShard = (k) => /(?:^|[.:_-])(?:vec|emb(?:ed)?|shard)(?:[.:_-]|$)|\.m$/i.test(String(k || ''));
+    const primaryKeys = [];
+    const shardKeys = [];
+    for (const k of rawResult) {
+      if (isVecShard(k)) shardKeys.push(k);
+      else primaryKeys.push(k);
+    }
+    if (shardKeys.length > 0) normalizedResult = [...primaryKeys, ...shardKeys];
+  }
   let rawNonJsonMeta = null;
-  if (method === 'storage.get' && rawResult === null && mergedParams.key) {
+  if (method === 'storage.get' && normalizedResult === null && mergedParams.key) {
     const rawInfo = await inspectRawStorageKey(adapter.api, mergedParams.key);
     if (rawInfo.isRawNonJson) {
       rawNonJsonMeta = {
@@ -1821,7 +1834,7 @@ async function runReadDusk(adapter, args = {}, toolContext = {}) {
     }
   }
   const filterQuery = method === 'memory.search' ? '' : String(args.query || '').trim();
-  const { filtered, filteredApplied, totalBeforeFilter } = filterDuskPayloadByQuery(rawResult, filterQuery);
+  const { filtered, filteredApplied, totalBeforeFilter } = filterDuskPayloadByQuery(normalizedResult, filterQuery);
 
   const serialized = JSON.stringify(filtered ?? null);
   if (serialized.length <= maxChars) {
@@ -1862,12 +1875,12 @@ function splitSearchTokens(query) {
     if (seen.has(key)) continue;
     seen.add(key);
     tokens.push(t);
-    if (tokens.length >= 5) break;
+    if (tokens.length >= 6) break;
   }
   return tokens;
 }
 
-const DUSK_EXPLICIT_QUERY_RE = /dusk|더스크|루네|rune|memory\.|storage\.|lore\.|장기기억/i;
+const DUSK_EXPLICIT_QUERY_RE = /dusk|더스크|루네|rune|memory\.|storage\.|lore\.|장기기억|장르\s*로어|버릇\s*교정|연애\s*범위|기억\s*카드/i;
 
 function cachedRead(cache, key, loader) {
   if (!(cache instanceof Map)) return loader();

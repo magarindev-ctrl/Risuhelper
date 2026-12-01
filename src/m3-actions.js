@@ -2653,9 +2653,11 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
         message = `${plan.label} 완료 (재기록 ${Number.isFinite(count) ? count : 0}건)`;
       } else if (plan.method === 'memory.ask' && result && typeof result === 'object') {
         const answer = String(result.answer ?? '').trim();
+        const mood = typeof result.mood === 'string' && result.mood.trim() ? result.mood.trim() : '';
         const srcCount = Array.isArray(result.sources) ? result.sources.length : 0;
+        const moodTag = mood ? ` [${mood}]` : '';
         message = answer
-          ? `루네 응답${srcCount ? ` (출처 ${srcCount}건)` : ''}:\n${answer.slice(0, 1500)}`
+          ? `루네 응답${moodTag}${srcCount ? ` (출처 ${srcCount}건)` : ''}:\n${answer.slice(0, 1500)}`
           : `${plan.label} 완료`;
       } else if (plan.method === 'ai.run' && typeof result === 'string' && result.trim()) {
         message = `Dusk AI 응답:\n${result.trim().slice(0, 1500)}`;

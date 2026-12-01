@@ -344,7 +344,7 @@ test('conversations: persistence strips raw image base64, retains metadata/thumb
 
   const bigJs = createTextAttachmentFromBytes({
     name: 'engine.js',
-    bytes: new TextEncoder().encode('// comment\n' + 'const x = 1;\n'.repeat(1200)),
+    bytes: new TextEncoder().encode('// comment\n' + 'const x = 1;\n'.repeat(2500)),
   }).attachment;
 
   // Title falls back to attachment name when message text is empty
@@ -374,7 +374,7 @@ test('conversations: persistence strips raw image base64, retains metadata/thumb
   const savedFile = savedUser.attachments[1];
   assert.equal(savedFile.kind, 'text');
   assert.equal(savedFile.name, 'engine.js');
-  assert.ok(savedFile.content.length < bigJs.content.length && savedFile.content.length <= 8040);
+  assert.ok(savedFile.content.length < bigJs.content.length && savedFile.content.length <= 24040);
   assert.equal(savedFile.truncated, true);
 
   const md = formatConversationAsMarkdown(reloaded.conversations[0]);

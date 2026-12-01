@@ -28,7 +28,7 @@ const DUSK_STALE_CALL_GRACE_MS = 35000;
 // Bridge responses allow up to 8 MiB (`duskbridge.js`); registered action results allow 1 MiB (`interopSnippet.js`).
 const DUSK_RESULT_MAX = 8 * 1048576;
 const DUSK_ACTION_RESULT_MAX = 1048576;
-const DEFAULT_CALL_TIMEOUT_MS = 35000;
+const DEFAULT_CALL_TIMEOUT_MS = 60000;
 const DEFAULT_AUTHORIZED_READ_TIMEOUT_MS = 15000;
 const DEFAULT_LIVENESS_TIMEOUT_MS = 6500;
 const DEFAULT_AI_TIMEOUT_MS = 180000;
@@ -533,6 +533,7 @@ async function startRisuHelperInteropHost(api, {
         label: a.label ?? a.key,
         description: a.description ?? '',
       })),
+      actionsActive: validActions.map(a => a.key),
       values: await currentValues(),
       appliedRev,
       actionRev,
@@ -571,8 +572,22 @@ async function startRisuHelperInteropHost(api, {
     busy = true;
     try {
       const req = await readStorageJson(api, actionKey, null);
-      if (!req || !(Number(req.rev) > actionRev)) return;
-      actionRev = Number(req.rev);
+      if (!req) return;
+      const reqRev = Number(req.rev) || 0;
+      // Clear cached actionResult once Dusk writes an ack >= lastAction.actionFor
+      if (
+        !(reqRev > actionRev) &&
+        Number(req.ack) > 0 &&
+        Number(lastAction.actionFor) > 0 &&
+        Number(req.ack) >= Number(lastAction.actionFor) &&
+        lastAction.actionResult !== null &&
+        lastAction.actionResult !== undefined
+      ) {
+        lastAction = { ...lastAction, actionResult: null };
+        await publish();
+        return;
+      }
+      if (!(reqRev > actionRev)) return;
       const act = validActions.find(a => a.key === req.key);
       let actionResult = null;
       let actionError = null;
@@ -583,7 +598,7 @@ async function startRisuHelperInteropHost(api, {
       } else {
         try {
           const out = await act.run(cloneJson(req.args ?? null), {
-            rev: Number(req.rev),
+            rev: reqRev,
             source: 'dusk-atelier',
           });
           actionResult = out === undefined ? null : cloneJson(out);
@@ -595,7 +610,10 @@ async function startRisuHelperInteropHost(api, {
           actionError = String(err?.message ?? err);
         }
       }
-      lastAction = { actionKey: req.key, actionResult, actionError };
+      // Advance actionRev ONLY after execution completes so concurrent publish()/refresh()
+      // cannot broadcast actionRev prematurely with a stale actionResult.
+      actionRev = reqRev;
+      lastAction = { actionKey: req.key, actionFor: reqRev, actionResult, actionError };
       await publish();
     } finally {
       busy = false;
@@ -607,7 +625,7 @@ async function startRisuHelperInteropHost(api, {
   const stale = await readStorageJson(api, actionKey, null);
   if (stale && Number(stale.rev) > actionRev && !(Date.now() - (Number(stale.updatedAt) || 0) <= DUSK_ACTION_TTL_MS)) {
     actionRev = Number(stale.rev);
-    lastAction = { actionKey: stale.key ?? null, actionResult: null, actionError: 'expired' };
+    lastAction = { actionKey: stale.key ?? null, actionFor: Number(stale.rev), actionResult: null, actionError: 'expired' };
     await publish();
   }
   await checkPatch();

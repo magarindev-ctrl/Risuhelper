@@ -93,13 +93,15 @@ function detectActiveMentionTrigger(text, cursorPos = null) {
   const end = Number.isInteger(cursorPos) && cursorPos >= 0 && cursorPos <= raw.length
     ? cursorPos
     : raw.length;
-  const before = raw.slice(0, end);
-  const m = before.match(/(^|\s)(\/|@)([^\s]*)$/);
-  if (!m) return null;
-  const leadingSpaceLen = m[1].length;
-  const prefix = m[2];
-  const query = m[3] || '';
-  const start = before.length - m[0].length + leadingSpaceLen;
+  let start = end;
+  while (start > 0 && !/\s/.test(raw[start - 1])) {
+    start--;
+    if (end - start > 128) return null;
+  }
+  if (start >= end) return null;
+  const prefix = raw[start];
+  if (prefix !== '/' && prefix !== '@') return null;
+  const query = raw.slice(start + 1, end);
   return {
     type: prefix === '/' ? 'skill' : 'target',
     prefix,
@@ -386,10 +388,15 @@ function extractSlashSkillIds(userInput, capabilities = null) {
 
   const catalog = getSkillCatalog(capabilities, ['core_text', 'chat_input']);
   const re = /(?:^|\s)\/([A-Za-z0-9_가-힣-]+)/g;
+  const seenTokens = new Set();
+  let fuzzyChecks = 0;
   let m;
   while ((m = re.exec(raw)) !== null) {
     const rawToken = m[1].trim();
-    if (!rawToken) continue;
+    if (!rawToken || rawToken.length > 40) continue;
+    if (seenTokens.has(rawToken)) continue;
+    seenTokens.add(rawToken);
+    if (seenTokens.size > 128) break;
     const candidates = [rawToken];
     const stripped = stripKoreanParticle(rawToken);
     if (stripped && stripped !== rawToken) candidates.push(stripped);
@@ -410,7 +417,8 @@ function extractSlashSkillIds(userInput, capabilities = null) {
         break;
       }
     }
-    if (!matched && stripped.length >= 2) {
+    if (!matched && stripped.length >= 2 && fuzzyChecks < 32) {
+      fuzzyChecks++;
       const fuzzy = findMatchingSkills(stripped, capabilities, 2);
       if (fuzzy.length === 1) add(fuzzy[0].id);
     }

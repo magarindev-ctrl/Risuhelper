@@ -2478,6 +2478,30 @@ html, body {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* Lightweight plain-text streaming preview (>25K chars) & composer 100K char counter */
+.rh-stream-pre {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--rh-font);
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--rh-text);
+}
+
+.rh-composer-counter {
+  font-size: 10.5px;
+  color: var(--rh-muted);
+  text-align: right;
+  padding: 2px 4px 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.rh-composer-counter.over {
+  color: var(--rh-err-text);
+  font-weight: 700;
+}
 `;
 
 export { STYLES };

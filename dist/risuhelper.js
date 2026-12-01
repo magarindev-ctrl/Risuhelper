@@ -1,21 +1,21 @@
 //@name risuhelper
 //@display-name RisuHelper
 //@api 3.0
-//@version 1.3.1
+//@version 1.3.2
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Risuhelper/main/dist/risuhelper.js
 //@link https://github.com/magarindev-ctrl/Risuhelper RisuHelper GitHub
 
 /*
- * RisuHelper v1.3.1 — RisuAI Plugin API v3
+ * RisuHelper v1.3.2 — RisuAI Plugin API v3
  * License: GPL-3.0-only
  * https://github.com/magarindev-ctrl/Risuhelper
  */
 (() => {
   'use strict';
-  const __RISUHELPER_VERSION__ = "1.3.1";
+  const __RISUHELPER_VERSION__ = "1.3.2";
   const __modules = {
   "src/version.js"(__require, __exports) {
-const VERSION = '1.3.1';
+const VERSION = '1.3.2';
 const PLUGIN_NAME = 'risuhelper';
 const STORAGE_KEY = 'risuhelper_state_v1';
 const PRESET_STORAGE_KEY = 'risuhelper_preset_v1';
@@ -100,18 +100,22 @@ const CONFIG_FIELD_META = {
   guiHTML: { label: '설정 · 채팅 HTML (guiHTML)' },
 };
 
+// Single-request user prompt & assistant response 100,000-char support caps.
+const MAX_USER_INPUT_CHARS = 100000;
+const MAX_ASSISTANT_RESPONSE_CHARS = 100000;
 // How many characters of the target's original text are sent to the model. Longer originals are
 // truncated (and full overwrites of them blocked), so this is user-configurable in settings.
-const DEFAULT_MAX_CONTENT_CHARS = 60000;
+const DEFAULT_MAX_CONTENT_CHARS = 100000;
 const DEFAULT_GHOSTWRITE_CHAT_CHARS = 10000;
 const DEFAULT_GHOSTWRITE_MAX_MESSAGES = 12;
-const MAX_CONTENT_CHAR_OPTIONS = [24000, 60000, 120000, 300000];
+const MAX_CONTENT_CHAR_OPTIONS = [24000, 60000, 100000, 120000, 300000];
 // When Read-Only tools are enabled and the focused target exceeds this size, send a compact
-// outline + head/tail preview instead of re-sending 60K raw chars on every loop call.
+// outline + head/tail preview instead of re-sending 60K+ raw chars on every loop call.
 const LARGE_TARGET_OUTLINE_THRESHOLD = 12000;
 // Dedicated RisuHelper total request character budget (independent from RisuAI chat db.maxContext).
-const DEFAULT_MAX_REQUEST_CHARS = 80000;
-const MAX_REQUEST_CHAR_OPTIONS = [48000, 80000, 160000, 320000];
+// Default 120,000 chars allows a full 100,000-char user request + system prompt verbatim out of the box.
+const DEFAULT_MAX_REQUEST_CHARS = 120000;
+const MAX_REQUEST_CHAR_OPTIONS = [48000, 80000, 120000, 160000, 320000];
 // Hard safety ceilings for the dynamic 3-stage planned pipeline (Step 1 -> Step 2 0..N -> Step 3 0..M).
 const DEFAULT_PIPELINE_LIMITS = {
   maxStep2Calls: 6,
@@ -123,7 +127,7 @@ const PIPELINE_CALL_LIMIT_OPTIONS = [6, 12, 18, 24];
 // Saved conversation history & Antigravity-style long-chat compaction defaults.
 const DEFAULT_AUTO_COMPACT = true;
 const DEFAULT_COMPACT_THRESHOLD_CHARS = 16000;
-const COMPACT_THRESHOLD_CHAR_OPTIONS = [12000, 16000, 24000, 36000];
+const COMPACT_THRESHOLD_CHAR_OPTIONS = [12000, 16000, 24000, 36000, 120000];
 const DEFAULT_COMPACT_THRESHOLD_MESSAGES = 16;
 const DEFAULT_COMPACT_KEEP_RECENT = 4;
 const ALLOWED_CHAR_FIELDS = Object.keys(CHAR_FIELD_META);
@@ -149,6 +153,8 @@ const SCREEN_LABELS = {
   __exports.UNDO_STORAGE_KEY = UNDO_STORAGE_KEY;
   __exports.EXTENSIONS_STORAGE_KEY = EXTENSIONS_STORAGE_KEY;
   __exports.CONVERSATIONS_STORAGE_KEY = CONVERSATIONS_STORAGE_KEY;
+  __exports.MAX_USER_INPUT_CHARS = MAX_USER_INPUT_CHARS;
+  __exports.MAX_ASSISTANT_RESPONSE_CHARS = MAX_ASSISTANT_RESPONSE_CHARS;
   __exports.DEFAULT_MAX_CONTENT_CHARS = DEFAULT_MAX_CONTENT_CHARS;
   __exports.DEFAULT_GHOSTWRITE_CHAT_CHARS = DEFAULT_GHOSTWRITE_CHAT_CHARS;
   __exports.DEFAULT_GHOSTWRITE_MAX_MESSAGES = DEFAULT_GHOSTWRITE_MAX_MESSAGES;
@@ -2656,6 +2662,30 @@ html, body {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* Lightweight plain-text streaming preview (>25K chars) & composer 100K char counter */
+.rh-stream-pre {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--rh-font);
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--rh-text);
+}
+
+.rh-composer-counter {
+  font-size: 10.5px;
+  color: var(--rh-muted);
+  text-align: right;
+  padding: 2px 4px 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.rh-composer-counter.over {
+  color: var(--rh-err-text);
+  font-weight: 700;
+}
 `;
 
   __exports.STYLES = STYLES;
@@ -3750,8 +3780,16 @@ async function inspectFocusedElement(rootDoc, options = {}) {
     const tag = attrs._tag || String(await el.nodeName()).toLowerCase();
     const isContentEditable = attrs.contenteditable === 'true' || attrs.contenteditable === '';
 
-    // Ignore our own injected chip if ever focused
-    if (attrs[CHIP_ATTR] !== undefined) return null;
+    // Ignore our own injected chip/frame and Dusk Atelier overlays ([x-dusk], [data-dusk],
+    // e.g. floating Rune popup, genre lore/adult modals, cache inspector in Dusk v2.3.0+)
+    if (
+      attrs[CHIP_ATTR] !== undefined ||
+      attrs[FRAME_ATTR] !== undefined ||
+      attrs['x-dusk'] !== undefined ||
+      attrs['data-dusk'] !== undefined
+    ) {
+      return null;
+    }
 
     let liveTextPreview = '';
     if (isContentEditable) {
@@ -3796,6 +3834,15 @@ async function inspectFocusedElement(rootDoc, options = {}) {
       const pOuter = await parent.getOuterHTML();
       const pAttrs = parseOpeningTagAttrs(pOuter);
       const pTag = pAttrs._tag || '';
+
+      if (
+        pAttrs[CHIP_ATTR] !== undefined ||
+        pAttrs[FRAME_ATTR] !== undefined ||
+        pAttrs['x-dusk'] !== undefined ||
+        pAttrs['data-dusk'] !== undefined
+      ) {
+        return null;
+      }
 
       if (loreIdx === null && pAttrs['data-risu-idx'] !== undefined) {
         const parsed = parseInt(pAttrs['data-risu-idx'], 10);
@@ -6894,8 +6941,8 @@ function summarizeChatList(chats) {
   };
 }
 
-const CHAT_NUMBER_BEFORE = /(\d+)\s*번\s*째?\s*(?:채팅|챗|chat)/gi;
-const CHAT_NUMBER_AFTER = /(?:채팅|챗|chat)\s*(?:#\s*(\d+)|(\d+)\s*번)/gi;
+const CHAT_NUMBER_BEFORE = /(?<!\d)(\d{1,6})\s*번\s*째?\s*(?:채팅|챗|chat)/gi;
+const CHAT_NUMBER_AFTER = /(?:채팅|챗|chat)\s*(?:#\s*(\d{1,6})|(\d{1,6})\s*번)/gi;
 
 /**
  * Which other chat a request names: by its exact name (overlapping shorter names are shadowed by
@@ -7250,7 +7297,7 @@ const DUSK_STALE_CALL_GRACE_MS = 35000;
 // Bridge responses allow up to 8 MiB (`duskbridge.js`); registered action results allow 1 MiB (`interopSnippet.js`).
 const DUSK_RESULT_MAX = 8 * 1048576;
 const DUSK_ACTION_RESULT_MAX = 1048576;
-const DEFAULT_CALL_TIMEOUT_MS = 35000;
+const DEFAULT_CALL_TIMEOUT_MS = 60000;
 const DEFAULT_AUTHORIZED_READ_TIMEOUT_MS = 15000;
 const DEFAULT_LIVENESS_TIMEOUT_MS = 6500;
 const DEFAULT_AI_TIMEOUT_MS = 180000;
@@ -7755,6 +7802,7 @@ async function startRisuHelperInteropHost(api, {
         label: a.label ?? a.key,
         description: a.description ?? '',
       })),
+      actionsActive: validActions.map(a => a.key),
       values: await currentValues(),
       appliedRev,
       actionRev,
@@ -7793,8 +7841,22 @@ async function startRisuHelperInteropHost(api, {
     busy = true;
     try {
       const req = await readStorageJson(api, actionKey, null);
-      if (!req || !(Number(req.rev) > actionRev)) return;
-      actionRev = Number(req.rev);
+      if (!req) return;
+      const reqRev = Number(req.rev) || 0;
+      // Clear cached actionResult once Dusk writes an ack >= lastAction.actionFor
+      if (
+        !(reqRev > actionRev) &&
+        Number(req.ack) > 0 &&
+        Number(lastAction.actionFor) > 0 &&
+        Number(req.ack) >= Number(lastAction.actionFor) &&
+        lastAction.actionResult !== null &&
+        lastAction.actionResult !== undefined
+      ) {
+        lastAction = { ...lastAction, actionResult: null };
+        await publish();
+        return;
+      }
+      if (!(reqRev > actionRev)) return;
       const act = validActions.find(a => a.key === req.key);
       let actionResult = null;
       let actionError = null;
@@ -7805,7 +7867,7 @@ async function startRisuHelperInteropHost(api, {
       } else {
         try {
           const out = await act.run(cloneJson(req.args ?? null), {
-            rev: Number(req.rev),
+            rev: reqRev,
             source: 'dusk-atelier',
           });
           actionResult = out === undefined ? null : cloneJson(out);
@@ -7817,7 +7879,10 @@ async function startRisuHelperInteropHost(api, {
           actionError = String(err?.message ?? err);
         }
       }
-      lastAction = { actionKey: req.key, actionResult, actionError };
+      // Advance actionRev ONLY after execution completes so concurrent publish()/refresh()
+      // cannot broadcast actionRev prematurely with a stale actionResult.
+      actionRev = reqRev;
+      lastAction = { actionKey: req.key, actionFor: reqRev, actionResult, actionError };
       await publish();
     } finally {
       busy = false;
@@ -7829,7 +7894,7 @@ async function startRisuHelperInteropHost(api, {
   const stale = await readStorageJson(api, actionKey, null);
   if (stale && Number(stale.rev) > actionRev && !(Date.now() - (Number(stale.updatedAt) || 0) <= DUSK_ACTION_TTL_MS)) {
     actionRev = Number(stale.rev);
-    lastAction = { actionKey: stale.key ?? null, actionResult: null, actionError: 'expired' };
+    lastAction = { actionKey: stale.key ?? null, actionFor: Number(stale.rev), actionResult: null, actionError: 'expired' };
     await publish();
   }
   await checkPatch();
@@ -12700,9 +12765,11 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
         message = `${plan.label} 완료 (재기록 ${Number.isFinite(count) ? count : 0}건)`;
       } else if (plan.method === 'memory.ask' && result && typeof result === 'object') {
         const answer = String(result.answer ?? '').trim();
+        const mood = typeof result.mood === 'string' && result.mood.trim() ? result.mood.trim() : '';
         const srcCount = Array.isArray(result.sources) ? result.sources.length : 0;
+        const moodTag = mood ? ` [${mood}]` : '';
         message = answer
-          ? `루네 응답${srcCount ? ` (출처 ${srcCount}건)` : ''}:\n${answer.slice(0, 1500)}`
+          ? `루네 응답${moodTag}${srcCount ? ` (출처 ${srcCount}건)` : ''}:\n${answer.slice(0, 1500)}`
           : `${plan.label} 완료`;
       } else if (plan.method === 'ai.run' && typeof result === 'string' && result.trim()) {
         message = `Dusk AI 응답:\n${result.trim().slice(0, 1500)}`;
@@ -19048,8 +19115,8 @@ const KNOWLEDGE_SECTIONS = {
 - RisuNest에서는 \`list_items\`/\`read_chat\`이 \`queryCharacters\`/\`queryConversations\`/\`queryConversationMessages\` 페이지네이션 고속 경로를 우선 사용합니다.
 - \`patch_risunest_conversation\`: \`risunestReadConversationContext\`로 현재 리비전·값을 확인한 뒤 \`risunestPatchConversation\`으로 대화 메시지(\`messages[]\`)와 채팅 변수(\`chatVariables\`)를 원자적·낙관적 잠금(\`mutationId\`/\`expected\`)으로 정밀 패치합니다.`,
 
-  dusk_interop: `[Dusk Atelier DA Interop (read_dusk · control_dusk)]
-- \`read_dusk\`: 읽기 전용(\`kind:"read"\`) 조회(\`method\` 생략 시 전체 메서드·애드온 목록 반환; 본체 \`dusk.info\`/\`memory.current\`/\`folder\`/\`storage.get\`/\`lore.settings\`, 장기기억 \`memory.people\`/\`wiki\`/\`scenes\`/\`search\`/\`health\`/\`candidates\` 등).
+  dusk_interop: `[Dusk Atelier DA Interop v1 (v2.3.0 · 장기기억 1.0.0 호환 — read_dusk · control_dusk)]
+- \`read_dusk\`: 읽기 전용(\`kind:"read"\`) 조회(\`method\` 생략 시 전체 메서드·애드온 목록 반환; 본체 \`dusk.info\`/\`dusk.addons\`/\`memory.current\`/\`index\`/\`folder\`/\`storage.keys\`/\`get\`/\`lore.settings\`, 장기기억 \`memory.people\`/\`wiki\`/\`scenes\`/\`search\`/\`health\`/\`candidates\`/\`settings\`/\`status\` 등 — 채팅별 기억 끄기·버릇 교정·장르 로어·캐시 설정도 \`memory.index\`/\`memory.settings\`/\`storage.get\`으로 조회 가능).
 - \`control_dusk\`: 쓰기·AI·UI(\`memory.patch\`/\`storage.set\`/\`lore.saveSettings\`/\`memory.candidate\`/\`mergeSplits\`/\`retry\`/\`ask\`/\`ai.run\`/\`ui.open\`/\`toast\`·커스텀) 승인 카드 제안(\`memory.patch\`는 \`path\` 수정·\`delete:true\` 삭제, \`chaId\`/\`chatId\` 자동).`,
 };
 
@@ -19516,7 +19583,7 @@ const SKILL_DEFS = [
     triggers: {
       screens: [],
       targetKinds: [],
-      keywords: /이사|옮겨|가져와|이관|참조\s*채팅|\d+\s*번\s*채팅|채팅\s*#?\d+|이전\s*채팅|다른\s*채팅|콜드\s*스토리지|새\s*(?:채팅|대화|방)|신규\s*채팅|채팅(?:방)?\s*(?:생성|만들|추가|분리|새로|복사)|대화\s*(?:이사|분리|이어서)|세션\s*(?:분리|새로|이사)|회차\s*(?:분리|넘기|이사)|다음\s*회차|2부\s*채팅|백업\s*채팅|create_chat|import_chat/i,
+      keywords: /이사|옮겨|가져와|이관|참조\s*채팅|(?<!\d)\d{1,5}\s*번\s*채팅|채팅\s*#?\d+|이전\s*채팅|다른\s*채팅|콜드\s*스토리지|새\s*(?:채팅|대화|방)|신규\s*채팅|채팅(?:방)?\s*(?:생성|만들|추가|분리|새로|복사)|대화\s*(?:이사|분리|이어서)|세션\s*(?:분리|새로|이사)|회차\s*(?:분리|넘기|이사)|다음\s*회차|2부\s*채팅|백업\s*채팅|create_chat|import_chat/i,
       contextKeys: ['chatList', 'referenceChat'],
       freeTalkSchemaBaseline: false,
     },
@@ -19738,7 +19805,7 @@ const SKILL_DEFS = [
     triggers: {
       screens: [],
       targetKinds: [],
-      keywords: /더스크|dusk|아틀리에|atelier|da[\s_-]*interop|장기\s*기억|기억\s*(?:폴더|색인|위키|장면|관계도?|감정|호칭|게이지|검색|건강|검진|후보|병합|재시도|블록|상태|설정|실패|수정|패치)|인물\s*(?:위키|후보|프로필|관계도?)|루네(?:에게|한테|\s*물어)|memory\.(?:current|index|folder|patch|chats|people|person|wiki|scenes|relations|feelings|adult|world|gauges|personas|search|ask|block|health|candidates|candidate|mergeSplits|retry|fails|events|settings|status)|storage\.(?:keys|get|set)|lore\.(?:settings|saveSettings)|ai\.run|ui\.(?:open|toast)|control_dusk|read_dusk/i,
+      keywords: /더스크|dusk|아틀리에|atelier|da[\s_-]*interop|장기\s*기억|기억\s*(?:폴더|색인|위키|장면|관계도?|감정|호칭|게이지|검색|건강|검진|후보|병합|재시도|블록|상태|설정|실패|수정|패치|카드)|인물\s*(?:위키|후보|프로필|관계도?)|루네(?:에게|한테|\s*물어)?|장르\s*로어|버릇\s*교정|연애\s*범위|마음\s*충돌|채팅별\s*기억|캐시\s*(?:이어붙이기|진단|상자|맞춤)|프로바이더\s*애드온|memory\.(?:current|index|folder|patch|chats|people|person|wiki|scenes|relations|feelings|adult|world|gauges|personas|search|ask|block|health|candidates|candidate|mergeSplits|retry|fails|events|settings|status)|storage\.(?:keys|get|set)|lore\.(?:settings|saveSettings)|ai\.run|ui\.(?:open|toast)|control_dusk|read_dusk/i,
       contextKeys: [],
       freeTalkSchemaBaseline: false,
     },
@@ -19864,8 +19931,9 @@ function collectRoutingText(userInput = '', history = [], maxRecentUserTurns = 2
 const EXPLICIT_CHAR_CATALOG_RE =
   /포팅|다른\s*(?:캐릭터|봇)|타\s*(?:캐릭터|봇)|(?:캐릭터|봇)\s*목록|교차\s*포팅|port_from_character/i;
 const NAMED_CHAR_QUOTED_RE = /(?:이?라는|이?란)\s*(?:캐릭터|봇)/;
-const NAMED_CHAR_SOURCE_RE =
-  /([가-힣A-Za-z0-9_"'`」』]+)\s*(?:캐릭터|봇)(?:에서|에\s*있는|에\s*들어|의\s*(?:로어북|정규식|루아|lua|스크립트|설정|카드|정보)|쪽)/gi;
+const NAMED_CHAR_ANCHOR_RE =
+  /(?:캐릭터|봇)(?:에서|에\s*있는|에\s*들어|의\s*(?:로어북|정규식|루아|lua|스크립트|설정|카드|정보)|쪽)/gi;
+const NAMED_CHAR_TOKEN_CHAR_RE = /[가-힣A-Za-z0-9_"'`」』]/;
 const CURRENT_CHAR_PREFIX_RE =
   /^(?:이|현재|지금|해당|열린|열려있는|있는|선택된|켜진|활성|내|우리|새|신규|기존|본|원래|메인|같은|이쪽|여기|그룹|그룹챗|플레이어|유저|사용자|첫|두|세|네|각|모든|전체|위|아래)$/;
 const NON_CHAR_RESOURCE_PREFIX_RE =
@@ -19874,14 +19942,20 @@ const NON_CHAR_RESOURCE_PREFIX_RE =
 /**
  * Returns true when user text references another character/bot or asks for cross-character
  * lookup/porting, while avoiding false positives on current-character editing phrases.
+ * Strictly linear O(N) even on 100,000-char Korean inputs.
  */
 function wantsCharacterCatalog(text = '') {
   const s = String(text ?? '');
   if (!s.trim()) return false;
   if (EXPLICIT_CHAR_CATALOG_RE.test(s)) return true;
   if (NAMED_CHAR_QUOTED_RE.test(s)) return true;
-  for (const m of s.matchAll(NAMED_CHAR_SOURCE_RE)) {
-    const rawPrefix = String(m[1] || '').replace(/^["'`「『]+|["'`」』]+$/g, '');
+  if (!/(?:캐릭터|봇)/.test(s)) return false;
+  for (const m of s.matchAll(NAMED_CHAR_ANCHOR_RE)) {
+    let end = m.index;
+    while (end > 0 && /\s/.test(s[end - 1])) end--;
+    let start = end;
+    while (start > 0 && end - start < 80 && NAMED_CHAR_TOKEN_CHAR_RE.test(s[start - 1])) start--;
+    const rawPrefix = s.slice(start, end).replace(/^["'`「『]+|["'`」』]+$/g, '');
     if (!rawPrefix) continue;
     if (CURRENT_CHAR_PREFIX_RE.test(rawPrefix)) continue;
     if (NON_CHAR_RESOURCE_PREFIX_RE.test(rawPrefix)) continue;
@@ -22172,8 +22246,21 @@ async function runReadDusk(adapter, args = {}, toolContext = {}) {
 
   const callParams = Object.keys(mergedParams).length > 0 ? mergedParams : null;
   const rawResult = await adapter.dusk.call(method, callParams, { isCancelled: toolContext?.isCancelled });
+  let normalizedResult = rawResult;
+  // Dusk v2.3.0 / 장기기억 1.0.0 splits embedding vector caches into many sharded keys (e.g. `.vec.`, `.m`, shard suffixes).
+  // Ordering config/state keys ahead of vector shard keys ensures maxChars clipping never hides real setting keys.
+  if (method === 'storage.keys' && Array.isArray(rawResult) && rawResult.length > 1) {
+    const isVecShard = (k) => /(?:^|[.:_-])(?:vec|emb(?:ed)?|shard)(?:[.:_-]|$)|\.m$/i.test(String(k || ''));
+    const primaryKeys = [];
+    const shardKeys = [];
+    for (const k of rawResult) {
+      if (isVecShard(k)) shardKeys.push(k);
+      else primaryKeys.push(k);
+    }
+    if (shardKeys.length > 0) normalizedResult = [...primaryKeys, ...shardKeys];
+  }
   let rawNonJsonMeta = null;
-  if (method === 'storage.get' && rawResult === null && mergedParams.key) {
+  if (method === 'storage.get' && normalizedResult === null && mergedParams.key) {
     const rawInfo = await inspectRawStorageKey(adapter.api, mergedParams.key);
     if (rawInfo.isRawNonJson) {
       rawNonJsonMeta = {
@@ -22183,7 +22270,7 @@ async function runReadDusk(adapter, args = {}, toolContext = {}) {
     }
   }
   const filterQuery = method === 'memory.search' ? '' : String(args.query || '').trim();
-  const { filtered, filteredApplied, totalBeforeFilter } = filterDuskPayloadByQuery(rawResult, filterQuery);
+  const { filtered, filteredApplied, totalBeforeFilter } = filterDuskPayloadByQuery(normalizedResult, filterQuery);
 
   const serialized = JSON.stringify(filtered ?? null);
   if (serialized.length <= maxChars) {
@@ -22224,12 +22311,12 @@ function splitSearchTokens(query) {
     if (seen.has(key)) continue;
     seen.add(key);
     tokens.push(t);
-    if (tokens.length >= 5) break;
+    if (tokens.length >= 6) break;
   }
   return tokens;
 }
 
-const DUSK_EXPLICIT_QUERY_RE = /dusk|더스크|루네|rune|memory\.|storage\.|lore\.|장기기억/i;
+const DUSK_EXPLICIT_QUERY_RE = /dusk|더스크|루네|rune|memory\.|storage\.|lore\.|장기기억|장르\s*로어|버릇\s*교정|연애\s*범위|기억\s*카드/i;
 
 function cachedRead(cache, key, loader) {
   if (!(cache instanceof Map)) return loader();
@@ -23066,8 +23153,8 @@ const MAX_ATTACHMENTS_PER_MESSAGE = 6;
 const MAX_IMAGES_PER_MESSAGE = 4;
 const MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB raw input limit
 const MAX_TEXT_FILE_CHARS = 120000; // in-memory cap per file for read_item / search_workspace
-const MAX_INLINE_FILE_CHARS = 24000; // inline verbatim cap per attached file in user message
-const MAX_TOTAL_TEXT_ATTACH_CHARS = 60000; // total inline text across all files in one turn
+const MAX_INLINE_FILE_CHARS = 100000; // inline verbatim cap per attached file in user message
+const MAX_TOTAL_TEXT_ATTACH_CHARS = 100000; // total inline text across all files in one turn
 const MAX_IMAGE_FILE_BYTES = 15 * 1024 * 1024; // 15 MiB raw input before canvas resize
 const MAX_IMAGE_DATA_URL_BYTES = Math.floor(3.5 * 1024 * 1024); // ~3.5 MiB final data URL (safe for Anthropic 5MB cap)
 const MAX_IMAGE_DIMENSION = 1600;
@@ -24015,7 +24102,7 @@ const { buildTextOutline } = __require("src/text-edits.js");
 const { buildDefaultUserPromptForAttachments, formatAttachmentsForPrompt, buildMultimodalsFromAttachments, extractAttachmentRoutingHints } = __require("src/attachments.js");
 const { ALLOWED_CONFIG_KEYS, DEFAULT_MAX_CONTENT_CHARS, LARGE_TARGET_OUTLINE_THRESHOLD, DEFAULT_MAX_REQUEST_CHARS, ALLOWED_CHAR_FIELDS, ALLOWED_LORE_TEXT_FIELDS, ALLOWED_PERSONA_TEXT_FIELDS } = __require("src/version.js");
 
-const MAX_RESPONSE_BYTES = 1024 * 1024; // 1 MiB safety limit
+const MAX_RESPONSE_BYTES = 4 * 1024 * 1024; // 4 MiB safety limit (comfortably supports 100,000+ Korean/Unicode chars)
 const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const RAW_SECTION_RE = /^<<<(CONTENT|CODE|BEFORE|AFTER|IN|OUT|END)>>>[ \t]*$/;
 
@@ -24035,7 +24122,7 @@ async function readModelResponse(result, job = {}) {
     throw new Error('모델 응답이 비어 있습니다.');
   }
   if (typeof result === 'string') {
-    if (byteLength(result) > MAX_RESPONSE_BYTES) throw new Error('응답 크기가 1MiB를 초과했습니다.');
+    if (byteLength(result) > MAX_RESPONSE_BYTES) throw new Error('응답 크기가 4MiB를 초과했습니다.');
     return result;
   }
   if (result.type === 'fail') {
@@ -24061,21 +24148,26 @@ async function readModelResponse(result, job = {}) {
       if (job.cancelled) throw new Error('요청을 중단했습니다.');
       const { value, done } = await reader.read();
       if (done) break;
+      let progressed = false;
       if (typeof value === 'string') {
+        if (value.length > 0) progressed = true;
         current += value;
         size += byteLength(value);
       } else if (value instanceof Uint8Array) {
         const chunk = decoder.decode(value, { stream: true });
+        if (chunk.length > 0) progressed = true;
         current += chunk;
         size += byteLength(chunk);
       } else if (value && typeof value === 'object' && typeof value['0'] === 'string') {
+        if (value['0'].length > current.length) progressed = true;
         current = value['0'];
         cumulative = true;
         size = current.length > MAX_RESPONSE_BYTES / 4 ? byteLength(current) : current.length;
       } else {
         throw new Error('지원하지 않는 스트림 청크 형식입니다.');
       }
-      if (size > MAX_RESPONSE_BYTES) throw new Error('스트림 응답 크기가 1MiB를 초과했습니다.');
+      if (progressed && typeof job._touchActivity === 'function') job._touchActivity();
+      if (size > MAX_RESPONSE_BYTES) throw new Error('스트림 응답 크기가 4MiB를 초과했습니다.');
       if (typeof job.onChunk === 'function') job.onChunk(current);
     }
     if (!cumulative) {
@@ -24085,7 +24177,9 @@ async function readModelResponse(result, job = {}) {
         size += byteLength(tail);
       }
     }
-    if (size > MAX_RESPONSE_BYTES) throw new Error('응답 크기가 1MiB를 초과했습니다.');
+    if (size > MAX_RESPONSE_BYTES || byteLength(current) > MAX_RESPONSE_BYTES) {
+      throw new Error('응답 크기가 4MiB를 초과했습니다.');
+    }
     return current;
   } finally {
     if (job.cancelled) {
@@ -24097,23 +24191,41 @@ async function readModelResponse(result, job = {}) {
 }
 
 /**
- * Invokes Risuai.runLLMModel with timeout and cancellation support.
+ * Invokes Risuai.runLLMModel with idle-reset streaming timeout and cancellation support.
+ * While chunks actively stream (e.g. generating a 100,000-char answer), the idle timer resets
+ * on every chunk up to a generous hard ceiling (at least 30 minutes) so long answers never abort mid-stream.
  */
 async function callRisuModel(api, messages, options = {}, job = {}) {
   const mode = options.mode || 'model';
-  const timeoutSec = Math.max(10, Math.min(600, Number(options.timeoutSeconds) || 120));
+  const timeoutSec = Math.max(10, Math.min(1800, Number(options.timeoutSeconds) || 120));
+  const hardTimeoutMs = Math.max(timeoutSec * 6, 1800) * 1000;
   if (typeof api?.runLLMModel !== 'function') {
     throw new Error('현재 RisuAI 버전은 Plugin v3 runLLMModel API를 지원하지 않습니다.');
   }
 
-  let timer;
+  let idleTimer = null;
+  let hardTimer = null;
+  const clearTimers = () => {
+    if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+    if (hardTimer) { clearTimeout(hardTimer); hardTimer = null; }
+  };
+
   const abortPromise = new Promise((_, reject) => {
     job.stop = (reason = '요청을 중단했습니다.') => {
       job.cancelled = true;
+      clearTimers();
       try { job.reader?.cancel(); } catch {}
       reject(new Error(reason));
     };
-    timer = setTimeout(() => job.stop('모델 응답 대기 시간이 초과되었습니다.'), timeoutSec * 1000);
+    const armIdleTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => job.stop('모델 응답 대기 시간이 초과되었습니다.'), timeoutSec * 1000);
+    };
+    job._touchActivity = () => {
+      if (!job.cancelled) armIdleTimer();
+    };
+    armIdleTimer();
+    hardTimer = setTimeout(() => job.stop('장시간 스트림 최대 허용 시간을 초과했습니다.'), hardTimeoutMs);
   });
 
   const workPromise = Promise.resolve()
@@ -24124,8 +24236,9 @@ async function callRisuModel(api, messages, options = {}, job = {}) {
   try {
     return await Promise.race([workPromise, abortPromise]);
   } finally {
-    clearTimeout(timer);
+    clearTimers();
     job.stop = null;
+    job._touchActivity = null;
   }
 }
 
@@ -25288,8 +25401,21 @@ function formatAttachedFetchLog(log) {
 const GHOSTWRITE_CUE_RE =
   /대필|다음\s*(?:대사|턴|행동|응답|장면|말|메시지)|선택지|다듬|이어\s*(?:써|쓰|서|주)|묘사|대사|답장|행동|반응|초안|롤플|상황에\s*맞|안심|위로|화내|거절|고백|어떻게\s*(?:말|대답|반응|답장)|뭐라고\s*(?:할|말|대답)|유저\s*(?:대사|행동|응답|턴)|요약|정리해|흐름|대화\s*내용|지금까지|reply|ghostwrite|draft/i;
 
-const NON_GHOSTWRITE_QUERY_RE =
-  /(?:로어북|lorebook|정규식|regex|lua|루아|트리거|cbs|페르소나|persona|모듈|설정|컨피그|temperature|온도|변수|scriptstate|바이어스|스캔\s*깊이|토큰\s*예산|포팅|새\s*캐릭터|새\s*채팅|프리셋|플러그인|요청\s*로그|콜드\s*스토리지).*(?:뭐|무엇|알려|설명|차이|사용법|어떻게|만들|생성|수정|바꿔|추가|삭제|옮겨|정리|편집|설정|확인|보여|추천|뜻|기능)/i;
+const NON_GHOSTWRITE_TOPIC_RE =
+  /로어북|lorebook|정규식|regex|lua|루아|트리거|cbs|페르소나|persona|모듈|설정|컨피그|temperature|온도|변수|scriptstate|바이어스|스캔\s*깊이|토큰\s*예산|포팅|새\s*캐릭터|새\s*채팅|프리셋|플러그인|요청\s*로그|콜드\s*스토리지/i;
+const NON_GHOSTWRITE_ACTION_RE =
+  /뭐|무엇|알려|설명|차이|사용법|어떻게|만들|생성|수정|바꿔|추가|삭제|옮겨|정리|편집|설정|확인|보여|추천|뜻|기능/i;
+
+function isNonGhostwriteQuery(text) {
+  if (!NON_GHOSTWRITE_ACTION_RE.test(text) || !NON_GHOSTWRITE_TOPIC_RE.test(text)) return false;
+  for (const line of text.split('\n')) {
+    const topicMatch = NON_GHOSTWRITE_TOPIC_RE.exec(line);
+    if (topicMatch && NON_GHOSTWRITE_ACTION_RE.test(line.slice(topicMatch.index + topicMatch[0].length))) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
  * Decides whether `chat_input` should attach the active chat transcript (`formatActiveChatForGhostwrite`).
@@ -25301,7 +25427,7 @@ function shouldIncludeGhostwriteContext(userInput = '', history = []) {
   const cur = String(userInput ?? '').trim();
   if (!cur) return true;
   if (GHOSTWRITE_CUE_RE.test(cur)) return true;
-  if (NON_GHOSTWRITE_QUERY_RE.test(cur)) return false;
+  if (isNonGhostwriteQuery(cur)) return false;
 
   // Short follow-ups keep ghostwrite context if the previous turn was ghostwriting
   if (Array.isArray(history) && history.length > 0) {
@@ -25343,6 +25469,43 @@ function formatLargeTargetOutline(text, kind) {
   return lines.join('\n');
 }
 
+function compactLargeFencedBlocksInHistory(text, minLen, onCompact) {
+  const s = String(text ?? '');
+  if (!s.includes('```') || !s.includes('\n')) return s;
+  let out = '';
+  let pos = 0;
+  let nextNl = -2;
+  while (pos < s.length) {
+    const open = s.indexOf('```', pos);
+    if (open === -1) {
+      out += s.slice(pos);
+      break;
+    }
+    if (nextNl !== -1 && nextNl < open + 3) {
+      nextNl = s.indexOf('\n', open + 3);
+    }
+    if (nextNl === -1) {
+      out += s.slice(pos);
+      break;
+    }
+    const close = s.indexOf('```', nextNl + 1);
+    if (close === -1) {
+      out += s.slice(pos);
+      break;
+    }
+    const blockEnd = close + 3;
+    const blockLen = blockEnd - open;
+    out += s.slice(pos, open);
+    if (blockLen > minLen) {
+      out += onCompact(blockLen);
+    } else {
+      out += s.slice(open, blockEnd);
+    }
+    pos = blockEnd;
+  }
+  return out;
+}
+
 /**
  * Enforces the dedicated RisuHelper total request character budget (`maxRequestChars`, independent
  * from RisuAI's chat `db.maxContext`) by compacting in strict priority order:
@@ -25366,15 +25529,14 @@ function enforceRequestCharBudget(messages, maxRequestChars = DEFAULT_MAX_REQUES
   const lastIdx = list.length - 1;
   const sysIdx = list[0]?.role === 'system' ? 0 : -1;
 
-  // Step 1: Compact large fenced code/proposal blocks in older history messages
+  // Step 1: Compact large fenced code/proposal blocks in older history messages (linear O(N))
   let compactedBlocks = 0;
   for (let i = sysIdx + 1; i < lastIdx; i++) {
     if (measure(list) <= limit) break;
     const orig = list[i].content;
-    const replaced = orig.replace(/```[^\n]*\n[\s\S]*?```/g, (block) => {
-      if (block.length <= 600) return block;
+    const replaced = compactLargeFencedBlocksInHistory(orig, 600, (blockLen) => {
       compactedBlocks++;
-      return `[이전 코드/제안 블록 생략 (${block.length.toLocaleString()}자)]`;
+      return `[이전 코드/제안 블록 생략 (${blockLen.toLocaleString()}자)]`;
     });
     if (replaced !== orig) list[i].content = replaced;
   }
@@ -25734,8 +25896,8 @@ ${extraBlocks.join('\n\n')}
   if (activeAttachments.length > 0) {
     const promptHead = baseUserText.trim() || buildDefaultUserPromptForAttachments(activeAttachments);
     const attachText = formatAttachmentsForPrompt(activeAttachments, {
-      maxPerFileChars: Math.min(contentLimit, 24000),
-      maxTotalChars: Math.min(maxRequestChars, 60000),
+      maxPerFileChars: Math.min(contentLimit, 100000),
+      maxTotalChars: Math.min(maxRequestChars, 100000),
     });
     finalUserContent = attachText ? `${promptHead}\n\n${attachText}` : promptHead;
   }
@@ -25845,6 +26007,7 @@ function buildAutoRepairFollowUpMessage({
   return lines.join('\n');
 }
 
+  __exports.MAX_RESPONSE_BYTES = MAX_RESPONSE_BYTES;
   __exports.DELETE_ACTIONS = DELETE_ACTIONS;
   __exports.VALID_ACTIONS = VALID_ACTIONS;
   __exports.requiresConfirmation = requiresConfirmation;
@@ -29864,6 +30027,8 @@ function tokenizeCode(code, lang) {
   const src = String(code ?? '');
   const norm = normalizeLang(lang);
   if (!src) return [];
+  // Keep 100,000-char responses instantaneous: skip per-token regex coloring on huge code blocks
+  if (src.length > 25000) return [{ type: 'plain', text: src }];
 
   // Diff blocks: line-based coloring (keep newline separate so spans never break gutter line-height)
   if (norm === 'diff') {
@@ -30058,13 +30223,43 @@ function renderCodeCard(doc, code, lang, { onCopy, meta } = {}) {
   return card;
 }
 
+const INLINE_TRIGGER_RE = /[\\`[{*_~]/g;
+const INLINE_ESC_CHAR_RE = /[\\`*_{}[\]()#+\-.!~|>]/;
+const INLINE_WORD_CHAR_RE = /[a-zA-Z0-9_]/;
+const RE_TICKS_Y = /`+/y;
+const RE_LINK_Y = /\[([^\]\n]{1,600})\]\(([^)\s\n]{1,2000})(?:\s+"[^"\n]{0,200}")?\)/y;
+const RE_CBS_Y = /\{\{([^{}\n]{1,120})\}\}/y;
+const RE_BOLD_ITALIC_Y = /\*\*\*([^*\n](?:[\s\S]*?[^*\n])?)\*\*\*/y;
+const RE_BOLD_STAR_Y = /\*\*([^*\n](?:[\s\S]*?[^*\n])?)\*\*/y;
+const RE_BOLD_UNDER_Y = /__([^_\n](?:[\s\S]*?[^_\n])?)__(?![a-zA-Z0-9_])/y;
+const RE_STRIKE_Y = /~~([^~\n](?:[\s\S]*?[^~\n])?)~~/y;
+const RE_ITALIC_STAR_Y = /\*([^*\n](?:[^*\n]*?[^*\n\s])?)\*/y;
+const RE_ITALIC_UNDER_Y = /_([^_\n](?:[^_\n]*?[^_\n\s])?)_(?![a-zA-Z0-9_])/y;
+
 /**
  * Parses and appends safe inline Markdown nodes (inline code, links, bold/italic/strike, CBS macros).
+ * Uses bulk trigger-character skipping, sticky regexes, and cached forward-delimiter positions
+ * so 100K-char outputs (including adversarial unclosed brackets/delimiters) render in strictly O(N) time.
  */
 function renderInlineMarkdown(doc, parent, text) {
   const str = String(text ?? '');
   let pos = 0;
   let buf = '';
+  let nextLinkJoin = -2;
+  let nextCloseParen = -2;
+  let nextBoldItalic = -2;
+  let nextBoldStar = -2;
+  let nextBoldUnder = -2;
+  let nextStrike = -2;
+  let nextStar = -2;
+  let nextUnder = -2;
+  let noCloseTickLens = null;
+
+  const hasAhead = (curVal, needle, fromPos) => {
+    if (curVal === -1) return -1;
+    if (curVal >= fromPos) return curVal;
+    return str.indexOf(needle, fromPos);
+  };
 
   const flush = () => {
     if (buf) {
@@ -30074,54 +30269,86 @@ function renderInlineMarkdown(doc, parent, text) {
   };
 
   while (pos < str.length) {
-    const rest = str.slice(pos);
+    const ch = str[pos];
+
+    // Fast path: jump directly to the next inline Markdown trigger character in one bulk slice
+    if (ch !== '\\' && ch !== '`' && ch !== '[' && ch !== '{' && ch !== '*' && ch !== '_' && ch !== '~') {
+      INLINE_TRIGGER_RE.lastIndex = pos;
+      const next = INLINE_TRIGGER_RE.exec(str);
+      if (!next) {
+        buf += str.slice(pos);
+        break;
+      }
+      buf += str.slice(pos, next.index);
+      pos = next.index;
+      continue;
+    }
 
     // 1. Escaped markdown punctuation (\*, \`, \[, etc.)
-    if (rest[0] === '\\' && rest.length >= 2 && /[\\`*_{}[\]()#+\-.!~|>]/.test(rest[1])) {
-      buf += rest[1];
+    if (ch === '\\' && pos + 1 < str.length && INLINE_ESC_CHAR_RE.test(str[pos + 1])) {
+      buf += str[pos + 1];
       pos += 2;
       continue;
     }
 
     // 2. Inline code (`code` or ``code``)
-    if (rest[0] === '`') {
-      const tickMatch = rest.match(/^(`+)/);
-      const ticks = tickMatch[1];
-      const closeIdx = rest.indexOf(ticks, ticks.length);
-      if (closeIdx !== -1) {
-        flush();
-        const inner = rest.slice(ticks.length, closeIdx).trim();
-        parent.appendChild(el(doc, 'code', 'rh-md-code', inner));
-        pos += closeIdx + ticks.length;
+    if (ch === '`') {
+      RE_TICKS_Y.lastIndex = pos;
+      const tickMatch = RE_TICKS_Y.exec(str);
+      if (tickMatch) {
+        const ticks = tickMatch[0];
+        if (!noCloseTickLens || !noCloseTickLens.has(ticks.length)) {
+          const closeIdx = str.indexOf(ticks, pos + ticks.length);
+          if (closeIdx !== -1) {
+            flush();
+            const inner = str.slice(pos + ticks.length, closeIdx).trim();
+            parent.appendChild(el(doc, 'code', 'rh-md-code', inner));
+            pos = closeIdx + ticks.length;
+            continue;
+          }
+          if (!noCloseTickLens) noCloseTickLens = new Set();
+          noCloseTickLens.add(ticks.length);
+        }
+        buf += ticks;
+        pos += ticks.length;
         continue;
       }
     }
 
     // 3. Safe HTTP/HTTPS link: [label](url)
-    if (rest[0] === '[') {
-      const linkMatch = rest.match(/^\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/);
-      if (linkMatch) {
-        flush();
-        const label = linkMatch[1];
-        const href = linkMatch[2];
-        if (isSafeHttpUrl(href)) {
-          const a = el(doc, 'a', 'rh-md-link');
-          a.setAttribute('href', href);
-          a.setAttribute('target', '_blank');
-          a.setAttribute('rel', 'noopener noreferrer');
-          renderInlineMarkdown(doc, a, label);
-          parent.appendChild(a);
-        } else {
-          renderInlineMarkdown(doc, parent, label);
+    if (ch === '[') {
+      nextLinkJoin = hasAhead(nextLinkJoin, '](', pos + 1);
+      if (nextLinkJoin !== -1 && nextLinkJoin - pos <= 601) {
+        nextCloseParen = hasAhead(nextCloseParen, ')', nextLinkJoin + 2);
+        if (nextCloseParen !== -1 && nextCloseParen - nextLinkJoin <= 2205) {
+          RE_LINK_Y.lastIndex = pos;
+          const linkMatch = RE_LINK_Y.exec(str);
+          if (linkMatch) {
+            flush();
+            const label = linkMatch[1];
+            const href = linkMatch[2];
+            const len = linkMatch[0].length;
+            if (isSafeHttpUrl(href)) {
+              const a = el(doc, 'a', 'rh-md-link');
+              a.setAttribute('href', href);
+              a.setAttribute('target', '_blank');
+              a.setAttribute('rel', 'noopener noreferrer');
+              renderInlineMarkdown(doc, a, label);
+              parent.appendChild(a);
+            } else {
+              renderInlineMarkdown(doc, parent, label);
+            }
+            pos += len;
+            continue;
+          }
         }
-        pos += linkMatch[0].length;
-        continue;
       }
     }
 
     // 4. RisuAI CBS macro in prose: {{...}}
-    if (rest.startsWith('{{')) {
-      const cbsMatch = rest.match(/^\{\{([^{}\n]{1,120})\}\}/);
+    if (ch === '{' && str[pos + 1] === '{') {
+      RE_CBS_Y.lastIndex = pos;
+      const cbsMatch = RE_CBS_Y.exec(str);
       if (cbsMatch) {
         flush();
         parent.appendChild(el(doc, 'span', 'rh-md-cbs', cbsMatch[0]));
@@ -30131,75 +30358,118 @@ function renderInlineMarkdown(doc, parent, text) {
     }
 
     // 5. Bold + Italic (***text***)
-    if (rest.startsWith('***')) {
-      const m = rest.match(/^\*\*\*([^*\n](?:[\s\S]*?[^*\n])?)\*\*\*/);
-      if (m) {
-        flush();
-        const strong = el(doc, 'strong', 'rh-md-strong');
-        const em = el(doc, 'em', 'rh-md-em');
-        renderInlineMarkdown(doc, em, m[1]);
-        strong.appendChild(em);
-        parent.appendChild(strong);
-        pos += m[0].length;
-        continue;
+    if (ch === '*' && str[pos + 1] === '*' && str[pos + 2] === '*') {
+      nextBoldItalic = hasAhead(nextBoldItalic, '***', pos + 3);
+      if (nextBoldItalic !== -1) {
+        RE_BOLD_ITALIC_Y.lastIndex = pos;
+        const m = RE_BOLD_ITALIC_Y.exec(str);
+        if (m) {
+          flush();
+          const inner = m[1];
+          const len = m[0].length;
+          const strong = el(doc, 'strong', 'rh-md-strong');
+          const em = el(doc, 'em', 'rh-md-em');
+          renderInlineMarkdown(doc, em, inner);
+          strong.appendChild(em);
+          parent.appendChild(strong);
+          pos += len;
+          continue;
+        }
       }
     }
 
     // 6. Bold (**text** or __text__)
-    if (rest.startsWith('**') || (rest.startsWith('__') && (pos === 0 || !/[a-zA-Z0-9_]/.test(str[pos - 1])))) {
-      const marker = rest.slice(0, 2);
-      const re = marker === '**'
-        ? /^\*\*([^*\n](?:[\s\S]*?[^*\n])?)\*\*/
-        : /^__([^_\n](?:[\s\S]*?[^_\n])?)__(?![a-zA-Z0-9_])/;
-      const m = rest.match(re);
-      if (m) {
-        flush();
-        const strong = el(doc, 'strong', 'rh-md-strong');
-        renderInlineMarkdown(doc, strong, m[1]);
-        parent.appendChild(strong);
-        pos += m[0].length;
-        continue;
+    if (ch === '*' && str[pos + 1] === '*') {
+      nextBoldStar = hasAhead(nextBoldStar, '**', pos + 2);
+      if (nextBoldStar !== -1) {
+        RE_BOLD_STAR_Y.lastIndex = pos;
+        const m = RE_BOLD_STAR_Y.exec(str);
+        if (m) {
+          flush();
+          const inner = m[1];
+          const len = m[0].length;
+          const strong = el(doc, 'strong', 'rh-md-strong');
+          renderInlineMarkdown(doc, strong, inner);
+          parent.appendChild(strong);
+          pos += len;
+          continue;
+        }
+      }
+    }
+    if (ch === '_' && str[pos + 1] === '_' && (pos === 0 || !INLINE_WORD_CHAR_RE.test(str[pos - 1]))) {
+      nextBoldUnder = hasAhead(nextBoldUnder, '__', pos + 2);
+      if (nextBoldUnder !== -1) {
+        RE_BOLD_UNDER_Y.lastIndex = pos;
+        const m = RE_BOLD_UNDER_Y.exec(str);
+        if (m) {
+          flush();
+          const inner = m[1];
+          const len = m[0].length;
+          const strong = el(doc, 'strong', 'rh-md-strong');
+          renderInlineMarkdown(doc, strong, inner);
+          parent.appendChild(strong);
+          pos += len;
+          continue;
+        }
       }
     }
 
     // 7. Strikethrough (~~text~~)
-    if (rest.startsWith('~~')) {
-      const m = rest.match(/^~~([^~\n](?:[\s\S]*?[^~\n])?)~~/);
-      if (m) {
-        flush();
-        const del = el(doc, 'del', 'rh-md-del');
-        renderInlineMarkdown(doc, del, m[1]);
-        parent.appendChild(del);
-        pos += m[0].length;
-        continue;
+    if (ch === '~' && str[pos + 1] === '~') {
+      nextStrike = hasAhead(nextStrike, '~~', pos + 2);
+      if (nextStrike !== -1) {
+        RE_STRIKE_Y.lastIndex = pos;
+        const m = RE_STRIKE_Y.exec(str);
+        if (m) {
+          flush();
+          const inner = m[1];
+          const len = m[0].length;
+          const del = el(doc, 'del', 'rh-md-del');
+          renderInlineMarkdown(doc, del, inner);
+          parent.appendChild(del);
+          pos += len;
+          continue;
+        }
       }
     }
 
     // 8. Italic (*text* or word-bounded _text_)
-    if (rest[0] === '*' && rest[1] !== '*' && rest[1] !== ' ') {
-      const m = rest.match(/^\*([^*\n](?:[^*\n]*?[^*\n\s])?)\*/);
-      if (m) {
-        flush();
-        const em = el(doc, 'em', 'rh-md-em');
-        renderInlineMarkdown(doc, em, m[1]);
-        parent.appendChild(em);
-        pos += m[0].length;
-        continue;
+    if (ch === '*' && str[pos + 1] !== '*' && str[pos + 1] !== ' ') {
+      nextStar = hasAhead(nextStar, '*', pos + 1);
+      if (nextStar !== -1) {
+        RE_ITALIC_STAR_Y.lastIndex = pos;
+        const m = RE_ITALIC_STAR_Y.exec(str);
+        if (m) {
+          flush();
+          const inner = m[1];
+          const len = m[0].length;
+          const em = el(doc, 'em', 'rh-md-em');
+          renderInlineMarkdown(doc, em, inner);
+          parent.appendChild(em);
+          pos += len;
+          continue;
+        }
       }
     }
-    if (rest[0] === '_' && rest[1] !== '_' && rest[1] !== ' ' && (pos === 0 || !/[a-zA-Z0-9_]/.test(str[pos - 1]))) {
-      const m = rest.match(/^_([^_\n](?:[^_\n]*?[^_\n\s])?)_(?![a-zA-Z0-9_])/);
-      if (m) {
-        flush();
-        const em = el(doc, 'em', 'rh-md-em');
-        renderInlineMarkdown(doc, em, m[1]);
-        parent.appendChild(em);
-        pos += m[0].length;
-        continue;
+    if (ch === '_' && str[pos + 1] !== '_' && str[pos + 1] !== ' ' && (pos === 0 || !INLINE_WORD_CHAR_RE.test(str[pos - 1]))) {
+      nextUnder = hasAhead(nextUnder, '_', pos + 1);
+      if (nextUnder !== -1) {
+        RE_ITALIC_UNDER_Y.lastIndex = pos;
+        const m = RE_ITALIC_UNDER_Y.exec(str);
+        if (m) {
+          flush();
+          const inner = m[1];
+          const len = m[0].length;
+          const em = el(doc, 'em', 'rh-md-em');
+          renderInlineMarkdown(doc, em, inner);
+          parent.appendChild(em);
+          pos += len;
+          continue;
+        }
       }
     }
 
-    buf += str[pos];
+    buf += ch;
     pos++;
   }
   flush();
@@ -30632,13 +30902,15 @@ function detectActiveMentionTrigger(text, cursorPos = null) {
   const end = Number.isInteger(cursorPos) && cursorPos >= 0 && cursorPos <= raw.length
     ? cursorPos
     : raw.length;
-  const before = raw.slice(0, end);
-  const m = before.match(/(^|\s)(\/|@)([^\s]*)$/);
-  if (!m) return null;
-  const leadingSpaceLen = m[1].length;
-  const prefix = m[2];
-  const query = m[3] || '';
-  const start = before.length - m[0].length + leadingSpaceLen;
+  let start = end;
+  while (start > 0 && !/\s/.test(raw[start - 1])) {
+    start--;
+    if (end - start > 128) return null;
+  }
+  if (start >= end) return null;
+  const prefix = raw[start];
+  if (prefix !== '/' && prefix !== '@') return null;
+  const query = raw.slice(start + 1, end);
   return {
     type: prefix === '/' ? 'skill' : 'target',
     prefix,
@@ -30925,10 +31197,15 @@ function extractSlashSkillIds(userInput, capabilities = null) {
 
   const catalog = getSkillCatalog(capabilities, ['core_text', 'chat_input']);
   const re = /(?:^|\s)\/([A-Za-z0-9_가-힣-]+)/g;
+  const seenTokens = new Set();
+  let fuzzyChecks = 0;
   let m;
   while ((m = re.exec(raw)) !== null) {
     const rawToken = m[1].trim();
-    if (!rawToken) continue;
+    if (!rawToken || rawToken.length > 40) continue;
+    if (seenTokens.has(rawToken)) continue;
+    seenTokens.add(rawToken);
+    if (seenTokens.size > 128) break;
     const candidates = [rawToken];
     const stripped = stripKoreanParticle(rawToken);
     if (stripped && stripped !== rawToken) candidates.push(stripped);
@@ -30949,7 +31226,8 @@ function extractSlashSkillIds(userInput, capabilities = null) {
         break;
       }
     }
-    if (!matched && stripped.length >= 2) {
+    if (!matched && stripped.length >= 2 && fuzzyChecks < 32) {
+      fuzzyChecks++;
       const fuzzy = findMatchingSkills(stripped, capabilities, 2);
       if (fuzzy.length === 1) add(fuzzy[0].id);
     }
@@ -31388,8 +31666,8 @@ const { DEFAULT_AUTO_COMPACT, DEFAULT_COMPACT_THRESHOLD_CHARS, DEFAULT_COMPACT_T
 const { callRisuModel, findUnknownProposalKeys } = __require("src/llm.js");
 
 const MAX_SAVED_CONVERSATIONS = 40;
-const MAX_CONVERSATION_STORAGE_BYTES = 1500000; // ~1.5 MB safety cap for pluginStorage
-const MAX_PERSISTED_MSG_CHARS = 24000;
+const MAX_CONVERSATION_STORAGE_BYTES = 4000000; // ~4 MB safety cap for pluginStorage (supports 100K-char turns)
+const MAX_PERSISTED_MSG_CHARS = 120000; // preserves full 100,000-char user prompts & assistant replies (with slight continuation overshoot) verbatim
 const MAX_PERSISTED_PREVIEW_CHARS = 8000;
 const MAX_CONV_SUMMARY_CHARS = 3000;
 const MAX_COMPACT_INPUT_CHARS = 28000;
@@ -31485,8 +31763,8 @@ function serializeAttachmentForStorage(att) {
       chars: Number(att.chars) || 0,
       originalChars: Number(att.originalChars) || Number(att.chars) || 0,
       lines: Number(att.lines) || 0,
-      truncated: Boolean(att.truncated) || rawContent.length > 8000,
-      content: clipForStorage(rawContent, 8000),
+      truncated: Boolean(att.truncated) || rawContent.length > 24000,
+      content: clipForStorage(rawContent, 24000),
       source: String(att.source || 'file'),
     };
   }
@@ -31555,10 +31833,12 @@ function deserializeProposalFromStorage(raw, nextCardKey) {
 function serializeMessageForStorage(msg) {
   if (!msg || typeof msg !== 'object') return null;
   const role = msg.role === 'assistant' ? 'assistant' : 'user';
+  const storedContent = clipForStorage(msg.content ?? '');
+  const storedRaw = clipForStorage(msg.rawText ?? msg.content ?? '');
   const out = {
     role,
-    content: clipForStorage(msg.content ?? ''),
-    rawText: clipForStorage(msg.rawText ?? msg.content ?? ''),
+    content: storedContent,
+    ...(storedRaw !== storedContent ? { rawText: storedRaw } : {}),
   };
   if (msg.error) out.error = String(msg.error);
   if (msg.groupId) out.groupId = String(msg.groupId);
@@ -31933,14 +32213,44 @@ function shouldAutoCompact({
   };
 }
 
+function compactLargeFencedBlocksLinear(text, minLen, formatFn) {
+  const s = String(text ?? '');
+  if (!s.includes('```') || !s.includes('\n')) return s;
+  let out = '';
+  let pos = 0;
+  let nextNl = -2;
+  while (pos < s.length) {
+    const open = s.indexOf('```', pos);
+    if (open === -1) {
+      out += s.slice(pos);
+      break;
+    }
+    if (nextNl !== -1 && nextNl < open + 3) {
+      nextNl = s.indexOf('\n', open + 3);
+    }
+    if (nextNl === -1) {
+      out += s.slice(pos);
+      break;
+    }
+    const close = s.indexOf('```', nextNl + 1);
+    if (close === -1) {
+      out += s.slice(pos);
+      break;
+    }
+    const blockEnd = close + 3;
+    const blockLen = blockEnd - open;
+    out += s.slice(pos, open);
+    out += blockLen > minLen ? formatFn(blockLen) : s.slice(open, blockEnd);
+    pos = blockEnd;
+  }
+  return out;
+}
+
 function formatMessageForCompaction(msg, idx) {
   const role = msg.role === 'assistant' ? 'RisuHelper' : '사용자';
   let body = String(msg.content || msg.rawText || '').trim();
-  // Shrink giant fenced code/proposal blocks so the compaction prompt stays concise & focused
-  body = body.replace(/```[^\n]*\n[\s\S]*?```/g, (block) => {
-    if (block.length <= 500) return block;
-    return `[코드/제안 블록 생략: ${block.length.toLocaleString()}자]`;
-  });
+  // Shrink giant fenced code/proposal blocks in O(N) so the compaction prompt stays concise & focused
+  body = compactLargeFencedBlocksLinear(body, 500, (len) => `[코드/제안 블록 생략: ${len.toLocaleString()}자]`);
   if (body.length > 2200) {
     body = `${body.slice(0, 1800)}\n... (중간 생략) ...\n${body.slice(-300)}`;
   }
@@ -32088,6 +32398,7 @@ async function compactConversationMessages({
 
   __exports.MAX_SAVED_CONVERSATIONS = MAX_SAVED_CONVERSATIONS;
   __exports.MAX_CONVERSATION_STORAGE_BYTES = MAX_CONVERSATION_STORAGE_BYTES;
+  __exports.MAX_PERSISTED_MSG_CHARS = MAX_PERSISTED_MSG_CHARS;
   __exports.MAX_CONV_SUMMARY_CHARS = MAX_CONV_SUMMARY_CHARS;
   __exports.generateConversationId = generateConversationId;
   __exports.normalizeTitle = normalizeTitle;
@@ -32118,11 +32429,11 @@ async function compactConversationMessages({
 
   },
   "src/ui.js"(__require, __exports) {
-const { VERSION, STORAGE_KEY, PRESET_STORAGE_KEY, UNDO_STORAGE_KEY, CONVERSATIONS_STORAGE_KEY, DEFAULT_MAX_CONTENT_CHARS, MAX_CONTENT_CHAR_OPTIONS, LARGE_TARGET_OUTLINE_THRESHOLD, DEFAULT_MAX_REQUEST_CHARS, MAX_REQUEST_CHAR_OPTIONS, DEFAULT_PIPELINE_LIMITS, PIPELINE_CALL_LIMIT_OPTIONS, DEFAULT_AUTO_COMPACT, DEFAULT_COMPACT_THRESHOLD_CHARS, COMPACT_THRESHOLD_CHAR_OPTIONS, DEFAULT_COMPACT_THRESHOLD_MESSAGES, DEFAULT_COMPACT_KEEP_RECENT, CHAR_FIELD_META, MODULE_FIELD_META, CONFIG_FIELD_META, SCREEN_LABELS } = __require("src/version.js");
+const { VERSION, STORAGE_KEY, PRESET_STORAGE_KEY, UNDO_STORAGE_KEY, CONVERSATIONS_STORAGE_KEY, DEFAULT_MAX_CONTENT_CHARS, MAX_CONTENT_CHAR_OPTIONS, LARGE_TARGET_OUTLINE_THRESHOLD, DEFAULT_MAX_REQUEST_CHARS, MAX_REQUEST_CHAR_OPTIONS, MAX_USER_INPUT_CHARS, MAX_ASSISTANT_RESPONSE_CHARS, DEFAULT_PIPELINE_LIMITS, PIPELINE_CALL_LIMIT_OPTIONS, DEFAULT_AUTO_COMPACT, DEFAULT_COMPACT_THRESHOLD_CHARS, COMPACT_THRESHOLD_CHAR_OPTIONS, DEFAULT_COMPACT_THRESHOLD_MESSAGES, DEFAULT_COMPACT_KEEP_RECENT, CHAR_FIELD_META, MODULE_FIELD_META, CONFIG_FIELD_META, SCREEN_LABELS } = __require("src/version.js");
 const { STYLES } = __require("src/style.js");
 const { FocusTracker, normalizeChipPos, normalizeQuickWidgetPos, clampQuickWidgetRect, MIN_DOCK_VIEWPORT_PX } = __require("src/focus-detector.js");
 const { HostAdapter, resolveModuleIndex, summarizeLoreList, buildShownItemKey } = __require("src/host-adapter.js");
-const { callRisuModel, buildConversationMessages, findUnknownProposalKeys, DELETE_ACTIONS, requiresConfirmation } = __require("src/llm.js");
+const { callRisuModel, buildConversationMessages, parseAssistantReply, findUnknownProposalKeys, DELETE_ACTIONS, requiresConfirmation } = __require("src/llm.js");
 const { DEFAULT_AGENT_CALLS, MAX_AGENT_CALLS, runAgentLoop, continueAgentLoop, normalizeMaxCalls } = __require("src/agent-loop.js");
 const { executeReadTool } = __require("src/read-tools.js");
 const { dryRunExtensionRule } = __require("src/extensions-runtime.js");
@@ -33219,13 +33530,30 @@ class RisuHelperApp {
     this.render();
   }
 
+  _streamThrottleMs(len) {
+    if (len > 40000) return 250;
+    if (len > 12000) return 120;
+    return 45;
+  }
+
   /** Re-renders only the streaming reply's body; the composer and pickers stay as they are. */
   updateStreamingBody(msg) {
     const slot = this._streamingBody;
     if (!slot || slot.msg !== msg || !slot.el) return false;
     try {
+      const text = String(msg.content ?? '');
+      if (msg.streaming && text.length > 25000) {
+        const existingPre = slot.el.firstChild;
+        if (existingPre && existingPre.className === 'rh-stream-pre') {
+          existingPre.textContent = text;
+        } else {
+          slot.el.textContent = '';
+          slot.el.appendChild(h(this.doc, 'pre', { class: 'rh-stream-pre' }, text));
+        }
+        return true;
+      }
       slot.el.textContent = '';
-      renderMarkdown(this.doc, slot.el, msg.content, { onCopy: (codeText) => this.copyText(codeText) });
+      renderMarkdown(this.doc, slot.el, text, { onCopy: (codeText) => this.copyText(codeText) });
       return true;
     } catch {
       return false;
@@ -33286,6 +33614,7 @@ class RisuHelperApp {
             { key: 'maxLlmCalls', label: '요청당 최대 호출', type: 'number', min: 1, max: MAX_AGENT_CALLS, default: DEFAULT_AGENT_CALLS },
             { key: 'dockMode', label: '오른쪽 도킹', type: 'toggle', default: false },
             { key: 'showFloatingChip', label: '플로팅 버튼 표시', type: 'toggle', default: true },
+            { key: 'chipEdgeSnap', label: '플로팅 버튼 오른쪽 벽 붙이기', type: 'toggle', default: false },
           ],
           getValues: () => ({
             modelMode: this.settings.modelMode,
@@ -33293,6 +33622,7 @@ class RisuHelperApp {
             maxLlmCalls: this.settings.maxLlmCalls,
             dockMode: Boolean(this.settings.dockMode),
             showFloatingChip: Boolean(this.settings.showFloatingChip),
+            chipEdgeSnap: Boolean(this.settings.floatingChipPos?.edge === 'right'),
           }),
           apply: async (values) => {
             this._applyingDuskPatch = true;
@@ -33312,6 +33642,15 @@ class RisuHelperApp {
                   await this.tracker.setChipVisible(values.showFloatingChip);
                 } else if (this.tracker) {
                   this.tracker.showFloatingChip = values.showFloatingChip;
+                }
+              }
+              if (typeof values.chipEdgeSnap === 'boolean') {
+                const curEdgeSnap = Boolean(this.settings.floatingChipPos?.edge === 'right');
+                if (values.chipEdgeSnap !== curEdgeSnap) {
+                  this.settings.floatingChipPos = values.chipEdgeSnap ? { edge: 'right', top: null } : null;
+                  if (typeof this.tracker?.setChipPosition === 'function') {
+                    await this.tracker.setChipPosition(this.settings.floatingChipPos);
+                  }
                 }
               }
               if (typeof values.dockMode === 'boolean' && values.dockMode !== Boolean(this.settings.dockMode)) {
@@ -33338,9 +33677,9 @@ class RisuHelperApp {
               },
             },
             {
-              key: 'quickAsk',
+              key: 'quick_ask',
               label: 'RisuHelper 빠른 질문 위젯',
-              description: 'Spotlight형 빠른 AI 질문 미니 바를 엽니다',
+              description: 'RisuAI 화면을 흐리지 않는 이동형 빠른 AI 질문 위젯을 엽니다',
               run: async () => {
                 await this.openQuickAsk();
                 return { opened: true, quickAsk: true, version: VERSION };
@@ -33694,6 +34033,10 @@ class RisuHelperApp {
   async submitQuickAsk(rawText) {
     const trimmed = String(rawText || '').trim();
     if (!trimmed || this.busy) return;
+    if (trimmed.length > MAX_USER_INPUT_CHARS) {
+      this.showToast(`한 요청은 최대 ${MAX_USER_INPUT_CHARS.toLocaleString()}자까지 전송할 수 있습니다 (현재 ${trimmed.length.toLocaleString()}자).`);
+      return;
+    }
     if (this.quickAskTurnIndex === null || this.quickAskTurnIndex > this.messages.length) {
       this.quickAskTurnIndex = this.messages.length;
     }
@@ -34752,6 +35095,10 @@ class RisuHelperApp {
       this.showToast('재송신할 메시지 내용이나 첨부 파일이 필요합니다.');
       return;
     }
+    if (trimmed.length > MAX_USER_INPUT_CHARS) {
+      this.showToast(`한 요청은 최대 ${MAX_USER_INPUT_CHARS.toLocaleString()}자까지 전송할 수 있습니다 (현재 ${trimmed.length.toLocaleString()}자).`);
+      return;
+    }
     this._clearTailRecoveryState({ restore: false });
     this.messages.pop();
     await this.sendMessage(trimmed, { attachments: nextAttachments });
@@ -34789,6 +35136,10 @@ class RisuHelperApp {
       ? opts.attachments.filter(Boolean)
       : [...this.pendingAttachments];
     if ((!trimmed && turnAttachments.length === 0) || this.busy) return;
+    if (trimmed.length > MAX_USER_INPUT_CHARS) {
+      this.showToast(`한 요청은 최대 ${MAX_USER_INPUT_CHARS.toLocaleString()}자까지 전송할 수 있습니다 (현재 ${trimmed.length.toLocaleString()}자).`);
+      return;
+    }
     if (!opts.attachments) this.pendingAttachments = [];
     // Sending a new or resent message finalizes any pending tail deletions and closes edit mode.
     this._clearTailRecoveryState({ restore: false });
@@ -34803,8 +35154,8 @@ class RisuHelperApp {
     const promptHead = trimmed || buildDefaultUserPromptForAttachments(turnAttachments);
     const historyAttachText = turnAttachments.length > 0
       ? formatAttachmentsForPrompt(turnAttachments, {
-          maxPerFileChars: Math.min(this.settings.maxContentChars || 12000, 12000),
-          maxTotalChars: 24000,
+          maxPerFileChars: Math.min(this.settings.maxContentChars || 100000, 100000),
+          maxTotalChars: 100000,
         })
       : '';
     const userMsg = {
@@ -34850,15 +35201,16 @@ class RisuHelperApp {
       onChunk: (partial) => {
         assistantMsg.content = partial;
         assistantMsg.rawText = partial;
+        const throttleMs = this._streamThrottleMs(partial.length);
         const elapsed = Date.now() - lastChunkRenderAt;
-        if (elapsed >= 45) {
+        if (elapsed >= throttleMs) {
           if (chunkRenderTimer) {
             clearTimeout(chunkRenderTimer);
             chunkRenderTimer = null;
           }
           flushChunkRender();
         } else if (!chunkRenderTimer) {
-          chunkRenderTimer = setTimeout(flushChunkRender, 45 - elapsed);
+          chunkRenderTimer = setTimeout(flushChunkRender, throttleMs - elapsed);
         }
       },
     };
@@ -35144,15 +35496,16 @@ class RisuHelperApp {
       onChunk: (partial) => {
         msg.content = partial;
         msg.rawText = partial;
+        const throttleMs = this._streamThrottleMs(partial.length);
         const elapsed = Date.now() - lastChunkRenderAt;
-        if (elapsed >= 45) {
+        if (elapsed >= throttleMs) {
           if (chunkRenderTimer) {
             clearTimeout(chunkRenderTimer);
             chunkRenderTimer = null;
           }
           flushChunkRender();
         } else if (!chunkRenderTimer) {
-          chunkRenderTimer = setTimeout(flushChunkRender, 45 - elapsed);
+          chunkRenderTimer = setTimeout(flushChunkRender, throttleMs - elapsed);
         }
       },
     };
@@ -35225,6 +35578,214 @@ class RisuHelperApp {
       } else {
         msg.continueError = err?.message || String(err);
         this.showToast('이어서 탐색 실패 (기존 답변과 적용 카드를 보존했습니다)');
+      }
+    } finally {
+      if (chunkRenderTimer) clearTimeout(chunkRenderTimer);
+      this.busy = false;
+      this.currentJob = null;
+      await this.syncActiveConversationToStore({ touchTimestamp: true, persistNow: true });
+      this.render();
+      this.scrollChatToBottom();
+    }
+  }
+
+  /**
+   * Seamlessly continues a long assistant response inside the SAME message bubble up to
+   * MAX_ASSISTANT_RESPONSE_CHARS (100,000 chars), even if a single provider call or RisuAI's
+   * db.maxResponse stopped early. Preserves prior output and applied cards on error/cancel.
+   */
+  async continueAssistantOutput(msg) {
+    if (this.busy || !msg || msg.role !== 'assistant' || msg.streaming || msg.error) return;
+    const baseRaw = String(msg.rawText || msg.content || '');
+    const baseContent = String(msg.content || '');
+    if (!baseRaw.trim()) return;
+    if (baseRaw.length >= MAX_ASSISTANT_RESPONSE_CHARS) {
+      this.showToast(`이미 최대 답변 길이(${MAX_ASSISTANT_RESPONSE_CHARS.toLocaleString()}자)에 도달했습니다.`);
+      return;
+    }
+
+    const msgIdx = this.messages.indexOf(msg);
+    if (msgIdx === -1) return;
+    const prevUserMsg = msgIdx > 0 && this.messages[msgIdx - 1]?.role === 'user'
+      ? this.messages[msgIdx - 1]
+      : null;
+    const priorBeforeTurn = prevUserMsg ? this.messages.slice(0, msgIdx - 1) : this.messages.slice(0, msgIdx);
+    const prevUserText = String(prevUserMsg?.rawText || prevUserMsg?.content || '이전 요청에 이어서 답변해 주세요.');
+
+    const prevSnapshot = {
+      content: msg.content,
+      rawText: msg.rawText,
+      proposals: Array.isArray(msg.proposals) ? [...msg.proposals] : [],
+      parseErrors: msg.parseErrors,
+      loopMeta: msg.loopMeta,
+      continueError: msg.continueError,
+    };
+
+    msg.streaming = true;
+    msg.error = '';
+    msg.continueError = '';
+    msg.progressLabel = `이어서 출력 중... (현재 ${baseContent.length.toLocaleString()}자)`;
+    this.busy = true;
+    this.render();
+    this.scrollChatToBottom();
+
+    let lastChunkRenderAt = 0;
+    let chunkRenderTimer = null;
+    const flushChunkRender = () => {
+      chunkRenderTimer = null;
+      lastChunkRenderAt = Date.now();
+      if (!this.updateStreamingBody(msg)) this.render();
+      this.scrollChatToBottom();
+    };
+
+    const job = {
+      cancelled: false,
+      cancelReason: '',
+      _activeStop: null,
+      stop(reason = '사용자가 요청을 중단했습니다.') {
+        this.cancelled = true;
+        this.cancelReason = reason;
+        if (typeof this._activeStop === 'function') this._activeStop(reason);
+      },
+      onChunk: (partial) => {
+        const nextText = baseContent + partial;
+        msg.content = nextText;
+        msg.rawText = baseRaw + partial;
+        msg.progressLabel = `이어서 출력 중... (${nextText.length.toLocaleString()}자)`;
+        const throttleMs = this._streamThrottleMs(nextText.length);
+        const elapsed = Date.now() - lastChunkRenderAt;
+        if (elapsed >= throttleMs) {
+          if (chunkRenderTimer) {
+            clearTimeout(chunkRenderTimer);
+            chunkRenderTimer = null;
+          }
+          flushChunkRender();
+        } else if (!chunkRenderTimer) {
+          chunkRenderTimer = setTimeout(flushChunkRender, throttleMs - elapsed);
+        }
+      },
+    };
+    this.currentJob = job;
+
+    try {
+      await this.refreshContextSnapshot({ forceChatList: false });
+      const ctx = this.getEffectiveContext();
+      const budget = Math.max(Number(this.settings.maxRequestChars) || DEFAULT_MAX_REQUEST_CHARS, 48000);
+      const tailBudget = Math.min(24000, Math.floor(budget * 0.35));
+      const assistantTail = baseRaw.length > tailBudget
+        ? `[직전 응답 앞부분 ${(baseRaw.length - tailBudget).toLocaleString()}자 생략 — 아래 마지막 내용에 이어서 출력하세요]\n${baseRaw.slice(-tailBudget)}`
+        : baseRaw;
+      const contInstruction =
+        '직전 응답이 길어서 아직 끝나지 않았습니다. 바로 위 마지막 문장·코드 바로 뒤부터 앞부분을 반복하지 말고 자연스럽게 이어서 출력해 주세요.';
+
+      const userBudget = Math.max(4000, budget - assistantTail.length - contInstruction.length - 10000);
+      let effectiveUserText = prevUserText;
+      if (prevUserText.length > userBudget) {
+        const headLen = Math.floor(userBudget * 0.65);
+        const tailLen = Math.max(800, userBudget - headLen - 64);
+        effectiveUserText =
+          `${prevUserText.slice(0, headLen)}\n... (원본 요청 중간 ${(prevUserText.length - headLen - tailLen).toLocaleString()}자 생략) ...\n${prevUserText.slice(-tailLen)}`;
+      }
+
+      const assembled = await this.assembleRequestPayload(ctx, priorBeforeTurn, effectiveUserText, {
+        enableTools: false,
+        allowFetchLog: false,
+        userAttachments: [],
+      });
+      if (assembled.issues && assembled.issues.length > 0) {
+        throw new Error('프리셋 요청 점검에서 중단되었습니다:\n- ' + assembled.issues.join('\n- '));
+      }
+
+      const contMessages = [
+        ...assembled.messages,
+        { role: 'assistant', content: assistantTail },
+        { role: 'user', content: contInstruction },
+      ];
+      const measureMsgs = (arr) => arr.reduce((sum, m) => sum + String(m?.content || '').length, 0);
+      while (measureMsgs(contMessages) > budget && contMessages.length > 4) {
+        const dropAt = contMessages[0]?.role === 'system' ? 1 : 0;
+        if (dropAt >= contMessages.length - 3) break;
+        contMessages.splice(dropAt, 1);
+      }
+
+      const addition = await callRisuModel(
+        this.api,
+        contMessages,
+        { mode: this.settings.modelMode, timeoutSeconds: this.settings.timeoutSeconds },
+        job
+      );
+      if (job.cancelled) {
+        throw new Error(job.cancelReason || '사용자가 요청을 중단했습니다.');
+      }
+      const addStr = String(addition ?? '');
+      if (!addStr) {
+        msg.streaming = false;
+        msg.progressLabel = '';
+        msg.content = prevSnapshot.content;
+        msg.rawText = prevSnapshot.rawText;
+        msg.proposals = prevSnapshot.proposals;
+        msg.parseErrors = prevSnapshot.parseErrors;
+        msg.loopMeta = prevSnapshot.loopMeta;
+        this.showToast('이어서 출력할 추가 내용이 없습니다.');
+        return;
+      }
+
+      const combinedRaw = baseRaw + addStr;
+      const parsed = parseAssistantReply(combinedRaw);
+      const pinnedCtx = JSON.parse(JSON.stringify(ctx));
+      pinnedCtx.greetingsShownFull = assembled.greetingsShownFull || [];
+      pinnedCtx.fieldsShownFull = assembled.fieldsShownFull || [];
+      pinnedCtx.itemsShownFull = assembled.itemsShownFull || [];
+      pinnedCtx.contentTruncated = Boolean(assembled.contentTruncated);
+
+      const previewedProposals = [];
+      for (const prop of parsed.proposals) {
+        let preview;
+        try {
+          preview = await this.adapter.previewProposal(prop, pinnedCtx);
+        } catch (err) {
+          preview = { ok: false, error: err?.message || String(err), target: pinnedCtx };
+        }
+        previewedProposals.push({ proposal: prop, preview });
+      }
+
+      const prevMeta = prevSnapshot.loopMeta || { callsUsed: 1, maxCalls: normalizeMaxCalls(this.settings.maxLlmCalls) };
+      this._applyLoopResultToMessage(msg, {
+        rawReply: combinedRaw,
+        parsed,
+        previewedProposals,
+        pinnedCtx,
+        canContinue: false,
+        continuation: null,
+        callsUsed: (Number(prevMeta.callsUsed) || 1) + 1,
+        maxCalls: Math.max((Number(prevMeta.callsUsed) || 1) + 1, Number(prevMeta.maxCalls) || 1),
+        totalPromptChars: measureMsgs(contMessages),
+        budgetTrimmedNotes: prevMeta.budgetTrimmedNotes || [],
+        pipeline: prevMeta.pipeline || null,
+        toolRuns: prevMeta.toolRuns || [],
+        repairedCount: prevMeta.repairedCount || 0,
+        repairHistory: prevMeta.repairHistory || [],
+        loadedSkillIds: prevMeta.loadedSkillIds || [],
+        autoAttachedSkillIds: prevMeta.autoAttachedSkillIds || [],
+        twoTier: prevMeta.twoTier || null,
+        steps: prevMeta.steps || [],
+      }, { preserveApplied: true });
+      this.showToast(`이어서 ${addStr.length.toLocaleString()}자를 추가했습니다 (총 ${msg.content.length.toLocaleString()}자).`);
+    } catch (err) {
+      msg.streaming = false;
+      msg.progressLabel = '';
+      msg.content = prevSnapshot.content;
+      msg.rawText = prevSnapshot.rawText;
+      msg.proposals = prevSnapshot.proposals;
+      msg.parseErrors = prevSnapshot.parseErrors;
+      msg.loopMeta = prevSnapshot.loopMeta;
+      msg.error = '';
+      if (job.cancelled) {
+        msg.continueError = prevSnapshot.continueError || '';
+        this.showToast('이어서 출력을 중단했습니다 (기존 답변을 보존했습니다).');
+      } else {
+        msg.continueError = err?.message || String(err);
+        this.showToast(`이어서 출력 실패 (기존 답변을 보존했습니다): ${msg.continueError}`);
       }
     } finally {
       if (chunkRenderTimer) clearTimeout(chunkRenderTimer);
@@ -36364,13 +36925,13 @@ class RisuHelperApp {
           )
         ),
         h(doc, 'div', { class: 'rh-field' },
-          h(doc, 'span', {}, '응답 대기 제한 (초)'),
+          h(doc, 'span', {}, '응답 무응답 대기 제한 (초 · 스트리밍 중 자동 연장)'),
           h(doc, 'input', {
             class: 'rh-input',
             type: 'number',
             value: String(this.settings.timeoutSeconds),
             onchange: async (e) => {
-              const v = Math.max(15, Math.min(600, Number(e.target.value) || 120));
+              const v = Math.max(15, Math.min(1800, Number(e.target.value) || 120));
               this.settings.timeoutSeconds = v;
               await this.saveSettings();
             },
@@ -36431,7 +36992,7 @@ class RisuHelperApp {
           )
         ),
         h(doc, 'div', { class: 'rh-field' },
-          h(doc, 'span', {}, '어시스턴트 총 요청 예산 (RisuAI 채팅 컨텍스트와 별도)'),
+          h(doc, 'span', {}, '어시스턴트 총 요청 예산 (한 요청 최대 100,000자 · 답변 최대 100,000자)'),
           h(doc, 'select', {
             class: 'rh-select',
             'data-setting': 'maxRequestChars',
@@ -36446,7 +37007,9 @@ class RisuHelperApp {
               h(doc, 'option', { value: String(n), selected: this.settings.maxRequestChars === n },
                 `${n.toLocaleString()}자${n === DEFAULT_MAX_REQUEST_CHARS ? ' (기본)' : ''}`)
             )
-          )
+          ),
+          h(doc, 'span', { class: 'rh-muted', style: 'font-size:11px;' },
+            '단일 답변 길이는 RisuAI 본체의 최대 응답 토큰(maxResponse)에도 영향받으며, 중간에 끊기면 말풍선의 "이어서 출력"으로 최대 100,000자까지 이어 쓸 수 있습니다.')
         ),
         h(doc, 'div', { class: 'rh-field' },
           h(doc, 'span', {}, '계획형 파이프라인 최대 호출 (대용량 개편 · 일괄 작업)'),
@@ -37550,6 +38113,10 @@ class RisuHelperApp {
     const triggerQuickSubmit = () => {
       const val = String(inputEl.value || '').trim();
       if (!val || this.busy) return;
+      if (val.length > MAX_USER_INPUT_CHARS) {
+        this.showToast(`한 요청은 최대 ${MAX_USER_INPUT_CHARS.toLocaleString()}자까지 전송할 수 있습니다 (현재 ${val.length.toLocaleString()}자).`);
+        return;
+      }
       this._closeAutocomplete({ surface: 'quick', syncSize: false });
       inputEl.value = '';
       this.quickAskInput = '';
@@ -37714,6 +38281,16 @@ class RisuHelperApp {
                 onclick: () => this.copyText(msg.content),
               }, '복사')
             );
+            if (isLastMsg && !this.busy && !msg._continuation && String(msg.rawText || msg.content).length < MAX_ASSISTANT_RESPONSE_CHARS) {
+              barActionButtons.push(
+                h(doc, 'button', {
+                  class: 'rh-msg-act rh-btn-continue-output',
+                  type: 'button',
+                  title: '답변이 중간에 끊겼을 때 같은 말풍선에 최대 100,000자까지 이어서 출력합니다',
+                  onclick: () => this.continueAssistantOutput(msg),
+                }, '이어서 출력')
+              );
+            }
           }
           if (!msg.streaming && isLastMsg) {
             barActionButtons.push(
@@ -37749,6 +38326,8 @@ class RisuHelperApp {
             }
           } else if (msg.rawView) {
             body.appendChild(h(doc, 'pre', { class: 'rh-raw-pre' }, msg.content));
+          } else if (msg.streaming && String(msg.content || '').length > 25000) {
+            body.appendChild(h(doc, 'pre', { class: 'rh-stream-pre' }, msg.content));
           } else {
             renderMarkdown(doc, body, msg.content, {
               onCopy: (codeText) => this.copyText(codeText),
@@ -38226,6 +38805,16 @@ class RisuHelperApp {
                 onclick: () => this.copyText(msg.content),
               }, '복사')
             );
+            if (isLastMsg && !this.busy && !msg._continuation && String(msg.rawText || msg.content).length < MAX_ASSISTANT_RESPONSE_CHARS) {
+              barActionButtons.push(
+                h(doc, 'button', {
+                  class: 'rh-msg-act rh-btn-continue-output',
+                  type: 'button',
+                  title: '답변이 중간에 끊겼을 때 같은 말풍선에 최대 100,000자까지 이어서 출력합니다',
+                  onclick: () => this.continueAssistantOutput(msg),
+                }, '이어서 출력')
+              );
+            }
           }
           if (isLastMsg && !msg.streaming && !this.busy && !msg.error) {
             const delCheck = this.canDeleteLastMessage();
@@ -38274,6 +38863,8 @@ class RisuHelperApp {
             }
           } else if (msg.rawView) {
             body.appendChild(h(doc, 'pre', { class: 'rh-raw-pre' }, msg.content));
+          } else if (msg.streaming && String(msg.content || '').length > 25000) {
+            body.appendChild(h(doc, 'pre', { class: 'rh-stream-pre' }, msg.content));
           } else {
             renderMarkdown(doc, body, msg.content, {
               onCopy: (codeText) => this.copyText(codeText),
@@ -38367,22 +38958,46 @@ class RisuHelperApp {
       }
     }
 
+    const composerCounter = h(doc, 'div', { class: 'rh-composer-counter' });
+    const syncComposerCounter = (rawVal) => {
+      const len = String(rawVal || '').length;
+      if (len < 2000) {
+        if (composerCounter.style) composerCounter.style.display = 'none';
+        composerCounter.textContent = '';
+        toggleElementClass(composerCounter, 'over', false);
+        return;
+      }
+      if (composerCounter.style) composerCounter.style.display = '';
+      const over = len > MAX_USER_INPUT_CHARS;
+      composerCounter.textContent = over
+        ? `${len.toLocaleString()} / ${MAX_USER_INPUT_CHARS.toLocaleString()}자 (한도 초과)`
+        : `${len.toLocaleString()} / ${MAX_USER_INPUT_CHARS.toLocaleString()}자`;
+      toggleElementClass(composerCounter, 'over', over);
+    };
+
     const triggerSend = () => {
       const val = textarea.value;
-      if (!String(val || '').trim() && this.pendingAttachments.length === 0) return;
+      const trimmedVal = String(val || '').trim();
+      if (!trimmedVal && this.pendingAttachments.length === 0) return;
+      if (trimmedVal.length > MAX_USER_INPUT_CHARS) {
+        this.showToast(`한 요청은 최대 ${MAX_USER_INPUT_CHARS.toLocaleString()}자까지 전송할 수 있습니다 (현재 ${trimmedVal.length.toLocaleString()}자).`);
+        return;
+      }
       this._closeAutocomplete({ surface: 'main', syncSize: false });
       textarea.value = '';
+      syncComposerCounter('');
       this.sendMessage(val);
     };
 
     const textarea = h(doc, 'textarea', {
       class: 'rh-textarea rh-composer-input',
-      placeholder: '질문·편집 요청 · /스킬 · @대상 자동완성 · 파일 드래그 · Ctrl+V 이미지 (Ctrl+Enter 전송)',
+      placeholder: '질문·편집 요청 (최대 100,000자) · /스킬 · @대상 자동완성 · 파일 드래그 · Ctrl+V 이미지 (Ctrl+Enter 전송)',
       value: prevInput,
       onpaste: (e) => {
         this.handleComposerPaste(e);
       },
       oninput: () => {
+        syncComposerCounter(textarea.value);
         this._updateAutocompleteFromInput('main', textarea);
       },
       onkeydown: (e) => {
@@ -38393,6 +39008,7 @@ class RisuHelperApp {
         }
       },
     });
+    syncComposerCounter(prevInput);
 
     const attachBtn = h(doc, 'button', {
       type: 'button',
@@ -38421,7 +39037,8 @@ class RisuHelperApp {
       h(doc, 'div', { class: 'rh-composer-row' },
         textarea,
         h(doc, 'div', { class: 'rh-composer-actions' }, attachBtn, sendBtn)
-      )
+      ),
+      composerCounter
     );
 
     const dropOverlay = h(doc, 'div', { class: 'rh-drop-overlay' },

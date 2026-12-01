@@ -20,7 +20,7 @@ import {
   ALLOWED_PERSONA_TEXT_FIELDS,
 } from './version.js';
 
-const MAX_RESPONSE_BYTES = 1024 * 1024; // 1 MiB safety limit
+const MAX_RESPONSE_BYTES = 4 * 1024 * 1024; // 4 MiB safety limit (comfortably supports 100,000+ Korean/Unicode chars)
 const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const RAW_SECTION_RE = /^<<<(CONTENT|CODE|BEFORE|AFTER|IN|OUT|END)>>>[ \t]*$/;
 
@@ -40,7 +40,7 @@ async function readModelResponse(result, job = {}) {
     throw new Error('모델 응답이 비어 있습니다.');
   }
   if (typeof result === 'string') {
-    if (byteLength(result) > MAX_RESPONSE_BYTES) throw new Error('응답 크기가 1MiB를 초과했습니다.');
+    if (byteLength(result) > MAX_RESPONSE_BYTES) throw new Error('응답 크기가 4MiB를 초과했습니다.');
     return result;
   }
   if (result.type === 'fail') {
@@ -66,21 +66,26 @@ async function readModelResponse(result, job = {}) {
       if (job.cancelled) throw new Error('요청을 중단했습니다.');
       const { value, done } = await reader.read();
       if (done) break;
+      let progressed = false;
       if (typeof value === 'string') {
+        if (value.length > 0) progressed = true;
         current += value;
         size += byteLength(value);
       } else if (value instanceof Uint8Array) {
         const chunk = decoder.decode(value, { stream: true });
+        if (chunk.length > 0) progressed = true;
         current += chunk;
         size += byteLength(chunk);
       } else if (value && typeof value === 'object' && typeof value['0'] === 'string') {
+        if (value['0'].length > current.length) progressed = true;
         current = value['0'];
         cumulative = true;
         size = current.length > MAX_RESPONSE_BYTES / 4 ? byteLength(current) : current.length;
       } else {
         throw new Error('지원하지 않는 스트림 청크 형식입니다.');
       }
-      if (size > MAX_RESPONSE_BYTES) throw new Error('스트림 응답 크기가 1MiB를 초과했습니다.');
+      if (progressed && typeof job._touchActivity === 'function') job._touchActivity();
+      if (size > MAX_RESPONSE_BYTES) throw new Error('스트림 응답 크기가 4MiB를 초과했습니다.');
       if (typeof job.onChunk === 'function') job.onChunk(current);
     }
     if (!cumulative) {
@@ -90,7 +95,9 @@ async function readModelResponse(result, job = {}) {
         size += byteLength(tail);
       }
     }
-    if (size > MAX_RESPONSE_BYTES) throw new Error('응답 크기가 1MiB를 초과했습니다.');
+    if (size > MAX_RESPONSE_BYTES || byteLength(current) > MAX_RESPONSE_BYTES) {
+      throw new Error('응답 크기가 4MiB를 초과했습니다.');
+    }
     return current;
   } finally {
     if (job.cancelled) {
@@ -102,23 +109,41 @@ async function readModelResponse(result, job = {}) {
 }
 
 /**
- * Invokes Risuai.runLLMModel with timeout and cancellation support.
+ * Invokes Risuai.runLLMModel with idle-reset streaming timeout and cancellation support.
+ * While chunks actively stream (e.g. generating a 100,000-char answer), the idle timer resets
+ * on every chunk up to a generous hard ceiling (at least 30 minutes) so long answers never abort mid-stream.
  */
 async function callRisuModel(api, messages, options = {}, job = {}) {
   const mode = options.mode || 'model';
-  const timeoutSec = Math.max(10, Math.min(600, Number(options.timeoutSeconds) || 120));
+  const timeoutSec = Math.max(10, Math.min(1800, Number(options.timeoutSeconds) || 120));
+  const hardTimeoutMs = Math.max(timeoutSec * 6, 1800) * 1000;
   if (typeof api?.runLLMModel !== 'function') {
     throw new Error('현재 RisuAI 버전은 Plugin v3 runLLMModel API를 지원하지 않습니다.');
   }
 
-  let timer;
+  let idleTimer = null;
+  let hardTimer = null;
+  const clearTimers = () => {
+    if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+    if (hardTimer) { clearTimeout(hardTimer); hardTimer = null; }
+  };
+
   const abortPromise = new Promise((_, reject) => {
     job.stop = (reason = '요청을 중단했습니다.') => {
       job.cancelled = true;
+      clearTimers();
       try { job.reader?.cancel(); } catch {}
       reject(new Error(reason));
     };
-    timer = setTimeout(() => job.stop('모델 응답 대기 시간이 초과되었습니다.'), timeoutSec * 1000);
+    const armIdleTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => job.stop('모델 응답 대기 시간이 초과되었습니다.'), timeoutSec * 1000);
+    };
+    job._touchActivity = () => {
+      if (!job.cancelled) armIdleTimer();
+    };
+    armIdleTimer();
+    hardTimer = setTimeout(() => job.stop('장시간 스트림 최대 허용 시간을 초과했습니다.'), hardTimeoutMs);
   });
 
   const workPromise = Promise.resolve()
@@ -129,8 +154,9 @@ async function callRisuModel(api, messages, options = {}, job = {}) {
   try {
     return await Promise.race([workPromise, abortPromise]);
   } finally {
-    clearTimeout(timer);
+    clearTimers();
     job.stop = null;
+    job._touchActivity = null;
   }
 }
 
@@ -1293,8 +1319,21 @@ function formatAttachedFetchLog(log) {
 const GHOSTWRITE_CUE_RE =
   /대필|다음\s*(?:대사|턴|행동|응답|장면|말|메시지)|선택지|다듬|이어\s*(?:써|쓰|서|주)|묘사|대사|답장|행동|반응|초안|롤플|상황에\s*맞|안심|위로|화내|거절|고백|어떻게\s*(?:말|대답|반응|답장)|뭐라고\s*(?:할|말|대답)|유저\s*(?:대사|행동|응답|턴)|요약|정리해|흐름|대화\s*내용|지금까지|reply|ghostwrite|draft/i;
 
-const NON_GHOSTWRITE_QUERY_RE =
-  /(?:로어북|lorebook|정규식|regex|lua|루아|트리거|cbs|페르소나|persona|모듈|설정|컨피그|temperature|온도|변수|scriptstate|바이어스|스캔\s*깊이|토큰\s*예산|포팅|새\s*캐릭터|새\s*채팅|프리셋|플러그인|요청\s*로그|콜드\s*스토리지).*(?:뭐|무엇|알려|설명|차이|사용법|어떻게|만들|생성|수정|바꿔|추가|삭제|옮겨|정리|편집|설정|확인|보여|추천|뜻|기능)/i;
+const NON_GHOSTWRITE_TOPIC_RE =
+  /로어북|lorebook|정규식|regex|lua|루아|트리거|cbs|페르소나|persona|모듈|설정|컨피그|temperature|온도|변수|scriptstate|바이어스|스캔\s*깊이|토큰\s*예산|포팅|새\s*캐릭터|새\s*채팅|프리셋|플러그인|요청\s*로그|콜드\s*스토리지/i;
+const NON_GHOSTWRITE_ACTION_RE =
+  /뭐|무엇|알려|설명|차이|사용법|어떻게|만들|생성|수정|바꿔|추가|삭제|옮겨|정리|편집|설정|확인|보여|추천|뜻|기능/i;
+
+function isNonGhostwriteQuery(text) {
+  if (!NON_GHOSTWRITE_ACTION_RE.test(text) || !NON_GHOSTWRITE_TOPIC_RE.test(text)) return false;
+  for (const line of text.split('\n')) {
+    const topicMatch = NON_GHOSTWRITE_TOPIC_RE.exec(line);
+    if (topicMatch && NON_GHOSTWRITE_ACTION_RE.test(line.slice(topicMatch.index + topicMatch[0].length))) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
  * Decides whether `chat_input` should attach the active chat transcript (`formatActiveChatForGhostwrite`).
@@ -1306,7 +1345,7 @@ function shouldIncludeGhostwriteContext(userInput = '', history = []) {
   const cur = String(userInput ?? '').trim();
   if (!cur) return true;
   if (GHOSTWRITE_CUE_RE.test(cur)) return true;
-  if (NON_GHOSTWRITE_QUERY_RE.test(cur)) return false;
+  if (isNonGhostwriteQuery(cur)) return false;
 
   // Short follow-ups keep ghostwrite context if the previous turn was ghostwriting
   if (Array.isArray(history) && history.length > 0) {
@@ -1348,6 +1387,43 @@ function formatLargeTargetOutline(text, kind) {
   return lines.join('\n');
 }
 
+function compactLargeFencedBlocksInHistory(text, minLen, onCompact) {
+  const s = String(text ?? '');
+  if (!s.includes('```') || !s.includes('\n')) return s;
+  let out = '';
+  let pos = 0;
+  let nextNl = -2;
+  while (pos < s.length) {
+    const open = s.indexOf('```', pos);
+    if (open === -1) {
+      out += s.slice(pos);
+      break;
+    }
+    if (nextNl !== -1 && nextNl < open + 3) {
+      nextNl = s.indexOf('\n', open + 3);
+    }
+    if (nextNl === -1) {
+      out += s.slice(pos);
+      break;
+    }
+    const close = s.indexOf('```', nextNl + 1);
+    if (close === -1) {
+      out += s.slice(pos);
+      break;
+    }
+    const blockEnd = close + 3;
+    const blockLen = blockEnd - open;
+    out += s.slice(pos, open);
+    if (blockLen > minLen) {
+      out += onCompact(blockLen);
+    } else {
+      out += s.slice(open, blockEnd);
+    }
+    pos = blockEnd;
+  }
+  return out;
+}
+
 /**
  * Enforces the dedicated RisuHelper total request character budget (`maxRequestChars`, independent
  * from RisuAI's chat `db.maxContext`) by compacting in strict priority order:
@@ -1371,15 +1447,14 @@ function enforceRequestCharBudget(messages, maxRequestChars = DEFAULT_MAX_REQUES
   const lastIdx = list.length - 1;
   const sysIdx = list[0]?.role === 'system' ? 0 : -1;
 
-  // Step 1: Compact large fenced code/proposal blocks in older history messages
+  // Step 1: Compact large fenced code/proposal blocks in older history messages (linear O(N))
   let compactedBlocks = 0;
   for (let i = sysIdx + 1; i < lastIdx; i++) {
     if (measure(list) <= limit) break;
     const orig = list[i].content;
-    const replaced = orig.replace(/```[^\n]*\n[\s\S]*?```/g, (block) => {
-      if (block.length <= 600) return block;
+    const replaced = compactLargeFencedBlocksInHistory(orig, 600, (blockLen) => {
       compactedBlocks++;
-      return `[이전 코드/제안 블록 생략 (${block.length.toLocaleString()}자)]`;
+      return `[이전 코드/제안 블록 생략 (${blockLen.toLocaleString()}자)]`;
     });
     if (replaced !== orig) list[i].content = replaced;
   }
@@ -1739,8 +1814,8 @@ ${extraBlocks.join('\n\n')}
   if (activeAttachments.length > 0) {
     const promptHead = baseUserText.trim() || buildDefaultUserPromptForAttachments(activeAttachments);
     const attachText = formatAttachmentsForPrompt(activeAttachments, {
-      maxPerFileChars: Math.min(contentLimit, 24000),
-      maxTotalChars: Math.min(maxRequestChars, 60000),
+      maxPerFileChars: Math.min(contentLimit, 100000),
+      maxTotalChars: Math.min(maxRequestChars, 100000),
     });
     finalUserContent = attachText ? `${promptHead}\n\n${attachText}` : promptHead;
   }
@@ -1851,6 +1926,7 @@ function buildAutoRepairFollowUpMessage({
 }
 
 export {
+  MAX_RESPONSE_BYTES,
   DELETE_ACTIONS,
   VALID_ACTIONS,
   requiresConfirmation,

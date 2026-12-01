@@ -70,10 +70,10 @@ test('properties the proposal schema does not know are shown on the card instead
 
 test('the panel says so when the original is longer than what is sent to the model', async () => {
   const state = { character: freshCharacter() };
-  state.character.desc = '가'.repeat(70000);
+  state.character.desc = '가'.repeat(110000);
   const ui = await bootBundle({ state, runLLMModel: async () => '' });
   await ui.selectTarget('char_field:desc');
-  assert.match(ui.bodyText(), /70,000자 중 앞 60,000자만/);
+  assert.match(ui.bodyText(), /110,000자 중 앞 100,000자만/);
 });
 
 test('streaming a reply updates the message in place without rebuilding the composer', async () => {

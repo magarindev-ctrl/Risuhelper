@@ -12,8 +12,8 @@ import {
 import { callRisuModel, findUnknownProposalKeys } from './llm.js';
 
 const MAX_SAVED_CONVERSATIONS = 40;
-const MAX_CONVERSATION_STORAGE_BYTES = 1500000; // ~1.5 MB safety cap for pluginStorage
-const MAX_PERSISTED_MSG_CHARS = 24000;
+const MAX_CONVERSATION_STORAGE_BYTES = 4000000; // ~4 MB safety cap for pluginStorage (supports 100K-char turns)
+const MAX_PERSISTED_MSG_CHARS = 120000; // preserves full 100,000-char user prompts & assistant replies (with slight continuation overshoot) verbatim
 const MAX_PERSISTED_PREVIEW_CHARS = 8000;
 const MAX_CONV_SUMMARY_CHARS = 3000;
 const MAX_COMPACT_INPUT_CHARS = 28000;
@@ -109,8 +109,8 @@ function serializeAttachmentForStorage(att) {
       chars: Number(att.chars) || 0,
       originalChars: Number(att.originalChars) || Number(att.chars) || 0,
       lines: Number(att.lines) || 0,
-      truncated: Boolean(att.truncated) || rawContent.length > 8000,
-      content: clipForStorage(rawContent, 8000),
+      truncated: Boolean(att.truncated) || rawContent.length > 24000,
+      content: clipForStorage(rawContent, 24000),
       source: String(att.source || 'file'),
     };
   }
@@ -179,10 +179,12 @@ function deserializeProposalFromStorage(raw, nextCardKey) {
 function serializeMessageForStorage(msg) {
   if (!msg || typeof msg !== 'object') return null;
   const role = msg.role === 'assistant' ? 'assistant' : 'user';
+  const storedContent = clipForStorage(msg.content ?? '');
+  const storedRaw = clipForStorage(msg.rawText ?? msg.content ?? '');
   const out = {
     role,
-    content: clipForStorage(msg.content ?? ''),
-    rawText: clipForStorage(msg.rawText ?? msg.content ?? ''),
+    content: storedContent,
+    ...(storedRaw !== storedContent ? { rawText: storedRaw } : {}),
   };
   if (msg.error) out.error = String(msg.error);
   if (msg.groupId) out.groupId = String(msg.groupId);
@@ -557,14 +559,44 @@ function shouldAutoCompact({
   };
 }
 
+function compactLargeFencedBlocksLinear(text, minLen, formatFn) {
+  const s = String(text ?? '');
+  if (!s.includes('```') || !s.includes('\n')) return s;
+  let out = '';
+  let pos = 0;
+  let nextNl = -2;
+  while (pos < s.length) {
+    const open = s.indexOf('```', pos);
+    if (open === -1) {
+      out += s.slice(pos);
+      break;
+    }
+    if (nextNl !== -1 && nextNl < open + 3) {
+      nextNl = s.indexOf('\n', open + 3);
+    }
+    if (nextNl === -1) {
+      out += s.slice(pos);
+      break;
+    }
+    const close = s.indexOf('```', nextNl + 1);
+    if (close === -1) {
+      out += s.slice(pos);
+      break;
+    }
+    const blockEnd = close + 3;
+    const blockLen = blockEnd - open;
+    out += s.slice(pos, open);
+    out += blockLen > minLen ? formatFn(blockLen) : s.slice(open, blockEnd);
+    pos = blockEnd;
+  }
+  return out;
+}
+
 function formatMessageForCompaction(msg, idx) {
   const role = msg.role === 'assistant' ? 'RisuHelper' : '사용자';
   let body = String(msg.content || msg.rawText || '').trim();
-  // Shrink giant fenced code/proposal blocks so the compaction prompt stays concise & focused
-  body = body.replace(/```[^\n]*\n[\s\S]*?```/g, (block) => {
-    if (block.length <= 500) return block;
-    return `[코드/제안 블록 생략: ${block.length.toLocaleString()}자]`;
-  });
+  // Shrink giant fenced code/proposal blocks in O(N) so the compaction prompt stays concise & focused
+  body = compactLargeFencedBlocksLinear(body, 500, (len) => `[코드/제안 블록 생략: ${len.toLocaleString()}자]`);
   if (body.length > 2200) {
     body = `${body.slice(0, 1800)}\n... (중간 생략) ...\n${body.slice(-300)}`;
   }
@@ -713,6 +745,7 @@ async function compactConversationMessages({
 export {
   MAX_SAVED_CONVERSATIONS,
   MAX_CONVERSATION_STORAGE_BYTES,
+  MAX_PERSISTED_MSG_CHARS,
   MAX_CONV_SUMMARY_CHARS,
   generateConversationId,
   normalizeTitle,

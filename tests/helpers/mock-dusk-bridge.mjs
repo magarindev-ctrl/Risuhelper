@@ -353,6 +353,7 @@ function attachMockDuskBridge(storage, options = {}) {
           ok: true,
           result: {
             answer: `루네 답변: "${p.question || p.query || ''}"에 대해 폭풍우 속 재회 장면이 기록되어 있습니다.`,
+            ...(options.memoryAskMood ? { mood: String(options.memoryAskMood) } : {}),
             sources: [{ kind: 'scene', title: '폭풍우 속 재회' }],
           },
         };

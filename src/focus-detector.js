@@ -1086,8 +1086,16 @@ async function inspectFocusedElement(rootDoc, options = {}) {
     const tag = attrs._tag || String(await el.nodeName()).toLowerCase();
     const isContentEditable = attrs.contenteditable === 'true' || attrs.contenteditable === '';
 
-    // Ignore our own injected chip if ever focused
-    if (attrs[CHIP_ATTR] !== undefined) return null;
+    // Ignore our own injected chip/frame and Dusk Atelier overlays ([x-dusk], [data-dusk],
+    // e.g. floating Rune popup, genre lore/adult modals, cache inspector in Dusk v2.3.0+)
+    if (
+      attrs[CHIP_ATTR] !== undefined ||
+      attrs[FRAME_ATTR] !== undefined ||
+      attrs['x-dusk'] !== undefined ||
+      attrs['data-dusk'] !== undefined
+    ) {
+      return null;
+    }
 
     let liveTextPreview = '';
     if (isContentEditable) {
@@ -1132,6 +1140,15 @@ async function inspectFocusedElement(rootDoc, options = {}) {
       const pOuter = await parent.getOuterHTML();
       const pAttrs = parseOpeningTagAttrs(pOuter);
       const pTag = pAttrs._tag || '';
+
+      if (
+        pAttrs[CHIP_ATTR] !== undefined ||
+        pAttrs[FRAME_ATTR] !== undefined ||
+        pAttrs['x-dusk'] !== undefined ||
+        pAttrs['data-dusk'] !== undefined
+      ) {
+        return null;
+      }
 
       if (loreIdx === null && pAttrs['data-risu-idx'] !== undefined) {
         const parsed = parseInt(pAttrs['data-risu-idx'], 10);
