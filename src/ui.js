@@ -31,7 +31,13 @@ import {
 } from './focus-detector.js';
 import { HostAdapter, resolveModuleIndex, summarizeLoreList, buildShownItemKey } from './host-adapter.js';
 import { callRisuModel, buildConversationMessages, findUnknownProposalKeys, DELETE_ACTIONS, requiresConfirmation } from './llm.js';
-import { runAgentLoop, normalizeMaxCalls } from './agent-loop.js';
+import {
+  DEFAULT_AGENT_CALLS,
+  MAX_AGENT_CALLS,
+  runAgentLoop,
+  continueAgentLoop,
+  normalizeMaxCalls,
+} from './agent-loop.js';
 import { executeReadTool } from './read-tools.js';
 import { dryRunExtensionRule } from './extensions-runtime.js';
 import { buildDiffPreview } from './text-edits.js';
@@ -43,7 +49,16 @@ import { planGreetingContext, wantsGreetingText } from './greetings.js';
 import { planFieldContext, mentionedFields, AUTHOR_NOTE_FIELD } from './fields.js';
 import { summarizeChatList, mentionedChatIndex, isColdStoredChat } from './chat-transfer.js';
 import { summarizeChatVariables, previewRegexApplication, hasCbsSyntax } from './runtime-tools.js';
-import { collectRoutingText, wantsCharacterCatalog, extractRecentAssistantSkillIds } from './skills.js';
+import { collectRoutingText, wantsCharacterCatalog, extractRecentAssistantSkillIds, selectSkills } from './skills.js';
+import {
+  detectActiveMentionTrigger,
+  applyMentionSelection,
+  buildSkillPickerItems,
+  collectWorkspaceMentionCatalog,
+  buildTargetPickerItems,
+  extractSlashSkillIds,
+  resolveAtMentions,
+} from './composer-mentions.js';
 import {
   createEmptyStore,
   normalizeConversationStore,
@@ -81,8 +96,9 @@ import { startRisuHelperInteropHost } from './dusk-interop.js';
 
 const DEFAULT_SETTINGS = {
   modelMode: 'model',
+  discoveryModelMode: 'same',
   timeoutSeconds: 120,
-  maxLlmCalls: 3,
+  maxLlmCalls: DEFAULT_AGENT_CALLS,
   maxHistoryTurns: 12,
   maxContentChars: DEFAULT_MAX_CONTENT_CHARS,
   maxRequestChars: DEFAULT_MAX_REQUEST_CHARS,
@@ -273,6 +289,11 @@ class RisuHelperApp {
     this._lastLiveFocusSig = '';
     this._liveRefreshSeq = 0;
     this._cardSeq = 0;
+    // Slash (/) skill picker & @ workspace target autocomplete state (v1.3.0)
+    this._acState = { open: false, surface: null, trigger: null, items: [], selectedIndex: 0 };
+    this._mentionCatalog = null;
+    this._mentionCatalogAt = 0;
+    this._mentionCatalogPromise = null;
   }
 
   _focusSignature(ctx) {
@@ -471,6 +492,8 @@ class RisuHelperApp {
         if (parsed && typeof parsed === 'object') {
           this.settings = { ...DEFAULT_SETTINGS, ...parsed };
           this.settings.maxLlmCalls = normalizeMaxCalls(this.settings.maxLlmCalls);
+          const dm = String(this.settings.discoveryModelMode || 'same');
+          this.settings.discoveryModelMode = (dm === 'submodel' || dm === 'otherAx') ? dm : 'same';
         }
       }
     } catch {}
@@ -1212,12 +1235,14 @@ class RisuHelperApp {
           doc: this.doc,
           fields: [
             { key: 'modelMode', label: '모델 모드', type: 'select', options: ['model', 'submodel'], default: 'model' },
-            { key: 'maxLlmCalls', label: '요청당 최대 호출', type: 'number', min: 1, max: 3, default: 3 },
+            { key: 'discoveryModelMode', label: '2-Tier 탐색 모델', type: 'select', options: ['same', 'submodel', 'otherAx'], default: 'same' },
+            { key: 'maxLlmCalls', label: '요청당 최대 호출', type: 'number', min: 1, max: MAX_AGENT_CALLS, default: DEFAULT_AGENT_CALLS },
             { key: 'dockMode', label: '오른쪽 도킹', type: 'toggle', default: false },
             { key: 'showFloatingChip', label: '플로팅 버튼 표시', type: 'toggle', default: true },
           ],
           getValues: () => ({
             modelMode: this.settings.modelMode,
+            discoveryModelMode: this.settings.discoveryModelMode || 'same',
             maxLlmCalls: this.settings.maxLlmCalls,
             dockMode: Boolean(this.settings.dockMode),
             showFloatingChip: Boolean(this.settings.showFloatingChip),
@@ -1227,6 +1252,9 @@ class RisuHelperApp {
             try {
               if (values.modelMode === 'model' || values.modelMode === 'submodel') {
                 this.settings.modelMode = values.modelMode;
+              }
+              if (values.discoveryModelMode === 'same' || values.discoveryModelMode === 'submodel' || values.discoveryModelMode === 'otherAx') {
+                this.settings.discoveryModelMode = values.discoveryModelMode;
               }
               if (values.maxLlmCalls !== undefined) {
                 this.settings.maxLlmCalls = normalizeMaxCalls(values.maxLlmCalls);
@@ -1300,6 +1328,10 @@ class RisuHelperApp {
       if (e?.key === 'Escape') {
         e.preventDefault?.();
         e.stopPropagation?.();
+        if (this._acState?.open) {
+          this._closeAutocomplete({ syncSize: true });
+          return;
+        }
         this.close();
       }
     };
@@ -1347,6 +1379,9 @@ class RisuHelperApp {
           desired = card.scrollHeight + 4;
         }
       } catch {}
+    }
+    if (this._acState?.open && this._acState.surface === 'quick') {
+      desired = Math.max(desired, 310);
     }
     if (this.confirmDialog) {
       desired = Math.max(desired, 280);
@@ -1693,6 +1728,7 @@ class RisuHelperApp {
 
   async close() {
     await this._endQuickWidgetDrag({ commit: false });
+    this._closeAutocomplete({ syncSize: false });
     this._unbindQuickAskKeys();
     this._closeConfirm(false, { render: false });
     this.closeImageLightbox({ render: false });
@@ -1778,6 +1814,7 @@ class RisuHelperApp {
       this.activeSnapshot = { ok: false, reason: err.message, content: '' };
     }
     this.moduleHintSnapshot = await this._readModuleHintSnapshot(ctx);
+    this._mentionCatalogAt = 0;
     await this.refreshChatList({ force: forceChatList });
   }
 
@@ -2394,6 +2431,35 @@ class RisuHelperApp {
     const enableTools = opts.enableTools !== undefined ? Boolean(opts.enableTools) : maxCalls > 1;
     const allowFetchLog = Boolean(opts.allowFetchLog ?? this.attachedFetchLog);
     await this.adapter.refreshDuskCapability().catch(() => {});
+    const capabilities = this.adapter.getCapabilities();
+
+    // Feature ⑤: Pre-load explicit `/skill` directives and `@target` workspace mentions (0 LLM calls)
+    const slashSkillIds = extractSlashSkillIds(userInput, capabilities);
+    const atResolved = await resolveAtMentions(userInput, this.adapter, {
+      maxCharsPerTarget: Math.min(this.settings.maxContentChars || 12000, 12000),
+      maxTargets: 4,
+    }).catch(() => ({ mentions: [], skillIds: [], fieldsShownFull: [], greetingsShownFull: [], itemsShownFull: [] }));
+
+    if (atResolved.mentions.length > 0) {
+      extraContext.pinnedMentions = atResolved.mentions;
+    }
+    const mergedFieldsFull = [...new Set([...(extraContext.fieldsShownFull || []), ...(atResolved.fieldsShownFull || [])])];
+    const mergedGreetingsFull = [...new Set([...(extraContext.greetingsShownFull || []), ...(atResolved.greetingsShownFull || [])])];
+    const mergedItemsFull = [...new Set([...(extraContext.itemsShownFull || []), ...(atResolved.itemsShownFull || [])])];
+    const extraSkillIds = [...new Set([...slashSkillIds, ...(atResolved.skillIds || [])])];
+
+    const attachHints = userAttachments.length > 0 ? extractAttachmentRoutingHints(userAttachments) : '';
+    const routingInput = attachHints ? `${String(userInput ?? '')}\n${attachHints}`.trim() : userInput;
+    const initialSkillIds = selectSkills({
+      context: ctx,
+      snapshot: this.activeSnapshot,
+      userInput: routingInput,
+      history: effectiveHistory,
+      extraContext,
+      extraSkillIds,
+      capabilities,
+    });
+
     const directMessages = buildConversationMessages({
       context: ctx,
       snapshot: this.activeSnapshot,
@@ -2404,8 +2470,10 @@ class RisuHelperApp {
       maxHistoryTurns: this.settings.maxHistoryTurns,
       maxContentChars: this.settings.maxContentChars,
       maxRequestChars: this.settings.maxRequestChars,
-      capabilities: this.adapter.getCapabilities(),
+      extraSkillIds,
+      capabilities,
       enableTools,
+      maxCalls,
       allowFetchLog,
     });
 
@@ -2435,10 +2503,11 @@ class RisuHelperApp {
       history: effectiveHistory,
       maxHistoryTurns: this.settings.maxHistoryTurns,
     });
-    assembled.greetingsShownFull = extraContext.greetingsShownFull || [];
-    assembled.fieldsShownFull = extraContext.fieldsShownFull || [];
-    assembled.itemsShownFull = extraContext.itemsShownFull || [];
+    assembled.greetingsShownFull = mergedGreetingsFull;
+    assembled.fieldsShownFull = mergedFieldsFull;
+    assembled.itemsShownFull = mergedItemsFull;
     assembled.contentTruncated = Boolean(extraContext.contentTruncated);
+    assembled.initialSkillIds = initialSkillIds;
     return assembled;
   }
 
@@ -2781,6 +2850,7 @@ class RisuHelperApp {
       pinnedCtx.itemsShownFull = assembled.itemsShownFull || [];
       pinnedCtx.contentTruncated = Boolean(assembled.contentTruncated);
       const attachedTextFiles = this.collectRecentAttachedTextFiles(priorMessages, turnAttachments);
+      this._closeAutocomplete({ syncSize: false });
 
       const loopResult = await runAgentLoop({
         api: this.api,
@@ -2788,11 +2858,13 @@ class RisuHelperApp {
         initialMessages: assembled.messages,
         callModel: callRisuModel,
         modelOptions: { mode: this.settings.modelMode, timeoutSeconds: this.settings.timeoutSeconds },
+        discoveryModelOptions: this._getDiscoveryModelOptions(),
         job,
         pinnedCtx,
         currentSourceExcerpt: this.activeSnapshot?.content || '',
         maxCalls,
         maxRequestChars: this.settings.maxRequestChars,
+        initialLoadedSkillIds: assembled.initialSkillIds || [],
         pipelineLimits: { maxTotalCalls: this.settings.maxPipelineCalls },
         confirmLargePlan: this.settings.confirmLargePlan !== false,
         onConfirmPlan: async (overview) => {
@@ -2836,48 +2908,12 @@ class RisuHelperApp {
         },
       });
 
-      const { rawReply, parsed, previewedProposals, pinnedCtx: finalPinnedCtx } = loopResult;
-      assistantMsg.streaming = false;
-      assistantMsg.progressLabel = '';
-      assistantMsg.rawText = rawReply;
-      assistantMsg.content = parsed.prose || (parsed.proposals.length > 0 ? '아래 수정·생성 제안을 확인한 뒤 적용해 주세요.' : rawReply);
-      assistantMsg.parseErrors = parsed.errors;
-      assistantMsg.loopMeta = {
-        callsUsed: loopResult.callsUsed,
-        maxCalls: loopResult.maxCalls,
-        totalPromptChars: loopResult.totalPromptChars,
-        budgetTrimmedNotes: loopResult.budgetTrimmedNotes || [],
-        pipeline: loopResult.pipeline || null,
-        toolRuns: loopResult.toolRuns,
-        repairedCount: loopResult.repairedCount,
-        repairHistory: loopResult.repairHistory || [],
-        loadedSkillIds: loopResult.loadedSkillIds,
-        steps: loopResult.steps,
-      };
-
-      assistantMsg.proposals = [];
-      for (const { proposal: prop, preview } of previewedProposals) {
-        assistantMsg.proposals.push({
-          cardKey: `card-${++this._cardSeq}`,
-          proposal: prop,
-          preview,
-          pinnedTarget: preview.target ? JSON.parse(JSON.stringify(preview.target)) : finalPinnedCtx,
-          hostBinding: preview.hostBinding ? JSON.parse(JSON.stringify(preview.hostBinding)) : null,
-          applied: false,
-          undoId: null,
-          bindToCurrentChat: Boolean(prop.bindToCurrentChat),
-          useInCurrentChat: Boolean(prop.useInCurrentChat),
-          enableInCurrentChat: Boolean(prop.enableInCurrentChat),
-          enableGlobally: Boolean(prop.enableGlobally),
-          destructiveConfirmed: false,
-          statusMessage: '',
-          unknownKeys: findUnknownProposalKeys(prop),
-        });
-      }
+      this._applyLoopResultToMessage(assistantMsg, loopResult);
     } catch (err) {
       assistantMsg.streaming = false;
       assistantMsg.progressLabel = '';
       assistantMsg.content = '';
+      assistantMsg._continuation = null;
       const rawErr = err.message || String(err);
       const hasImages = turnAttachments.some(a => a.kind === 'image');
       if (hasImages && !job.cancelled && !/중단|취소|프리셋 요청 점검/.test(rawErr)) {
@@ -2894,6 +2930,400 @@ class RisuHelperApp {
       this.render();
       this.scrollChatToBottom();
     }
+  }
+
+  _getDiscoveryModelOptions() {
+    const dm = String(this.settings.discoveryModelMode || 'same');
+    if (dm === 'same' || dm === this.settings.modelMode) return null;
+    if (dm !== 'submodel' && dm !== 'otherAx') return null;
+    return { mode: dm, timeoutSeconds: this.settings.timeoutSeconds };
+  }
+
+  _applyLoopResultToMessage(assistantMsg, loopResult) {
+    const { rawReply, parsed, previewedProposals, pinnedCtx: finalPinnedCtx } = loopResult;
+    assistantMsg.streaming = false;
+    assistantMsg.progressLabel = '';
+    assistantMsg.error = '';
+    assistantMsg.rawText = rawReply;
+    assistantMsg.content = parsed.prose || (parsed.proposals.length > 0 ? '아래 수정·생성 제안을 확인한 뒤 적용해 주세요.' : rawReply);
+    assistantMsg.parseErrors = parsed.errors;
+    assistantMsg._continuation = loopResult.canContinue ? loopResult.continuation : null;
+    assistantMsg.loopMeta = {
+      callsUsed: loopResult.callsUsed,
+      maxCalls: loopResult.maxCalls,
+      totalPromptChars: loopResult.totalPromptChars,
+      budgetTrimmedNotes: loopResult.budgetTrimmedNotes || [],
+      pipeline: loopResult.pipeline || null,
+      toolRuns: loopResult.toolRuns,
+      repairedCount: loopResult.repairedCount,
+      repairHistory: loopResult.repairHistory || [],
+      loadedSkillIds: loopResult.loadedSkillIds,
+      autoAttachedSkillIds: loopResult.autoAttachedSkillIds || [],
+      twoTier: loopResult.twoTier || null,
+      steps: loopResult.steps,
+    };
+
+    assistantMsg.proposals = [];
+    for (const { proposal: prop, preview } of previewedProposals) {
+      assistantMsg.proposals.push({
+        cardKey: `card-${++this._cardSeq}`,
+        proposal: prop,
+        preview,
+        pinnedTarget: preview.target ? JSON.parse(JSON.stringify(preview.target)) : finalPinnedCtx,
+        hostBinding: preview.hostBinding ? JSON.parse(JSON.stringify(preview.hostBinding)) : null,
+        applied: false,
+        undoId: null,
+        bindToCurrentChat: Boolean(prop.bindToCurrentChat),
+        useInCurrentChat: Boolean(prop.useInCurrentChat),
+        enableInCurrentChat: Boolean(prop.enableInCurrentChat),
+        enableGlobally: Boolean(prop.enableGlobally),
+        destructiveConfirmed: false,
+        statusMessage: '',
+        unknownKeys: findUnknownProposalKeys(prop),
+      });
+    }
+  }
+
+  async continueLastTurn(msg, { extraCalls = 2 } = {}) {
+    if (this.busy || !msg || !msg._continuation) return;
+    const continuation = msg._continuation;
+    const nextMax = (Number(continuation.callsUsed) || 1) + extraCalls;
+    const prevSnapshot = {
+      content: msg.content,
+      rawText: msg.rawText,
+      proposals: msg.proposals,
+      parseErrors: msg.parseErrors,
+      loopMeta: msg.loopMeta,
+    };
+
+    msg.streaming = true;
+    msg.error = '';
+    msg.progressLabel = `${(Number(continuation.callsUsed) || 1) + 1}/${nextMax} · 이어서 탐색 중...`;
+    this.busy = true;
+    this.render();
+    this.scrollChatToBottom();
+
+    let lastChunkRenderAt = 0;
+    let chunkRenderTimer = null;
+    const flushChunkRender = () => {
+      chunkRenderTimer = null;
+      lastChunkRenderAt = Date.now();
+      if (!this.updateStreamingBody(msg)) this.render();
+      this.scrollChatToBottom();
+    };
+
+    const job = {
+      cancelled: false,
+      cancelReason: '',
+      _activeStop: null,
+      stop(reason = '사용자가 요청을 중단했습니다.') {
+        this.cancelled = true;
+        this.cancelReason = reason;
+        if (typeof this._activeStop === 'function') this._activeStop(reason);
+      },
+      onChunk: (partial) => {
+        msg.content = partial;
+        msg.rawText = partial;
+        const elapsed = Date.now() - lastChunkRenderAt;
+        if (elapsed >= 45) {
+          if (chunkRenderTimer) {
+            clearTimeout(chunkRenderTimer);
+            chunkRenderTimer = null;
+          }
+          flushChunkRender();
+        } else if (!chunkRenderTimer) {
+          chunkRenderTimer = setTimeout(flushChunkRender, 45 - elapsed);
+        }
+      },
+    };
+    this.currentJob = job;
+
+    try {
+      const attachedTextFiles = this.collectRecentAttachedTextFiles(this.messages, []);
+      const loopResult = await continueAgentLoop({
+        api: this.api,
+        adapter: this.adapter,
+        continuation,
+        extraCalls,
+        callModel: callRisuModel,
+        modelOptions: { mode: this.settings.modelMode, timeoutSeconds: this.settings.timeoutSeconds },
+        discoveryModelOptions: this._getDiscoveryModelOptions(),
+        job,
+        maxRequestChars: this.settings.maxRequestChars,
+        pipelineLimits: { maxTotalCalls: this.settings.maxPipelineCalls },
+        confirmLargePlan: this.settings.confirmLargePlan !== false,
+        onConfirmPlan: async (overview) => {
+          if (chunkRenderTimer) {
+            clearTimeout(chunkRenderTimer);
+            chunkRenderTimer = null;
+          }
+          const targetLine = overview.targetLabel
+            ? `\n대상: ${overview.targetLabel} (${overview.targetChars.toLocaleString()}자)`
+            : '';
+          return await this.askConfirm({
+            title: overview.isReconfirm ? '다단계 작업 단계 변경 확인' : '대용량 다단계 작업 진행 확인',
+            message: `${overview.modeLabel}: "${overview.goal}"\n${overview.stageBreakdownText}${targetLine}`,
+            detail: `${overview.reason ? `${overview.reason}\n` : ''}${overview.safetyNote}`,
+            confirmLabel: `진행 (${overview.plannedTotalCalls}회 호출)`,
+            tone: 'ok',
+          });
+        },
+        toolContext: {
+          allowFetchLog: false,
+          attachedFetchLog: null,
+          attachedFiles: attachedTextFiles,
+          isCancelled: () => Boolean(job.cancelled),
+        },
+        onProgress: (info) => {
+          msg.progressLabel = info?.label || '이어서 탐색 중...';
+          const statusStages = new Set(['tools', 'repair', 'confirm_plan']);
+          if (statusStages.has(info?.stage)) {
+            if (chunkRenderTimer) {
+              clearTimeout(chunkRenderTimer);
+              chunkRenderTimer = null;
+            }
+            msg.content = info.label;
+          }
+          this.render();
+          this.scrollChatToBottom();
+        },
+      });
+      this._applyLoopResultToMessage(msg, loopResult);
+    } catch (err) {
+      msg.streaming = false;
+      msg.progressLabel = '';
+      if (job.cancelled) {
+        msg.content = prevSnapshot.content;
+        msg.rawText = prevSnapshot.rawText;
+        msg.proposals = prevSnapshot.proposals;
+        msg.parseErrors = prevSnapshot.parseErrors;
+        msg.loopMeta = prevSnapshot.loopMeta;
+        msg._continuation = continuation;
+        this.showToast('이어서 탐색을 중단했습니다.');
+      } else {
+        msg.error = err?.message || String(err);
+      }
+    } finally {
+      if (chunkRenderTimer) clearTimeout(chunkRenderTimer);
+      this.busy = false;
+      this.currentJob = null;
+      await this.syncActiveConversationToStore({ touchTimestamp: true, persistNow: true });
+      this.render();
+      this.scrollChatToBottom();
+    }
+  }
+
+  _renderContinueBar(msg) {
+    if (!msg?._continuation || msg.streaming || msg.error || this.busy) return null;
+    const cont = msg._continuation;
+    const isRepair = cont.reason === 'needs_repair';
+    const pendingCount = Array.isArray(cont.pendingToolCalls) ? cont.pendingToolCalls.length : 0;
+    const hintText = isRepair
+      ? '호출 상한에 도달해 제안 오류 수정을 마무리하지 못했습니다.'
+      : pendingCount > 0
+        ? `대기 중인 읽기 도구 ${pendingCount}건을 즉시 실행해 탐색을 이어갑니다.`
+        : '추가 탐색이 가능합니다.';
+    const btnLabel = isRepair ? '🔧 이어서 오류 수정 (+2회)' : '🔍 이어서 더 찾기 (+2회)';
+    return h(this.doc, 'div', { class: 'rh-continue-bar' },
+      h(this.doc, 'span', { class: 'rh-continue-hint' }, hintText),
+      h(this.doc, 'button', {
+        type: 'button',
+        class: 'rh-btn primary rh-btn-continue-loop',
+        onclick: () => this.continueLastTurn(msg, { extraCalls: 2 }),
+      }, btnLabel)
+    );
+  }
+
+  async _getMentionCatalog({ force = false } = {}) {
+    const now = Date.now();
+    if (!force && Array.isArray(this._mentionCatalog) && now - this._mentionCatalogAt < 5000) {
+      return this._mentionCatalog;
+    }
+    if (!force && this._mentionCatalogPromise) return await this._mentionCatalogPromise;
+    this._mentionCatalogPromise = collectWorkspaceMentionCatalog(this.adapter)
+      .then((items) => {
+        this._mentionCatalog = items;
+        this._mentionCatalogAt = Date.now();
+        return items;
+      })
+      .catch(() => this._mentionCatalog || [])
+      .finally(() => {
+        this._mentionCatalogPromise = null;
+      });
+    return await this._mentionCatalogPromise;
+  }
+
+  _closeAutocomplete({ surface = null, syncSize = true } = {}) {
+    const wasOpen = Boolean(this._acState?.open);
+    const prevSurface = this._acState?.surface || null;
+    if (surface && prevSurface && prevSurface !== surface) return;
+    this._acState = { open: false, surface: null, trigger: null, items: [], selectedIndex: 0 };
+    const slot = this.doc.querySelector(
+      prevSurface === 'quick' ? '.rh-quick-ac-slot' : '.rh-composer-ac-slot'
+    ) || this.doc.querySelector('.rh-ac-slot');
+    if (slot) slot.textContent = '';
+    if (wasOpen && syncSize && prevSurface === 'quick') {
+      this._syncQuickAskFrameSize();
+    }
+  }
+
+  _updateAutocompleteFromInput(surface, inputEl) {
+    if (!inputEl) return;
+    const val = String(inputEl.value ?? '');
+    const cursorPos = typeof inputEl.selectionStart === 'number' ? inputEl.selectionStart : val.length;
+    const trigger = detectActiveMentionTrigger(val, cursorPos);
+    if (!trigger) {
+      this._closeAutocomplete({ surface, syncSize: true });
+      return;
+    }
+
+    if (trigger.type === 'skill') {
+      const items = buildSkillPickerItems(this.adapter?.getCapabilities?.() || null, trigger.query, 8);
+      this._acState = {
+        open: items.length > 0,
+        surface,
+        trigger,
+        items,
+        selectedIndex: 0,
+      };
+      this._renderAutocompletePopover(surface, inputEl);
+      return;
+    }
+
+    // Target (@) autocomplete: render immediately from cache if present, and refresh async
+    if (Array.isArray(this._mentionCatalog)) {
+      const items = buildTargetPickerItems(this._mentionCatalog, trigger.query, 8);
+      this._acState = {
+        open: items.length > 0,
+        surface,
+        trigger,
+        items,
+        selectedIndex: 0,
+      };
+      this._renderAutocompletePopover(surface, inputEl);
+    }
+
+    this._getMentionCatalog().then((catalog) => {
+      if (this._destroyed || !this.isOpen) return;
+      const curVal = String(inputEl.value ?? '');
+      const curPos = typeof inputEl.selectionStart === 'number' ? inputEl.selectionStart : curVal.length;
+      const liveTrigger = detectActiveMentionTrigger(curVal, curPos);
+      if (!liveTrigger || liveTrigger.type !== 'target') return;
+      const items = buildTargetPickerItems(catalog, liveTrigger.query, 8);
+      this._acState = {
+        open: items.length > 0,
+        surface,
+        trigger: liveTrigger,
+        items,
+        selectedIndex: Math.min(this._acState?.selectedIndex || 0, Math.max(0, items.length - 1)),
+      };
+      this._renderAutocompletePopover(surface, inputEl);
+    }).catch(() => {});
+  }
+
+  _renderAutocompletePopover(surface, inputEl) {
+    const slotSelector = surface === 'quick' ? '.rh-quick-ac-slot' : '.rh-composer-ac-slot';
+    const slot = this.doc.querySelector(slotSelector);
+    if (!slot) return;
+    slot.textContent = '';
+
+    const st = this._acState;
+    if (!st?.open || st.surface !== surface || !Array.isArray(st.items) || st.items.length === 0) {
+      if (surface === 'quick') this._syncQuickAskFrameSize();
+      return;
+    }
+
+    const doc = this.doc;
+    const isSkill = st.trigger?.type === 'skill';
+    const pop = h(doc, 'div', {
+      class: 'rh-ac-popover',
+      role: 'listbox',
+      'aria-label': isSkill ? '내장 스킬 자동완성' : '워크스페이스 대상 자동완성',
+    },
+      h(doc, 'div', { class: 'rh-ac-head' },
+        h(doc, 'span', {}, isSkill ? '⚡ 스킬 직접 지정 (/) — 1회 호출로 스키마 즉시 로드' : '🎯 대상 직접 지정 (@) — 0토큰 원문 즉시 로드'),
+        h(doc, 'span', {}, '↑↓ · Enter/Tab')
+      ),
+      h(doc, 'div', { class: 'rh-ac-list' },
+        ...st.items.map((item, idx) =>
+          h(doc, 'button', {
+            type: 'button',
+            class: `rh-ac-item${idx === st.selectedIndex ? ' active' : ''}`,
+            'data-ac-insert': item.insert,
+            onmousedown: (ev) => {
+              ev.preventDefault?.();
+            },
+            onclick: (ev) => {
+              ev.preventDefault?.();
+              ev.stopPropagation?.();
+              this._selectAutocompleteItem(surface, inputEl, item);
+            },
+          },
+            h(doc, 'div', { class: 'rh-ac-row' },
+              h(doc, 'span', { class: 'rh-ac-title' }, item.title),
+              item.badge && h(doc, 'span', { class: 'rh-ac-badge' }, item.badge)
+            ),
+            item.subtitle && h(doc, 'div', { class: 'rh-ac-sub' }, item.subtitle)
+          )
+        )
+      )
+    );
+    slot.appendChild(pop);
+    if (surface === 'quick') this._syncQuickAskFrameSize();
+  }
+
+  _selectAutocompleteItem(surface, inputEl, item) {
+    if (!inputEl || !item) return;
+    const trigger = this._acState?.trigger || detectActiveMentionTrigger(
+      inputEl.value,
+      typeof inputEl.selectionStart === 'number' ? inputEl.selectionStart : undefined
+    );
+    const applied = applyMentionSelection(inputEl.value, trigger, item.insert);
+    inputEl.value = applied.value;
+    if (surface === 'quick') {
+      this.quickAskInput = applied.value;
+    }
+    try {
+      if (typeof inputEl.setSelectionRange === 'function') {
+        inputEl.setSelectionRange(applied.cursorPos, applied.cursorPos);
+      }
+      inputEl.focus?.();
+    } catch {}
+    this._closeAutocomplete({ surface, syncSize: true });
+  }
+
+  _handleAutocompleteKeydown(e, surface, inputEl) {
+    const st = this._acState;
+    if (!st?.open || st.surface !== surface || !Array.isArray(st.items) || st.items.length === 0) {
+      return false;
+    }
+    if (e.isComposing || e.keyCode === 229) return false;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault?.();
+      st.selectedIndex = (st.selectedIndex + 1) % st.items.length;
+      this._renderAutocompletePopover(surface, inputEl);
+      return true;
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault?.();
+      st.selectedIndex = (st.selectedIndex - 1 + st.items.length) % st.items.length;
+      this._renderAutocompletePopover(surface, inputEl);
+      return true;
+    }
+    if (e.key === 'Enter' || e.key === 'Tab') {
+      e.preventDefault?.();
+      e.stopPropagation?.();
+      const chosen = st.items[st.selectedIndex] || st.items[0];
+      if (chosen) this._selectAutocompleteItem(surface, inputEl, chosen);
+      return true;
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault?.();
+      e.stopPropagation?.();
+      this._closeAutocomplete({ surface, syncSize: true });
+      return true;
+    }
+    return false;
   }
 
   _isModuleTarget(target, proposal = null) {
@@ -3835,7 +4265,27 @@ class RisuHelperApp {
           },
             h(doc, 'option', { value: '1', selected: normalizeMaxCalls(this.settings.maxLlmCalls) === 1 }, '1회 (단일 호출 · 빠름)'),
             h(doc, 'option', { value: '2', selected: normalizeMaxCalls(this.settings.maxLlmCalls) === 2 }, '2회 (조회 또는 자동 수정 1회)'),
-            h(doc, 'option', { value: '3', selected: normalizeMaxCalls(this.settings.maxLlmCalls) === 3 }, '3회 (기본 · 조회 + 분석 + 자동 수정)')
+            h(doc, 'option', { value: '3', selected: normalizeMaxCalls(this.settings.maxLlmCalls) === 3 }, '3회 (기본 · 조회 + 분석 + 자동 수정)'),
+            h(doc, 'option', { value: '4', selected: normalizeMaxCalls(this.settings.maxLlmCalls) === 4 }, '4회 (다단계 탐색 여유 +1)'),
+            h(doc, 'option', { value: '5', selected: normalizeMaxCalls(this.settings.maxLlmCalls) === 5 }, '5회 (다단계 탐색 + 자동 수정)'),
+            h(doc, 'option', { value: '6', selected: normalizeMaxCalls(this.settings.maxLlmCalls) === 6 }, '6회 (깊은 다단계 탐색 최대)')
+          )
+        ),
+        h(doc, 'div', { class: 'rh-field' },
+          h(doc, 'span', {}, '2-Tier 탐색 모델 (선택 · 도구 탐색만 보조 모델, 최종 작성은 메인 모델)'),
+          h(doc, 'select', {
+            class: 'rh-select',
+            'data-setting': 'discoveryModelMode',
+            onchange: async (e) => {
+              const v = e.target.value;
+              this.settings.discoveryModelMode = (v === 'submodel' || v === 'otherAx') ? v : 'same';
+              await this.saveSettings();
+              this.render();
+            },
+          },
+            h(doc, 'option', { value: 'same', selected: (this.settings.discoveryModelMode || 'same') === 'same' }, '사용 안 함 (기본 · 모든 단계 메인 모델)'),
+            h(doc, 'option', { value: 'submodel', selected: this.settings.discoveryModelMode === 'submodel' }, '보조 모델로 탐색 → 메인 모델 최종 작성 (submodel)'),
+            h(doc, 'option', { value: 'otherAx', selected: this.settings.discoveryModelMode === 'otherAx' }, '기타 보조 모델로 탐색 → 메인 모델 최종 작성 (otherAx)')
           )
         ),
         h(doc, 'div', { class: 'rh-field' },
@@ -4955,6 +5405,7 @@ class RisuHelperApp {
   renderQuickAskWidget() {
     const doc = this.doc;
     this._streamingBody = null;
+    this._acState = { open: false, surface: null, trigger: null, items: [], selectedIndex: 0 };
     const prevQuickInput = doc.querySelector('.rh-quick-input')?.value ?? this.quickAskInput ?? '';
     this.quickAskInput = prevQuickInput;
     const prevQuickScroll = doc.querySelector('.rh-quick-results')?.scrollTop ?? null;
@@ -4975,6 +5426,7 @@ class RisuHelperApp {
     const triggerQuickSubmit = () => {
       const val = String(inputEl.value || '').trim();
       if (!val || this.busy) return;
+      this._closeAutocomplete({ surface: 'quick', syncSize: false });
       inputEl.value = '';
       this.quickAskInput = '';
       this.submitQuickAsk(val);
@@ -4986,13 +5438,15 @@ class RisuHelperApp {
       enterkeyhint: 'send',
       autocomplete: 'off',
       placeholder: hasResults
-        ? '이어서 질문하거나 새 요청 입력... (Enter 전송)'
-        : 'RisuHelper에게 빠르게 질문·요청... (Enter 전송)',
+        ? '이어서 질문 · /스킬 · @대상 입력... (Enter 전송)'
+        : '빠르게 질문·요청 · /스킬 · @대상 자동완성 (Enter 전송)',
       value: prevQuickInput,
       oninput: (e) => {
         this.quickAskInput = e.target.value;
+        this._updateAutocompleteFromInput('quick', inputEl);
       },
       onkeydown: (e) => {
+        if (this._handleAutocompleteKeydown(e, 'quick', inputEl)) return;
         if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
           e.preventDefault();
           triggerQuickSubmit();
@@ -5072,6 +5526,8 @@ class RisuHelperApp {
       actionBtn
     );
 
+    const quickAcSlot = h(doc, 'div', { class: 'rh-ac-slot rh-quick-ac-slot' });
+
     let bodyEl;
     if (!hasResults) {
       bodyEl = quickPrompts.length > 0
@@ -5111,6 +5567,7 @@ class RisuHelperApp {
               const m = msg.loopMeta;
               const parts = [`호출 ${m.callsUsed}/${m.maxCalls}`];
               if (m.toolRuns?.length > 0) parts.push(`읽기 도구 ${m.toolRuns.length}건`);
+              if (m.twoTier && !m.twoTier.fallbackReason) parts.push('2-Tier');
               metaSpan = h(doc, 'span', { class: 'rh-msg-meta' }, ` · ${parts.join(' · ')}`);
             }
             barLeft = h(doc, 'span', { class: 'rh-msg-badge' }, baseLabel, metaSpan);
@@ -5174,6 +5631,10 @@ class RisuHelperApp {
             });
           }
           bubble.appendChild(body);
+          if (isLastMsg) {
+            const contBar = this._renderContinueBar(msg);
+            if (contBar) bubble.appendChild(contBar);
+          }
           msgWrap.appendChild(bubble);
 
           for (const err of msg.parseErrors || []) {
@@ -5227,6 +5688,7 @@ class RisuHelperApp {
     },
       dragBar,
       topBar,
+      quickAcSlot,
       bodyEl
     );
 
@@ -5259,6 +5721,7 @@ class RisuHelperApp {
     }
     const doc = this.doc;
     this._streamingBody = null;
+    this._acState = { open: false, surface: null, trigger: null, items: [], selectedIndex: 0 };
     const prevInput = doc.querySelector('.rh-composer-input')?.value ?? '';
     const prevEditUserInput = doc.querySelector('.rh-edit-user-textarea')?.value;
     if (this.editingLastUser && prevEditUserInput !== undefined) {
@@ -5610,6 +6073,9 @@ class RisuHelperApp {
               }
               if (m.toolRuns?.length > 0) metaParts.push(`읽기 도구 ${m.toolRuns.length}건`);
               if (m.repairedCount > 0) metaParts.push(`자동 수정 ${m.repairedCount}회`);
+              if (m.twoTier) {
+                metaParts.push(m.twoTier.fallbackReason ? '2-Tier 폴백' : `2-Tier(${m.twoTier.discoveryMode}→${m.twoTier.finalMode})`);
+              }
               if (m.budgetTrimmedNotes?.length > 0) metaParts.push('예산 축약');
               metaSpan = h(doc, 'span', { class: 'rh-msg-meta' }, ` · ${metaParts.join(' · ')}`);
             }
@@ -5690,12 +6156,18 @@ class RisuHelperApp {
             });
           }
           bubble.appendChild(body);
+          if (isLastMsg) {
+            const contBar = this._renderContinueBar(msg);
+            if (contBar) bubble.appendChild(contBar);
+          }
           if (!msg.streaming && msg.loopMeta && (msg.loopMeta.toolRuns?.length > 0 || msg.loopMeta.repairedCount > 0)) {
             const m = msg.loopMeta;
             const repairEntries = Array.isArray(m.repairHistory) ? m.repairHistory : [];
+            const autoSkills = Array.isArray(m.autoAttachedSkillIds) ? m.autoAttachedSkillIds : [];
             const repairEndedWithoutProposal = m.repairedCount > 0 && (msg.proposals || []).length === 0;
             const summaryParts = [];
             if (m.toolRuns?.length > 0) summaryParts.push(`읽기 도구 ${m.toolRuns.length}건 조회`);
+            if (autoSkills.length > 0) summaryParts.push(`스킬 자동 첨부 ${autoSkills.length}건`);
             if (m.repairedCount > 0) {
               summaryParts.push(repairEndedWithoutProposal
                 ? `이전 제안 거부 후 재응답 ${m.repairedCount}회`
@@ -5709,6 +6181,14 @@ class RisuHelperApp {
                     h(doc, 'li', { class: `rh-loop-trace-item ${run.ok ? 'ok' : 'fail'}` },
                       `${run.ok ? '✓' : '✗'} [호출 ${run.call}] ${run.label}${!run.ok && run.error ? ` — ${run.error}` : ''}`
                     )
+                  ),
+                  autoSkills.length > 0 && h(doc, 'li', { class: 'rh-loop-trace-item ok' },
+                    `⚡ 도구 결과 기반 스킬 스키마 자동 첨부: ${autoSkills.join(', ')}`
+                  ),
+                  m.twoTier && h(doc, 'li', { class: `rh-loop-trace-item ${m.twoTier.fallbackReason ? 'fail' : 'ok'}` },
+                    m.twoTier.fallbackReason
+                      ? `↪ 2-Tier 보조 모델 폴백 (${m.twoTier.fallbackReason}) → 메인 모델(${m.twoTier.finalMode}) 사용`
+                      : `⚡ 2-Tier 라우팅: 탐색(${m.twoTier.discoveryMode}) → 최종 작성(${m.twoTier.finalMode})`
                   ),
                   ...repairEntries.flatMap(entry =>
                     (entry.reasons || []).map(reason =>
@@ -5766,18 +6246,23 @@ class RisuHelperApp {
     const triggerSend = () => {
       const val = textarea.value;
       if (!String(val || '').trim() && this.pendingAttachments.length === 0) return;
+      this._closeAutocomplete({ surface: 'main', syncSize: false });
       textarea.value = '';
       this.sendMessage(val);
     };
 
     const textarea = h(doc, 'textarea', {
       class: 'rh-textarea rh-composer-input',
-      placeholder: '질문·편집 요청 · 파일 드래그 · Ctrl+V 이미지 붙여넣기 (Ctrl+Enter 전송)',
+      placeholder: '질문·편집 요청 · /스킬 · @대상 자동완성 · 파일 드래그 · Ctrl+V 이미지 (Ctrl+Enter 전송)',
       value: prevInput,
       onpaste: (e) => {
         this.handleComposerPaste(e);
       },
+      oninput: () => {
+        this._updateAutocompleteFromInput('main', textarea);
+      },
       onkeydown: (e) => {
+        if (this._handleAutocompleteKeydown(e, 'main', textarea)) return;
         if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
           e.preventDefault();
           triggerSend();
@@ -5804,8 +6289,10 @@ class RisuHelperApp {
         }, '전송');
 
     const pendingTray = this.renderPendingAttachmentsTray();
+    const composerAcSlot = h(doc, 'div', { class: 'rh-ac-slot rh-composer-ac-slot' });
 
     const composer = h(doc, 'div', { class: 'rh-composer' },
+      composerAcSlot,
       pendingTray,
       h(doc, 'div', { class: 'rh-composer-row' },
         textarea,

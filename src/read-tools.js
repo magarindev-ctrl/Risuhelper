@@ -3,10 +3,10 @@
 // Every tool in this module is guaranteed read-only: no DB/character/chat/host write API
 // is ever invoked here, and every output is size-bounded and isolated as reference data.
 
-import { ALLOWED_CHAR_FIELDS } from './version.js';
+import { ALLOWED_CHAR_FIELDS, ALLOWED_MODULE_FIELDS } from './version.js';
 import { AUTHOR_NOTE_FIELD } from './fields.js';
 import { listChats, chatName, isColdStoredChat } from './chat-transfer.js';
-import { loadSkillPack } from './skills.js';
+import { loadSkillPack, findMatchingSkills } from './skills.js';
 import { validateDuskStorageKey, inspectRawStorageKey } from './dusk-interop.js';
 import {
   extractLuaFromTriggers,
@@ -1848,10 +1848,30 @@ async function runReadDusk(adapter, args = {}, toolContext = {}) {
   };
 }
 
+function escapeRegExpLiteral(str) {
+  return String(str ?? '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function splitSearchTokens(query) {
+  const seen = new Set();
+  const tokens = [];
+  for (const raw of String(query ?? '').trim().split(/[\s,./·|:;()[\]{}]+/)) {
+    const t = raw.trim();
+    if (t.length < 2) continue;
+    const key = t.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    tokens.push(t);
+    if (tokens.length >= 5) break;
+  }
+  return tokens;
+}
+
 /**
- * Fast, 0-token local full-text / regex search across character fields, lorebooks (char/chat/module),
- * Lua scripts, regex scripts, personas, and active chat messages. Returns exact line numbers and
- * generous ±contextChars verbatim excerpts so single edits can finish in 2 calls instead of 3.
+ * Fast, 0-token local unified discovery & full-text / regex search across character fields,
+ * lorebooks (char/chat/module), Lua scripts, regex scripts, module fields, personas, active chat,
+ * all characters catalog, RisuAI config keys, built-in L1 skills, and Dusk Atelier methods.
+ * Includes automatic multi-token fallback when exact phrase matching finds 0 hits.
  */
 async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
   const query = String(args.query ?? '').trim();
@@ -1861,6 +1881,7 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
   const useRegex = Boolean(args.useRegex);
   const caseSensitive = Boolean(args.caseSensitive);
   const scope = String(args.scope || 'all').trim().toLowerCase();
+  const scanAllChars = Boolean(args.allCharacters) || scope === 'characters' || scope === 'character';
   const maxMatches = Math.max(1, Math.min(40, Number(args.maxMatches) || 15));
   const contextChars = Math.max(80, Math.min(800, Number(args.contextChars) || 360));
   const maxPerItem = Math.max(1, Math.min(5, Number(args.maxPerItem) || 3));
@@ -1870,95 +1891,46 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
     targetChatIndex: resolveChatIndexArg(args),
   };
 
-  let regex = null;
+  let primaryRegex = null;
   if (useRegex) {
     try {
-      regex = new RegExp(query, caseSensitive ? 'g' : 'gi');
+      primaryRegex = new RegExp(query, caseSensitive ? 'g' : 'gi');
     } catch (err) {
       return { ok: false, error: `정규식 문법 오류: ${err.message}` };
     }
   }
-  const needleLower = caseSensitive ? query : query.toLowerCase();
 
-  const matches = [];
-  let totalMatches = 0;
-  let totalMatchedItems = 0;
-  let scannedItems = 0;
-
-  const scanText = (text, meta) => {
-    const src = String(text ?? '');
-    if (!src) return;
-    scannedItems++;
-
-    const hitPositions = [];
-    if (regex) {
-      regex.lastIndex = 0;
-      let m;
-      let guard = 0;
-      while ((m = regex.exec(src)) !== null && guard++ < 500) {
-        hitPositions.push({ pos: m.index, len: Math.max(1, m[0].length) });
-        if (m[0].length === 0) regex.lastIndex++;
-      }
-    } else {
-      const hay = caseSensitive ? src : src.toLowerCase();
-      let pos = hay.indexOf(needleLower);
-      while (pos !== -1 && hitPositions.length < 500) {
-        hitPositions.push({ pos, len: query.length });
-        pos = hay.indexOf(needleLower, pos + Math.max(1, query.length));
-      }
-    }
-
-    if (hitPositions.length === 0) return;
-    totalMatchedItems++;
-    totalMatches += hitPositions.length;
-
-    if (matches.length >= maxMatches) return;
-    const lineStarts = computeLineStarts(src);
-    const totalLines = lineStarts.length;
-
-    const takeCount = Math.min(maxPerItem, hitPositions.length, maxMatches - matches.length);
-    let lastSnippetEnd = -1;
-    for (let i = 0; i < takeCount; i++) {
-      const hit = hitPositions[i];
-      if (hit.pos < lastSnippetEnd && i > 0) continue;
-      const rawStart = Math.max(0, hit.pos - contextChars);
-      const rawEnd = Math.min(src.length, hit.pos + hit.len + contextChars);
-      const snippetStartLine = offsetToLineNumber(lineStarts, rawStart);
-      const snippetEndLine = offsetToLineNumber(lineStarts, Math.max(rawStart, rawEnd - 1));
-      const startChar = lineStarts[snippetStartLine - 1];
-      const endChar = snippetEndLine >= totalLines ? src.length : lineStarts[snippetEndLine];
-      lastSnippetEnd = endChar;
-      matches.push({
-        ...meta,
-        totalChars: src.length,
-        totalLines,
-        matchLine: offsetToLineNumber(lineStarts, hit.pos),
-        matchCountInItem: hitPositions.length,
-        snippetStartLine,
-        snippetEndLine,
-        snippet: src.slice(startChar, endChar),
-      });
-    }
-  };
-
+  const capabilities = adapter?.getCapabilities ? adapter.getCapabilities() : null;
   const want = (s) => scope === 'all' || scope === s;
 
-  // 1. Character fields, lorebooks, Lua, regex
+  // Collect scannable items once so optional multi-token fallback costs 0 extra async adapter calls.
+  const targets = [];
+  const addTarget = (text, meta, fallbackHeader = '') => {
+    const src = String(text ?? '');
+    const hdr = String(fallbackHeader ?? '').trim();
+    if (!src && !hdr) return;
+    targets.push({ text: src, meta, fallbackHeader: hdr });
+  };
+
+  let activeCharIndex = null;
+
+  // 1. Active / specified character fields, greetings, lorebooks, Lua, regex
   if (want('fields') || want('lorebook') || want('scripts')) {
     try {
       const { char, charIndex } = await adapter._resolveTargetCharacter(charHint, null, '검색');
       if (char) {
+        activeCharIndex = charIndex;
         if (want('fields')) {
           for (const field of ALLOWED_CHAR_FIELDS) {
             const val = field === 'depthPrompt' ? char.depth_prompt?.prompt : char[field];
             if (typeof val === 'string' && val) {
-              scanText(val, { kind: 'char_field', scope: 'character', charIndex, field, title: `캐릭터 필드(${field})` });
+              addTarget(val, { kind: 'char_field', scope: 'character', charIndex, field, title: `캐릭터 필드(${field})` });
             }
           }
           if (Array.isArray(char.alternateGreetings)) {
             char.alternateGreetings.forEach((g, idx) => {
               if (typeof g === 'string' && g) {
-                scanText(g, { kind: 'greeting', scope: 'character', charIndex, greetingIndex: idx, title: `추가 첫 메시지 #${idx + 1}` });
+                addTarget(g, { kind: 'greeting', scope: 'character', charIndex, greetingIndex: idx, title: `추가 첫 메시지 #${idx + 1}` });
               }
             });
           }
@@ -1974,26 +1946,20 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
               title: entry.comment || `로어북 #${idx + 1}`,
               key: entry.key || '',
             };
-            const content = String(entry.content ?? '');
-            const prevTotal = totalMatches;
-            scanText(content, meta);
-            // Also check title/key if content didn't match
-            if (totalMatches === prevTotal) {
-              const headerText = `${entry.comment || ''} ${entry.key || ''} ${entry.secondkey || ''}`.trim();
-              if (headerText) scanText(headerText, { ...meta, matchedIn: 'metadata' });
-            }
+            const headerText = `${entry.comment || ''} ${entry.key || ''} ${entry.secondkey || ''}`.trim();
+            addTarget(entry.content || '', meta, headerText);
           });
         }
         if (want('scripts')) {
           const lua = extractLuaFromTriggers(char.triggerscript);
           if (lua.code) {
-            scanText(lua.code, { kind: 'lua', scope: 'character', charIndex, title: '캐릭터 Lua 트리거' });
+            addTarget(lua.code, { kind: 'lua', scope: 'character', charIndex, title: '캐릭터 Lua 트리거' });
           }
           if (Array.isArray(char.customscript)) {
             char.customscript.forEach((r, idx) => {
               if (!r) return;
               const combined = `${r.comment || ''}\nIN: ${r.in || ''}\nOUT: ${r.out || ''}`;
-              scanText(combined, { kind: 'regex', scope: 'character', charIndex, regexIndex: idx, title: r.comment || `정규식 #${idx + 1}` });
+              addTarget(combined, { kind: 'regex', scope: 'character', charIndex, regexIndex: idx, title: r.comment || `정규식 #${idx + 1}` });
             });
           }
         }
@@ -2007,12 +1973,13 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
       const { chat, charIndex, chatIndex } = await adapter._resolveTargetChat(chatHint, null, '검색');
       if (chat && !isColdStoredChat(chat)) {
         if ((want('fields') || want('chat')) && typeof chat.note === 'string' && chat.note) {
-          scanText(chat.note, { kind: 'authorNote', scope: 'chat', charIndex, chatIndex, title: `작가의 노트 (${chatName(chat, chatIndex)})` });
+          addTarget(chat.note, { kind: 'authorNote', scope: 'chat', charIndex, chatIndex, title: `작가의 노트 (${chatName(chat, chatIndex)})` });
         }
         if ((want('lorebook') || want('chat')) && Array.isArray(chat.localLore)) {
           chat.localLore.forEach((entry, idx) => {
             if (!entry || entry.mode === 'folder') return;
-            scanText(entry.content || '', {
+            const headerText = `${entry.comment || ''} ${entry.key || ''} ${entry.secondkey || ''}`.trim();
+            addTarget(entry.content || '', {
               kind: 'lorebook',
               scope: 'chat',
               charIndex,
@@ -2020,15 +1987,14 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
               loreIndex: idx,
               title: entry.comment || `채팅 로어북 #${idx + 1}`,
               key: entry.key || '',
-            });
+            }, headerText);
           });
         }
         if (want('chat') && Array.isArray(chat.message)) {
-          // Scan newest messages first for chat searches
           for (let i = chat.message.length - 1; i >= 0; i--) {
             const m = chat.message[i];
             if (typeof m?.data === 'string' && m.data) {
-              scanText(m.data, {
+              addTarget(m.data, {
                 kind: 'chat_message',
                 scope: 'chat',
                 charIndex,
@@ -2044,7 +2010,7 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
     } catch {}
   }
 
-  // 3. Modules (lorebook, Lua, regex, fields)
+  // 3. Modules (metadata/fields, lorebook, Lua, regex)
   if (want('module') || want('lorebook') || want('scripts')) {
     try {
       const { modules, permissionDenied } = await adapter.readModules();
@@ -2054,10 +2020,37 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
         for (const modIdx of indices) {
           const mod = modules[modIdx];
           if (!mod) continue;
+          if (want('module')) {
+            const modHeader = [mod.name, mod.namespace, mod.description].filter(Boolean).join('\n');
+            if (modHeader) {
+              addTarget(modHeader, {
+                kind: 'module_field',
+                scope: 'module',
+                moduleIndex: modIdx,
+                moduleName: mod.name || '',
+                field: 'description',
+                title: `모듈 "${mod.name || `#${modIdx + 1}`}" 정보`,
+              });
+            }
+            for (const f of ALLOWED_MODULE_FIELDS) {
+              if (f === 'name' || f === 'namespace' || f === 'description') continue;
+              if (typeof mod[f] === 'string' && mod[f]) {
+                addTarget(mod[f], {
+                  kind: 'module_field',
+                  scope: 'module',
+                  moduleIndex: modIdx,
+                  moduleName: mod.name || '',
+                  field: f,
+                  title: `모듈 "${mod.name || `#${modIdx + 1}`}" · ${f}`,
+                });
+              }
+            }
+          }
           if ((want('module') || want('lorebook')) && Array.isArray(mod.lorebook)) {
             mod.lorebook.forEach((entry, idx) => {
               if (!entry || entry.mode === 'folder') return;
-              scanText(entry.content || '', {
+              const headerText = `${entry.comment || ''} ${entry.key || ''} ${entry.secondkey || ''}`.trim();
+              addTarget(entry.content || '', {
                 kind: 'lorebook',
                 scope: 'module',
                 moduleIndex: modIdx,
@@ -2065,19 +2058,19 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
                 loreIndex: idx,
                 title: `모듈 "${mod.name || modIdx}" · ${entry.comment || `로어북 #${idx + 1}`}`,
                 key: entry.key || '',
-              });
+              }, headerText);
             });
           }
           if (want('module') || want('scripts')) {
             const lua = extractLuaFromTriggers(mod.trigger);
             if (lua.code) {
-              scanText(lua.code, { kind: 'lua', scope: 'module', moduleIndex: modIdx, moduleName: mod.name || '', title: `모듈 "${mod.name || modIdx}" Lua` });
+              addTarget(lua.code, { kind: 'lua', scope: 'module', moduleIndex: modIdx, moduleName: mod.name || '', title: `모듈 "${mod.name || modIdx}" Lua` });
             }
             if (Array.isArray(mod.regex)) {
               mod.regex.forEach((r, idx) => {
                 if (!r) return;
                 const combined = `${r.comment || ''}\nIN: ${r.in || ''}\nOUT: ${r.out || ''}`;
-                scanText(combined, { kind: 'regex', scope: 'module', moduleIndex: modIdx, moduleName: mod.name || '', regexIndex: idx, title: `모듈 "${mod.name || modIdx}" · ${r.comment || `정규식 #${idx + 1}`}` });
+                addTarget(combined, { kind: 'regex', scope: 'module', moduleIndex: modIdx, moduleName: mod.name || '', regexIndex: idx, title: `모듈 "${mod.name || modIdx}" · ${r.comment || `정규식 #${idx + 1}`}` });
               });
             }
           }
@@ -2086,14 +2079,20 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
     } catch {}
   }
 
-  // 4. Personas
+  // 4. Personas (prompt + name/note metadata)
   if (want('persona')) {
     try {
       const { personas, permissionDenied } = await adapter.readPersonas();
       if (!permissionDenied && Array.isArray(personas)) {
         personas.forEach((p, idx) => {
           if (!p) return;
-          scanText(p.personaPrompt || '', { kind: 'persona', scope: 'persona', personaIndex: idx, title: `페르소나 "${p.name || `#${idx + 1}`}"` });
+          const headerText = `${p.name || ''} ${p.note || ''}`.trim();
+          addTarget(p.personaPrompt || '', {
+            kind: 'persona',
+            scope: 'persona',
+            personaIndex: idx,
+            title: `페르소나 "${p.name || `#${idx + 1}`}"`,
+          }, headerText);
         });
       }
     } catch {}
@@ -2104,7 +2103,7 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
     const files = Array.isArray(toolContext?.attachedFiles) ? toolContext.attachedFiles : [];
     files.forEach((f, idx) => {
       if (!f || f.kind !== 'text' || !f.content) return;
-      scanText(f.content, {
+      addTarget(f.content, {
         kind: 'attachment',
         scope: 'attachment',
         attachmentIndex: idx,
@@ -2114,18 +2113,349 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
     });
   }
 
+  // 6. All characters catalog (0-token cross-character discovery; deep scan when allCharacters/scope='characters')
+  if (scope === 'all' || scanAllChars) {
+    try {
+      const catRes = await adapter.readCharacterCatalog({ maxItems: 500 });
+      if (!catRes.permissionDenied && Array.isArray(catRes.catalog)) {
+        for (const item of catRes.catalog) {
+          if (!item) continue;
+          const summaryText = [
+            item.name || '',
+            item.nickname ? `닉네임: ${item.nickname}` : '',
+            Array.isArray(item.tags) && item.tags.length ? `태그: ${item.tags.join(', ')}` : '',
+            item.descPreview || '',
+          ].filter(Boolean).join('\n');
+          if (!summaryText) continue;
+          addTarget(summaryText, {
+            kind: 'character',
+            scope: 'characters',
+            charIndex: item.charIndex,
+            charName: item.name || '(무제)',
+            current: Boolean(item.current),
+            title: `캐릭터 #${item.charIndex + 1} "${item.name || '(무제)'}"`,
+          });
+        }
+      }
+      if (scanAllChars && typeof adapter.api?.getDatabase === 'function') {
+        const db = await adapter.api.getDatabase();
+        const chars = Array.isArray(db?.characters) ? db.characters : [];
+        const scanLimit = Math.min(chars.length, 60);
+        for (let ci = 0; ci < scanLimit; ci++) {
+          const ch = chars[ci];
+          if (!ch || ci === activeCharIndex) continue;
+          for (const field of ['desc', 'systemPrompt', 'creatorNotes', 'scenario']) {
+            if (typeof ch[field] === 'string' && ch[field]) {
+              addTarget(ch[field], {
+                kind: 'char_field',
+                scope: 'characters',
+                charIndex: ci,
+                charName: ch.name || '(무제)',
+                field,
+                title: `캐릭터 "${ch.name || `#${ci + 1}`}" · ${field}`,
+              });
+            }
+          }
+          if (Array.isArray(ch.globalLore)) {
+            ch.globalLore.forEach((entry, li) => {
+              if (!entry || entry.mode === 'folder') return;
+              const headerText = `${entry.comment || ''} ${entry.key || ''} ${entry.secondkey || ''}`.trim();
+              addTarget(entry.content || '', {
+                kind: 'lorebook',
+                scope: 'characters',
+                charIndex: ci,
+                charName: ch.name || '(무제)',
+                loreIndex: li,
+                title: `캐릭터 "${ch.name || `#${ci + 1}`}" · ${entry.comment || `로어북 #${li + 1}`}`,
+                key: entry.key || '',
+              }, headerText);
+            });
+          }
+        }
+      }
+    } catch {}
+  }
+
+  // 7. Allowed RisuAI global config keys & current values
+  if (scope === 'all' || want('config') || want('settings')) {
+    try {
+      const cfg = await adapter.readAllowedConfig();
+      if (cfg && typeof cfg === 'object') {
+        for (const [key, val] of Object.entries(cfg)) {
+          const valStr = typeof val === 'string' ? val : JSON.stringify(val);
+          const combined = `${key}: ${String(valStr ?? '').slice(0, 1200)}`;
+          addTarget(combined, {
+            kind: 'config',
+            scope: 'config',
+            configKey: key,
+            title: `RisuAI 설정(${key})`,
+          });
+        }
+      }
+    } catch {}
+  }
+
+  // 8. Built-in L1 skill catalog discovery (helps the model discover actions/skills in 1 hop)
+  let matchedSkills = [];
+  if (scope === 'all' || want('skills') || want('skill')) {
+    const foundSkills = findMatchingSkills(query, capabilities, 4);
+    matchedSkills = foundSkills.map(s => ({
+      id: s.id,
+      label: s.label,
+      summary: s.summary,
+      actions: [...(s.actions || [])],
+    }));
+    if (scope === 'skills' || scope === 'skill') {
+      for (const s of matchedSkills) {
+        addTarget(`${s.id} (${s.label}): ${s.summary} [${s.actions.join(', ')}]`, {
+          kind: 'skill',
+          scope: 'skills',
+          skillId: s.id,
+          title: `내장 스킬 ${s.id} (${s.label})`,
+        });
+      }
+    }
+  }
+
+  // 9. Dusk Atelier methods discovery (only when Dusk interop capability is active)
+  let matchedDuskMethods = [];
+  if ((scope === 'all' || want('dusk')) && capabilities?.duskInterop) {
+    try {
+      const manifest = await adapter.refreshDuskCapability();
+      if (manifest?.available && Array.isArray(manifest.methods)) {
+        const qLower = query.toLowerCase();
+        const qTokens = splitSearchTokens(query).map(t => t.toLowerCase());
+        const duskHits = [];
+        for (const m of manifest.methods) {
+          const hay = `${m.name || ''} ${m.desc || ''} ${m.kind || ''}`.toLowerCase();
+          const hit = primaryRegex
+            ? (primaryRegex.lastIndex = 0, primaryRegex.test(`${m.name || ''} ${m.desc || ''}`))
+            : (hay.includes(qLower) || (qTokens.length > 1 && qTokens.some(t => hay.includes(t))));
+          if (hit) {
+            duskHits.push({ name: m.name, kind: m.kind, desc: m.desc || '' });
+            if (scope === 'dusk' || scope === 'all') {
+              addTarget(`${m.name} (${m.kind}): ${m.desc || ''}`, {
+                kind: 'dusk_method',
+                scope: 'dusk',
+                method: m.name,
+                methodKind: m.kind,
+                title: `Dusk 메서드 ${m.name} (${m.kind})`,
+              });
+            }
+          }
+        }
+        matchedDuskMethods = duskHits.slice(0, 8);
+      }
+    } catch {}
+  }
+
+  const runPass = (passRegex, passNeedle) => {
+    const passMatches = [];
+    let passTotalMatches = 0;
+    let passTotalMatchedItems = 0;
+    let passScannedItems = 0;
+
+    const scanSingle = (src, meta) => {
+      if (!src) return 0;
+      passScannedItems++;
+      const hitPositions = [];
+      if (passRegex) {
+        passRegex.lastIndex = 0;
+        let m;
+        let guard = 0;
+        while ((m = passRegex.exec(src)) !== null && guard++ < 500) {
+          hitPositions.push({ pos: m.index, len: Math.max(1, m[0].length) });
+          if (m[0].length === 0) passRegex.lastIndex++;
+        }
+      } else {
+        const hay = caseSensitive ? src : src.toLowerCase();
+        let pos = hay.indexOf(passNeedle);
+        while (pos !== -1 && hitPositions.length < 500) {
+          hitPositions.push({ pos, len: passNeedle.length });
+          pos = hay.indexOf(passNeedle, pos + Math.max(1, passNeedle.length));
+        }
+      }
+      if (hitPositions.length === 0) return 0;
+      passTotalMatchedItems++;
+      passTotalMatches += hitPositions.length;
+
+      if (passMatches.length >= maxMatches) return hitPositions.length;
+      const lineStarts = computeLineStarts(src);
+      const totalLines = lineStarts.length;
+      const takeCount = Math.min(maxPerItem, hitPositions.length, maxMatches - passMatches.length);
+      let lastSnippetEnd = -1;
+      for (let i = 0; i < takeCount; i++) {
+        const hit = hitPositions[i];
+        if (hit.pos < lastSnippetEnd && i > 0) continue;
+        const rawStart = Math.max(0, hit.pos - contextChars);
+        const rawEnd = Math.min(src.length, hit.pos + hit.len + contextChars);
+        const snippetStartLine = offsetToLineNumber(lineStarts, rawStart);
+        const snippetEndLine = offsetToLineNumber(lineStarts, Math.max(rawStart, rawEnd - 1));
+        const startChar = lineStarts[snippetStartLine - 1];
+        const endChar = snippetEndLine >= totalLines ? src.length : lineStarts[snippetEndLine];
+        lastSnippetEnd = endChar;
+        passMatches.push({
+          ...meta,
+          totalChars: src.length,
+          totalLines,
+          matchLine: offsetToLineNumber(lineStarts, hit.pos),
+          matchCountInItem: hitPositions.length,
+          snippetStartLine,
+          snippetEndLine,
+          snippet: src.slice(startChar, endChar),
+        });
+      }
+      return hitPositions.length;
+    };
+
+    for (const target of targets) {
+      const hits = target.text ? scanSingle(target.text, target.meta) : 0;
+      if (hits === 0 && target.fallbackHeader) {
+        scanSingle(target.fallbackHeader, { ...target.meta, matchedIn: 'metadata' });
+      }
+    }
+
+    return {
+      matches: passMatches,
+      totalMatches: passTotalMatches,
+      totalMatchedItems: passTotalMatchedItems,
+      scannedItems: passScannedItems,
+    };
+  };
+
+  const needle = caseSensitive ? query : query.toLowerCase();
+  let passRes = runPass(primaryRegex, needle);
+  let matchedByTokens = false;
+  let fallbackTokens = [];
+
+  // Automatic multi-token fallback when exact phrase yields 0 hits (e.g. "호감도 상태창")
+  if (!useRegex && passRes.matches.length === 0) {
+    const tokens = splitSearchTokens(query);
+    if (tokens.length >= 2) {
+      const tokenRe = new RegExp(tokens.map(escapeRegExpLiteral).join('|'), caseSensitive ? 'g' : 'gi');
+      const tokenPass = runPass(tokenRe, '');
+      if (tokenPass.matches.length > 0) {
+        // Rank items matching more distinct query tokens first
+        const lowerTokens = tokens.map(t => t.toLowerCase());
+        tokenPass.matches.sort((a, b) => {
+          const hayA = `${a.title || ''} ${a.snippet || ''}`.toLowerCase();
+          const hayB = `${b.title || ''} ${b.snippet || ''}`.toLowerCase();
+          const scoreA = lowerTokens.filter(t => hayA.includes(t)).length;
+          const scoreB = lowerTokens.filter(t => hayB.includes(t)).length;
+          return scoreB - scoreA;
+        });
+        passRes = tokenPass;
+        matchedByTokens = true;
+        fallbackTokens = tokens;
+      }
+    }
+  }
+
   return {
     ok: true,
     query,
     useRegex,
     scope,
-    scannedItems,
-    totalMatchedItems,
-    totalMatches,
-    returnedMatches: matches.length,
-    truncated: totalMatches > matches.length,
-    matches,
+    scannedItems: passRes.scannedItems,
+    totalMatchedItems: passRes.totalMatchedItems,
+    totalMatches: passRes.totalMatches,
+    returnedMatches: passRes.matches.length,
+    truncated: passRes.totalMatches > passRes.matches.length,
+    ...(matchedByTokens ? { matchedByTokens: true, fallbackTokens } : {}),
+    ...(matchedSkills.length > 0 ? { matchedSkills } : {}),
+    ...(matchedDuskMethods.length > 0 ? { matchedDuskMethods } : {}),
+    matches: passRes.matches,
   };
+}
+
+/**
+ * Infers domain skill IDs from Read-Only tool execution results so the agent loop can
+ * auto-attach compact action schemas right alongside tool outputs (eliminating extra `load_skill` hops).
+ */
+function inferSkillsFromToolBatch(batch, capabilities = null) {
+  const ordered = [];
+  const add = (id) => {
+    if (!id || id === 'core_text' || id === 'chat_input' || ordered.includes(id)) return;
+    ordered.push(id);
+  };
+
+  for (const run of batch?.runs || []) {
+    if (!run?.ok || !run.result) continue;
+    const tool = run.tool;
+    const res = run.result;
+
+    if (tool === 'read_dusk') {
+      add('dusk_interop');
+      continue;
+    }
+    if (tool === 'read_bard_wiki') {
+      add('bard_wiki');
+      continue;
+    }
+    if (tool === 'read_vars') {
+      add('chat_vars');
+      continue;
+    }
+    if (tool === 'active_lorebook') {
+      add('lorebook');
+      continue;
+    }
+    if (tool === 'test_regex_cbs') {
+      add('scripts');
+      continue;
+    }
+    if (tool === 'inspect_assets') {
+      add('assets');
+      continue;
+    }
+    if (tool === 'audit_workspace') {
+      if ((res.errorCount || 0) > 0 || (res.warnCount || 0) > 0 || (Array.isArray(res.findings) && res.findings.length > 0)) {
+        add('workspace_repair');
+      }
+      continue;
+    }
+    if (tool === 'read_item' || tool === 'list_items') {
+      const k = String(res.kind || '').toLowerCase();
+      if (k === 'lorebook') add('lorebook');
+      else if (k === 'lua' || k === 'regex') add('scripts');
+      else if (k === 'persona') add('persona');
+      else if (k === 'config') add('config');
+      else if (k === 'char_field' || k === 'authornote') add('char_fields');
+      else if (k === 'greeting') add('greetings');
+      else if (k === 'character') add('char_create_port');
+      else if (k === 'chat' || k === 'chat_folders') add('chat_manage');
+      else if (k === 'memory') add('memory_context');
+      else if (k === 'onboarding') add('onboarding');
+      else if (k === 'group') add('group_chat');
+      else if (k === 'theme') add('theme_ui');
+      else if (k === 'extensions') add('extensions');
+      else if (k === 'module') {
+        add('scripts');
+        add('lorebook');
+      }
+      continue;
+    }
+    if (tool === 'search_workspace') {
+      for (const s of res.matchedSkills || []) add(s?.id);
+      if (Array.isArray(res.matchedDuskMethods) && res.matchedDuskMethods.length > 0 && capabilities?.duskInterop) {
+        add('dusk_interop');
+      }
+      for (const m of (res.matches || []).slice(0, 6)) {
+        if (m.kind === 'lorebook') add('lorebook');
+        else if (m.kind === 'lua' || m.kind === 'regex') add('scripts');
+        else if (m.kind === 'persona') add('persona');
+        else if (m.kind === 'config') add('config');
+        else if (m.kind === 'greeting') add('greetings');
+        else if (m.kind === 'char_field' || m.kind === 'authorNote') {
+          if (m.scope === 'characters') add('char_create_port');
+          else add('char_fields');
+        } else if (m.kind === 'character') add('char_create_port');
+        else if (m.kind === 'dusk_method' && capabilities?.duskInterop) add('dusk_interop');
+      }
+    }
+  }
+
+  return ordered;
 }
 
 function commitPendingUnlocks(pending, unlocks) {
@@ -2327,4 +2657,5 @@ export {
   describeToolCall,
   executeReadTool,
   executeReadToolBatch,
+  inferSkillsFromToolBatch,
 };

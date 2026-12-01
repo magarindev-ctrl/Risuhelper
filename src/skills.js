@@ -918,6 +918,48 @@ function loadSkillPack(skillIds = [], capabilities = null, options = {}) {
   };
 }
 
+/**
+ * Formats a compact, size-bounded rule + action schema block for skills automatically inferred
+ * from Read-Only tool results (e.g. search_workspace / list_items / read_dusk) so the model
+ * can emit proposals immediately on the next call without burning a round-trip on `load_skill`.
+ */
+function formatCompactSkillAttachment(
+  skillIds = [],
+  capabilities = null,
+  { maxSkills = 2, maxChars = 2800 } = {}
+) {
+  const attachedIds = [];
+  const blocks = [];
+  let usedChars = 0;
+
+  for (const rawId of Array.isArray(skillIds) ? skillIds : []) {
+    if (attachedIds.length >= maxSkills) break;
+    const id = resolveDirectSkillId(rawId);
+    if (!id || id === 'core_text' || id === 'chat_input' || attachedIds.includes(id)) continue;
+    const def = SKILL_BY_ID.get(id);
+    if (!def || !isSkillSupported(def, capabilities)) continue;
+    const parts = [`#### ${def.id} (${def.label}) — ${def.summary}`];
+    if (Array.isArray(def.schemas) && def.schemas.length > 0) {
+      parts.push(...def.schemas);
+    }
+    if (Array.isArray(def.rules) && def.rules.length > 0) {
+      parts.push(`- 규칙: ${def.rules.slice(0, 2).join(' ')}`);
+    }
+    const block = parts.join('\n');
+    if (usedChars > 0 && usedChars + block.length + 2 > maxChars) continue;
+    attachedIds.push(id);
+    blocks.push(block.length > maxChars ? block.slice(0, maxChars) : block);
+    usedChars += block.length + 2;
+  }
+
+  return {
+    attachedIds,
+    text: blocks.length > 0
+      ? '[자동 첨부된 관련 스킬 스키마 — 추가 load_skill 호출 없이 바로 제안 가능]\n' + blocks.join('\n\n')
+      : '',
+  };
+}
+
 function hasContextTrigger(def, extraContext, { isFreeTalk, isChatInput, text }) {
   const keys = def.triggers?.contextKeys || [];
   for (const key of keys) {
@@ -1130,7 +1172,9 @@ export {
   isSkillSupported,
   getSkillCatalog,
   findMatchingSkills,
+  resolveDirectSkillId,
   loadSkillPack,
+  formatCompactSkillAttachment,
   collectRoutingText,
   extractRecentAssistantSkillIds,
   wantsCharacterCatalog,

@@ -203,6 +203,8 @@ function serializeMessageForStorage(msg) {
       repairHistory: Array.isArray(msg.loopMeta.repairHistory) ? msg.loopMeta.repairHistory.slice(0, 6) : [],
       budgetTrimmedNotes: Array.isArray(msg.loopMeta.budgetTrimmedNotes) ? msg.loopMeta.budgetTrimmedNotes.slice(0, 5) : [],
       loadedSkillIds: Array.isArray(msg.loopMeta.loadedSkillIds) ? msg.loopMeta.loadedSkillIds.slice(0, 10) : [],
+      autoAttachedSkillIds: Array.isArray(msg.loopMeta.autoAttachedSkillIds) ? msg.loopMeta.autoAttachedSkillIds.slice(0, 10) : [],
+      twoTier: msg.loopMeta.twoTier ? { ...msg.loopMeta.twoTier } : null,
       pipeline: msg.loopMeta.pipeline ? { ...msg.loopMeta.pipeline } : null,
     };
   }

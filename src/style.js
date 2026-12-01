@@ -2342,6 +2342,131 @@ html, body {
     font-size: 16px;
   }
 }
+
+/* 1-click loop continuation bar ("이어서 더 찾기 (+2회)") */
+.rh-continue-bar {
+  margin-top: 8px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  border: 1px dashed var(--rh-accent);
+  background: var(--rh-surface);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.rh-continue-hint {
+  font-size: 11.5px;
+  color: var(--rh-muted);
+  min-width: 0;
+  flex: 1;
+}
+
+.rh-btn-continue-loop {
+  flex-shrink: 0;
+}
+
+/* Slash (/) skill picker & @ workspace target autocomplete popover */
+.rh-ac-slot {
+  position: relative;
+}
+
+.rh-ac-popover {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--rh-border);
+  border-radius: 10px;
+  background: var(--rh-panel);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.32);
+  overflow: hidden;
+  max-height: 210px;
+  z-index: 30;
+}
+
+.rh-quick-card .rh-ac-popover {
+  margin: 0 10px 8px;
+  max-height: 184px;
+}
+
+.rh-ac-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 9px;
+  background: var(--rh-surface);
+  border-bottom: 1px solid var(--rh-border);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--rh-muted);
+}
+
+.rh-ac-list {
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.rh-ac-item {
+  width: 100%;
+  text-align: left;
+  border: none;
+  border-bottom: 1px solid var(--rh-border);
+  background: transparent;
+  color: var(--rh-text);
+  padding: 6px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  cursor: pointer;
+  font-family: var(--rh-font);
+}
+
+.rh-ac-item:last-child {
+  border-bottom: none;
+}
+
+.rh-ac-item:hover,
+.rh-ac-item.active {
+  background: var(--rh-surface-2);
+}
+
+.rh-ac-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.rh-ac-title {
+  font-size: 12px;
+  font-weight: 700;
+  font-family: var(--rh-mono);
+  color: var(--rh-accent);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rh-ac-badge {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--rh-border);
+  background: var(--rh-surface);
+  color: var(--rh-muted);
+  flex-shrink: 0;
+}
+
+.rh-ac-sub {
+  font-size: 11px;
+  color: var(--rh-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 `;
 
 export { STYLES };

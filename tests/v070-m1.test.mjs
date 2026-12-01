@@ -593,7 +593,7 @@ test('runAgentLoop handles 1-call fast path, 2-call read_item unlock, 2-call aut
     assert.equal(res.previewedProposals[0].preview.ok, true);
   }
 
-  // E. Hard cap = 3 invariant (never makes a 4th call even with endless distinct tools or distinct errors)
+  // E. Hard cap = MAX_AGENT_CALLS (6) invariant & default = 3 (never exceeds ceiling even with endless distinct tools)
   {
     let n = 0;
     const res = await runAgentLoop({
@@ -601,16 +601,17 @@ test('runAgentLoop handles 1-call fast path, 2-call read_item unlock, 2-call aut
       adapter,
       initialMessages,
       pinnedCtx: basePinnedCtx,
-      maxCalls: 99, // must clamp to 3!
+      maxCalls: 99, // must clamp to MAX_AGENT_CALLS (6)!
       callModel: async () => {
         n++;
         return toolBlock([{ tool: 'list_items', args: { kind: 'lorebook', offset: n } }]);
       },
     });
+    assert.equal(normalizeMaxCalls(undefined), 3);
     assert.equal(normalizeMaxCalls(99), MAX_AGENT_CALLS);
-    assert.equal(n, 3, 'MUST NEVER exceed 3 LLM calls');
-    assert.equal(res.callsUsed, 3);
-    assert.equal(res.maxCalls, 3);
+    assert.equal(n, MAX_AGENT_CALLS, `MUST NEVER exceed ${MAX_AGENT_CALLS} LLM calls`);
+    assert.equal(res.callsUsed, MAX_AGENT_CALLS);
+    assert.equal(res.maxCalls, MAX_AGENT_CALLS);
     assert.match(res.parsed.prose, /최대 LLM 호출 횟수/);
   }
 
