@@ -776,6 +776,17 @@ test('Bundled dist/risuhelper.js E2E: Quick-Ask opens as non-blocking movable fl
   await tick(20);
   assert.ok(parseInt(host1.myStyles.height, 10) >= 280, 'floating iframe expands when answer renders');
 
+  // 5b. Clicking '대화 비우기' inside Quick-Ask widget clears conversation and collapses widget back to compact height!
+  assert.equal(ui1.buttons('대화 비우기').length, 1, 'Quick-Ask widget must show 대화 비우기 button');
+  await ui1.click('대화 비우기');
+  await tick(30);
+  assert.equal(ui1.doc.querySelector('.rh-quick-results'), null, '대화 비우기 clears Quick-Ask results');
+  assert.ok(parseInt(host1.myStyles.height, 10) <= 220, '대화 비우기 shrinks floating iframe back to compact height');
+  assert.ok(
+    String(ui1.doc.querySelector('.rh-quick-card')?.className || '').includes('floating'),
+    'widget stays open after 대화 비우기'
+  );
+
   // 6. Switching to Main panel restores fullscreen iframe cleanly
   await ui1.click('메인 화면 ↗');
   await ui1.waitFor(() => Boolean(ui1.doc.querySelector('.rh-drawer')), 'main drawer restored');

@@ -652,6 +652,7 @@ class RisuHelperApp {
     }
     this.activeConversationId = null;
     this.messages = [];
+    this.quickAskTurnIndex = null;
     this.pendingAttachments = [];
     this._clearTailRecoveryState({ restore: false });
     this.closeImageLightbox({ render: false });
@@ -670,6 +671,9 @@ class RisuHelperApp {
       this.showToast(toast);
     } else {
       this.render();
+    }
+    if (this.quickAskOpen) {
+      this._focusQuickAskInput();
     }
   }
 
@@ -5038,6 +5042,15 @@ class RisuHelperApp {
           class: 'rh-btn',
           onclick: () => this.undoLatest(),
         }, `되돌리기 (${this.adapter.undoUnitCount()})`),
+        h(doc, 'button', {
+          type: 'button',
+          class: 'rh-btn ghost rh-quick-clear',
+          title: '현재 대화를 비우고 새 대화를 시작합니다 (저장된 대화 목록은 유지됩니다)',
+          disabled: this.busy,
+          onclick: () => {
+            this.startNewConversation({ saveCurrent: false, toast: '대화를 비웠습니다.' });
+          },
+        }, '대화 비우기'),
         h(doc, 'button', {
           type: 'button',
           class: 'rh-btn rh-quick-to-main',

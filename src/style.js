@@ -2225,6 +2225,7 @@ html, body {
   gap: 5px;
   min-width: 0;
   flex: 1;
+  overflow: hidden;
 }
 
 .rh-quick-grip {
@@ -2237,7 +2238,8 @@ html, body {
 }
 
 .rh-quick-target {
-  max-width: 240px;
+  min-width: 0;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2338,9 +2340,6 @@ html, body {
   }
   .rh-quick-input {
     font-size: 16px;
-  }
-  .rh-quick-target {
-    max-width: 155px;
   }
 }
 `;

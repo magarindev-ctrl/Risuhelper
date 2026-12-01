@@ -1,21 +1,21 @@
 //@name risuhelper
 //@display-name RisuHelper
 //@api 3.0
-//@version 1.2.3
+//@version 1.2.4
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Risuhelper/main/dist/risuhelper.js
 //@link https://github.com/magarindev-ctrl/Risuhelper RisuHelper GitHub
 
 /*
- * RisuHelper v1.2.3 — RisuAI Plugin API v3
+ * RisuHelper v1.2.4 — RisuAI Plugin API v3
  * License: GPL-3.0-only
  * https://github.com/magarindev-ctrl/Risuhelper
  */
 (() => {
   'use strict';
-  const __RISUHELPER_VERSION__ = "1.2.3";
+  const __RISUHELPER_VERSION__ = "1.2.4";
   const __modules = {
   "src/version.js"(__require, __exports) {
-const VERSION = '1.2.3';
+const VERSION = '1.2.4';
 const PLUGIN_NAME = 'risuhelper';
 const STORAGE_KEY = 'risuhelper_state_v1';
 const PRESET_STORAGE_KEY = 'risuhelper_preset_v1';
@@ -2403,6 +2403,7 @@ html, body {
   gap: 5px;
   min-width: 0;
   flex: 1;
+  overflow: hidden;
 }
 
 .rh-quick-grip {
@@ -2415,7 +2416,8 @@ html, body {
 }
 
 .rh-quick-target {
-  max-width: 240px;
+  min-width: 0;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2516,9 +2518,6 @@ html, body {
   }
   .rh-quick-input {
     font-size: 16px;
-  }
-  .rh-quick-target {
-    max-width: 155px;
   }
 }
 `;
@@ -30865,6 +30864,7 @@ class RisuHelperApp {
     }
     this.activeConversationId = null;
     this.messages = [];
+    this.quickAskTurnIndex = null;
     this.pendingAttachments = [];
     this._clearTailRecoveryState({ restore: false });
     this.closeImageLightbox({ render: false });
@@ -30883,6 +30883,9 @@ class RisuHelperApp {
       this.showToast(toast);
     } else {
       this.render();
+    }
+    if (this.quickAskOpen) {
+      this._focusQuickAskInput();
     }
   }
 
@@ -35251,6 +35254,15 @@ class RisuHelperApp {
           class: 'rh-btn',
           onclick: () => this.undoLatest(),
         }, `되돌리기 (${this.adapter.undoUnitCount()})`),
+        h(doc, 'button', {
+          type: 'button',
+          class: 'rh-btn ghost rh-quick-clear',
+          title: '현재 대화를 비우고 새 대화를 시작합니다 (저장된 대화 목록은 유지됩니다)',
+          disabled: this.busy,
+          onclick: () => {
+            this.startNewConversation({ saveCurrent: false, toast: '대화를 비웠습니다.' });
+          },
+        }, '대화 비우기'),
         h(doc, 'button', {
           type: 'button',
           class: 'rh-btn rh-quick-to-main',
