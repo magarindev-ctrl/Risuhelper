@@ -3358,8 +3358,8 @@ async function runEvalScenario(scenario, { callModel = null, dryRun = false, use
   const initialDuskSnapshot = snapshotDusk(state.duskState);
   const app = new RisuHelperApp(api, createMockDocument());
   await app.adapter.probeHostFlavor(null).catch(() => {});
-  const clampedMaxCalls = Math.max(1, Math.min(3, Number(maxCalls) || 3));
-  app.settings.maxLlmCalls = clampedMaxCalls;
+  const clampedMaxCalls = Math.max(1, Math.min(6, Number(maxCalls) || 6));
+  app._maxCallsOverride = clampedMaxCalls;
   if (setupRes.maxContentChars) {
     app.settings.maxContentChars = setupRes.maxContentChars;
     app.adapter.maxContentChars = setupRes.maxContentChars;

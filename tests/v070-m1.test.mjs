@@ -593,7 +593,7 @@ test('runAgentLoop handles 1-call fast path, 2-call read_item unlock, 2-call aut
     assert.equal(res.previewedProposals[0].preview.ok, true);
   }
 
-  // E. Hard cap = MAX_AGENT_CALLS (6) invariant & default = 3 (never exceeds ceiling even with endless distinct tools)
+  // E. Hard cap = MAX_AGENT_CALLS (6) invariant & default = 6 (never exceeds ceiling even with endless distinct tools)
   {
     let n = 0;
     const res = await runAgentLoop({
@@ -607,7 +607,7 @@ test('runAgentLoop handles 1-call fast path, 2-call read_item unlock, 2-call aut
         return toolBlock([{ tool: 'list_items', args: { kind: 'lorebook', offset: n } }]);
       },
     });
-    assert.equal(normalizeMaxCalls(undefined), 3);
+    assert.equal(normalizeMaxCalls(undefined), 6);
     assert.equal(normalizeMaxCalls(99), MAX_AGENT_CALLS);
     assert.equal(n, MAX_AGENT_CALLS, `MUST NEVER exceed ${MAX_AGENT_CALLS} LLM calls`);
     assert.equal(res.callsUsed, MAX_AGENT_CALLS);
@@ -661,7 +661,7 @@ test('runAgentLoop handles 1-call fast path, 2-call read_item unlock, 2-call aut
   assert.deepEqual(writes, [], 'Automatic agent loop steps must be 100% Read-Only');
 });
 
-test('bundled dist/risuhelper.js runs 2-call read_item -> update_field with telemetry UI, apply + undo, and maxLlmCalls=1 setting', async () => {
+test('bundled dist/risuhelper.js runs 2-call read_item -> update_field with 6-stage default telemetry UI, apply + undo, and no maxLlmCalls option in settings', async () => {
   const state = { character: freshCharacter() };
   state.character.desc = '긴 캐릭터 설명 앞부분. ' + '다'.repeat(700) + ' 끝-비밀문구';
 
@@ -687,10 +687,10 @@ test('bundled dist/risuhelper.js runs 2-call read_item -> update_field with tele
   // Turn 1: 2-call loop via read_item -> whole-text update_field (without mentioning '설명' explicitly in user input!)
   await ui.send('전체적으로 한번 다듬어 줘');
   assert.equal(capturedPrompts.length, 2, '2 LLM calls executed inside single user turn');
-  assert.match(capturedPrompts[0], /읽기·진단 도구 및 L1 내장 스킬/);
+  assert.match(capturedPrompts[0], /읽기·진단 도구 및 L1 내장 스킬 \(Read-Only·6회\)/);
 
   const text = ui.bodyText();
-  assert.match(text, /호출 2\/3/);
+  assert.match(text, /호출 2\/6/);
   assert.match(text, /읽기 도구 1건/);
   assert.match(text, /자동 단계는 읽기 전용/);
 
@@ -700,19 +700,16 @@ test('bundled dist/risuhelper.js runs 2-call read_item -> update_field with tele
   await ui.clickConfirm(/^되돌리기 \(1\)$/);
   assert.ok(state.character.desc.endsWith('끝-비밀문구'));
 
-  // Settings: switch maxLlmCalls to 1 -> disables tool prompt section and restricts to 1 call
+  // Settings: LLM call stage selector (maxLlmCalls) is completely removed (fixed 6-stage default)
   await ui.click('☰');
   await ui.click(/설정/);
   const maxCallSel = ui.findAll(n => n.tagName === 'SELECT' && n.getAttribute('data-setting') === 'maxLlmCalls')[0];
-  assert.ok(maxCallSel, 'maxLlmCalls selector must exist in settings');
-  maxCallSel.value = '1';
-  for (const fn of maxCallSel.listeners.get('change') || []) await fn({ target: maxCallSel });
-  await ui.tick(10);
+  assert.equal(maxCallSel, undefined, 'maxLlmCalls selector must be removed from settings');
 
-  await ui.send('단일 호출 확인');
+  await ui.send('단일 응답 확인');
   assert.equal(capturedPrompts.length, 3);
-  assert.doesNotMatch(capturedPrompts[2], /risuhelper-tool/, 'maxLlmCalls=1 omits tool instructions from prompt');
-  assert.match(ui.bodyText(), /호출 1\/1/);
+  assert.match(capturedPrompts[2], /읽기·진단 도구 및 L1 내장 스킬 \(Read-Only·6회\)/);
+  assert.match(ui.bodyText(), /호출 1\/6/);
 });
 
 test('borderless create_lorebook, organize_lorebook, upsert_regex, and create_chat always show [다른 채팅: ...] / [다른 캐릭터: ...] in preview.label even with custom proposal.title', async () => {
@@ -802,7 +799,7 @@ test('auto-repair ending without replacement proposal preserves rejected proposa
 
   await ui.send('없는 문구 고쳐 줘');
   const text = ui.bodyText();
-  assert.match(text, /호출 2\/3/);
+  assert.match(text, /호출 2\/6/);
   assert.match(text, /이전 제안 거부 후 재응답 1회/);
   assert.match(text, /호출 1 거부 사유/);
   assert.match(text, /실패할 1차 수정/);

@@ -12,7 +12,6 @@ import {
   MAX_USER_INPUT_CHARS,
   MAX_ASSISTANT_RESPONSE_CHARS,
   DEFAULT_PIPELINE_LIMITS,
-  PIPELINE_CALL_LIMIT_OPTIONS,
   DEFAULT_AUTO_COMPACT,
   DEFAULT_COMPACT_THRESHOLD_CHARS,
   COMPACT_THRESHOLD_CHAR_OPTIONS,
@@ -35,7 +34,6 @@ import { HostAdapter, resolveModuleIndex, summarizeLoreList, buildShownItemKey }
 import { callRisuModel, buildConversationMessages, parseAssistantReply, findUnknownProposalKeys, DELETE_ACTIONS, requiresConfirmation } from './llm.js';
 import {
   DEFAULT_AGENT_CALLS,
-  MAX_AGENT_CALLS,
   runAgentLoop,
   continueAgentLoop,
   normalizeMaxCalls,
@@ -100,11 +98,9 @@ const DEFAULT_SETTINGS = {
   modelMode: 'model',
   discoveryModelMode: 'same',
   timeoutSeconds: 120,
-  maxLlmCalls: DEFAULT_AGENT_CALLS,
   maxHistoryTurns: 12,
   maxContentChars: DEFAULT_MAX_CONTENT_CHARS,
   maxRequestChars: DEFAULT_MAX_REQUEST_CHARS,
-  maxPipelineCalls: DEFAULT_PIPELINE_LIMITS.maxTotalCalls,
   confirmLargePlan: true,
   autoCompactChat: DEFAULT_AUTO_COMPACT,
   compactThresholdChars: DEFAULT_COMPACT_THRESHOLD_CHARS,
@@ -493,7 +489,8 @@ class RisuHelperApp {
         const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
         if (parsed && typeof parsed === 'object') {
           this.settings = { ...DEFAULT_SETTINGS, ...parsed };
-          this.settings.maxLlmCalls = normalizeMaxCalls(this.settings.maxLlmCalls);
+          delete this.settings.maxLlmCalls;
+          delete this.settings.maxPipelineCalls;
           const dm = String(this.settings.discoveryModelMode || 'same');
           this.settings.discoveryModelMode = (dm === 'submodel' || dm === 'otherAx') ? dm : 'same';
         }
@@ -511,14 +508,17 @@ class RisuHelperApp {
     }
   }
 
+  /** Fixed 6-stage LLM call budget by default (allows internal eval harness override via `_maxCallsOverride`). */
+  getEffectiveMaxCalls() {
+    return this._maxCallsOverride != null ? normalizeMaxCalls(this._maxCallsOverride) : DEFAULT_AGENT_CALLS;
+  }
+
   /** Sends the configured "original text length" limit to the adapter (overwrite guard). */
   applyContentLimit() {
     const n = Number(this.settings.maxContentChars);
     this.settings.maxContentChars = MAX_CONTENT_CHAR_OPTIONS.includes(n) ? n : DEFAULT_MAX_CONTENT_CHARS;
     const reqN = Number(this.settings.maxRequestChars);
     this.settings.maxRequestChars = MAX_REQUEST_CHAR_OPTIONS.includes(reqN) ? reqN : DEFAULT_MAX_REQUEST_CHARS;
-    const pipeN = Number(this.settings.maxPipelineCalls);
-    this.settings.maxPipelineCalls = PIPELINE_CALL_LIMIT_OPTIONS.includes(pipeN) ? pipeN : DEFAULT_PIPELINE_LIMITS.maxTotalCalls;
     this.settings.confirmLargePlan = this.settings.confirmLargePlan !== false;
     this.settings.autoCompactChat = this.settings.autoCompactChat !== false;
     const compactN = Number(this.settings.compactThresholdChars);
@@ -1255,7 +1255,6 @@ class RisuHelperApp {
           fields: [
             { key: 'modelMode', label: '모델 모드', type: 'select', options: ['model', 'submodel'], default: 'model' },
             { key: 'discoveryModelMode', label: '2-Tier 탐색 모델', type: 'select', options: ['same', 'submodel', 'otherAx'], default: 'same' },
-            { key: 'maxLlmCalls', label: '요청당 최대 호출', type: 'number', min: 1, max: MAX_AGENT_CALLS, default: DEFAULT_AGENT_CALLS },
             { key: 'dockMode', label: '오른쪽 도킹', type: 'toggle', default: false },
             { key: 'showFloatingChip', label: '플로팅 버튼 표시', type: 'toggle', default: true },
             { key: 'chipEdgeSnap', label: '플로팅 버튼 오른쪽 벽 붙이기', type: 'toggle', default: false },
@@ -1263,7 +1262,6 @@ class RisuHelperApp {
           getValues: () => ({
             modelMode: this.settings.modelMode,
             discoveryModelMode: this.settings.discoveryModelMode || 'same',
-            maxLlmCalls: this.settings.maxLlmCalls,
             dockMode: Boolean(this.settings.dockMode),
             showFloatingChip: Boolean(this.settings.showFloatingChip),
             chipEdgeSnap: Boolean(this.settings.floatingChipPos?.edge === 'right'),
@@ -1276,9 +1274,6 @@ class RisuHelperApp {
               }
               if (values.discoveryModelMode === 'same' || values.discoveryModelMode === 'submodel' || values.discoveryModelMode === 'otherAx') {
                 this.settings.discoveryModelMode = values.discoveryModelMode;
-              }
-              if (values.maxLlmCalls !== undefined) {
-                this.settings.maxLlmCalls = normalizeMaxCalls(values.maxLlmCalls);
               }
               if (typeof values.showFloatingChip === 'boolean' && values.showFloatingChip !== Boolean(this.settings.showFloatingChip)) {
                 this.settings.showFloatingChip = values.showFloatingChip;
@@ -2242,7 +2237,7 @@ class RisuHelperApp {
     const addFullItem = (key) => {
       if (key && !extra.itemsShownFull.includes(key)) extra.itemsShownFull.push(key);
     };
-    const toolsEnabledNow = normalizeMaxCalls(this.settings.maxLlmCalls) > 1;
+    const toolsEnabledNow = this.getEffectiveMaxCalls() > 1;
     const effectiveInlineLimit = toolsEnabledNow
       ? Math.min(this.settings.maxContentChars, LARGE_TARGET_OUTLINE_THRESHOLD)
       : this.settings.maxContentChars;
@@ -2461,7 +2456,7 @@ class RisuHelperApp {
     const effectiveHistory = compactedOffset > 0 ? historyMessages.slice(compactedOffset) : historyMessages;
     const userAttachments = Array.isArray(opts.userAttachments) ? opts.userAttachments : [];
     const extraContext = await this.gatherExtraContext(ctx, userInput, effectiveHistory, userAttachments);
-    const maxCalls = normalizeMaxCalls(this.settings.maxLlmCalls);
+    const maxCalls = this.getEffectiveMaxCalls();
     const enableTools = opts.enableTools !== undefined ? Boolean(opts.enableTools) : maxCalls > 1;
     const allowFetchLog = Boolean(opts.allowFetchLog ?? this.attachedFetchLog);
     await this.adapter.refreshDuskCapability().catch(() => {});
@@ -2794,7 +2789,7 @@ class RisuHelperApp {
     const namedChat = trimmed ? mentionedChatIndex(trimmed, this.chatList) : null;
     if (namedChat !== null && namedChat !== this.referenceChat?.index) this.setReferenceChat(namedChat);
     const ctx = this.getEffectiveContext();
-    const maxCalls = normalizeMaxCalls(this.settings.maxLlmCalls);
+    const maxCalls = this.getEffectiveMaxCalls();
     const promptHead = trimmed || buildDefaultUserPromptForAttachments(turnAttachments);
     const historyAttachText = turnAttachments.length > 0
       ? formatAttachmentsForPrompt(turnAttachments, {
@@ -2945,7 +2940,7 @@ class RisuHelperApp {
         maxCalls,
         maxRequestChars: this.settings.maxRequestChars,
         initialLoadedSkillIds: assembled.initialSkillIds || [],
-        pipelineLimits: { maxTotalCalls: this.settings.maxPipelineCalls },
+        pipelineLimits: { maxTotalCalls: DEFAULT_PIPELINE_LIMITS.maxTotalCalls },
         confirmLargePlan: this.settings.confirmLargePlan !== false,
         onConfirmPlan: async (overview) => {
           if (chunkRenderTimer) {
@@ -3167,7 +3162,7 @@ class RisuHelperApp {
         discoveryModelOptions: this._getDiscoveryModelOptions(),
         job,
         maxRequestChars: this.settings.maxRequestChars,
-        pipelineLimits: { maxTotalCalls: this.settings.maxPipelineCalls },
+        pipelineLimits: { maxTotalCalls: DEFAULT_PIPELINE_LIMITS.maxTotalCalls },
         confirmLargePlan: this.settings.confirmLargePlan !== false,
         onConfirmPlan: async (overview) => {
           if (chunkRenderTimer) {
@@ -3393,7 +3388,7 @@ class RisuHelperApp {
         previewedProposals.push({ proposal: prop, preview });
       }
 
-      const prevMeta = prevSnapshot.loopMeta || { callsUsed: 1, maxCalls: normalizeMaxCalls(this.settings.maxLlmCalls) };
+      const prevMeta = prevSnapshot.loopMeta || { callsUsed: 1, maxCalls: this.getEffectiveMaxCalls() };
       this._applyLoopResultToMessage(msg, {
         rawReply: combinedRaw,
         parsed,
@@ -4582,25 +4577,6 @@ class RisuHelperApp {
           })
         ),
         h(doc, 'div', { class: 'rh-field' },
-          h(doc, 'span', {}, '요청당 최대 LLM 호출 (읽기 도구 · 자동 수정)'),
-          h(doc, 'select', {
-            class: 'rh-select',
-            'data-setting': 'maxLlmCalls',
-            onchange: async (e) => {
-              this.settings.maxLlmCalls = normalizeMaxCalls(e.target.value);
-              await this.saveSettings();
-              this.render();
-            },
-          },
-            h(doc, 'option', { value: '1', selected: normalizeMaxCalls(this.settings.maxLlmCalls) === 1 }, '1회 (단일 호출 · 빠름)'),
-            h(doc, 'option', { value: '2', selected: normalizeMaxCalls(this.settings.maxLlmCalls) === 2 }, '2회 (조회 또는 자동 수정 1회)'),
-            h(doc, 'option', { value: '3', selected: normalizeMaxCalls(this.settings.maxLlmCalls) === 3 }, '3회 (기본 · 조회 + 분석 + 자동 수정)'),
-            h(doc, 'option', { value: '4', selected: normalizeMaxCalls(this.settings.maxLlmCalls) === 4 }, '4회 (다단계 탐색 여유 +1)'),
-            h(doc, 'option', { value: '5', selected: normalizeMaxCalls(this.settings.maxLlmCalls) === 5 }, '5회 (다단계 탐색 + 자동 수정)'),
-            h(doc, 'option', { value: '6', selected: normalizeMaxCalls(this.settings.maxLlmCalls) === 6 }, '6회 (깊은 다단계 탐색 최대)')
-          )
-        ),
-        h(doc, 'div', { class: 'rh-field' },
           h(doc, 'span', {}, '2-Tier 탐색 모델 (선택 · 도구 탐색만 보조 모델, 최종 작성은 메인 모델)'),
           h(doc, 'select', {
             class: 'rh-select',
@@ -4654,24 +4630,6 @@ class RisuHelperApp {
           ),
           h(doc, 'span', { class: 'rh-muted', style: 'font-size:11px;' },
             '단일 답변 길이는 RisuAI 본체의 최대 응답 토큰(maxResponse)에도 영향받으며, 중간에 끊기면 말풍선의 "이어서 출력"으로 최대 100,000자까지 이어 쓸 수 있습니다.')
-        ),
-        h(doc, 'div', { class: 'rh-field' },
-          h(doc, 'span', {}, '계획형 파이프라인 최대 호출 (대용량 개편 · 일괄 작업)'),
-          h(doc, 'select', {
-            class: 'rh-select',
-            'data-setting': 'maxPipelineCalls',
-            onchange: async (e) => {
-              this.settings.maxPipelineCalls = Number(e.target.value);
-              this.applyContentLimit();
-              await this.saveSettings();
-              this.render();
-            },
-          },
-            ...PIPELINE_CALL_LIMIT_OPTIONS.map(n =>
-              h(doc, 'option', { value: String(n), selected: this.settings.maxPipelineCalls === n },
-                `최대 ${n}회${n === DEFAULT_PIPELINE_LIMITS.maxTotalCalls ? ' (기본)' : ''}`)
-            )
-          )
         ),
         h(doc, 'div', { class: 'rh-field' },
           h(doc, 'span', {}, '긴 대화 자동 요약 기준 (초과 시 이전 턴 자동 압축)'),

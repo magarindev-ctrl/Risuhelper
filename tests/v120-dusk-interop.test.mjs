@@ -648,12 +648,13 @@ test('Audit #5, #6 & Minor #2/#3: toggle fields + setChipVisible + saveSettings-
 
     // #6: RisuHelper-side setting change + saveSettings() pushes updated values to da_interop:reg:risuhelper
     app.settings.modelMode = 'model';
-    app.settings.maxLlmCalls = 2;
+    app.settings.discoveryModelMode = 'submodel';
     await app.saveSettings();
     await new Promise(r => setTimeout(r, 20));
     const regAfter = JSON.parse(storage.data[`${DUSK_REG_PREFIX}risuhelper`]);
     assert.equal(regAfter.values.modelMode, 'model');
-    assert.equal(regAfter.values.maxLlmCalls, 2);
+    assert.equal(regAfter.values.discoveryModelMode, 'submodel');
+    assert.equal(regAfter.values.maxLlmCalls, undefined, 'maxLlmCalls must not be exposed in Dusk interop settings');
   } finally {
     await app.destroy();
   }

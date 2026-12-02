@@ -7,6 +7,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { VERSION } from '../src/version.js';
 import {
   DUSK_REG_PREFIX,
   DUSK_PATCH_PREFIX,
@@ -238,7 +239,7 @@ test('Bundled dist/risuhelper.js E2E: Dusk Atelier v2.3.0 status, chipEdgeSnap b
   try {
     await ui.waitFor(() => Boolean(storage.data[`${DUSK_REG_PREFIX}risuhelper`]), 'da_interop:reg:risuhelper registered');
     const reg0 = JSON.parse(storage.data[`${DUSK_REG_PREFIX}risuhelper`]);
-    assert.equal(reg0.version, '1.3.2');
+    assert.equal(reg0.version, VERSION);
     assert.deepEqual(reg0.actionsActive, ['open', 'quick_ask']);
     assert.ok(reg0.fields.some(f => f.key === 'chipEdgeSnap' && f.type === 'toggle'));
     assert.equal(reg0.values.chipEdgeSnap, false);

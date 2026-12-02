@@ -1,4 +1,4 @@
-const VERSION = '1.3.2';
+const VERSION = '1.3.3';
 const PLUGIN_NAME = 'risuhelper';
 const STORAGE_KEY = 'risuhelper_state_v1';
 const PRESET_STORAGE_KEY = 'risuhelper_preset_v1';
@@ -100,10 +100,11 @@ const LARGE_TARGET_OUTLINE_THRESHOLD = 12000;
 const DEFAULT_MAX_REQUEST_CHARS = 120000;
 const MAX_REQUEST_CHAR_OPTIONS = [48000, 80000, 120000, 160000, 320000];
 // Hard safety ceilings for the dynamic 3-stage planned pipeline (Step 1 -> Step 2 0..N -> Step 3 0..M).
+// Fixed at 24 total calls by default (user-facing call-count selector removed in v1.3.3).
 const DEFAULT_PIPELINE_LIMITS = {
-  maxStep2Calls: 6,
-  maxStep3Calls: 8,
-  maxTotalCalls: 12,
+  maxStep2Calls: 12,
+  maxStep3Calls: 20,
+  maxTotalCalls: 24,
   confirmThresholdCalls: 4,
 };
 const PIPELINE_CALL_LIMIT_OPTIONS = [6, 12, 18, 24];

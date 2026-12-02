@@ -647,7 +647,7 @@ test('v1.1.0 bundled dist/risuhelper.js UI integration: in-panel confirmation mo
   await ui.click('☰');
   await ui.click(/설정/);
   assert.ok(ui.findAll(n => n.getAttribute?.('data-setting') === 'maxRequestChars').length === 1, 'maxRequestChars select rendered');
-  assert.ok(ui.findAll(n => n.getAttribute?.('data-setting') === 'maxPipelineCalls').length === 1, 'maxPipelineCalls select rendered');
+  assert.equal(ui.findAll(n => n.getAttribute?.('data-setting') === 'maxPipelineCalls').length, 0, 'maxPipelineCalls select removed (fixed 24)');
   assert.ok(ui.findAll(n => n.getAttribute?.('data-setting') === 'confirmLargePlan').length === 1, 'confirmLargePlan checkbox rendered');
   // Close settings panel back to chat
   await ui.click(/설정/);

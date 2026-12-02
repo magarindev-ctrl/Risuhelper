@@ -198,7 +198,7 @@ function serializeMessageForStorage(msg) {
   if (msg.loopMeta && typeof msg.loopMeta === 'object') {
     out.loopMeta = {
       callsUsed: Number(msg.loopMeta.callsUsed) || 1,
-      maxCalls: Number(msg.loopMeta.maxCalls) || 3,
+      maxCalls: Number(msg.loopMeta.maxCalls) || 6,
       totalPromptChars: Number(msg.loopMeta.totalPromptChars) || 0,
       repairedCount: Number(msg.loopMeta.repairedCount) || 0,
       toolRuns: Array.isArray(msg.loopMeta.toolRuns) ? msg.loopMeta.toolRuns.slice(0, 48) : [],

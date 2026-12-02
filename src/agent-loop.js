@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Configurable bounded LLM orchestrator (1..6 calls, default 3) + 1-click continuation,
+// Bounded 6-stage LLM orchestrator (default 6 calls) + 1-click continuation,
 // auto-skill schema attachment on tool outputs, optional 2-Tier submodel discovery routing,
-// and dynamic 3-stage planned pipeline handoff for RisuHelper 1.3.0+.
+// and dynamic 3-stage planned pipeline handoff for RisuHelper 1.3.3+.
 // All automatic steps are 100% Read-Only; writes happen ONLY when the user clicks "적용".
 
 import {
@@ -28,7 +28,7 @@ import {
   runStagedPipeline,
 } from './staged-pipeline.js';
 
-const DEFAULT_AGENT_CALLS = 3;
+const DEFAULT_AGENT_CALLS = 6;
 const MAX_AGENT_CALLS = 6;
 
 function normalizeMaxCalls(v) {

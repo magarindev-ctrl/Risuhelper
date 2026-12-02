@@ -998,7 +998,7 @@ async function runStagedPipeline({
   );
   if (zeroStep3DueToBudget) {
     partial = true;
-    abortedError = `최대 파이프라인 호출 한도(${limits.maxTotalCalls}회)에 도달해 Step 3 제안 생성 단계를 실행하지 못했습니다. 설정의 "계획형 파이프라인 최대 호출"을 늘려 다시 시도해 주세요.`;
+    abortedError = `최대 파이프라인 호출 한도(${limits.maxTotalCalls}회)에 도달해 Step 3 제안 생성 단계를 실행하지 못했습니다. 작업 범위를 나누어 다시 시도해 주세요.`;
   } else if (!partial && !abortedError && step2Executed === 0 && step3Executed === 0) {
     partial = true;
     abortedError = '실행 가능한 Step 2/Step 3 작업이 없어 파이프라인이 실행되지 않았습니다.';

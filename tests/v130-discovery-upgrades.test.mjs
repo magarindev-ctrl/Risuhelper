@@ -134,10 +134,10 @@ function makeRichWorkspace({ withDusk = false } = {}) {
   return { api, adapter, db, storage, duskBridge };
 }
 
-test('Feature 1: configurable 1..6 call cap (default 3), 5-call multi-hop loop, and 1-click continueAgentLoop (pending_tools & needs_repair)', async () => {
-  assert.equal(DEFAULT_AGENT_CALLS, 3);
+test('Feature 1: 6-stage default call cap, 5-call multi-hop loop, and 1-click continueAgentLoop (pending_tools & needs_repair)', async () => {
+  assert.equal(DEFAULT_AGENT_CALLS, 6);
   assert.equal(MAX_AGENT_CALLS, 6);
-  assert.equal(normalizeMaxCalls(undefined), 3);
+  assert.equal(normalizeMaxCalls(undefined), 6);
   assert.equal(normalizeMaxCalls(0), 1);
   assert.equal(normalizeMaxCalls(5), 5);
   assert.equal(normalizeMaxCalls(99), 6);
@@ -461,6 +461,8 @@ test('Bundled dist/risuhelper.js E2E: Settings 1..6 + 2-Tier persist, 1-click co
 
   const capturedCalls = [];
   let replyQueue = [];
+  // Simulate upgrading from pre-v1.3.3 storage where maxLlmCalls: 2 & maxPipelineCalls: 6 were persisted; both must be ignored & cleared
+  storage.data.risuhelper_state_v1 = JSON.stringify({ maxLlmCalls: 2, maxPipelineCalls: 6 });
 
   const ui = await bootBundle({
     state,
@@ -475,27 +477,30 @@ test('Bundled dist/risuhelper.js E2E: Settings 1..6 + 2-Tier persist, 1-click co
     },
   });
 
-  // 1. Settings: verify maxLlmCalls supports 6 and discoveryModelMode supports submodel, and persist!
+  // 1. Settings: verify maxLlmCalls & maxPipelineCalls selectors are removed (fixed 6-stage & 24-call pipeline) and discoveryModelMode persists!
   await ui.click('☰');
   await ui.click(/설정/);
   const maxCallSel = ui.findAll(n => n.tagName === 'SELECT' && n.getAttribute('data-setting') === 'maxLlmCalls')[0];
+  const maxPipeSel = ui.findAll(n => n.tagName === 'SELECT' && n.getAttribute('data-setting') === 'maxPipelineCalls')[0];
   const discSel = ui.findAll(n => n.tagName === 'SELECT' && n.getAttribute('data-setting') === 'discoveryModelMode')[0];
-  assert.ok(maxCallSel, 'maxLlmCalls select must exist');
+  assert.equal(maxCallSel, undefined, 'maxLlmCalls select must be completely removed from settings');
+  assert.equal(maxPipeSel, undefined, 'maxPipelineCalls select must be completely removed from settings');
   assert.ok(discSel, 'discoveryModelMode select must exist');
-  const maxOpts = maxCallSel.children.map(o => o.value);
-  assert.deepEqual(maxOpts, ['1', '2', '3', '4', '5', '6']);
 
-  // Test 2-Tier discoveryModelMode = submodel + maxLlmCalls = 3
+  // Test 2-Tier discoveryModelMode = submodel with fixed 6-stage default
   discSel.value = 'submodel';
   for (const fn of discSel.listeners.get('change') || []) await fn({ target: discSel });
   await tick(10);
 
-  // 2. Hit 3-call cap with pending tool -> shows "🔍 이어서 더 찾기 (+2회)" button -> clicking finishes & applies!
+  // 2. Hit 6-call cap with pending tool -> shows "🔍 이어서 더 찾기 (+2회)" button -> clicking finishes & applies!
   replyQueue = [
-    toolBlock([{ tool: 'list_items', args: { kind: 'lorebook' } }]),
+    toolBlock([{ tool: 'list_items', args: { kind: 'lorebook', offset: 0 } }]),
     toolBlock([{ tool: 'host_info', args: {} }]),
-    toolBlock([{ tool: 'read_item', args: { kind: 'lorebook', loreIndex: 0 } }]), // pending on call 3!
-    '보조 모델 확인 완료, 메인 모델 작성으로 넘깁니다.', // Call 4 (submodel) -> triggers 2-Tier handoff to main model!
+    toolBlock([{ tool: 'list_items', args: { kind: 'regex' } }]),
+    toolBlock([{ tool: 'list_items', args: { kind: 'persona' } }]),
+    toolBlock([{ tool: 'read_vars', args: {} }]),
+    toolBlock([{ tool: 'read_item', args: { kind: 'lorebook', loreIndex: 0 } }]), // pending on call 6!
+    '보조 모델 확인 완료, 메인 모델 작성으로 넘깁니다.', // Call 7 (submodel) -> triggers 2-Tier handoff to main model!
     '이어서 로어북을 읽고 수정 제안합니다.\n' + proposalBlock({
       action: 'update_lorebook',
       title: '마법 체계 보강',
@@ -506,19 +511,22 @@ test('Bundled dist/risuhelper.js E2E: Settings 1..6 + 2-Tier persist, 1-click co
   ];
 
   await ui.send('마법 로어북 찾아서 보강해 줘');
-  assert.equal(capturedCalls.length, 3);
+  assert.equal(capturedCalls.length, 6);
   assert.equal(capturedCalls[0].mode, 'submodel', 'Call 1 uses 2-Tier discovery submodel');
   assert.equal(capturedCalls[1].mode, 'submodel', 'Call 2 uses 2-Tier discovery submodel');
-  assert.equal(capturedCalls[2].mode, 'model', 'Call 3 (final budget call) uses main model');
+  assert.equal(capturedCalls[2].mode, 'submodel', 'Call 3 uses 2-Tier discovery submodel');
+  assert.equal(capturedCalls[3].mode, 'submodel', 'Call 4 uses 2-Tier discovery submodel');
+  assert.equal(capturedCalls[4].mode, 'submodel', 'Call 5 uses 2-Tier discovery submodel');
+  assert.equal(capturedCalls[5].mode, 'model', 'Call 6 (final budget call) uses main model');
   assert.match(ui.bodyText(), /이어서 더 찾기 \(\+2회\)/);
 
   // Click the 1-click continue button!
   await ui.click(/이어서 더 찾기/);
   await tick(40);
-  assert.equal(capturedCalls.length, 5, 'Call 4 (submodel check) hands off cleanly to Call 5 (main model synthesis)');
-  assert.equal(capturedCalls[3].mode, 'submodel');
-  assert.equal(capturedCalls[4].mode, 'model');
-  assert.match(capturedCalls[4].lastUser, /고대 마나는 별빛에서 비롯된다/);
+  assert.equal(capturedCalls.length, 8, 'Call 7 (submodel check) hands off cleanly to Call 8 (main model synthesis)');
+  assert.equal(capturedCalls[6].mode, 'submodel');
+  assert.equal(capturedCalls[7].mode, 'model');
+  assert.match(capturedCalls[7].lastUser, /고대 마나는 별빛에서 비롯된다/);
   await ui.click(/^적용$/);
   assert.equal(state.character.globalLore[0].content, '고대 마나는 별빛과 달빛에서 비롯된다.');
 
@@ -566,10 +574,13 @@ test('Bundled dist/risuhelper.js E2E: Settings 1..6 + 2-Tier persist, 1-click co
   for (const fn of qAcBtn.listeners.get('click') || []) await fn({ preventDefault() {}, stopPropagation() {} });
   assert.equal(qInput.value, '/scripts ');
 
-  // Hit 3-call cap inside Quick-Ask widget and verify "🔍 이어서 더 찾기 (+2회)" works inside Quick-Ask!
+  // Hit 6-call cap inside Quick-Ask widget and verify "🔍 이어서 더 찾기 (+2회)" works inside Quick-Ask!
   replyQueue = [
-    toolBlock([{ tool: 'list_items', args: { kind: 'lorebook' } }]),
+    toolBlock([{ tool: 'list_items', args: { kind: 'lorebook', offset: 0 } }]),
     toolBlock([{ tool: 'host_info', args: {} }]),
+    toolBlock([{ tool: 'list_items', args: { kind: 'regex' } }]),
+    toolBlock([{ tool: 'list_items', args: { kind: 'persona' } }]),
+    toolBlock([{ tool: 'read_vars', args: {} }]),
     toolBlock([{ tool: 'read_item', args: { kind: 'lorebook', loreIndex: 0 } }]),
     '위젯에서 이어서 탐색을 완료했습니다!',
   ];
@@ -582,8 +593,9 @@ test('Bundled dist/risuhelper.js E2E: Settings 1..6 + 2-Tier persist, 1-click co
   await tick(40);
   assert.match(ui.bodyText(), /위젯에서 이어서 탐색을 완료했습니다/);
 
-  // Verify settings saved in storage
+  // Verify settings saved in storage (maxLlmCalls & maxPipelineCalls are no longer persisted)
   const saved = JSON.parse(storage.data.risuhelper_state_v1);
-  assert.equal(saved.maxLlmCalls, 3);
+  assert.equal(saved.maxLlmCalls, undefined);
+  assert.equal(saved.maxPipelineCalls, undefined);
   assert.equal(saved.discoveryModelMode, 'same');
 });

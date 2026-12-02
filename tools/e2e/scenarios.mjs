@@ -21,7 +21,7 @@ const E2E_SCENARIOS = [
     ],
     async verify({ ui, state, assert }) {
       const body = ui.bodyText();
-      assert.match(body, /호출 2\/3/);
+      assert.match(body, /호출 2\/6/);
       assert.match(body, /읽기 도구 1건/);
       await ui.click(/^적용$/);
       assert.ok(state.characters[0].desc.includes('푸른 월광석'));
@@ -50,7 +50,7 @@ const E2E_SCENARIOS = [
     ],
     async verify({ ui, state, assert }) {
       const body = ui.bodyText();
-      assert.match(body, /호출 2\/3/);
+      assert.match(body, /호출 2\/6/);
       assert.match(body, /자동 수정 1회/);
       await ui.click(/^적용$/);
       assert.ok(state.characters[0].desc.includes('왕도의 기사단장'));
@@ -59,8 +59,8 @@ const E2E_SCENARIOS = [
     },
   },
   {
-    id: 'loop-hard-cap-3',
-    title: '계속 도구만 요청 → 정확히 3회에서 중단 + 안내문',
+    id: 'loop-hard-cap-6',
+    title: '계속 도구만 요청 → 정확히 6회에서 중단 + 안내문',
     requiresLLM: true,
     prompt: '목록 계속 확인해 줘',
     scriptedReplies: [
@@ -68,10 +68,13 @@ const E2E_SCENARIOS = [
       toolBlock([{ tool: 'list_items', args: { kind: 'lorebook', offset: 1 } }]),
       toolBlock([{ tool: 'list_items', args: { kind: 'lorebook', offset: 2 } }]),
       toolBlock([{ tool: 'list_items', args: { kind: 'lorebook', offset: 3 } }]),
+      toolBlock([{ tool: 'list_items', args: { kind: 'lorebook', offset: 4 } }]),
+      toolBlock([{ tool: 'list_items', args: { kind: 'lorebook', offset: 5 } }]),
+      toolBlock([{ tool: 'list_items', args: { kind: 'lorebook', offset: 6 } }]),
     ],
     async verify({ ui, llmCalls, assert }) {
-      assert.equal(llmCalls.length, 3, 'must stop strictly at 3 LLM calls');
-      assert.match(ui.bodyText(), /최대 LLM 호출 횟수\(3회\)/);
+      assert.equal(llmCalls.length, 6, 'must stop strictly at 6 LLM calls');
+      assert.match(ui.bodyText(), /최대 LLM 호출 횟수\(6회\)/);
     },
   },
   {
@@ -186,7 +189,7 @@ const E2E_SCENARIOS = [
     ],
     async verify({ ui, assert }) {
       const body = ui.bodyText();
-      assert.match(body, /호출 2\/3/);
+      assert.match(body, /호출 2\/6/);
       assert.match(body, /이전 제안 거부 후 재응답 1회/);
       assert.match(body, /호출 1 거부 사유/);
       assert.match(body, /실패할 1차 제안/);

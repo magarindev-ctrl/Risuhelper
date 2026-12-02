@@ -150,16 +150,13 @@ test('Important #1 & #2 (Bundled E2E): continuation preserves applied cards & Un
     },
   });
 
-  // Set maxLlmCalls = 1 so an unresolved proposal error immediately surfaces the continue bar
-  await ui.click('☰');
-  await ui.click(/설정/);
-  const maxCallSel = ui.findAll(n => n.tagName === 'SELECT' && n.getAttribute('data-setting') === 'maxLlmCalls')[0];
-  maxCallSel.value = '1';
-  for (const fn of maxCallSel.listeners.get('change') || []) await fn({ target: maxCallSel });
-  await tick(10);
-
-  // Turn 1: emits 1 valid proposal (create_lorebook) + 1 invalid proposal (loreIndex 99 -> needs_repair continuation!)
+  // Turn 1: Calls 1..5 read workspace, Call 6 emits 1 valid proposal (create_lorebook) + 1 invalid proposal (loreIndex 99) -> surfaces needs_repair continue bar!
   replyPlan = [
+    toolBlock([{ tool: 'list_items', args: { kind: 'lorebook', offset: 0 } }]),
+    toolBlock([{ tool: 'host_info', args: {} }]),
+    toolBlock([{ tool: 'list_items', args: { kind: 'regex' } }]),
+    toolBlock([{ tool: 'list_items', args: { kind: 'persona' } }]),
+    toolBlock([{ tool: 'read_vars', args: {} }]),
     '초기 답변: 새 로어북 추가 및 기존 로어북 수정을 제안합니다.\n' +
     proposalBlock({
       action: 'create_lorebook',
@@ -529,7 +526,7 @@ test('Important #7: @mention total budget and post-budget prompt reconciliation 
     state,
     storage,
     runLLMModel: async (req) => {
-      sentSystem = req.messages[0].content;
+      if (!sentSystem) sentSystem = req.messages[0].content;
       // Model attempts full overwrite of hugeLore3 (which was truncated by budget!)
       return '전체 덮어쓰기 시도\n' + proposalBlock({
         action: 'update_lorebook',
@@ -541,7 +538,7 @@ test('Important #7: @mention total budget and post-budget prompt reconciliation 
     },
   });
 
-  // Set maxRequestChars = 48000 and maxLlmCalls = 1 so we inspect the initial preview directly
+  // Set maxRequestChars = 48000 (fixed 6-stage loop still blocks full overwrite of truncated @mention)
   await ui.click('☰');
   await ui.click(/설정/);
   const reqBudgetSel = ui.findAll(n => n.tagName === 'SELECT' && n.getAttribute('data-setting') === 'maxRequestChars')[0];
@@ -549,9 +546,6 @@ test('Important #7: @mention total budget and post-budget prompt reconciliation 
     reqBudgetSel.value = '48000';
     for (const fn of reqBudgetSel.listeners.get('change') || []) await fn({ target: reqBudgetSel });
   }
-  const maxCallSel = ui.findAll(n => n.tagName === 'SELECT' && n.getAttribute('data-setting') === 'maxLlmCalls')[0];
-  maxCallSel.value = '1';
-  for (const fn of maxCallSel.listeners.get('change') || []) await fn({ target: maxCallSel });
   await tick(10);
 
   await ui.send('@desc @로어북#1(긴로어1) @로어북#2(긴로어2) @로어북#3(긴로어3) 정리해 줘');
