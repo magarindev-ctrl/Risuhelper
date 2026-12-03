@@ -349,14 +349,14 @@ test('dist/risuhelper.js preserves preset panel scrollTop on toggle click and re
   assert.equal(doc.querySelector('.rh-preset-body'), null);
 });
 
-test('dist/risuhelper.js supports opt-in PC right-side docking with live real-time DOM focus updates and clean restore', async () => {
+test('dist/risuhelper.js supports PC right-side docking (default PC screen) with live real-time DOM focus updates and clean restore', async () => {
   const code = fs.readFileSync(BUNDLE_PATH, 'utf8');
   const doc = createMockDocument();
   const localWin = { innerWidth: 1440 };
   doc.defaultView = localWin;
 
   const storage = new Map([
-    ['risuhelper_state_v1', JSON.stringify({ dockMode: true, autoOpenDocked: true, dockPushLayout: true, dockWidth: 420 })],
+    ['risuhelper_state_v1', JSON.stringify({ autoOpenDocked: true, dockPushLayout: true, dockWidth: 420 })],
   ]);
 
   const myIframeStyles = { display: 'none', width: '100%' };

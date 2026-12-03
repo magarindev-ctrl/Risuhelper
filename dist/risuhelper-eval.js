@@ -1,17 +1,17 @@
 //@name risuhelper-eval
 //@display-name RisuHelper 실모델 평가기 (임시)
 //@api 3.0
-//@version 1.3.3
+//@version 1.3.4
 
 /*
- * RisuHelper 20-Scenario Evaluator Plugin (temporary dev tool, v1.3.3)
+ * RisuHelper 20-Scenario Evaluator Plugin (temporary dev tool, v1.3.4)
  * License: GPL-3.0-only
  */
 (() => {
   'use strict';
   const __modules = {
   "src/version.js"(__require, __exports) {
-const VERSION = '1.3.3';
+const VERSION = '1.3.4';
 const PLUGIN_NAME = 'risuhelper';
 const STORAGE_KEY = 'risuhelper_state_v1';
 const PRESET_STORAGE_KEY = 'risuhelper_preset_v1';
@@ -20554,19 +20554,14 @@ html, body {
   flex-direction: column;
   box-shadow: -8px 0 32px rgba(0, 0, 0, 0.35);
   overflow: hidden;
-  transition: width 160ms ease;
 }
 
-.rh-drawer.wide {
-  width: min(860px, 98vw);
-}
-
-@media (max-width: 839px) {
+@media (max-width: 959px) {
   .rh-shell {
     align-items: flex-end;
     justify-content: center;
   }
-  .rh-drawer, .rh-drawer.wide {
+  .rh-drawer {
     width: 100%;
     height: min(92%, 100vh);
     border-left: none;
@@ -20586,8 +20581,7 @@ html, body {
   backdrop-filter: none;
 }
 
-.rh-drawer.docked,
-.rh-drawer.docked.wide {
+.rh-drawer.docked {
   width: 100%;
   max-width: 100%;
   height: 100%;
@@ -24632,7 +24626,7 @@ function clampQuickWidgetRect({ pos = null, width = null, height = null, viewW =
  * Manages allowed Plugin v3 rootDoc listeners (pointer/touch/mouse/click/keyup) to cache the latest
  * focused context BEFORE a user clicks the plugin button, renders a draggable floating chip
  * (with PC & mobile right-wall magnetic attach/detach and single/double click gestures),
- * manages optional PC right-side docking, and manages a non-blocking movable floating Quick-Ask
+ * manages PC right-side docking, and manages a non-blocking movable floating Quick-Ask
  * widget iframe so RisuAI remains 100% interactive alongside RisuHelper.
  */
 class FocusTracker {
@@ -25063,7 +25057,7 @@ class FocusTracker {
 
     const frame = await this._findOwnIframe(beforeVisibleIndices, dockW, localWin);
     if (!frame) {
-      return { ok: false, reason: '플러그인 컨테이너를 식별하지 못해 일반 창 모드로 열었습니다.' };
+      return { ok: false, reason: '플러그인 컨테이너를 식별하지 못해 PC 오른쪽 도킹을 적용할 수 없습니다.' };
     }
 
     try {
@@ -32464,14 +32458,12 @@ const DEFAULT_SETTINGS = {
   autoFillModuleEditor: false,
   floatingChipPos: null,
   quickAskPos: null,
-  dockMode: false,
   autoOpenDocked: false,
   dockPushLayout: true,
   dockWidth: 420,
   includeCharSummary: true,
   includeLoreSummary: true,
   includeConfigSummary: false,
-  wideMode: false,
   autoRestoreExtensions: true,
 };
 
@@ -32577,6 +32569,7 @@ class RisuHelperApp {
     this.isOpen = false;
     this.isDocked = false;
     this.isQuickFloating = false;
+    this.isPcViewport = false;
     this.quickAskOpen = false;
     this.quickAskInput = '';
     this.quickAskTurnIndex = null;
@@ -32792,11 +32785,11 @@ class RisuHelperApp {
     }
 
     // Optional PC auto-dock on startup (strictly opt-in via user settings)
-    if (trackerStarted && this.settings.dockMode && this.settings.autoOpenDocked) {
+    if (trackerStarted && this.settings.autoOpenDocked) {
       try {
         const view = await this.tracker.getHostViewportSize();
         if (view && view.width >= MIN_DOCK_VIEWPORT_PX) {
-          await this.open({ forceDock: true });
+          await this.open();
           return;
         }
       } catch {}
@@ -32827,7 +32820,7 @@ class RisuHelperApp {
     const win = this.doc.defaultView;
     if (!win?.visualViewport) return;
     this.viewportHandler = () => {
-      if (this.isQuickFloating) return;
+      if (this.isQuickFloating || this.isDocked) return;
       const shell = this.doc.querySelector('.rh-shell');
       if (!shell) return;
       shell.style.height = `${win.visualViewport.height}px`;
@@ -32846,6 +32839,8 @@ class RisuHelperApp {
           this.settings = { ...DEFAULT_SETTINGS, ...parsed };
           delete this.settings.maxLlmCalls;
           delete this.settings.maxPipelineCalls;
+          delete this.settings.dockMode;
+          delete this.settings.wideMode;
           const dm = String(this.settings.discoveryModelMode || 'same');
           this.settings.discoveryModelMode = (dm === 'submodel' || dm === 'otherAx') ? dm : 'same';
         }
@@ -33610,14 +33605,12 @@ class RisuHelperApp {
           fields: [
             { key: 'modelMode', label: '모델 모드', type: 'select', options: ['model', 'submodel'], default: 'model' },
             { key: 'discoveryModelMode', label: '2-Tier 탐색 모델', type: 'select', options: ['same', 'submodel', 'otherAx'], default: 'same' },
-            { key: 'dockMode', label: '오른쪽 도킹', type: 'toggle', default: false },
             { key: 'showFloatingChip', label: '플로팅 버튼 표시', type: 'toggle', default: true },
             { key: 'chipEdgeSnap', label: '플로팅 버튼 오른쪽 벽 붙이기', type: 'toggle', default: false },
           ],
           getValues: () => ({
             modelMode: this.settings.modelMode,
             discoveryModelMode: this.settings.discoveryModelMode || 'same',
-            dockMode: Boolean(this.settings.dockMode),
             showFloatingChip: Boolean(this.settings.showFloatingChip),
             chipEdgeSnap: Boolean(this.settings.floatingChipPos?.edge === 'right'),
           }),
@@ -33647,13 +33640,6 @@ class RisuHelperApp {
                   }
                 }
               }
-              if (typeof values.dockMode === 'boolean' && values.dockMode !== Boolean(this.settings.dockMode)) {
-                if (this.isOpen) {
-                  await this.toggleDockMode(values.dockMode);
-                } else {
-                  this.settings.dockMode = values.dockMode;
-                }
-              }
               await this.saveSettings();
               if (this.isOpen) this.render();
             } finally {
@@ -33664,7 +33650,7 @@ class RisuHelperApp {
             {
               key: 'open',
               label: 'RisuHelper 열기',
-              description: 'RisuHelper 어시스턴트 패널을 엽니다',
+              description: 'RisuHelper 어시스턴트 패널을 엽니다 (PC: 오른쪽 도킹)',
               run: async () => {
                 await this.open();
                 return { opened: true, version: VERSION };
@@ -34000,6 +33986,7 @@ class RisuHelperApp {
       localWin: this.doc.defaultView,
     });
     this.isQuickFloating = Boolean(floatRes.ok);
+    this.isPcViewport = Boolean(floatRes.ok && floatRes.rect?.viewW >= MIN_DOCK_VIEWPORT_PX);
     this.syncPanelMode();
     if (this.tracker.enabled) {
       await this.tracker.onPanelOpen(this.isQuickFloating ? 'docked' : 'overlay');
@@ -34040,7 +34027,7 @@ class RisuHelperApp {
     await this.sendMessage(trimmed);
   }
 
-  async open({ forceDock = null } = {}) {
+  async open() {
     await this._endQuickWidgetDrag({ commit: false });
     this._unbindQuickAskKeys();
     if (this.isQuickFloating) {
@@ -34050,7 +34037,6 @@ class RisuHelperApp {
     this.quickAskOpen = false;
     this.quickAskInput = '';
     this.quickAskTurnIndex = null;
-    const wantDock = forceDock !== null ? Boolean(forceDock) : Boolean(this.settings.dockMode);
     this.isOpen = true;
     await this.syncHostTheme();
     await this._ensureDuskInteropHost().catch(() => {});
@@ -34064,17 +34050,25 @@ class RisuHelperApp {
         }
       }).catch(() => {});
     }
-    if (wantDock && !this.tracker.enabled) {
+    if (!this.tracker.enabled) {
       await this.tracker.start().catch(() => false);
     }
+    let isPcViewport = false;
     if (this.tracker.enabled) {
+      try {
+        const view = await this.tracker.getHostViewportSize();
+        isPcViewport = Boolean(view && view.width >= MIN_DOCK_VIEWPORT_PX);
+      } catch {}
+      this.isPcViewport = isPcViewport;
       // Opening the panel confirms a field that just lost the cursor to this very click;
       // with nothing selected it refreshes the free-talk screen hint.
-      await this.tracker.onPanelOpen(wantDock ? 'docked' : 'overlay');
+      await this.tracker.onPanelOpen(isPcViewport ? 'docked' : 'overlay');
+    } else {
+      this.isPcViewport = false;
     }
     this._lastLiveFocusSig = this._focusSignature(this.detectedContext);
 
-    if (wantDock) {
+    if (isPcViewport) {
       const beforeVisible = await this.tracker.snapshotVisibleIframes();
       if (typeof this.api.showContainer === 'function') {
         await this.api.showContainer('fullscreen');
@@ -34091,8 +34085,8 @@ class RisuHelperApp {
       if (this.isDocked) {
         await this.tracker.releaseDock({ restoreChip: false });
         this.isDocked = false;
-        this.syncPanelMode();
       }
+      this.syncPanelMode();
       if (typeof this.api.showContainer === 'function') {
         await this.api.showContainer('fullscreen');
       }
@@ -34140,45 +34134,6 @@ class RisuHelperApp {
     if (typeof this.api.hideContainer === 'function') {
       await this.api.hideContainer();
     }
-  }
-
-  async toggleDockMode(nextValue = null) {
-    const wantDock = nextValue !== null ? Boolean(nextValue) : !this.isDocked;
-    this.settings.dockMode = wantDock;
-    await this.saveSettings();
-
-    if (!this.isOpen) {
-      this.render();
-      return;
-    }
-
-    if (wantDock) {
-      if (!this.tracker.enabled) {
-        await this.tracker.start().catch(() => false);
-      }
-      const res = await this.tracker.applyDock({
-        width: this.settings.dockWidth,
-        pushLayout: this.settings.dockPushLayout,
-        localWin: this.doc.defaultView,
-      });
-      if (res.ok) {
-        this.isDocked = true;
-        this.syncPanelMode();
-        this.showToast('오른쪽 도킹 모드 활성 · RisuAI 입력칸을 클릭하면 실시간 반영됩니다.');
-      } else {
-        this.isDocked = false;
-        this.syncPanelMode();
-        this.settings.dockMode = false;
-        await this.saveSettings();
-        this.showToast(res.reason || '도킹 모드로 전환할 수 없습니다.');
-      }
-    } else {
-      await this.tracker.releaseDock({ restoreChip: false });
-      this.isDocked = false;
-      this.syncPanelMode();
-      this.showToast('일반 오버레이 모드로 전환했습니다.');
-    }
-    this.render();
   }
 
   async _applyLiveDockSettings() {
@@ -37034,19 +36989,9 @@ class RisuHelperApp {
         )
       ),
       h(doc, 'div', { class: 'rh-field' },
-        h(doc, 'span', {}, 'PC 오른쪽 상시 도킹 (선택 · RisuAI 화면 동시 조작 + 실시간 커서 추적)'),
+        h(doc, 'span', {}, 'PC 오른쪽 도킹 설정 (PC 기본 화면 · RisuAI 동시 조작 + 실시간 커서 추적 · mainDom 필요)'),
         h(doc, 'div', { class: 'rh-checks' },
           h(doc, 'label', {},
-            h(doc, 'input', {
-              type: 'checkbox',
-              checked: this.settings.dockMode,
-              onchange: async (e) => {
-                await this.toggleDockMode(Boolean(e.target.checked));
-              },
-            }),
-            'PC 화면에서 오른쪽 도킹 모드 사용 (mainDom 필요)'
-          ),
-          this.settings.dockMode && h(doc, 'label', {},
             h(doc, 'input', {
               type: 'checkbox',
               checked: this.settings.autoOpenDocked,
@@ -37058,7 +37003,7 @@ class RisuHelperApp {
             }),
             'PC에서 시작 시 오른쪽에 자동으로 띄우기'
           ),
-          this.settings.dockMode && h(doc, 'label', {},
+          h(doc, 'label', {},
             h(doc, 'input', {
               type: 'checkbox',
               checked: this.settings.dockPushLayout,
@@ -37072,7 +37017,7 @@ class RisuHelperApp {
             'RisuAI 화면 자동 분할 (오른쪽 사이드바가 가려지지 않게 폭 조정)'
           )
         ),
-        this.settings.dockMode && h(doc, 'div', { class: 'rh-row', style: 'flex-wrap:wrap;gap:6px;margin-top:4px;' },
+        h(doc, 'div', { class: 'rh-row', style: 'flex-wrap:wrap;gap:6px;margin-top:4px;' },
           ...[
             { label: '좁게 (360px)', w: 360 },
             { label: '표준 (420px)', w: 420 },
@@ -37101,7 +37046,7 @@ class RisuHelperApp {
                 this.render();
               },
             }),
-            '화면에 플로팅 버튼 표시 (드래그·오른쪽 벽 붙이기 · 클릭: 메인 / 더블클릭: 빠른 질문 · mainDom 필요)'
+            '화면에 플로팅 버튼 표시 (드래그·오른쪽 벽 붙이기 · 클릭: 도킹(PC)/메인 · 더블클릭: 빠른 질문 위젯 · mainDom 필요)'
           ),
           h(doc, 'label', {},
             h(doc, 'input', {
@@ -37180,7 +37125,7 @@ class RisuHelperApp {
           })
         ),
         h(doc, 'span', { style: 'font-size:11px;color:var(--rh-muted);margin-top:2px;' },
-          '오른쪽 가장자리로 드래그하면 슬림 탭으로 착 붙고, 왼쪽으로 끌어내면 다시 떨어집니다. · 한 번 클릭: 메인 화면 · 두 번 빠르게 클릭: 빠른 질문 위젯'
+          '오른쪽 가장자리로 드래그하면 슬림 탭으로 착 붙고, 왼쪽으로 끌어내면 다시 떨어집니다. · 한 번 클릭: PC 도킹 / 모바일 메인 · 두 번 빠르게 클릭: 빠른 질문 위젯'
         )
       )
     );
@@ -37191,7 +37136,7 @@ class RisuHelperApp {
     const otherChats = this.chatList.filter(c => !c.current);
     const refIndex = this.referenceChat?.index ?? null;
     const statusText = this.isDocked
-      ? `RisuHelper v${VERSION} · 실시간 도킹 · ${flavor.name}`
+      ? `RisuHelper v${VERSION} · PC 오른쪽 도킹 · ${flavor.name}`
       : `RisuHelper v${VERSION} · ${flavor.name} · ${this.tracker.enabled ? '커서 자동감지 활성' : '수동 대상 모드'}`;
 
     const children = [
@@ -37209,7 +37154,7 @@ class RisuHelperApp {
       h(doc, 'div', { class: 'rh-actions' },
         h(doc, 'button', {
           class: 'rh-btn',
-          title: 'Spotlight형 빠른 AI 질문 미니 바 열기 (플로팅 버튼 더블클릭)',
+          title: '독립 플로팅 빠른 질문 위젯으로 전환합니다 (플로팅 버튼 더블클릭)',
           onclick: () => this.openQuickAsk(),
         }, '⚡ 빠른 질문'),
         h(doc, 'button', {
@@ -37239,18 +37184,6 @@ class RisuHelperApp {
             this.render();
           },
         }, this.presetState.mode === 'preset' ? '프리셋 · 적용' : '프리셋 · 직접'),
-        h(doc, 'button', {
-          class: `rh-btn${this.isDocked ? ' primary' : ' rh-hide-mobile'}`,
-          onclick: () => this.toggleDockMode(),
-        }, this.isDocked ? '📌 도킹 해제' : '📌 오른쪽 도킹'),
-        !this.isDocked && h(doc, 'button', {
-          class: 'rh-btn rh-hide-mobile',
-          onclick: async () => {
-            this.settings.wideMode = !this.settings.wideMode;
-            await this.saveSettings();
-            this.render();
-          },
-        }, this.settings.wideMode ? '좁게' : '넓게'),
         h(doc, 'button', {
           class: 'rh-btn',
           onclick: async () => {
@@ -38119,6 +38052,7 @@ class RisuHelperApp {
         }, '전송');
 
     const stopDragBubble = (e) => e.stopPropagation();
+    const isPcQuick = Boolean(this.isQuickFloating && this.isPcViewport);
 
     const dragBar = h(doc, 'div', {
       class: 'rh-quick-drag-bar',
@@ -38156,9 +38090,9 @@ class RisuHelperApp {
         h(doc, 'button', {
           type: 'button',
           class: 'rh-btn rh-quick-to-main',
-          title: '전체 메인 패널로 전환합니다 (현재 대화 유지)',
+          title: isPcQuick ? 'PC 오른쪽 도킹 화면으로 전환합니다 (현재 대화 유지)' : '전체 메인 패널로 전환합니다 (현재 대화 유지)',
           onclick: () => this.switchQuickAskToMain(),
-        }, '메인 화면 ↗'),
+        }, isPcQuick ? '도킹 화면 ↗' : '메인 화면 ↗'),
         h(doc, 'button', {
           type: 'button',
           class: 'rh-btn ghost rh-quick-close',
@@ -38255,7 +38189,7 @@ class RisuHelperApp {
                 class: 'rh-msg-act',
                 type: 'button',
                 onclick: () => this.switchQuickAskToMain(),
-              }, '메인에서 이어가기 ↗')
+              }, isPcQuick ? '도킹에서 이어가기 ↗' : '메인에서 이어가기 ↗')
             );
           }
 
@@ -38405,7 +38339,7 @@ class RisuHelperApp {
     const quickPrompts = getQuickPromptsForContext(ctx);
 
     const statusTooltip = this.isDocked
-      ? `RisuHelper v${VERSION} · 실시간 도킹 · ${flavor.name}`
+      ? `RisuHelper v${VERSION} · PC 오른쪽 도킹 · ${flavor.name}`
       : `RisuHelper v${VERSION} · ${flavor.name} · ${this.tracker.enabled ? '커서 자동감지 활성' : '수동 대상 모드'}`;
     const hasUndo = this.adapter.undoUnitCount() > 0;
 
@@ -38415,7 +38349,7 @@ class RisuHelperApp {
           h(doc, 'button', {
             class: `rh-btn rh-menu-btn${this.menuOpen ? ' primary' : ' ghost'}`,
             'aria-label': '메뉴',
-            title: '메뉴 (프리셋 · 도킹 · 커서 재감지 · 참고 옵션 · 참조 채팅)',
+            title: '메뉴 (빠른 질문 위젯 · 대화 · 프리셋 · 커서 재감지 · 참고 옵션 · 참조 채팅)',
             onclick: () => {
               this.menuOpen = !this.menuOpen;
               if (this.menuOpen) {
@@ -39013,7 +38947,7 @@ class RisuHelperApp {
     };
 
     const drawer = h(doc, 'section', {
-      class: `rh-drawer${this.isDocked ? ' docked' : (this.settings.wideMode ? ' wide' : '')}`,
+      class: `rh-drawer${this.isDocked ? ' docked' : ''}`,
       onclick: (e) => e.stopPropagation(),
       ondragenter: (e) => {
         if (!hasDragFiles(e)) return;

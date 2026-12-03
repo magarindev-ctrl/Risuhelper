@@ -445,7 +445,7 @@ test('Bundled dist/risuhelper.js UI E2E: ☰ Dusk status + Dusk 열기 + read_du
     assert.equal(reg.id, 'risuhelper');
     const dockField = reg.fields.find(f => f.key === 'dockMode');
     const chipField = reg.fields.find(f => f.key === 'showFloatingChip');
-    assert.equal(dockField?.type, 'toggle', 'dockMode must use Dusk toggle type');
+    assert.equal(dockField, undefined, 'dockMode toggle must be removed since PC always uses docking');
     assert.equal(chipField?.type, 'toggle', 'showFloatingChip must use Dusk toggle type');
 
     // Open ☰ menu -> Dusk status pill & Dusk 열기 button are rendered

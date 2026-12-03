@@ -39,7 +39,7 @@
 1. **사전 포커스 캐싱 (`src/focus-detector.js`)**: `rootDoc = await Risuai.getRootDocument()`(`mainDom` 권한)에서 허용 이벤트(`pointerup`, `click`, `keyup`) 시마다 `rootDoc.querySelector('textarea:focus, input:focus, [contenteditable]:focus')`를 조회해 마지막 포커스 컨텍스트를 사전 캐싱합니다(플러그인 버튼 클릭 시 포커스가 풀리는 문제 해결).
 2. **역매핑 분류**: `getOuterHTML()`의 여는 태그 속성(`placeholder`, `data-risu-idx`, `contenteditable`)과 상위 노드(`getParent`)의 인접 라벨(한국어/영어)·제목(`<h2>`)·활성 탭을 파싱해 실제 RisuAI DB 경로로 역매핑합니다.
 3. **크로스-포크 DB/캐릭터/채팅 쓰기 (`src/host-adapter.js`)**: 읽기와 쓰기는 모두 Plugin v3 DB/캐릭터/채팅 API로 수행해 Svelte 5 `$state` 반응성으로 실제 웹·모바일 화면에 즉시 반영되도록 합니다. `plugins` 키는 어떤 경우에도 읽거나 쓰지 않습니다.
-4. **반응형 오버레이 UI (`src/ui.js`, `src/style.js`)**: `showContainer('fullscreen')` 기반 투명 배경 `iframe` 내부에 PC 우측 드로어 / 모바일 하단 시트(`visualViewport` 대응)로 렌더링합니다.
+4. **PC 도킹/위젯 & 모바일 반응형 UI (`src/ui.js`, `src/style.js`)**: PC(`960px` 이상)에서는 오른쪽 상시 도킹과 이동형 플로팅 빠른 질문 위젯 2가지만 제공하며, 모바일(`960px` 미만)에서는 하단 시트(`visualViewport` 대응)와 플로팅 위젯으로 렌더링합니다.
 
 ---
 

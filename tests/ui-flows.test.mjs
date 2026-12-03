@@ -621,18 +621,21 @@ test('compact top bar keeps only ☰, 설정, 대화 비우기, 닫기, and targ
   assert.equal(ui.buttons(/^프리셋/).length, 0);
   assert.equal(ui.buttons(/도킹/).length, 0);
   assert.equal(ui.buttons('넓게').length, 0);
+  assert.equal(ui.buttons('좁게').length, 0);
   assert.equal(ui.buttons('커서 재감지').length, 0);
   assert.equal(ui.buttons('직접 보내기').length, 0);
   assert.equal(ui.buttons('프리셋 적용').length, 0);
   assert.equal(ui.findAll(n => n.tagName === 'SELECT' && /rh-ref-chat/.test(n.className || '')).length, 0);
   assert.doesNotMatch(ui.bodyText(), /캐릭터 요약 참고|로어북 목록 참고|현재 설정값 참고/);
 
-  // Clicking ☰ reveals all secondary controls inside .rh-menu-panel
+  // Clicking ☰ reveals secondary controls inside .rh-menu-panel (PC dock/wide overlay toggles removed; Quick-Ask widget kept)
   await ui.click('☰');
   assert.ok(ui.doc.querySelector('.rh-menu-panel'));
+  assert.equal(ui.buttons('⚡ 빠른 질문').length, 1);
   assert.equal(ui.buttons(/^프리셋 ·/).length, 1);
-  assert.equal(ui.buttons(/도킹/).length, 1);
-  assert.equal(ui.buttons('넓게').length, 1);
+  assert.equal(ui.buttons(/도킹/).length, 0, 'dock toggle button is removed because PC always docks');
+  assert.equal(ui.buttons('넓게').length, 0, 'PC overlay wideMode button is removed');
+  assert.equal(ui.buttons('좁게').length, 0, 'PC overlay narrow/wide button is removed');
   assert.equal(ui.buttons('커서 재감지').length, 1);
   assert.equal(ui.buttons('직접 보내기').length, 1);
   assert.equal(ui.buttons('프리셋 적용').length, 1);

@@ -696,7 +696,12 @@ test('Bundled dist/risuhelper.js E2E: Quick-Ask opens as non-blocking movable fl
     extraApi: host1.extraApi,
   });
 
-  // Close initial main panel so iframe returns to hidden before double-clicking chip
+  // On PC (>= 960px), opening RisuHelper automatically opens in right-side docking mode (no overlay drawer)
+  assert.equal(host1.myStyles.right, '0px', 'PC initial open must dock to right edge');
+  assert.equal(host1.myStyles.width, '420px', 'PC initial open uses dock width');
+  assert.ok(String(ui1.doc.querySelector('.rh-drawer')?.className || '').includes('docked'), 'PC drawer has docked class');
+
+  // Close initial docked panel so iframe returns to hidden and floating chip restores before double-clicking chip
   await ui1.click('닫기');
   assert.equal(host1.myStyles.display, 'none');
 
@@ -787,12 +792,29 @@ test('Bundled dist/risuhelper.js E2E: Quick-Ask opens as non-blocking movable fl
     'widget stays open after 대화 비우기'
   );
 
-  // 6. Switching to Main panel restores fullscreen iframe cleanly
-  await ui1.click('메인 화면 ↗');
-  await ui1.waitFor(() => Boolean(ui1.doc.querySelector('.rh-drawer')), 'main drawer restored');
-  assert.equal(host1.myStyles.width, '100%');
+  // 6. Switching from Quick-Ask widget on PC goes directly to right-side Docking (no PC overlay drawer)
+  assert.equal(ui1.buttons('도킹 화면 ↗').length, 1, 'PC floating Quick-Ask shows 도킹 화면 ↗ button');
+  await ui1.click('도킹 화면 ↗');
+  await ui1.waitFor(() => String(ui1.doc.querySelector('.rh-drawer')?.className || '').includes('docked'), 'PC docked drawer restored');
+  assert.equal(host1.myStyles.right, '0px');
+  assert.equal(host1.myStyles.left, 'auto');
+  assert.equal(host1.myStyles.width, '420px');
   assert.equal(host1.myStyles.height, '100%');
   assert.equal(host1.myStyles.borderRadius, '');
+  assert.ok(String(ui1.doc.querySelector('.rh-shell')?.className || '').includes('docked'));
+
+  // 6b. Switching from PC Docking back to Quick-Ask widget via ☰ -> ⚡ 빠른 질문 works seamlessly
+  await ui1.click('☰');
+  assert.equal(ui1.buttons(/도킹/).length, 0, 'no dock toggle button in ☰ menu on PC');
+  assert.equal(ui1.buttons('넓게').length, 0, 'no wideMode button in ☰ menu on PC');
+  assert.equal(ui1.buttons('좁게').length, 0, 'no narrow/wide button in ☰ menu on PC');
+  await ui1.click('⚡ 빠른 질문');
+  await ui1.waitFor(
+    () => String(ui1.doc.querySelector('.rh-quick-card')?.className || '').includes('floating'),
+    'Quick-Ask widget opened from PC docking'
+  );
+  assert.equal(host1.myStyles.width, '500px');
+  assert.equal(host1.myStyles.borderRadius, '16px');
   await ui1.unload();
 
   // 7. Reloading plugin restores the dragged widget position when opening Quick-Ask again!
@@ -818,3 +840,128 @@ test('Bundled dist/risuhelper.js E2E: Quick-Ask opens as non-blocking movable fl
   assert.equal(parseInt(host2.myStyles.top, 10), movedTop, 'reloaded Quick-Ask restores saved top position');
   await ui2.unload();
 });
+
+test('PC version keeps only Docking & Quick-Ask Widget (strips legacy dockMode/wideMode) while Mobile keeps bottom-sheet & Widget', async () => {
+  assert.doesNotMatch(STYLES, /\.rh-drawer\.wide\b/, 'wideMode CSS rule must be removed');
+
+  const state = {
+    character: {
+      chaId: 'char-pc-mob-1',
+      name: '화면모드테스트',
+      desc: '설명',
+      firstMessage: '안녕',
+      globalLore: [],
+      customscript: [],
+      triggerscript: [],
+      chats: [{ message: [] }],
+    },
+  };
+
+  const makeIframeHost = (width, height) => {
+    const myStyles = { display: 'none', width: '100%', height: '100%', left: '0', top: '0px' };
+    const mainStyles = { width: '', maxWidth: '', boxSizing: '' };
+    const myAttrs = {};
+    const localWin = { innerWidth: width, innerHeight: height };
+    const myIframe = {
+      async getStyle(k) { return myStyles[k] || ''; },
+      async setStyle(k, v) {
+        myStyles[k] = v;
+        if (k === 'width') {
+          const px = parseInt(v, 10);
+          localWin.innerWidth = Number.isFinite(px) && String(v).endsWith('px') ? px : width;
+        }
+      },
+      async setAttribute(k, v) { myAttrs[k] = v; },
+    };
+    const mainEl = {
+      async getStyle(k) { return mainStyles[k] || ''; },
+      async setStyle(k, v) { mainStyles[k] = v; },
+    };
+    const chipNode = {
+      async setAttribute() {},
+      async setStyleAttribute() {},
+      async setTextContent() {},
+      async getBoundingClientRect() { return { left: Math.max(8, width - 160), top: height - 90, width: 140, height: 36 }; },
+      async addEventListener() { return 'c1'; },
+      async removeEventListener() {},
+      async remove() {},
+    };
+    const rootDoc = {
+      async getBoundingClientRect() { return { width, height, top: 0, left: 0 }; },
+      async querySelector(sel) {
+        if (sel === 'body') return { async appendChild() {} };
+        if (sel === 'main') return mainEl;
+        if (sel.includes('x-risuhelper-frame') && myAttrs['x-risuhelper-frame'] === '1') return myIframe;
+        return null;
+      },
+      async querySelectorAll(sel) {
+        if (sel === 'iframe') return { async length() { return 1; }, async at() { return myIframe; } };
+        return { async length() { return 0; }, async at() { return null; } };
+      },
+      async createElement() { return chipNode; },
+      async addEventListener() { return 'd1'; },
+      async removeEventListener() {},
+    };
+    return {
+      myStyles,
+      mainStyles,
+      localWin,
+      extraApi: {
+        async getRootDocument() { return rootDoc; },
+        async showContainer() { myStyles.display = 'block'; },
+        async hideContainer() { myStyles.display = 'none'; },
+      },
+    };
+  };
+
+  // 1. PC viewport with legacy { dockMode: false, wideMode: true } still opens docked and strips legacy keys
+  const pcStorage = createMemoryStorage({
+    risuhelper_state_v1: JSON.stringify({ dockMode: false, wideMode: true, dockWidth: 420 }),
+  });
+  const pcHost = makeIframeHost(1280, 800);
+  const pcUi = await bootBundle({ state, storage: pcStorage, runLLMModel: async () => 'ok', extraApi: pcHost.extraApi });
+  pcUi.doc.defaultView = pcHost.localWin;
+  assert.equal(pcHost.myStyles.right, '0px', 'PC ignores legacy dockMode:false and always docks');
+  assert.equal(pcHost.myStyles.width, '420px');
+  assert.equal(pcHost.mainStyles.width, 'calc(100% - 420px)');
+  assert.ok(String(pcUi.doc.querySelector('.rh-drawer')?.className || '').includes('docked'));
+  assert.ok(!String(pcUi.doc.querySelector('.rh-drawer')?.className || '').includes('wide'));
+
+  // Settings directly exposes dock width & layout options without a dockMode on/off checkbox
+  await pcUi.click('설정');
+  assert.doesNotMatch(pcUi.bodyText(), /오른쪽 도킹 모드 사용/);
+  assert.match(pcUi.bodyText(), /PC에서 시작 시 오른쪽에 자동으로 띄우기/);
+  assert.match(pcUi.bodyText(), /RisuAI 화면 자동 분할/);
+  assert.equal(pcUi.buttons('넓게 (500px)').length, 1);
+  await pcUi.click('넓게 (500px)');
+  assert.equal(pcHost.myStyles.width, '500px');
+  assert.equal(pcHost.mainStyles.width, 'calc(100% - 500px)');
+
+  const persistedPc = JSON.parse(pcStorage.data.risuhelper_state_v1);
+  assert.equal('dockMode' in persistedPc, false, 'legacy dockMode must be stripped on save');
+  assert.equal('wideMode' in persistedPc, false, 'legacy wideMode must be stripped on save');
+  assert.equal(persistedPc.dockWidth, 500);
+  await pcUi.unload();
+
+  // 2. Mobile viewport (390x844) keeps non-docked mobile sheet & Quick-Ask widget with 메인 화면 ↗
+  const mobHost = makeIframeHost(390, 844);
+  const mobUi = await bootBundle({ state, runLLMModel: async () => 'ok', extraApi: mobHost.extraApi });
+  mobUi.doc.defaultView = mobHost.localWin;
+  assert.equal(mobHost.myStyles.width, '100%', 'Mobile stays fullscreen bottom sheet (never docked)');
+  assert.equal(mobHost.mainStyles.width, '', 'Mobile never shrinks host <main>');
+  assert.ok(!String(mobUi.doc.querySelector('.rh-drawer')?.className || '').includes('docked'));
+
+  await mobUi.click('☰');
+  await mobUi.click('⚡ 빠른 질문');
+  await mobUi.waitFor(
+    () => String(mobUi.doc.querySelector('.rh-quick-card')?.className || '').includes('floating'),
+    'Mobile floating Quick-Ask'
+  );
+  assert.equal(mobUi.buttons('메인 화면 ↗').length, 1, 'Mobile Quick-Ask keeps 메인 화면 ↗ label');
+  await mobUi.click('메인 화면 ↗');
+  await mobUi.waitFor(() => Boolean(mobUi.doc.querySelector('.rh-drawer')), 'Mobile main sheet restored');
+  assert.equal(mobHost.myStyles.width, '100%');
+  assert.ok(!String(mobUi.doc.querySelector('.rh-drawer')?.className || '').includes('docked'));
+  await mobUi.unload();
+});
+

@@ -110,19 +110,14 @@ html, body {
   flex-direction: column;
   box-shadow: -8px 0 32px rgba(0, 0, 0, 0.35);
   overflow: hidden;
-  transition: width 160ms ease;
 }
 
-.rh-drawer.wide {
-  width: min(860px, 98vw);
-}
-
-@media (max-width: 839px) {
+@media (max-width: 959px) {
   .rh-shell {
     align-items: flex-end;
     justify-content: center;
   }
-  .rh-drawer, .rh-drawer.wide {
+  .rh-drawer {
     width: 100%;
     height: min(92%, 100vh);
     border-left: none;
@@ -142,8 +137,7 @@ html, body {
   backdrop-filter: none;
 }
 
-.rh-drawer.docked,
-.rh-drawer.docked.wide {
+.rh-drawer.docked {
   width: 100%;
   max-width: 100%;
   height: 100%;

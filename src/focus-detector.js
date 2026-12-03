@@ -1678,7 +1678,7 @@ function clampQuickWidgetRect({ pos = null, width = null, height = null, viewW =
  * Manages allowed Plugin v3 rootDoc listeners (pointer/touch/mouse/click/keyup) to cache the latest
  * focused context BEFORE a user clicks the plugin button, renders a draggable floating chip
  * (with PC & mobile right-wall magnetic attach/detach and single/double click gestures),
- * manages optional PC right-side docking, and manages a non-blocking movable floating Quick-Ask
+ * manages PC right-side docking, and manages a non-blocking movable floating Quick-Ask
  * widget iframe so RisuAI remains 100% interactive alongside RisuHelper.
  */
 class FocusTracker {
@@ -2109,7 +2109,7 @@ class FocusTracker {
 
     const frame = await this._findOwnIframe(beforeVisibleIndices, dockW, localWin);
     if (!frame) {
-      return { ok: false, reason: '플러그인 컨테이너를 식별하지 못해 일반 창 모드로 열었습니다.' };
+      return { ok: false, reason: '플러그인 컨테이너를 식별하지 못해 PC 오른쪽 도킹을 적용할 수 없습니다.' };
     }
 
     try {
