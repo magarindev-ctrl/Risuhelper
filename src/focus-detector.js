@@ -3,6 +3,7 @@ import { SCREEN_LABELS, CHAR_FIELD_META, MODULE_FIELD_META, CONFIG_FIELD_META } 
 const FOCUS_SELECTOR = 'textarea:focus, input:focus, [contenteditable="true"]:focus, [contenteditable=""]:focus';
 const CHAT_INPUT_SELECTOR = 'textarea.text-input-area, textarea#messageInputTranslate, .text-input-area, .chat-input textarea';
 const CHIP_ATTR = 'x-risuhelper-chip';
+const TOAST_ATTR = 'x-risuhelper-toast';
 const DRAG_THRESHOLD_PX = 6;
 
 // Detection diagnostics (opt-in). The detector swallows SafeElement errors on purpose — hosts
@@ -1090,6 +1091,7 @@ async function inspectFocusedElement(rootDoc, options = {}) {
     // e.g. floating Rune popup, genre lore/adult modals, cache inspector in Dusk v2.3.0+)
     if (
       attrs[CHIP_ATTR] !== undefined ||
+      attrs[TOAST_ATTR] !== undefined ||
       attrs[FRAME_ATTR] !== undefined ||
       attrs['x-dusk'] !== undefined ||
       attrs['data-dusk'] !== undefined
@@ -1146,6 +1148,7 @@ async function inspectFocusedElement(rootDoc, options = {}) {
 
       if (
         pAttrs[CHIP_ATTR] !== undefined ||
+        pAttrs[TOAST_ATTR] !== undefined ||
         pAttrs[FRAME_ATTR] !== undefined ||
         pAttrs['x-dusk'] !== undefined ||
         pAttrs['data-dusk'] !== undefined
@@ -1703,6 +1706,9 @@ class FocusTracker {
     this.listenerIds = [];
     this.chipEl = null;
     this.chipListenerIds = [];
+    this.hostToastEl = null;
+    this.hostToastListenerIds = [];
+    this._hostToastTimer = null;
     this.lastContext = null;
     this.enabled = false;
     this.panelMode = 'closed';
@@ -2892,6 +2898,95 @@ class FocusTracker {
     await this._sweepOrphanChips();
   }
 
+  async showHostToast(message, { onClick = null, durationMs = 4500 } = {}) {
+    if (!this.rootDoc || !message) return false;
+    await this.dismissHostToast();
+    try {
+      const body = await this.rootDoc.querySelector('body');
+      if (!body || typeof this.rootDoc.createElement !== 'function') return false;
+      const el = await this.rootDoc.createElement('button');
+      if (!el) return false;
+      await el.setAttribute('type', 'button');
+      await el.setAttribute(TOAST_ATTR, '1');
+      await el.setStyleAttribute([
+        'position:fixed',
+        'top:16px',
+        'right:16px',
+        'z-index:1001',
+        'max-width:min(340px,calc(100vw - 32px))',
+        'padding:10px 14px',
+        'border-radius:12px',
+        'border:1px solid rgba(124,140,255,0.45)',
+        'background:rgba(20,22,30,0.94)',
+        'color:#f1f3f8',
+        'font-size:12.5px',
+        'font-weight:600',
+        'line-height:1.4',
+        'text-align:left',
+        'white-space:nowrap',
+        'overflow:hidden',
+        'text-overflow:ellipsis',
+        'box-shadow:0 8px 24px rgba(0,0,0,0.42)',
+        'cursor:pointer',
+      ].join(';'));
+      await el.setTextContent(String(message).slice(0, 120));
+
+      const listeners = [];
+      try {
+        const clickId = await el.addEventListener('click', () => {
+          this.dismissHostToast().catch(() => {});
+          try { onClick?.(); } catch {}
+        });
+        if (clickId) listeners.push({ type: 'click', id: clickId });
+      } catch (err) { noteDetectError(err); }
+
+      await body.appendChild(el);
+      this.hostToastEl = el;
+      this.hostToastListenerIds = listeners;
+      if (durationMs > 0) {
+        this._hostToastTimer = setTimeout(() => {
+          this._hostToastTimer = null;
+          this.dismissHostToast().catch(() => {});
+        }, durationMs);
+      }
+      return true;
+    } catch (err) {
+      noteDetectError(err);
+      return false;
+    }
+  }
+
+  async dismissHostToast() {
+    if (this._hostToastTimer) {
+      clearTimeout(this._hostToastTimer);
+      this._hostToastTimer = null;
+    }
+    const toast = this.hostToastEl;
+    const listeners = this.hostToastListenerIds;
+    this.hostToastEl = null;
+    this.hostToastListenerIds = [];
+    if (toast) {
+      try {
+        for (const entry of listeners) {
+          try {
+            await toast.removeEventListener(entry.type, entry.id);
+          } catch (err) { noteDetectError(err); }
+        }
+        await toast.remove();
+      } catch (err) { noteDetectError(err); }
+    }
+    if (this.rootDoc && typeof this.rootDoc.querySelectorAll === 'function') {
+      try {
+        const orphans = await this.rootDoc.querySelectorAll(`[${TOAST_ATTR}]`);
+        const len = orphans ? await orphans.length() : 0;
+        for (let i = 0; i < len; i++) {
+          const n = await orphans.at(i);
+          if (n) await n.remove();
+        }
+      } catch (err) { noteDetectError(err); }
+    }
+  }
+
   async syncModuleEditorDom(opts) {
     if (!this.rootDoc) {
       return { ok: false, reason: 'mainDom 권한이 없어 화면 입력칸에 접근할 수 없습니다.' };
@@ -2909,6 +3004,7 @@ class FocusTracker {
     this._pendingStyleUpdate = null;
     this._cachedChipRect = null;
     this._lastAppliedChipText = '';
+    await this.dismissHostToast();
     await this.releaseFloatingWidget();
     await this.releaseDock({ restoreChip: false });
     await this.unmountFloatingChip();

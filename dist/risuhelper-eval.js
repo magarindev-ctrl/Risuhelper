@@ -1,17 +1,17 @@
 //@name risuhelper-eval
 //@display-name RisuHelper 실모델 평가기 (임시)
 //@api 3.0
-//@version 1.3.5
+//@version 1.3.6
 
 /*
- * RisuHelper 20-Scenario Evaluator Plugin (temporary dev tool, v1.3.5)
+ * RisuHelper 20-Scenario Evaluator Plugin (temporary dev tool, v1.3.6)
  * License: GPL-3.0-only
  */
 (() => {
   'use strict';
   const __modules = {
   "src/version.js"(__require, __exports) {
-const VERSION = '1.3.5';
+const VERSION = '1.3.6';
 const PLUGIN_NAME = 'risuhelper';
 const STORAGE_KEY = 'risuhelper_state_v1';
 const PRESET_STORAGE_KEY = 'risuhelper_preset_v1';
@@ -23078,6 +23078,7 @@ const { SCREEN_LABELS, CHAR_FIELD_META, MODULE_FIELD_META, CONFIG_FIELD_META } =
 const FOCUS_SELECTOR = 'textarea:focus, input:focus, [contenteditable="true"]:focus, [contenteditable=""]:focus';
 const CHAT_INPUT_SELECTOR = 'textarea.text-input-area, textarea#messageInputTranslate, .text-input-area, .chat-input textarea';
 const CHIP_ATTR = 'x-risuhelper-chip';
+const TOAST_ATTR = 'x-risuhelper-toast';
 const DRAG_THRESHOLD_PX = 6;
 
 // Detection diagnostics (opt-in). The detector swallows SafeElement errors on purpose — hosts
@@ -24165,6 +24166,7 @@ async function inspectFocusedElement(rootDoc, options = {}) {
     // e.g. floating Rune popup, genre lore/adult modals, cache inspector in Dusk v2.3.0+)
     if (
       attrs[CHIP_ATTR] !== undefined ||
+      attrs[TOAST_ATTR] !== undefined ||
       attrs[FRAME_ATTR] !== undefined ||
       attrs['x-dusk'] !== undefined ||
       attrs['data-dusk'] !== undefined
@@ -24221,6 +24223,7 @@ async function inspectFocusedElement(rootDoc, options = {}) {
 
       if (
         pAttrs[CHIP_ATTR] !== undefined ||
+        pAttrs[TOAST_ATTR] !== undefined ||
         pAttrs[FRAME_ATTR] !== undefined ||
         pAttrs['x-dusk'] !== undefined ||
         pAttrs['data-dusk'] !== undefined
@@ -24778,6 +24781,9 @@ class FocusTracker {
     this.listenerIds = [];
     this.chipEl = null;
     this.chipListenerIds = [];
+    this.hostToastEl = null;
+    this.hostToastListenerIds = [];
+    this._hostToastTimer = null;
     this.lastContext = null;
     this.enabled = false;
     this.panelMode = 'closed';
@@ -25967,6 +25973,95 @@ class FocusTracker {
     await this._sweepOrphanChips();
   }
 
+  async showHostToast(message, { onClick = null, durationMs = 4500 } = {}) {
+    if (!this.rootDoc || !message) return false;
+    await this.dismissHostToast();
+    try {
+      const body = await this.rootDoc.querySelector('body');
+      if (!body || typeof this.rootDoc.createElement !== 'function') return false;
+      const el = await this.rootDoc.createElement('button');
+      if (!el) return false;
+      await el.setAttribute('type', 'button');
+      await el.setAttribute(TOAST_ATTR, '1');
+      await el.setStyleAttribute([
+        'position:fixed',
+        'top:16px',
+        'right:16px',
+        'z-index:1001',
+        'max-width:min(340px,calc(100vw - 32px))',
+        'padding:10px 14px',
+        'border-radius:12px',
+        'border:1px solid rgba(124,140,255,0.45)',
+        'background:rgba(20,22,30,0.94)',
+        'color:#f1f3f8',
+        'font-size:12.5px',
+        'font-weight:600',
+        'line-height:1.4',
+        'text-align:left',
+        'white-space:nowrap',
+        'overflow:hidden',
+        'text-overflow:ellipsis',
+        'box-shadow:0 8px 24px rgba(0,0,0,0.42)',
+        'cursor:pointer',
+      ].join(';'));
+      await el.setTextContent(String(message).slice(0, 120));
+
+      const listeners = [];
+      try {
+        const clickId = await el.addEventListener('click', () => {
+          this.dismissHostToast().catch(() => {});
+          try { onClick?.(); } catch {}
+        });
+        if (clickId) listeners.push({ type: 'click', id: clickId });
+      } catch (err) { noteDetectError(err); }
+
+      await body.appendChild(el);
+      this.hostToastEl = el;
+      this.hostToastListenerIds = listeners;
+      if (durationMs > 0) {
+        this._hostToastTimer = setTimeout(() => {
+          this._hostToastTimer = null;
+          this.dismissHostToast().catch(() => {});
+        }, durationMs);
+      }
+      return true;
+    } catch (err) {
+      noteDetectError(err);
+      return false;
+    }
+  }
+
+  async dismissHostToast() {
+    if (this._hostToastTimer) {
+      clearTimeout(this._hostToastTimer);
+      this._hostToastTimer = null;
+    }
+    const toast = this.hostToastEl;
+    const listeners = this.hostToastListenerIds;
+    this.hostToastEl = null;
+    this.hostToastListenerIds = [];
+    if (toast) {
+      try {
+        for (const entry of listeners) {
+          try {
+            await toast.removeEventListener(entry.type, entry.id);
+          } catch (err) { noteDetectError(err); }
+        }
+        await toast.remove();
+      } catch (err) { noteDetectError(err); }
+    }
+    if (this.rootDoc && typeof this.rootDoc.querySelectorAll === 'function') {
+      try {
+        const orphans = await this.rootDoc.querySelectorAll(`[${TOAST_ATTR}]`);
+        const len = orphans ? await orphans.length() : 0;
+        for (let i = 0; i < len; i++) {
+          const n = await orphans.at(i);
+          if (n) await n.remove();
+        }
+      } catch (err) { noteDetectError(err); }
+    }
+  }
+
   async syncModuleEditorDom(opts) {
     if (!this.rootDoc) {
       return { ok: false, reason: 'mainDom 권한이 없어 화면 입력칸에 접근할 수 없습니다.' };
@@ -25984,6 +26079,7 @@ class FocusTracker {
     this._pendingStyleUpdate = null;
     this._cachedChipRect = null;
     this._lastAppliedChipText = '';
+    await this.dismissHostToast();
     await this.releaseFloatingWidget();
     await this.releaseDock({ restoreChip: false });
     await this.unmountFloatingChip();
@@ -32552,6 +32648,240 @@ async function compactConversationMessages({
   __exports.compactConversationMessages = compactConversationMessages;
 
   },
+  "src/notifier.js"(__require, __exports) {
+// SPDX-License-Identifier: GPL-3.0-only
+// Zero-dependency LLM completion notification & Web Audio chime synthesizer for RisuHelper.
+// Designed to work reliably inside RisuAI Plugin API v3 sandboxed iframes (desktop & mobile)
+// without external audio files or network requests.
+
+/**
+ * Formats a concise single-line summary for completion notifications.
+ */
+function summarizeReplySnippet(text, maxLen = 60) {
+  const cleaned = String(text || '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/[#>*_`~[\]]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  if (cleaned.length <= maxLen) return cleaned;
+  return `${cleaned.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+function buildCompletionNoticeText(msg, { kind = 'reply' } = {}) {
+  const title = kind === 'continue_search'
+    ? 'RisuHelper · 이어서 탐색 완료'
+    : kind === 'continue_reply'
+      ? 'RisuHelper · 이어서 출력 완료'
+      : 'RisuHelper · 응답 완료';
+
+  const proposals = Array.isArray(msg?.proposals) ? msg.proposals : [];
+  let body = '';
+  if (proposals.length > 0) {
+    const firstTitle = String(proposals[0]?.proposal?.title || '').trim();
+    const shortTitle = firstTitle.length > 32 ? `${firstTitle.slice(0, 31).trimEnd()}…` : firstTitle;
+    body = shortTitle
+      ? `제안 ${proposals.length}건 (${shortTitle})`
+      : `수정·생성 제안 ${proposals.length}건이 도착했습니다.`;
+  } else {
+    body = summarizeReplySnippet(msg?.content, 60) || '답변이 도착했습니다.';
+  }
+
+  const toastText = `🔔 ${title.replace(/^RisuHelper · /, '')} — ${body}`;
+  return { title, body, toastText };
+}
+
+class CompletionNotifier {
+  constructor({ win = null } = {}) {
+    this._win = win;
+    this._audioCtx = null;
+    this._notifTimers = new Set();
+    this._disposed = false;
+  }
+
+  _getWin() {
+    if (this._win) return this._win;
+    return typeof window !== 'undefined' ? window : null;
+  }
+
+  _getAudioContextCtor() {
+    const win = this._getWin();
+    return (
+      win?.AudioContext ||
+      win?.webkitAudioContext ||
+      (typeof globalThis !== 'undefined' ? (globalThis.AudioContext || globalThis.webkitAudioContext) : null) ||
+      null
+    );
+  }
+
+  _getNotificationCtor() {
+    const win = this._getWin();
+    if (win && typeof win.Notification === 'function') return win.Notification;
+    if (typeof Notification === 'function') return Notification;
+    return null;
+  }
+
+  _ensureAudioContext() {
+    if (this._disposed) return null;
+    if (this._audioCtx && this._audioCtx.state !== 'closed') return this._audioCtx;
+    const Ctor = this._getAudioContextCtor();
+    if (typeof Ctor !== 'function') return null;
+    try {
+      this._audioCtx = new Ctor();
+      return this._audioCtx;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Unlocks/resumes the shared AudioContext inside a user gesture (e.g. Send click, toggle ON,
+   * or Test button) so a chime played 30-60s later when the LLM finishes is not blocked by autoplay.
+   */
+  unlockAudio() {
+    const ctx = this._ensureAudioContext();
+    if (!ctx) return false;
+    try {
+      if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+        Promise.resolve(ctx.resume()).catch(() => {});
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Synthesizes a soft two-tone completion chime (C6 -> E6 with gentle G6 shimmer) via Web Audio.
+   * Never throws; returns `{ played, reason? }`.
+   */
+  async playChime() {
+    if (this._disposed) return { played: false, reason: 'disposed' };
+    const ctx = this._ensureAudioContext();
+    if (!ctx || typeof ctx.createOscillator !== 'function' || typeof ctx.createGain !== 'function') {
+      return { played: false, reason: 'unsupported' };
+    }
+    try {
+      if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+        await Promise.resolve(ctx.resume());
+      }
+      if (ctx.state === 'suspended' || ctx.state === 'closed') {
+        return { played: false, reason: ctx.state };
+      }
+
+      const now = Number.isFinite(ctx.currentTime) ? ctx.currentTime : 0;
+      const playTone = (freq, startOffset, duration, peakGain, type = 'sine') => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = type;
+        if (osc.frequency && typeof osc.frequency.setValueAtTime === 'function') {
+          osc.frequency.setValueAtTime(freq, now + startOffset);
+        } else if (osc.frequency) {
+          osc.frequency.value = freq;
+        }
+        const g = gain.gain;
+        if (g && typeof g.setValueAtTime === 'function') {
+          g.setValueAtTime(0.0001, now + startOffset);
+          if (typeof g.linearRampToValueAtTime === 'function') {
+            g.linearRampToValueAtTime(peakGain, now + startOffset + 0.015);
+          } else {
+            g.setValueAtTime(peakGain, now + startOffset + 0.015);
+          }
+          if (typeof g.exponentialRampToValueAtTime === 'function') {
+            g.exponentialRampToValueAtTime(0.0001, now + startOffset + duration);
+          } else {
+            g.setValueAtTime(0.0001, now + startOffset + duration);
+          }
+        }
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + startOffset);
+        osc.stop(now + startOffset + duration + 0.02);
+      };
+
+      // Pleasant, unobtrusive two-note bell chime (C6 -> E6 + soft G6 overtone)
+      playTone(1046.5, 0.0, 0.22, 0.14, 'sine');
+      playTone(1318.5, 0.11, 0.34, 0.16, 'sine');
+      playTone(1568.0, 0.11, 0.26, 0.04, 'triangle');
+
+      return { played: true };
+    } catch (err) {
+      return { played: false, reason: err?.message || 'audio_error' };
+    }
+  }
+
+  getBrowserPermissionState() {
+    const Notif = this._getNotificationCtor();
+    if (!Notif) return 'unsupported';
+    const perm = Notif.permission;
+    return (perm === 'granted' || perm === 'denied' || perm === 'default') ? perm : 'unsupported';
+  }
+
+  async requestBrowserPermission() {
+    const Notif = this._getNotificationCtor();
+    if (!Notif) return 'unsupported';
+    const current = this.getBrowserPermissionState();
+    if (current === 'granted' || current === 'denied') return current;
+    if (typeof Notif.requestPermission !== 'function') return current;
+    try {
+      const res = await Notif.requestPermission();
+      return (res === 'granted' || res === 'denied' || res === 'default') ? res : 'unsupported';
+    } catch {
+      return 'unsupported';
+    }
+  }
+
+  showBrowserNotification({ title, body, silent = true, onClick = null, autoCloseMs = 6000 } = {}) {
+    if (this._disposed) return { shown: false, reason: 'disposed' };
+    const Notif = this._getNotificationCtor();
+    if (!Notif) return { shown: false, reason: 'unsupported' };
+    if (Notif.permission !== 'granted') return { shown: false, reason: Notif.permission || 'denied' };
+    try {
+      const n = new Notif(String(title || 'RisuHelper · 응답 완료'), {
+        body: String(body || ''),
+        tag: 'risuhelper-llm-complete',
+        silent: Boolean(silent),
+      });
+      const win = this._getWin();
+      n.onclick = () => {
+        try { win?.focus?.(); } catch {}
+        try { onClick?.(); } catch {}
+        try { n.close?.(); } catch {}
+      };
+      if (autoCloseMs > 0 && typeof n.close === 'function') {
+        const timer = setTimeout(() => {
+          this._notifTimers.delete(timer);
+          try { n.close(); } catch {}
+        }, autoCloseMs);
+        this._notifTimers.add(timer);
+      }
+      return { shown: true };
+    } catch (err) {
+      return { shown: false, reason: err?.message || 'notification_error' };
+    }
+  }
+
+  dispose() {
+    this._disposed = true;
+    for (const timer of this._notifTimers) {
+      clearTimeout(timer);
+    }
+    this._notifTimers.clear();
+    const ctx = this._audioCtx;
+    this._audioCtx = null;
+    if (ctx && typeof ctx.close === 'function' && ctx.state !== 'closed') {
+      try {
+        Promise.resolve(ctx.close()).catch(() => {});
+      } catch {}
+    }
+  }
+}
+
+  __exports.CompletionNotifier = CompletionNotifier;
+  __exports.buildCompletionNoticeText = buildCompletionNoticeText;
+  __exports.summarizeReplySnippet = summarizeReplySnippet;
+
+  },
   "src/ui.js"(__require, __exports) {
 const { VERSION, STORAGE_KEY, PRESET_STORAGE_KEY, UNDO_STORAGE_KEY, CONVERSATIONS_STORAGE_KEY, DEFAULT_MAX_CONTENT_CHARS, MAX_CONTENT_CHAR_OPTIONS, LARGE_TARGET_OUTLINE_THRESHOLD, DEFAULT_MAX_REQUEST_CHARS, MAX_REQUEST_CHAR_OPTIONS, MAX_USER_INPUT_CHARS, MAX_ASSISTANT_RESPONSE_CHARS, DEFAULT_PIPELINE_LIMITS, DEFAULT_AUTO_COMPACT, DEFAULT_COMPACT_THRESHOLD_CHARS, COMPACT_THRESHOLD_CHAR_OPTIONS, DEFAULT_COMPACT_THRESHOLD_MESSAGES, DEFAULT_COMPACT_KEEP_RECENT, CHAR_FIELD_META, MODULE_FIELD_META, CONFIG_FIELD_META, SCREEN_LABELS } = __require("src/version.js");
 const { STYLES } = __require("src/style.js");
@@ -32575,6 +32905,7 @@ const { detectActiveMentionTrigger, applyMentionSelection, buildSkillPickerItems
 const { createEmptyStore, normalizeConversationStore, createConversation, upsertConversation, renameConversation, togglePinConversation, deleteConversation, exportConversationStore, filterAndSortConversations, deserializeMessageFromStorage, deriveConversationTitle, normalizeTitle, clampSummaryText, formatRelativeTime, formatConversationAsMarkdown, measureUncompactedMessages, shouldAutoCompact, compactConversationMessages } = __require("src/conversations.js");
 const { MAX_ATTACHMENTS_PER_MESSAGE, MAX_IMAGES_PER_MESSAGE, FILE_ACCEPT_ATTR, formatFileSize, attachmentIcon, processFileLike, extractFilesFromClipboardEvent, pickLocalFiles, buildDefaultUserPromptForAttachments, formatAttachmentsForPrompt, extractAttachmentRoutingHints } = __require("src/attachments.js");
 const { startRisuHelperInteropHost } = __require("src/dusk-interop.js");
+const { CompletionNotifier, buildCompletionNoticeText } = __require("src/notifier.js");
 
 const DEFAULT_SETTINGS = {
   modelMode: 'model',
@@ -32598,6 +32929,8 @@ const DEFAULT_SETTINGS = {
   includeLoreSummary: true,
   includeConfigSummary: false,
   autoRestoreExtensions: true,
+  notifyOnComplete: false,
+  notifySound: true,
 };
 
 const ACTION_LABELS = {
@@ -32680,6 +33013,7 @@ class RisuHelperApp {
     this.api = api;
     this.doc = doc;
     this.adapter = new HostAdapter(api);
+    this.notifier = new CompletionNotifier({ win: doc?.defaultView || null });
     this.settings = { ...DEFAULT_SETTINGS };
     this.tracker = new FocusTracker(api, {
       showFloatingChip: this.settings.showFloatingChip,
@@ -33004,6 +33338,8 @@ class RisuHelperApp {
     this.settings.maxRequestChars = MAX_REQUEST_CHAR_OPTIONS.includes(reqN) ? reqN : DEFAULT_MAX_REQUEST_CHARS;
     this.settings.confirmLargePlan = this.settings.confirmLargePlan !== false;
     this.settings.autoCompactChat = this.settings.autoCompactChat !== false;
+    this.settings.notifyOnComplete = Boolean(this.settings.notifyOnComplete);
+    this.settings.notifySound = this.settings.notifySound !== false;
     const compactN = Number(this.settings.compactThresholdChars);
     this.settings.compactThresholdChars = COMPACT_THRESHOLD_CHAR_OPTIONS.includes(compactN)
       ? compactN
@@ -34397,6 +34733,65 @@ class RisuHelperApp {
     }, 2800);
   }
 
+  _unlockNotificationAudio() {
+    if (this._destroyed || !this.settings.notifyOnComplete || this.settings.notifySound === false) return;
+    this.notifier?.unlockAudio?.();
+  }
+
+  async _notifyLlmComplete(msg, { kind = 'reply', skipPanelToast = false } = {}) {
+    if (this._destroyed || !this.settings.notifyOnComplete) return;
+    const { title, body, toastText } = buildCompletionNoticeText(msg, { kind });
+    if (this.settings.notifySound !== false) {
+      await this.notifier?.playChime?.();
+    }
+    this.notifier?.showBrowserNotification?.({
+      title,
+      body,
+      silent: true,
+      onClick: () => {
+        if (!this._destroyed) this.open().catch(() => {});
+      },
+    });
+    if (!this.isOpen) {
+      await this.tracker?.showHostToast?.(toastText, {
+        onClick: () => {
+          if (!this._destroyed) this.open().catch(() => {});
+        },
+      });
+    } else if (!skipPanelToast) {
+      this.showToast(toastText);
+    }
+  }
+
+  async testCompletionNotification() {
+    this.notifier?.unlockAudio?.();
+    let soundRes = { played: false };
+    if (this.settings.notifySound !== false) {
+      soundRes = (await this.notifier?.playChime?.()) || { played: false };
+    }
+    let perm = this.notifier?.getBrowserPermissionState?.() || 'unsupported';
+    if (perm === 'default') {
+      perm = await this.notifier.requestBrowserPermission();
+    }
+    const browserRes = perm === 'granted'
+      ? this.notifier.showBrowserNotification({
+          title: 'RisuHelper · 알림 테스트',
+          body: 'LLM 응답이 완료되면 이렇게 알려 드립니다.',
+          silent: true,
+          autoCloseMs: 4000,
+        })
+      : { shown: false };
+
+    const parts = [];
+    parts.push(browserRes?.shown ? '브라우저 알림 전송' : '화면 배너 알림');
+    if (this.settings.notifySound !== false) {
+      parts.push(soundRes.played ? '알림음 재생됨' : '오디오 재생 불가');
+    } else {
+      parts.push('무음');
+    }
+    this.showToast(`🔔 테스트 완료 (${parts.join(' · ')})`);
+  }
+
   openImageLightbox(att) {
     const src = att?.base64 || att?.thumbDataUrl || '';
     if (!src) return;
@@ -35222,6 +35617,7 @@ class RisuHelperApp {
       this.showToast(`한 요청은 최대 ${MAX_USER_INPUT_CHARS.toLocaleString()}자까지 전송할 수 있습니다 (현재 ${trimmed.length.toLocaleString()}자).`);
       return;
     }
+    this._unlockNotificationAudio();
     if (!opts.attachments) this.pendingAttachments = [];
     // Sending a new or resent message finalizes any pending tail deletions and closes edit mode.
     this._clearTailRecoveryState({ restore: false });
@@ -35427,6 +35823,7 @@ class RisuHelperApp {
       });
 
       this._applyLoopResultToMessage(assistantMsg, loopResult);
+      assistantMsg._notifyPending = !job.cancelled;
     } catch (err) {
       assistantMsg.streaming = false;
       assistantMsg.progressLabel = '';
@@ -35441,12 +35838,17 @@ class RisuHelperApp {
         assistantMsg.error = rawErr;
       }
     } finally {
+      const shouldNotify = Boolean(assistantMsg._notifyPending);
+      delete assistantMsg._notifyPending;
       if (chunkRenderTimer) clearTimeout(chunkRenderTimer);
       this.busy = false;
       this.currentJob = null;
       await this.syncActiveConversationToStore({ touchTimestamp: true, persistNow: true });
       this.render();
       this.scrollChatToBottom();
+      if (shouldNotify) {
+        await this._notifyLlmComplete(assistantMsg, { kind: 'reply' });
+      }
     }
   }
 
@@ -35539,6 +35941,7 @@ class RisuHelperApp {
 
   async continueLastTurn(msg, { extraCalls = 2 } = {}) {
     if (this.busy || !msg || !msg._continuation) return;
+    this._unlockNotificationAudio();
     const continuation = msg._continuation;
     const nextMax = (Number(continuation.callsUsed) || 1) + extraCalls;
     const prevSnapshot = {
@@ -35644,6 +36047,7 @@ class RisuHelperApp {
         },
       });
       this._applyLoopResultToMessage(msg, loopResult, { preserveApplied: true });
+      msg._notifyPending = !job.cancelled;
     } catch (err) {
       msg.streaming = false;
       msg.progressLabel = '';
@@ -35662,12 +36066,17 @@ class RisuHelperApp {
         this.showToast('이어서 탐색 실패 (기존 답변과 적용 카드를 보존했습니다)');
       }
     } finally {
+      const shouldNotify = Boolean(msg._notifyPending);
+      delete msg._notifyPending;
       if (chunkRenderTimer) clearTimeout(chunkRenderTimer);
       this.busy = false;
       this.currentJob = null;
       await this.syncActiveConversationToStore({ touchTimestamp: true, persistNow: true });
       this.render();
       this.scrollChatToBottom();
+      if (shouldNotify) {
+        await this._notifyLlmComplete(msg, { kind: 'continue_search' });
+      }
     }
   }
 
@@ -35678,6 +36087,7 @@ class RisuHelperApp {
    */
   async continueAssistantOutput(msg) {
     if (this.busy || !msg || msg.role !== 'assistant' || msg.streaming || msg.error) return;
+    this._unlockNotificationAudio();
     const baseRaw = String(msg.rawText || msg.content || '');
     const baseContent = String(msg.content || '');
     if (!baseRaw.trim()) return;
@@ -35853,6 +36263,7 @@ class RisuHelperApp {
         steps: prevMeta.steps || [],
       }, { preserveApplied: true });
       this.showToast(`이어서 ${addStr.length.toLocaleString()}자를 추가했습니다 (총 ${msg.content.length.toLocaleString()}자).`);
+      msg._notifyPending = !job.cancelled;
     } catch (err) {
       msg.streaming = false;
       msg.progressLabel = '';
@@ -35870,12 +36281,17 @@ class RisuHelperApp {
         this.showToast(`이어서 출력 실패 (기존 답변을 보존했습니다): ${msg.continueError}`);
       }
     } finally {
+      const shouldNotify = Boolean(msg._notifyPending);
+      delete msg._notifyPending;
       if (chunkRenderTimer) clearTimeout(chunkRenderTimer);
       this.busy = false;
       this.currentJob = null;
       await this.syncActiveConversationToStore({ touchTimestamp: true, persistNow: true });
       this.render();
       this.scrollChatToBottom();
+      if (shouldNotify) {
+        await this._notifyLlmComplete(msg, { kind: 'continue_reply', skipPanelToast: true });
+      }
     }
   }
 
@@ -37121,6 +37537,75 @@ class RisuHelperApp {
           '대화가 길어지면 이전 대화 자동 요약 (최근 4건 원문 유지)'
         )
       ),
+      (() => {
+        const notifyOn = Boolean(this.settings.notifyOnComplete);
+        const soundOn = this.settings.notifySound !== false;
+        const perm = this.notifier?.getBrowserPermissionState?.() || 'unsupported';
+        const permLabel = perm === 'granted'
+          ? '브라우저 알림 허용됨 · 닫힘 시 화면 배너 병행'
+          : perm === 'denied'
+            ? '브라우저 알림 차단됨 · 화면 배너로 표시'
+            : perm === 'default'
+              ? '켜면 브라우저 알림 권한 요청 (미허용 시 화면 배너로 표시)'
+              : '화면 배너 · 패널 토스트로 알림 표시';
+        return h(doc, 'div', { class: 'rh-field' },
+          h(doc, 'span', {}, 'LLM 응답 완료 알림 (기본 꺼짐)'),
+          h(doc, 'div', { class: 'rh-checks' },
+            h(doc, 'label', {},
+              h(doc, 'input', {
+                type: 'checkbox',
+                'data-setting': 'notifyOnComplete',
+                checked: notifyOn,
+                onchange: async (e) => {
+                  const next = Boolean(e.target.checked);
+                  this.settings.notifyOnComplete = next;
+                  await this.saveSettings();
+                  if (next) {
+                    if (this.settings.notifySound !== false) this.notifier?.unlockAudio?.();
+                    if (this.notifier?.getBrowserPermissionState?.() === 'default') {
+                      await this.notifier.requestBrowserPermission();
+                    }
+                    this.showToast(
+                      this.settings.notifySound !== false
+                        ? '🔔 LLM 응답 완료 알림(알림 + 소리)을 켰습니다.'
+                        : '🔔 LLM 응답 완료 알림(무음)을 켰습니다.'
+                    );
+                  } else {
+                    this.showToast('LLM 응답 완료 알림을 껐습니다.');
+                  }
+                  this.render();
+                },
+              }),
+              'LLM 응답 완료 시 알림 받기 (알림 + 소리)'
+            ),
+            h(doc, 'label', { style: notifyOn ? 'padding-left:18px;' : 'padding-left:18px;opacity:0.55;' },
+              h(doc, 'input', {
+                type: 'checkbox',
+                'data-setting': 'notifySound',
+                checked: soundOn,
+                disabled: !notifyOn,
+                onchange: async (e) => {
+                  this.settings.notifySound = Boolean(e.target.checked);
+                  if (this.settings.notifySound) this.notifier?.unlockAudio?.();
+                  await this.saveSettings();
+                  this.render();
+                },
+              }),
+              '응답 완료 시 알림 소리(차임벨) 함께 재생'
+            )
+          ),
+          h(doc, 'div', { class: 'rh-row', style: 'flex-wrap:wrap;gap:8px;margin-top:4px;align-items:center;' },
+            h(doc, 'button', {
+              class: 'rh-btn',
+              'data-action': 'test-notify',
+              onclick: async () => {
+                await this.testCompletionNotification();
+              },
+            }, '🔔 알림 · 소리 테스트'),
+            h(doc, 'span', { style: 'font-size:11px;color:var(--rh-muted);' }, permLabel)
+          )
+        );
+      })(),
       h(doc, 'div', { class: 'rh-field' },
         h(doc, 'span', {}, 'PC 오른쪽 도킹 설정 (PC 기본 화면 · RisuAI 동시 조작 + 실시간 커서 추적 · mainDom 필요)'),
         h(doc, 'div', { class: 'rh-checks' },
@@ -39328,6 +39813,7 @@ class RisuHelperApp {
     this._unbindQuickAskKeys();
     this._closeConfirm(false, { render: false });
     clearTimeout(this.toastTimer);
+    this.notifier?.dispose?.();
     if (this._undoSaveTimer) {
       await this.flushUndoState();
     }
