@@ -224,7 +224,7 @@ const SKILL_DEFS = [
     triggers: {
       screens: ['settings'],
       targetKinds: ['config'],
-      keywords: /전역\s*설정|리스\s*설정|설정(?:값|을|이|은|\s*진단|\s*변경|\s*수정|\s*바꿔|\s*올려|\s*내려|\s*알려)|컨피그|config|temperature|템퍼러처|온도|창의성|maxResponse|최대\s*(?:응답|토큰)|(?:응답|출력)\s*길이|maxContext|최대\s*컨텍스트|컨텍스트\s*(?:크기|토큰)|페널티|penalty|customCSS|커스텀\s*css|guiHTML|채팅\s*html|테마|theme|줄\s*간격|lineHeight|전역\s*모듈|모듈\s*(?:활성|켜|끄|비활성)|enabledModules|보조\s*모델|seperateModels/i,
+      keywords: /전역\s*설정|리스\s*설정|설정(?:값|을|이|은|\s*진단|\s*변경|\s*수정|\s*바꿔|\s*올려|\s*내려|\s*알려)|컨피그|config|temperature|템퍼러처|온도|창의성|maxResponse|최대\s*(?:응답|토큰)|(?:응답|출력)\s*길이|maxContext|최대\s*컨텍스트|컨텍스트\s*(?:크기|토큰)|페널티|penalty|customCSS|커스텀\s*css|guiHTML|채팅\s*html|테마|theme|aurora|오로라|줄\s*간격|lineHeight|전역\s*모듈|모듈\s*(?:활성|켜|끄|비활성)|enabledModules|보조\s*모델|seperateModels/i,
       contextKeys: ['attachedFetchLog'],
       freeTalkSchemaBaseline: true,
     },
@@ -401,7 +401,7 @@ const SKILL_DEFS = [
     },
     knowledge: ['assets_repair'],
     rules: [
-      'SVG/텍스트 에셋 등록·기존 에셋 연결·오타 이름 변경·원본 RisuAI 인레이 등록에는 `register_asset`을, 캐릭터 순서 복구(`checkCharOrder`)·고아 로어북·누락 chat.id·깨진 정규식 플래그 일괄 수리에는 `repair_workspace`를 사용하세요.',
+      'SVG/텍스트 에셋·기존 연결·이름 변경·인레이(원본·PocketRisu v1.18+)에는 `register_asset`을, `checkCharOrder`·고아 로어북·누락 chat.id·깨진 정규식 플래그 수리에는 `repair_workspace`를 사용하세요.',
     ],
     schemas: [
       '- 에셋·인레이 등록/수정: {"action":"register_asset","title":"설명","mode":"character_asset|module_asset|inlay|bind_asset|rename_asset","name":"badge","content":"<svg ...>...</svg>","ext":"svg","targetField":"additionalAssets"}',

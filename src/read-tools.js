@@ -1554,6 +1554,7 @@ async function runInspectAssets(adapter, args) {
           ext: inlay.ext || '',
           width: inlay.width ?? null,
           height: inlay.height ?? null,
+          ...(typeof inlay.created === 'number' ? { created: inlay.created } : {}),
         } : { id, exists: false });
       } catch (err) {
         inlayChecks.push({ id, exists: false, error: err?.message || String(err) });

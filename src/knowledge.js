@@ -80,7 +80,7 @@ const KNOWLEDGE_SECTIONS = {
   - maxContext: 모델에 보낼 최대 컨텍스트 토큰 수
   - maxResponse: AI 한 번의 응답 최대 출력 토큰 수
   - frequencyPenalty / PresensePenalty: 반복 억제 페널티 (RisuAI 원본 키 철자가 'PresensePenalty'임에 주의)
-  - theme / textTheme / colorSchemeName / lineHeight: UI 테마 및 가독성
+  - theme / textTheme / colorSchemeName / lineHeight: UI 테마(\`waifu\`/\`mobilechat\`/\`aurora\`/\`customHTML\` 등)·가독성
   - customCSS / guiHTML: 디스플레이 설정의 커스텀 CSS 및 채팅 HTML(theme === 'customHTML'일 때 적용; CSS 문제 시 Ctrl+. 로 토글)
   - enabledModules / moduleIntergration: 전역 활성화 모듈 ID 목록 및 모듈 통합 문자열
   - seperateModels / seperateModelsForAxModels: 보조 작업별 별도 모델 설정
@@ -110,11 +110,11 @@ const KNOWLEDGE_SECTIONS = {
   - \`tags\`: 캐릭터 태그 문자열 배열. 부분 추가/제거는 \`addTags\`/\`removeTags\` 사용.`,
 
   theme_hud: `[테마 · 스타일 · 채팅 HUD 패널]
-- \`update_theme\`: 색상 스킴 프리셋(\`colorSchemeName\`), 커스텀 색상(\`colorScheme\`, 10키 자동 병합), 텍스트 테마 프리셋(\`textThemeName\`: \`standard\`/\`highcontrast\`), 커스텀 텍스트 색상(\`customTextTheme\`, 6키 자동 병합), \`customCSS\`/\`guiHTML\`을 즉시 반영하며 원클릭 되돌리기를 지원합니다.
+- \`update_theme\`: 색상 스킴(\`colorSchemeName\`/\`colorScheme\` 10키 병합), 텍스트 테마(\`textThemeName\`: \`standard\`/\`highcontrast\`, \`customTextTheme\` 6키 병합), \`customCSS\`/\`guiHTML\` 반영·되돌리기(UI 레이아웃 \`aurora\` 등 전환은 \`update_config.theme\`).
 - \`set_chat_panel\`: 채팅 화면에 정화된 HTML/CSS/CBS 라이브 HUD 패널을 띄우거나(\`html\`) 닫습니다(\`clear: true\`). 보안상 \`<script>\`·\`<iframe>\`·이벤트 핸들러는 자동 제거됩니다.`,
 
   assets_repair: `[에셋 · 인레이 · 워크스페이스 건강검진 수리]
-- \`register_asset\`: SVG·텍스트 기반 에셋(\`character_asset\`/\`module_asset\`), 기존 에셋 연결(\`bind_asset\`), 오타 이름 수정(\`rename_asset\`), 원본 RisuAI 전용 인레이(\`inlay\`, PocketRisu 등 포크에서는 자동 차단)를 안전하게 등록합니다. 바이너리 원문은 생성하지 마세요.
+- \`register_asset\`: SVG·텍스트 에셋(\`character_asset\`/\`module_asset\`), 기존 연결(\`bind_asset\`), 이름 수정(\`rename_asset\`), 인레이(\`inlay\`, 원본·PocketRisu v1.18+ 지원)를 등록합니다. 바이너리 원문 생성 금지.
 - \`repair_workspace\`: \`checkCharOrder\`(캐릭터 순서 정합성 복구), 고아 로어북 루트 복구(\`fixOrphanLore\`), 누락된 \`chat.id\` UUID 부여(\`fixMissingChatIds\`), 깨진 정규식 플래그 정화(\`fixRegexFlags\`)를 원클릭으로 수리합니다.`,
 
   chat_advanced: `[채팅 메시지 · Hypa/Supa 메모리 · 채팅 폴더]
@@ -137,7 +137,7 @@ const KNOWLEDGE_SECTIONS = {
 
   risunest_native: `[RisuNest 전용 네이티브 대화 패치 · 조회]
 - RisuNest에서는 \`list_items\`/\`read_chat\`이 \`queryCharacters\`/\`queryConversations\`/\`queryConversationMessages\` 페이지네이션 고속 경로를 우선 사용합니다.
-- \`patch_risunest_conversation\`: \`risunestReadConversationContext\`로 현재 리비전·값을 확인한 뒤 \`risunestPatchConversation\`으로 대화 메시지(\`messages[]\`)와 채팅 변수(\`chatVariables\`)를 원자적·낙관적 잠금(\`mutationId\`/\`expected\`)으로 정밀 패치합니다.`,
+- \`patch_risunest_conversation\`: \`risunestReadConversationContext\`로 현재 상태를 확인한 뒤 \`risunestPatchConversation\`으로 메시지(\`messages[]\`)·변수(\`chatVariables\`)를 \`mutationId\`/\`messageId\` 기반으로 원자 패치합니다.`,
 
   dusk_interop: `[Dusk Atelier DA Interop v1 (v2.3.0 · 장기기억 1.0.0 호환 — read_dusk · control_dusk)]
 - \`read_dusk\`: 읽기 전용(\`kind:"read"\`) 조회(\`method\` 생략 시 전체 메서드·애드온 목록 반환; 본체 \`dusk.info\`/\`dusk.addons\`/\`memory.current\`/\`index\`/\`folder\`/\`storage.keys\`/\`get\`/\`lore.settings\`, 장기기억 \`memory.people\`/\`wiki\`/\`scenes\`/\`search\`/\`health\`/\`candidates\`/\`settings\`/\`status\` 등 — 채팅별 기억 끄기·버릇 교정·장르 로어·캐시 설정도 \`memory.index\`/\`memory.settings\`/\`storage.get\`으로 조회 가능).

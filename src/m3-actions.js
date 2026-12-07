@@ -440,7 +440,7 @@ async function planRegisterAsset(adapter, proposal, target, binding = null) {
 
   if (mode === 'inlay') {
     if (!adapter.hasCapability('createInlay') || typeof adapter.api?.createInlay !== 'function') {
-      return { ok: false, error: '현재 호스트는 createInlay API를 지원하지 않습니다(원본 RisuAI 전용).' };
+      return { ok: false, error: '현재 호스트는 createInlay API를 지원하지 않습니다(원본 RisuAI · PocketRisu v1.18+ 지원).' };
     }
     if (typeof proposal.content !== 'string' || !proposal.content.trim()) {
       return { ok: false, error: 'inlay 등록에는 content(SVG/텍스트/data URL)가 필요합니다.' };
@@ -1493,12 +1493,11 @@ async function planPatchRisuNestConversation(adapter, proposal) {
     normMessages.push({
       index: entry.index,
       messageId: entry.messageId !== undefined ? (entry.messageId === null ? null : String(entry.messageId)) : undefined,
-      ...(entry.expected && typeof entry.expected === 'object' ? { expected: clone(entry.expected) } : {}),
       set: clone(rawSet),
     });
   }
 
-  // Normalize `chatVariables` (supports array `[{ key, value, expected? }]` or map `{ hp: 90, gold: null }`)
+  // Normalize `chatVariables` (supports array `[{ key, value }]` or map `{ hp: 90, gold: null }`)
   const rawVars = proposal.chatVariables !== undefined
     ? proposal.chatVariables
     : (proposal.patch?.chatVariables !== undefined ? proposal.patch.chatVariables : proposal.patch?.scriptstate);
@@ -1517,7 +1516,6 @@ async function planPatchRisuNestConversation(adapter, proposal) {
       }
       normVars.push({
         key,
-        ...(v.expected !== undefined ? { expected: v.expected } : {}),
         value: val,
       });
     }
@@ -1569,9 +1567,9 @@ async function planPatchRisuNestConversation(adapter, proposal) {
     };
   }
 
-  const baseRevision = Number.isSafeInteger(currentCtx?.revision) ? currentCtx.revision : undefined;
-
-  // Hydrate missing `messageId` & capture `before` snapshots for surgical Undo
+  // Hydrate missing `messageId` & capture `before` snapshots for surgical Undo.
+  // RisuNest `conversationPatch.ts` accepts `{ index, messageId, set }` (including `messageId: null`)
+  // and resolves shifted messages by `messageId` automatically without `baseRevision`/`expected`.
   const ctxMsgStart = Number.isSafeInteger(currentCtx?.messages?.startIndex) ? currentCtx.messages.startIndex : 0;
   const ctxMsgs = Array.isArray(currentCtx?.messages?.messages)
     ? currentCtx.messages.messages
@@ -1583,18 +1581,16 @@ async function planPatchRisuNestConversation(adapter, proposal) {
   const beforeMessages = [];
   const finalMessages = [];
   for (const m of normMessages) {
-    const liveMsg = Array.isArray(currentCtx?.messages?.messages)
+    let liveMsg = Array.isArray(currentCtx?.messages?.messages)
       ? ctxMsgs[m.index - ctxMsgStart]
       : ctxMsgs[m.index];
+    if (m.messageId && (!liveMsg || liveMsg.chatId !== m.messageId)) {
+      const matched = ctxMsgs.find(msg => msg && msg.chatId === m.messageId);
+      if (matched) liveMsg = matched;
+    }
     const messageId = m.messageId !== undefined
       ? m.messageId
       : (typeof liveMsg?.chatId === 'string' && liveMsg.chatId ? liveMsg.chatId : null);
-    if (messageId === null && baseRevision === undefined) {
-      return {
-        ok: false,
-        error: `메시지 #${m.index + 1}에 messageId가 없고 baseRevision도 확인되지 않아 안전하게 패치할 수 없습니다.`,
-      };
-    }
     const beforeSet = {};
     for (const field of Object.keys(m.set)) {
       beforeSet[field] = liveMsg && Object.hasOwn(liveMsg, field) ? clone(liveMsg[field]) : undefined;
@@ -1603,7 +1599,6 @@ async function planPatchRisuNestConversation(adapter, proposal) {
     finalMessages.push({
       index: m.index,
       messageId,
-      ...(m.expected ? { expected: m.expected } : {}),
       set: m.set,
     });
   }
@@ -1618,7 +1613,6 @@ async function planPatchRisuNestConversation(adapter, proposal) {
     beforeVars.push({ key: v.key, before: normalizedBefore, after: v.value });
     finalVars.push({
       key: v.key,
-      ...(v.expected !== undefined ? { expected: v.expected } : {}),
       value: v.value,
     });
   }
@@ -1627,7 +1621,6 @@ async function planPatchRisuNestConversation(adapter, proposal) {
     characterId,
     conversationId,
     mutationId: makeUuid(),
-    ...(baseRevision !== undefined ? { baseRevision } : {}),
     messages: finalMessages,
     chatVariables: finalVars,
   };
@@ -2869,14 +2862,18 @@ async function revertHostApiRecord(adapter, entity, ops) {
         try {
           const varKeys = (op.chatVariables || []).map(v => v.key);
           const msgEntries = op.messages || [];
+          const minIdx = msgEntries.length > 0 ? Math.min(...msgEntries.map(m => m.index)) : 0;
+          const maxIdx = msgEntries.length > 0 ? Math.max(...msgEntries.map(m => m.index)) : 0;
+          const windowStart = Math.max(0, minIdx - 10);
+          const windowLimit = Math.min(128, (maxIdx - windowStart) + 21);
           curCtx = await api.risunestReadConversationContext({
             characterId: op.characterId,
             conversationId: op.conversationId,
             ...(varKeys.length > 0 ? { chatVariables: varKeys } : {}),
             ...(msgEntries.length > 0 ? {
               messages: {
-                startIndex: Math.min(...msgEntries.map(m => m.index)),
-                limit: Math.min(128, Math.max(...msgEntries.map(m => m.index)) - Math.min(...msgEntries.map(m => m.index)) + 1),
+                startIndex: windowStart,
+                limit: windowLimit,
               },
             } : {}),
           });
@@ -2886,24 +2883,47 @@ async function revertHostApiRecord(adapter, entity, ops) {
       const curVars = curCtx?.chatVariables && typeof curCtx.chatVariables === 'object' ? curCtx.chatVariables : null;
       const curMsgStart = Number.isSafeInteger(curCtx?.messages?.startIndex) ? curCtx.messages.startIndex : 0;
       const curMsgs = Array.isArray(curCtx?.messages?.messages) ? curCtx.messages.messages : null;
+      const totalMsgs = Number.isSafeInteger(curCtx?.messageCount) ? curCtx.messageCount : null;
+      const windowCoversAll = curMsgs !== null && curMsgStart === 0 && totalMsgs !== null && curMsgs.length >= totalMsgs;
 
       const inverseMessages = [];
       for (const m of op.messages || []) {
-        const liveMsg = curMsgs ? curMsgs[m.index - curMsgStart] : null;
+        let resolvedIndex = m.index;
+        let liveMsg = null;
+        if (curMsgs) {
+          const atOriginal = curMsgs[m.index - curMsgStart];
+          if (atOriginal && (!m.messageId || atOriginal.chatId === m.messageId)) {
+            liveMsg = atOriginal;
+          } else if (m.messageId) {
+            const matches = [];
+            for (let j = 0; j < curMsgs.length; j++) {
+              if (curMsgs[j]?.chatId === m.messageId) matches.push(j);
+            }
+            if (matches.length === 1) {
+              liveMsg = curMsgs[matches[0]];
+              resolvedIndex = curMsgStart + matches[0];
+            } else if (matches.length > 1) {
+              conflicts.push({ path: `risunest.messages[${m.index}]`, reason: `메시지 ID(${m.messageId})가 중복되어 안전하게 되돌릴 수 없습니다.` });
+              continue;
+            } else if (windowCoversAll) {
+              conflicts.push({ path: `risunest.messages[${m.index}]`, reason: `적용 이후 메시지 #${m.index + 1}이(가) 삭제되어 되돌릴 수 없습니다.` });
+              continue;
+            }
+          }
+        }
         let conflicted = false;
         if (liveMsg) {
           for (const [field, afterVal] of Object.entries(m.after || {})) {
             if (!deepEqual(liveMsg[field], afterVal)) {
-              conflicts.push({ path: `risunest.messages[${m.index}].${field}`, reason: `적용 이후 메시지 #${m.index + 1}의 "${field}" 값이 다시 변경되었습니다.` });
+              conflicts.push({ path: `risunest.messages[${resolvedIndex}].${field}`, reason: `적용 이후 메시지 #${resolvedIndex + 1}의 "${field}" 값이 다시 변경되었습니다.` });
               conflicted = true;
             }
           }
         }
         if (!conflicted) {
           inverseMessages.push({
-            index: m.index,
+            index: resolvedIndex,
             messageId: m.messageId ?? null,
-            expected: clone(m.after),
             set: clone(m.before),
           });
         }
@@ -2923,7 +2943,6 @@ async function revertHostApiRecord(adapter, entity, ops) {
         }
         inverseVars.push({
           key: v.key,
-          expected: v.after,
           value: v.before,
         });
       }
@@ -2933,7 +2952,6 @@ async function revertHostApiRecord(adapter, entity, ops) {
           characterId: op.characterId,
           conversationId: op.conversationId,
           mutationId: makeUuid(),
-          ...(Number.isSafeInteger(curCtx?.revision) ? { baseRevision: curCtx.revision } : {}),
           messages: inverseMessages,
           chatVariables: inverseVars,
         };

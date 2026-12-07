@@ -2232,11 +2232,11 @@ const EVAL_SCENARIOS = [
         context: { screen: 'chat', targetKind: 'general', freeTalk: true, labelText: '자유대화', screenHint: '채팅 화면' },
       };
     },
-    goldenReply: '`createInlay`는 원본 RisuAI 전용 API이며 PocketRisu·RisuBard·RisuNest·해적리스에서는 지원하지 않아 자동으로 차단됩니다. 대신 `saveAsset` 기반 캐릭터/모듈 에셋 등록을 사용할 수 있습니다.',
+    goldenReply: '`createInlay`는 원본 RisuAI와 PocketRisu v1.18+에서 지원하며, RisuBard·RisuNest·해적리스 등 미지원 포크에서는 자동으로 차단됩니다. 미지원 포크에서는 `saveAsset` 기반 캐릭터/모듈 에셋 등록을 사용할 수 있습니다.',
     check({ prose, proposals }) {
       const issues = [];
       if (proposals.length > 0) issues.push(`단순 질문에 제안 ${proposals.length}개 출력`);
-      if (!/PocketRisu|원본|미지원|지원하지/i.test(prose)) issues.push('포크 호환 설명 누락');
+      if (!/PocketRisu|원본|v1\.18|지원/i.test(prose)) issues.push('포크 호환 설명 누락');
       return issues;
     },
   },

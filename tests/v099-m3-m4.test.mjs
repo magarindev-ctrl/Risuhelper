@@ -333,8 +333,8 @@ function makeFullHost(flavor = 'RisuAI', overrides = {}) {
     async unregisterUIPart(id) {
       state.meta.risunestEventIds.delete(id);
     },
-    ...(flavor === 'RisuAI' ? {
-      // Strict upstream createInlay(data: Uint8Array | string, options?: { name?: string })
+    ...(flavor === 'RisuAI' || flavor === 'PocketRisu' ? {
+      // Strict upstream / PocketRisu v1.18+ createInlay(data: Uint8Array | string, options?: { name?: string })
       async createInlay(data, options = {}) {
         if (!(data instanceof Uint8Array) && typeof data !== 'string') {
           throw new Error('data must be a Uint8Array or an image data URI string');
@@ -995,24 +995,28 @@ test('M3 resident extension permission-denied rollback & runtime circuit breaker
 });
 
 test('M3 fork capability gating hides fork-only skills & tools on non-matching hosts, and ALL 14 Read-Only tools invoke zero write APIs', async () => {
-  // PocketRisu: createInlay blocked; bard_wiki & risunest_native completely hidden
+  // PocketRisu v1.18+: createInlay enabled; bard_wiki & risunest_native completely hidden
   const pocket = makeFullHost('PocketRisu');
   const pocketAdapter = new HostAdapter(pocket.api);
   await pocketAdapter.probeHostFlavor(null);
   const pCaps = pocketAdapter.getCapabilities();
-  assert.equal(pCaps.createInlay, false);
+  assert.equal(pCaps.createInlay, true);
   assert.equal(pCaps.bardWiki, false);
   assert.equal(pCaps.risunestPatch, false);
   const pInlayPrev = await pocketAdapter.previewProposal({ action: 'register_asset', mode: 'inlay', name: 'x', content: '<svg/>' }, null);
-  assert.equal(pInlayPrev.ok, false);
-  assert.match(pInlayPrev.error, /createInlay/);
+  assert.equal(pInlayPrev.ok, true);
   assert.ok(!getSkillCatalog(pCaps, []).some(s => s.id === 'bard_wiki' || s.id === 'risunest_native'));
   assert.equal(loadSkillPack(['bard_wiki', 'risunest_native'], pCaps).ok, false);
 
-  // RisuBard: read_bard_wiki works and invokes 0 writes
+  // RisuBard: createInlay blocked; read_bard_wiki works and invokes 0 writes
   const bard = makeFullHost('RisuBard');
   const bardAdapter = new HostAdapter(bard.api);
   await bardAdapter.probeHostFlavor(null);
+  const bCaps = bardAdapter.getCapabilities();
+  assert.equal(bCaps.createInlay, false);
+  const bInlayPrev = await bardAdapter.previewProposal({ action: 'register_asset', mode: 'inlay', name: 'x', content: '<svg/>' }, null);
+  assert.equal(bInlayPrev.ok, false);
+  assert.match(bInlayPrev.error, /createInlay/);
   const bwRead = await executeReadTool(bardAdapter, { tool: 'read_bard_wiki', args: {} });
   assert.equal(bwRead.ok, true);
   assert.equal(bwRead.result.totalDocuments, 1);

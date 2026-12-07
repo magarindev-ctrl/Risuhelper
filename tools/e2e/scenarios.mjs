@@ -311,9 +311,34 @@ const E2E_SCENARIOS = [
     },
   },
   {
-    id: 'm3-pocketrisu-inlay-guard',
-    title: 'M3 PocketRisu에서 createInlay 제안 안전 차단 확인',
+    id: 'm3-pocketrisu-inlay',
+    title: 'M3 PocketRisu v1.18+ createInlay 인레이 등록 지원 확인',
     onlyHosts: ['pocketrisu'],
+    requiresLLM: true,
+    prompt: '인레이 하나 등록해 줘',
+    scriptedReplies: [
+      proposalBlock({
+        action: 'register_asset',
+        title: 'PocketRisu 인레이 등록',
+        mode: 'inlay',
+        name: 'pocket-inlay',
+        content: '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"></svg>',
+      }),
+    ],
+    async verify({ ui, state, assert }) {
+      await ui.click(/^적용$/);
+      assert.ok(
+        Array.isArray(state.hostMeta.createdInlays) &&
+        state.hostMeta.createdInlays.some(x => x.id === 'inlay_pocket-inlay'),
+        'PocketRisu createInlay host handler must be invoked'
+      );
+      assert.match(ui.bodyText(), /되돌리기 \(1\)/);
+    },
+  },
+  {
+    id: 'm3-risubard-inlay-guard',
+    title: 'M3 미지원 포크(RisuBard)에서 createInlay 제안 안전 차단 확인',
+    onlyHosts: ['risubard'],
     requiresLLM: true,
     prompt: '인레이 하나 등록해 줘',
     scriptedReplies: [
@@ -324,7 +349,7 @@ const E2E_SCENARIOS = [
         name: 'test-inlay',
         content: '<svg></svg>',
       }),
-      'PocketRisu에서는 createInlay를 지원하지 않아 안내만 드립니다.',
+      'RisuBard에서는 createInlay를 지원하지 않아 안내만 드립니다.',
     ],
     async verify({ ui, assert }) {
       assert.match(ui.bodyText(), /createInlay/);

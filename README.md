@@ -73,7 +73,7 @@ RisuAI 및 공개 포크(`PocketRisu`, `RisuBard`, `HaejeokRisuai`, `RisuNest`, 
   - `.risup` / `.risupreset` / `.json` / `.preset` 파일을 외부 의존성 없이 순수 WebCrypto·`DecompressionStream`·MessagePack·RPack으로 복호화해 가져옵니다(본체 프리셋은 변경하지 않음).
   - 프리셋 **블록 활성/편집**, 프리셋+모듈 통합 **토글 설정**(스크롤 위치 유지), 호스트 **설치 모듈 선택 연동**(로어북 포함/조건 완화/미지원 처리 제외), 그리고 실제 LLM에 전송되는 최종 메시지 배열을 미리 보는 **전송 미리보기**를 제공합니다.
 - **6대 호스트 호환 (`RisuAI` · `PocketRisu` · `RisuBard` · `RisuNest` · `HaejeokRisuai` · `RisuAI-Hardened`)**
-  - `PocketRisu`의 미열람 채팅 `_placeholder` 자동 하이드레이션 및 `createInlay` 게이팅
+  - `PocketRisu`의 미열람 채팅 `_placeholder` 자동 하이드레이션, `createInlay` 지원(v1.18+) 및 `dbWrite` 사전 권한 요청
   - `RisuBard`의 `bardWiki.*`(`contentHash` 충돌 검사·`markdown`·등급 `0~9`·문서별 컨텍스트 모드) 네이티브 지원
   - `RisuNest`의 `queryCharacters`/`queryConversations`/`queryConversationMessages` 고속 경로, `risunestPatchConversation` 원자 패치, `MessageButtonTarget` 말풍선 편집 버튼, `setDatabaseLite({ characters })` 차단 회피
   - 원본/`PocketRisu`/`RisuBard`의 현재 선택 전역 페르소나 미동기화 안내 및 `bindedPersona` 즉시 반영 옵션
@@ -125,9 +125,9 @@ RisuAI 및 공개 포크(`PocketRisu`, `RisuBard`, `HaejeokRisuai`, `RisuNest`, 
 
 - `mainDom` (선택): 커서·입력칸 자동 감지, 플로팅 버튼, 오른쪽 도킹 (거부 시 수동 대상 선택으로 동작)
 - `db` (선택): 페르소나·모듈·허용 설정 조회, 새 캐릭터/모듈 생성, 다른 캐릭터 포팅 및 프리셋 모듈 연동
-- `dbWrite` (원본 RisuAI): 수정·생성·삭제 제안의 **적용** 클릭 시 요청
+- `dbWrite` (원본 RisuAI · PocketRisu v1.18+ · RisuNest): 수정·생성·삭제 제안의 **적용** / **되돌리기** 클릭 시 사전 요청
 - `fetchLogs` (선택): **`☰ › 🔍 최근 요청 로그 첨부`** 버튼을 사용자가 직접 눌렀을 때만 최근 로그 1건 조회
-- `replacer` / `inlay` / `bardWikiWrite` (선택): 해당 승인형 확장(`body_intercepter`), 원본 인레이(`createInlay`), RisuBard BardWiki 쓰기를 사용자가 직접 승인할 때만 호스트가 요청
+- `replacer` / `inlay` / `bardWikiWrite` (선택): 해당 승인형 확장(`body_intercepter`), 인레이(`createInlay`, 원본 RisuAI · PocketRisu v1.18+), RisuBard BardWiki 쓰기를 사용자가 직접 승인할 때만 호스트가 요청
 
 ## 개발 및 검증
 

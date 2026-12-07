@@ -1125,9 +1125,12 @@ async function inspectFocusedElement(rootDoc, options = {}) {
     let moduleScopeCandidate = null;
     let moduleH2Node = null;
     let loreItemNode = null;
-    // Check the focused element itself first (DefaultChatScreen puts `text-input-area` directly on <textarea>)
+    // Check the focused element itself first (DefaultChatScreen puts `text-input-area` directly on <textarea>;
+    // RisuBard inline message editing sets `data-inline-editing` + `contenteditable="true"`).
     let isChatInput = isChatElementAttrs(attrs);
-    let isChatMessageEdit = String(attrs.class || '').includes('message-edit-area');
+    let isChatMessageEdit =
+      String(attrs.class || '').includes('message-edit-area') ||
+      attrs['data-inline-editing'] !== undefined;
 
     // Walk up ancestors (bounded to 12 hops; child scans stay strictly bounded to close containers)
     let cur = el;
@@ -1170,7 +1173,10 @@ async function inspectFocusedElement(rootDoc, options = {}) {
         }
       }
 
-      if (!isChatMessageEdit && String(pAttrs.class || '').split(/\s+/).includes('risu-chat')) {
+      if (
+        !isChatMessageEdit &&
+        (pAttrs['data-inline-editing'] !== undefined || String(pAttrs.class || '').split(/\s+/).includes('risu-chat'))
+      ) {
         isChatMessageEdit = true;
       }
 

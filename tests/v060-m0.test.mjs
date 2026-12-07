@@ -218,23 +218,27 @@ test('probeHostCapabilities distinguishes upstream RisuAI vs PocketRisu, RisuBar
 
   const upstream = await probeHostCapabilities(proxyNoRuntime, makeTitleDoc('RisuAI'));
   assert.equal(upstream.name, 'RisuAI');
-  assert.equal(upstream.capabilities.createInlay, true, 'only upstream RisuAI supports createInlay');
+  assert.equal(upstream.capabilities.createInlay, true, 'upstream RisuAI supports createInlay');
+  assert.equal(upstream.capabilities.dbWritePermission, true);
   assert.equal(upstream.capabilities.bardWiki, false);
 
   const pocket = await probeHostCapabilities(proxyNoRuntime, makeTitleDoc('PocketRisu'));
   assert.equal(pocket.name, 'PocketRisu');
-  assert.equal(pocket.capabilities.createInlay, false);
+  assert.equal(pocket.capabilities.createInlay, true, 'PocketRisu v1.18+ supports createInlay');
+  assert.equal(pocket.capabilities.dbWritePermission, true);
   assert.equal(pocket.capabilities.lazyChats, true);
 
   const bard = await probeHostCapabilities(proxyNoRuntime, makeTitleDoc('RisuBard'));
   assert.equal(bard.name, 'RisuBard');
   assert.equal(bard.capabilities.bardWiki, true);
   assert.equal(bard.capabilities.createInlay, false);
+  assert.equal(bard.capabilities.dbWritePermission, false);
 
   const haejeok = await probeHostCapabilities(proxyNoRuntime, makeTitleDoc('해적 RisuAI'));
   assert.equal(haejeok.name, 'HaejeokRisuai');
   assert.equal(haejeok.activePersonaAutoSyncs, true);
   assert.equal(haejeok.capabilities.createInlay, false);
+  assert.equal(haejeok.capabilities.dbWritePermission, false);
 
   // Non-Proxy Hardened mock: core DB/character APIs exist, modern LLM/CBS/sendChat absent
   const hardenedApi = {
@@ -246,6 +250,7 @@ test('probeHostCapabilities distinguishes upstream RisuAI vs PocketRisu, RisuBar
   assert.equal(hardened.name, 'RisuAI-Hardened');
   assert.equal(hardened.capabilities.getCharacterFromIndex, true);
   assert.equal(hardened.capabilities.runLLMModel, false);
+  assert.equal(hardened.capabilities.dbWritePermission, false);
   assert.equal(hardened.capabilities.sendChat, false);
   assert.equal(hardened.capabilities.parseRisuChat, false);
 

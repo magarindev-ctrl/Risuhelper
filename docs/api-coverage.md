@@ -69,7 +69,7 @@
 | `changeTextTheme` | 전역 테마 | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | **지원 (`1.0.0`)** — `update_theme` (`standard`/`highcontrast`) + Undo |
 | `setCustomTextTheme` | 전역 테마 | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | **지원 (`1.0.0`)** — `update_theme` 6개 필수 키 자동 병합 + Undo |
 | `saveAsset` | 에셋 등록 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | **지원 (`1.0.0`)** — `register_asset` (`saveAsset(Uint8Array)` 1인자 + Undo) |
-| `createInlay` | 인레이 등록 | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | **지원 (`1.0.0`)** — `register_asset(inlay)` (`createInlay(Uint8Array, { name })` · 원본 전용 게이팅) |
+| `createInlay` | 인레이 등록 | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ | **지원 (`1.0.0`, PocketRisu v1.18+ 해금 `1.3.5`)** — `register_asset(inlay)` (`createInlay(Uint8Array, { name })` · 지원 호스트 게이팅) |
 | `checkCharOrder` | 캐릭터 정렬 복구 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | **지원 (`1.0.0`)** — `repair_workspace` 일괄 수리 카드 + Undo |
 | `setChatPanel` | 채팅 화면 HUD | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | **지원 (`1.0.0`)** — `set_chat_panel` HTML/CBS 보안 정화 HUD + 원클릭 닫기·Undo |
 
@@ -94,7 +94,7 @@
 | `log` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 내부 진단 로그 |
 | `getArg` / `getArgument` / `setArg` / `setArgument` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 플러그인 인자 읽기/쓰기 |
 | `alert` / `alertConfirm` / `alertError` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 패널 외부 보조 알림(주 확인은 패널 내 `.rh-modal`) |
-| `requestPluginPermission` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 기능 활성화 시 사용자 권한 안내 |
+| `requestPluginPermission` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 쓰기/되돌리기 전 `dbWrite` 사전 요청(원본·PocketRisu v1.18+·RisuNest) 및 거절 차단 |
 
 ### ⑥ 보안상 의도적 미지원 (5개 — LLM 미노출)
 
@@ -119,7 +119,7 @@
 | **RisuBard** | `bardWiki.trashDocument` (`_trashBardWikiDocument`) | 현재 스코프 | **지원 (`1.0.0`)** — `manage_bard_wiki` 확인 창 + Undo |
 | **RisuNest** | `queryCharacters` | 전역 (페이지네이션) | **지원 (`0.6.0`)** — `readCharacterCatalog` 고속 경로 |
 | **RisuNest** | `queryConversations` / `queryConversationMessages` | 임의 캐릭터·채팅 | **지원 (`1.0.0`)** — `PluginConversationQuery`/`MessageQuery` (`characterId`/`conversationId`/`.messages`) 고속 경로 |
-| **RisuNest** | `risunestReadConversationContext` / `risunestPatchConversation` | 임의 채팅 패치 | **지원 (`1.0.0`)** — `patch_risunest_conversation` (`ConversationPatchRequest`: `messages` + `chatVariables` 원자 패치 + `expected` 충돌 감지 Undo) |
+| **RisuNest** | `risunestReadConversationContext` / `risunestPatchConversation` | 임의 채팅 패치 | **지원 (`1.0.0`, 계약 정렬 `1.3.5`)** — `patch_risunest_conversation` (`ConversationPatchRequest`: `messages` + `chatVariables` 원자 패치 · `messageId` 이동 추적 + 클라이언트 충돌 감지 Undo) |
 | **RisuNest** | `risunestListHostTools` / `risunestCallHostTool` | 호스트 툴 | **지원 (`1.0.0`)** — `inspect_host_tools` 읽기 전용 목록 조회(자동 쓰기 차단) |
 | **RisuNest** | `risunestOnChatView` / `risunestOnGenerationEnd` | 라이프사이클 | **지원 (`1.0.0`)** — `{ id }` 반환값 `unregisterUIPart(id)` 완전 정리 |
 | **RisuNest** | `registerButton` (`MessageButtonTarget`) | 메시지별 버튼 | **지원 (`1.0.0`)** — 말풍선 원클릭 RisuHelper 편집 버튼 |

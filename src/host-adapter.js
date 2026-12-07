@@ -1114,8 +1114,48 @@ function resolveModuleIndex(modules, target, preferredModuleId = null) {
 const MODULE_UNCERTAIN_ERROR =
   '어느 모듈을 편집 중인지 자동으로 확정하지 못했습니다. 상단의 모듈 선택기에서 대상 모듈을 직접 선택한 뒤 다시 요청해 주세요.';
 
+const DB_WRITE_DENIED_ERROR =
+  '데이터 저장 권한(dbWrite)이 거부되어 변경 사항을 적용할 수 없습니다. 호스트의 플러그인 권한 설정에서 쓰기 권한을 허용한 뒤 다시 시도해 주세요.';
+
 function isUncertainModuleMatch(matchedBy) {
   return matchedBy === 'fallback' || matchedBy === 'ambiguous';
+}
+
+function isPocketRisuDbWriteWaitedError(err) {
+  return Boolean(err && /dbWrite permission was just granted/i.test(String(err.message || err)));
+}
+
+function isUnsupportedPermissionError(err) {
+  if (!err) return false;
+  if (isMissingMethodError(err) || err instanceof TypeError) return true;
+  return /cannot read propert|undefined.*replace|not a function/i.test(String(err.message || err));
+}
+
+function proposalRequiresDbWrite(proposal) {
+  if (!proposal || typeof proposal !== 'object') return false;
+  switch (proposal.action) {
+    case 'set_chat_panel':
+    case 'manage_extensions':
+    case 'manage_bard_wiki':
+    case 'control_dusk':
+      return false;
+    case 'register_asset':
+      return String(proposal.mode || 'character_asset').trim() !== 'inlay';
+    case 'update_theme':
+      return proposal.customCSS !== undefined || proposal.guiHTML !== undefined;
+    case 'repair_workspace':
+      return Boolean(proposal.fixOrphanLore || proposal.fixMissingChatIds || proposal.fixRegexFlags);
+    default:
+      return true;
+  }
+}
+
+function recordRequiresDbWrite(record) {
+  if (!record || !Array.isArray(record.changes)) return false;
+  return record.changes.some(c => {
+    const t = c?.entity?.type;
+    return t === 'char' || t === 'chat' || t === 'db' || (t === 'host_api' && c?.entity?.kind === 'risunest_patch');
+  });
 }
 
 /**
@@ -1131,6 +1171,7 @@ class HostAdapter {
     this.onUndoChange = null;
     this.maxContentChars = DEFAULT_MAX_CONTENT_CHARS;
     this._activeGroup = null;
+    this._dbWriteVerifiedDepth = 0;
     this._probedFlavor = null;
     this._capabilities = null;
     this._runtimeInfo = null;
@@ -1230,6 +1271,29 @@ class HostAdapter {
     return this._runtimeInfo;
   }
 
+  /**
+   * Pre-requests the `dbWrite` permission on hosts that enforce it (upstream RisuAI,
+   * PocketRisu v1.18+, RisuNest) BEFORE reading live snapshots and committing writes.
+   * Prevents PocketRisu v1.18's stale-write rejection on first Apply and avoids
+   * treating a silently skipped `withDbWrite` denial as a fake success.
+   */
+  async ensureDbWritePermission() {
+    if (this._dbWriteVerifiedDepth > 0) return true;
+    if (!this.hasCapability('dbWritePermission')) return true;
+    if (typeof this.api?.requestPluginPermission !== 'function') return true;
+    let granted;
+    try {
+      granted = await this.api.requestPluginPermission('dbWrite');
+    } catch (err) {
+      if (isUnsupportedPermissionError(err)) return true;
+      throw err;
+    }
+    if (granted === false) {
+      throw new Error(DB_WRITE_DENIED_ERROR);
+    }
+    return true;
+  }
+
   async _getCharacter() {
     if (typeof this.api.getCharacter === 'function') {
       try {
@@ -1243,6 +1307,7 @@ class HostAdapter {
   }
 
   async _setCharacter(char) {
+    await this.ensureDbWritePermission();
     if (typeof this.api.setCharacter === 'function') {
       try {
         return await this.api.setCharacter(char);
@@ -1286,6 +1351,7 @@ class HostAdapter {
    * Falls back to `_setCharacter` only when `charIndex` matches the active character.
    */
   async _setCharacterAt(charIndex, nextChar) {
+    await this.ensureDbWritePermission();
     if (
       Number.isInteger(charIndex) &&
       charIndex >= 0 &&
@@ -1541,6 +1607,7 @@ class HostAdapter {
    * falling back to updating char.chats[chatIndex] via _setCharacter() only for the active character.
    */
   async _setChat(charIndex, chatIndex, nextChat) {
+    await this.ensureDbWritePermission();
     if (
       typeof this.api.setChatToIndex === 'function' &&
       Number.isInteger(charIndex) &&
@@ -1754,6 +1821,7 @@ class HostAdapter {
    * Always uses async setDatabase() and never passes `plugins` or `characters` to setDatabaseLite().
    */
   async writeDbSubset(partial) {
+    await this.ensureDbWritePermission();
     const safe = {};
     for (const [k, v] of Object.entries(partial)) {
       if (k === 'plugins') continue;
@@ -2845,14 +2913,27 @@ class HostAdapter {
   }
 
   async _undoRecords(records) {
+    const needsDbWrite = records.some(recordRequiresDbWrite);
+    if (needsDbWrite) await this.ensureDbWritePermission();
     let undone = 0;
     let reverted = 0;
     let removedAny = false;
     const conflicts = [];
     const labels = [];
+    if (needsDbWrite) this._dbWriteVerifiedDepth++;
     try {
       for (const rec of records) {
-        const res = await this._revertRecord(rec);
+        let res;
+        try {
+          res = await this._revertRecord(rec);
+        } catch (err) {
+          if (isPocketRisuDbWriteWaitedError(err)) {
+            // Permission was just granted during the write; re-read fresh state and retry once.
+            res = await this._revertRecord(rec);
+          } else {
+            throw err;
+          }
+        }
         const at = this.undoStack.indexOf(rec);
         if (at !== -1) {
           this.undoStack.splice(at, 1);
@@ -2864,6 +2945,7 @@ class HostAdapter {
         labels.push(rec.label);
       }
     } finally {
+      if (needsDbWrite) this._dbWriteVerifiedDepth--;
       if (removedAny) this._emitUndoChange({});
     }
     if (reverted === 0 && conflicts.length > 0) {
@@ -4294,6 +4376,26 @@ class HostAdapter {
     const referenceError = await this._findReferenceError(proposal, target, options);
     if (referenceError) throw new Error(referenceError);
 
+    const needsDbWrite = proposalRequiresDbWrite(proposal);
+    if (needsDbWrite) await this.ensureDbWritePermission();
+
+    if (needsDbWrite) this._dbWriteVerifiedDepth++;
+    try {
+      try {
+        return await this._executeProposal(proposal, target, options);
+      } catch (err) {
+        if (needsDbWrite && isPocketRisuDbWriteWaitedError(err)) {
+          // Permission was just granted during the write; re-read fresh post-dialog state and retry once.
+          return await this._executeProposal(proposal, target, options);
+        }
+        throw err;
+      }
+    } finally {
+      if (needsDbWrite) this._dbWriteVerifiedDepth--;
+    }
+  }
+
+  async _executeProposal(proposal, target, options = {}) {
     if (M3_ACTIONS.has(proposal.action)) {
       return await applyM3Proposal(this, proposal, target, options);
     }

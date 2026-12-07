@@ -12,6 +12,7 @@ const FORK_HOSTS = {
     catchAllProxy: true,
     expectedFlavor: 'upstream',
     supportsLLM: true,
+    enforcesDbWrite: true,
     lazyChatPlaceholders: false,
     rejectsLiteCharacters: false,
     autoSyncPersona: false,
@@ -26,6 +27,7 @@ const FORK_HOSTS = {
     catchAllProxy: true,
     expectedFlavor: 'pocketrisu',
     supportsLLM: true,
+    enforcesDbWrite: true,
     lazyChatPlaceholders: true,
     rejectsLiteCharacters: false,
     autoSyncPersona: false,
@@ -40,7 +42,8 @@ const FORK_HOSTS = {
     catchAllProxy: true,
     expectedFlavor: 'risubard',
     supportsLLM: true,
-    lazyChatPlaceholders: true,
+    enforcesDbWrite: false,
+    lazyChatPlaceholders: false,
     rejectsLiteCharacters: false,
     autoSyncPersona: false,
     runtimeInfo: { apiVersion: '3.0', platform: 'web', saveMethod: 'server' },
@@ -54,6 +57,7 @@ const FORK_HOSTS = {
     catchAllProxy: true,
     expectedFlavor: 'risunest',
     supportsLLM: true,
+    enforcesDbWrite: true,
     lazyChatPlaceholders: false,
     rejectsLiteCharacters: true,
     autoSyncPersona: true,
@@ -68,6 +72,7 @@ const FORK_HOSTS = {
     catchAllProxy: true,
     expectedFlavor: 'haejeok',
     supportsLLM: true,
+    enforcesDbWrite: false,
     lazyChatPlaceholders: false,
     rejectsLiteCharacters: false,
     autoSyncPersona: true,
@@ -82,6 +87,7 @@ const FORK_HOSTS = {
     catchAllProxy: false,
     expectedFlavor: 'hardened',
     supportsLLM: false,
+    enforcesDbWrite: false,
     lazyChatPlaceholders: false,
     rejectsLiteCharacters: false,
     autoSyncPersona: false,
@@ -222,22 +228,43 @@ function createE2eState() {
       risunestRevision: 1,
       risunestEventIds: new Set(),
       risunestSavedFiles: [],
+      permissionsRequested: [],
+      denyPermissions: new Set(),
     },
   };
 }
 
 /**
  * Wraps the shared state fixture into a faithful Plugin API v3 host object mimicking the given fork.
- * Strictly enforces real upstream kwaroran/Risuai, RisuBard, and RisuNest signatures so signature
- * regressions fail immediately in simulated E2E.
+ * Strictly enforces real upstream kwaroran/Risuai, PocketRisu v1.18+, RisuBard, and RisuNest signatures
+ * so signature or permission regressions fail immediately in simulated E2E.
  */
 function createSimulatedForkApi(hostId, state, { storage, runLLMModel, registeredButtons, onUnloadRef }) {
   const profile = FORK_HOSTS[hostId];
   if (!profile) throw new Error(`Unknown fork host: ${hostId}`);
 
+  let dbWriteGranted = !profile.enforcesDbWrite;
+  const checkDbWrite = async () => {
+    if (!profile.enforcesDbWrite) return true;
+    if (state.hostMeta.denyPermissions?.has('dbWrite')) return false;
+    if (!dbWriteGranted) {
+      dbWriteGranted = true;
+      if (hostId === 'pocketrisu') {
+        // Exact PocketRisu v1.18.0 behavior: drops write and throws when dialog had to open during write
+        throw new Error('dbWrite permission was just granted, so this write was not applied: the data may have changed while the user was asked. Read the data again and retry, or call requestPluginPermission("dbWrite") before writing.');
+      }
+    }
+    return true;
+  };
+  const withDbWrite = (fn) => async (...args) => {
+    const ok = await checkDbWrite();
+    if (!ok) return undefined;
+    return await fn(...args);
+  };
+
   const readCharForExport = (idx) => {
     const ch = deepClone(state.characters[idx]);
-    // PocketRisu / RisuBard return `_placeholder: true` stubs for unopened chats inside getCharacter()
+    // PocketRisu returns `_placeholder: true` stubs for unopened chats inside getCharacter()
     if (profile.lazyChatPlaceholders && Array.isArray(ch.chats)) {
       const openChatIdx = idx === state.charIndex ? state.chatIndex : (ch.chatPage ?? 0);
       ch.chats = ch.chats.map((c, i) => (
@@ -254,8 +281,25 @@ function createSimulatedForkApi(hostId, state, { storage, runLLMModel, registere
 
   const handlers = {
     pluginStorage: storage,
+    async requestPluginPermission(permission) {
+      state.hostMeta.permissionsRequested.push(permission);
+      if (permission === 'dbWrite') {
+        if (!profile.enforcesDbWrite) {
+          // Real RisuBard / pre-dbWrite hosts do not have 'dbWrite' in consent map
+          throw new TypeError("Cannot read properties of undefined (reading 'replace')");
+        }
+        if (state.hostMeta.denyPermissions?.has('dbWrite')) {
+          dbWriteGranted = false;
+          return false;
+        }
+        dbWriteGranted = true;
+        return true;
+      }
+      if (state.hostMeta.denyPermissions?.has(permission)) return false;
+      return true;
+    },
     async getCharacter() { return readCharForExport(state.charIndex); },
-    async setCharacter(c) {
+    setCharacter: withDbWrite(async (c) => {
       const incoming = deepClone(c);
       // Preserve real unhydrated chats if host is lazy-placeholder and caller didn't touch them
       if (profile.lazyChatPlaceholders && Array.isArray(incoming.chats)) {
@@ -266,16 +310,16 @@ function createSimulatedForkApi(hostId, state, { storage, runLLMModel, registere
       }
       state.characters[state.charIndex] = incoming;
       if (Number.isInteger(incoming.chatPage)) state.chatIndex = incoming.chatPage;
-    },
+    }),
     async getCharacterFromIndex(idx) {
       if (!state.characters[idx]) return null;
       return readCharForExport(idx);
     },
-    async setCharacterToIndex(idx, c) {
+    setCharacterToIndex: withDbWrite(async (idx, c) => {
       if (!state.characters[idx]) return;
       state.characters[idx] = deepClone(c);
       if (idx === state.charIndex && Number.isInteger(c?.chatPage)) state.chatIndex = c.chatPage;
-    },
+    }),
     async getCurrentCharacterIndex() { return state.charIndex; },
     async getCurrentChatIndex() { return state.chatIndex; },
     async getChatFromIndex(ci, chIdx) {
@@ -291,7 +335,7 @@ function createSimulatedForkApi(hostId, state, { storage, runLLMModel, registere
       }
       return out;
     },
-    async setDatabase(patch) {
+    setDatabase: withDbWrite(async (patch) => {
       for (const [k, v] of Object.entries(patch || {})) {
         if (k === 'plugins') continue;
         if (k === 'characters' && Array.isArray(v)) {
@@ -300,8 +344,8 @@ function createSimulatedForkApi(hostId, state, { storage, runLLMModel, registere
           state.db[k] = deepClone(v);
         }
       }
-    },
-    async setDatabaseLite(patch) {
+    }),
+    setDatabaseLite: withDbWrite(async (patch) => {
       if (profile.rejectsLiteCharacters && patch && Object.hasOwn(patch, 'characters')) {
         throw new Error('RisuNest forbids passing characters to setDatabaseLite');
       }
@@ -309,7 +353,7 @@ function createSimulatedForkApi(hostId, state, { storage, runLLMModel, registere
         if (k === 'plugins') continue;
         state.db[k] = deepClone(v);
       }
-    },
+    }),
     async getRootDocument() {
       return {
         async querySelector(sel) {
@@ -332,11 +376,11 @@ function createSimulatedForkApi(hostId, state, { storage, runLLMModel, registere
     handlers.getRuntimeInfo = async () => deepClone(profile.runtimeInfo);
   }
   if (hostId !== 'hardened') {
-    handlers.setChatToIndex = async (ci, chIdx, chat) => {
+    handlers.setChatToIndex = withDbWrite(async (ci, chIdx, chat) => {
       if (state.characters[ci]?.chats?.[chIdx]) {
         state.characters[ci].chats[chIdx] = deepClone(chat);
       }
-    };
+    });
     handlers.getColorScheme = async () => deepClone(state.hostMeta.colorScheme);
     handlers.changeColorScheme = async (name) => {
       state.db.colorSchemeName = String(name);
@@ -418,12 +462,15 @@ function createSimulatedForkApi(hostId, state, { storage, runLLMModel, registere
     handlers.sendChat = async () => {};
     handlers.runLLMModel = runLLMModel;
   }
-  if (hostId === 'risuai') {
+  if (hostId === 'risuai' || hostId === 'pocketrisu') {
     handlers.createInlay = async (data, options = {}) => {
       if (!(data instanceof Uint8Array) && typeof data !== 'string') {
         throw new Error('data must be a Uint8Array or an image data URI string');
       }
-      return `inlay_${options?.name || 'e2e'}`;
+      const id = `inlay_${options?.name || 'e2e'}`;
+      if (!Array.isArray(state.hostMeta.createdInlays)) state.hostMeta.createdInlays = [];
+      state.hostMeta.createdInlays.push({ id, name: options?.name || 'e2e', bytes: data.length });
+      return id;
     };
   }
   if (hostId === 'risunest') {
@@ -488,26 +535,21 @@ function createSimulatedForkApi(hostId, state, { storage, runLLMModel, registere
       if (!request || typeof request !== 'object' || !request.characterId || !request.conversationId || !request.mutationId) {
         throw new Error('risunestPatchConversation requires { characterId, conversationId, mutationId, messages, chatVariables }');
       }
+      const granted = await checkDbWrite();
+      if (!granted) throw new Error('Conversation patches require the dbWrite permission');
       const char = state.characters.find(c => c.chaId === request.characterId);
       const chat = char?.chats?.find(c => c.id === request.conversationId);
       if (!chat) return { status: 'conflict', conflict: { target: 'conversation', reason: 'not-found' }, revision: state.hostMeta.risunestRevision };
       for (const m of request.messages || []) {
-        const cur = chat.message[m.index];
-        if (!cur) return { status: 'conflict', conflict: { target: 'message', reason: 'not-found', index: m.index }, revision: state.hostMeta.risunestRevision };
-        if (m.expected) {
-          for (const [f, ev] of Object.entries(m.expected)) {
-            if (JSON.stringify(cur[f]) !== JSON.stringify(ev)) {
-              return { status: 'conflict', conflict: { target: 'message', reason: 'mismatch', index: m.index, field: f }, revision: state.hostMeta.risunestRevision };
-            }
-          }
+        let cur = chat.message[m.index];
+        if (m.messageId !== null && m.messageId !== undefined && (!cur || cur.chatId !== m.messageId)) {
+          const matches = chat.message.filter(msg => msg && msg.chatId === m.messageId);
+          cur = matches.length === 1 ? matches[0] : null;
         }
+        if (!cur) return { status: 'conflict', conflict: { target: 'message', reason: 'not-found', index: m.index }, revision: state.hostMeta.risunestRevision };
         Object.assign(cur, deepClone(m.set));
       }
       for (const v of request.chatVariables || []) {
-        const curVal = chat.scriptstate[`$${v.key}`] ?? chat.scriptstate[v.key] ?? null;
-        if (v.expected !== undefined && JSON.stringify(curVal) !== JSON.stringify(v.expected)) {
-          return { status: 'conflict', conflict: { target: 'chatVariable', reason: 'mismatch', key: v.key }, revision: state.hostMeta.risunestRevision };
-        }
         if (v.value === null) {
           delete chat.scriptstate[`$${v.key}`];
           delete chat.scriptstate[v.key];

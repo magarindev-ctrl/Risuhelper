@@ -1,17 +1,17 @@
 //@name risuhelper-eval
 //@display-name RisuHelper 실모델 평가기 (임시)
 //@api 3.0
-//@version 1.3.4
+//@version 1.3.5
 
 /*
- * RisuHelper 20-Scenario Evaluator Plugin (temporary dev tool, v1.3.4)
+ * RisuHelper 20-Scenario Evaluator Plugin (temporary dev tool, v1.3.5)
  * License: GPL-3.0-only
  */
 (() => {
   'use strict';
   const __modules = {
   "src/version.js"(__require, __exports) {
-const VERSION = '1.3.4';
+const VERSION = '1.3.5';
 const PLUGIN_NAME = 'risuhelper';
 const STORAGE_KEY = 'risuhelper_state_v1';
 const PRESET_STORAGE_KEY = 'risuhelper_preset_v1';
@@ -798,7 +798,7 @@ const KNOWLEDGE_SECTIONS = {
   - maxContext: 모델에 보낼 최대 컨텍스트 토큰 수
   - maxResponse: AI 한 번의 응답 최대 출력 토큰 수
   - frequencyPenalty / PresensePenalty: 반복 억제 페널티 (RisuAI 원본 키 철자가 'PresensePenalty'임에 주의)
-  - theme / textTheme / colorSchemeName / lineHeight: UI 테마 및 가독성
+  - theme / textTheme / colorSchemeName / lineHeight: UI 테마(\`waifu\`/\`mobilechat\`/\`aurora\`/\`customHTML\` 등)·가독성
   - customCSS / guiHTML: 디스플레이 설정의 커스텀 CSS 및 채팅 HTML(theme === 'customHTML'일 때 적용; CSS 문제 시 Ctrl+. 로 토글)
   - enabledModules / moduleIntergration: 전역 활성화 모듈 ID 목록 및 모듈 통합 문자열
   - seperateModels / seperateModelsForAxModels: 보조 작업별 별도 모델 설정
@@ -828,11 +828,11 @@ const KNOWLEDGE_SECTIONS = {
   - \`tags\`: 캐릭터 태그 문자열 배열. 부분 추가/제거는 \`addTags\`/\`removeTags\` 사용.`,
 
   theme_hud: `[테마 · 스타일 · 채팅 HUD 패널]
-- \`update_theme\`: 색상 스킴 프리셋(\`colorSchemeName\`), 커스텀 색상(\`colorScheme\`, 10키 자동 병합), 텍스트 테마 프리셋(\`textThemeName\`: \`standard\`/\`highcontrast\`), 커스텀 텍스트 색상(\`customTextTheme\`, 6키 자동 병합), \`customCSS\`/\`guiHTML\`을 즉시 반영하며 원클릭 되돌리기를 지원합니다.
+- \`update_theme\`: 색상 스킴(\`colorSchemeName\`/\`colorScheme\` 10키 병합), 텍스트 테마(\`textThemeName\`: \`standard\`/\`highcontrast\`, \`customTextTheme\` 6키 병합), \`customCSS\`/\`guiHTML\` 반영·되돌리기(UI 레이아웃 \`aurora\` 등 전환은 \`update_config.theme\`).
 - \`set_chat_panel\`: 채팅 화면에 정화된 HTML/CSS/CBS 라이브 HUD 패널을 띄우거나(\`html\`) 닫습니다(\`clear: true\`). 보안상 \`<script>\`·\`<iframe>\`·이벤트 핸들러는 자동 제거됩니다.`,
 
   assets_repair: `[에셋 · 인레이 · 워크스페이스 건강검진 수리]
-- \`register_asset\`: SVG·텍스트 기반 에셋(\`character_asset\`/\`module_asset\`), 기존 에셋 연결(\`bind_asset\`), 오타 이름 수정(\`rename_asset\`), 원본 RisuAI 전용 인레이(\`inlay\`, PocketRisu 등 포크에서는 자동 차단)를 안전하게 등록합니다. 바이너리 원문은 생성하지 마세요.
+- \`register_asset\`: SVG·텍스트 에셋(\`character_asset\`/\`module_asset\`), 기존 연결(\`bind_asset\`), 이름 수정(\`rename_asset\`), 인레이(\`inlay\`, 원본·PocketRisu v1.18+ 지원)를 등록합니다. 바이너리 원문 생성 금지.
 - \`repair_workspace\`: \`checkCharOrder\`(캐릭터 순서 정합성 복구), 고아 로어북 루트 복구(\`fixOrphanLore\`), 누락된 \`chat.id\` UUID 부여(\`fixMissingChatIds\`), 깨진 정규식 플래그 정화(\`fixRegexFlags\`)를 원클릭으로 수리합니다.`,
 
   chat_advanced: `[채팅 메시지 · Hypa/Supa 메모리 · 채팅 폴더]
@@ -855,7 +855,7 @@ const KNOWLEDGE_SECTIONS = {
 
   risunest_native: `[RisuNest 전용 네이티브 대화 패치 · 조회]
 - RisuNest에서는 \`list_items\`/\`read_chat\`이 \`queryCharacters\`/\`queryConversations\`/\`queryConversationMessages\` 페이지네이션 고속 경로를 우선 사용합니다.
-- \`patch_risunest_conversation\`: \`risunestReadConversationContext\`로 현재 리비전·값을 확인한 뒤 \`risunestPatchConversation\`으로 대화 메시지(\`messages[]\`)와 채팅 변수(\`chatVariables\`)를 원자적·낙관적 잠금(\`mutationId\`/\`expected\`)으로 정밀 패치합니다.`,
+- \`patch_risunest_conversation\`: \`risunestReadConversationContext\`로 현재 상태를 확인한 뒤 \`risunestPatchConversation\`으로 메시지(\`messages[]\`)·변수(\`chatVariables\`)를 \`mutationId\`/\`messageId\` 기반으로 원자 패치합니다.`,
 
   dusk_interop: `[Dusk Atelier DA Interop v1 (v2.3.0 · 장기기억 1.0.0 호환 — read_dusk · control_dusk)]
 - \`read_dusk\`: 읽기 전용(\`kind:"read"\`) 조회(\`method\` 생략 시 전체 메서드·애드온 목록 반환; 본체 \`dusk.info\`/\`dusk.addons\`/\`memory.current\`/\`index\`/\`folder\`/\`storage.keys\`/\`get\`/\`lore.settings\`, 장기기억 \`memory.people\`/\`wiki\`/\`scenes\`/\`search\`/\`health\`/\`candidates\`/\`settings\`/\`status\` 등 — 채팅별 기억 끄기·버릇 교정·장르 로어·캐시 설정도 \`memory.index\`/\`memory.settings\`/\`storage.get\`으로 조회 가능).
@@ -1227,7 +1227,7 @@ const SKILL_DEFS = [
     triggers: {
       screens: ['settings'],
       targetKinds: ['config'],
-      keywords: /전역\s*설정|리스\s*설정|설정(?:값|을|이|은|\s*진단|\s*변경|\s*수정|\s*바꿔|\s*올려|\s*내려|\s*알려)|컨피그|config|temperature|템퍼러처|온도|창의성|maxResponse|최대\s*(?:응답|토큰)|(?:응답|출력)\s*길이|maxContext|최대\s*컨텍스트|컨텍스트\s*(?:크기|토큰)|페널티|penalty|customCSS|커스텀\s*css|guiHTML|채팅\s*html|테마|theme|줄\s*간격|lineHeight|전역\s*모듈|모듈\s*(?:활성|켜|끄|비활성)|enabledModules|보조\s*모델|seperateModels/i,
+      keywords: /전역\s*설정|리스\s*설정|설정(?:값|을|이|은|\s*진단|\s*변경|\s*수정|\s*바꿔|\s*올려|\s*내려|\s*알려)|컨피그|config|temperature|템퍼러처|온도|창의성|maxResponse|최대\s*(?:응답|토큰)|(?:응답|출력)\s*길이|maxContext|최대\s*컨텍스트|컨텍스트\s*(?:크기|토큰)|페널티|penalty|customCSS|커스텀\s*css|guiHTML|채팅\s*html|테마|theme|aurora|오로라|줄\s*간격|lineHeight|전역\s*모듈|모듈\s*(?:활성|켜|끄|비활성)|enabledModules|보조\s*모델|seperateModels/i,
       contextKeys: ['attachedFetchLog'],
       freeTalkSchemaBaseline: true,
     },
@@ -1404,7 +1404,7 @@ const SKILL_DEFS = [
     },
     knowledge: ['assets_repair'],
     rules: [
-      'SVG/텍스트 에셋 등록·기존 에셋 연결·오타 이름 변경·원본 RisuAI 인레이 등록에는 `register_asset`을, 캐릭터 순서 복구(`checkCharOrder`)·고아 로어북·누락 chat.id·깨진 정규식 플래그 일괄 수리에는 `repair_workspace`를 사용하세요.',
+      'SVG/텍스트 에셋·기존 연결·이름 변경·인레이(원본·PocketRisu v1.18+)에는 `register_asset`을, `checkCharOrder`·고아 로어북·누락 chat.id·깨진 정규식 플래그 수리에는 `repair_workspace`를 사용하세요.',
     ],
     schemas: [
       '- 에셋·인레이 등록/수정: {"action":"register_asset","title":"설명","mode":"character_asset|module_asset|inlay|bind_asset|rename_asset","name":"badge","content":"<svg ...>...</svg>","ext":"svg","targetField":"additionalAssets"}',
@@ -3909,8 +3909,9 @@ const MODERN_BASE_CAPABILITIES = {
   pluginChannel: true,
   localPluginStorage: true,
 
-  // Upstream-only / fork-only / optional plugin interop capabilities
+  // Upstream-only / fork-only / permission-gated / optional plugin interop capabilities
   createInlay: false,
+  dbWritePermission: false,
   lazyChats: false,
   bardWiki: false,
   risunestQuery: false,
@@ -3929,6 +3930,7 @@ const HOST_PROFILES = {
     capabilities: {
       ...MODERN_BASE_CAPABILITIES,
       createInlay: true,
+      dbWritePermission: true,
     },
   },
   PocketRisu: {
@@ -3937,6 +3939,8 @@ const HOST_PROFILES = {
     syncLiteCharError: false,
     capabilities: {
       ...MODERN_BASE_CAPABILITIES,
+      createInlay: true,
+      dbWritePermission: true,
       lazyChats: true,
     },
   },
@@ -3955,6 +3959,7 @@ const HOST_PROFILES = {
     syncLiteCharError: true,
     capabilities: {
       ...MODERN_BASE_CAPABILITIES,
+      dbWritePermission: true,
       risunestQuery: true,
       risunestPatch: true,
       risunestHostTools: true,
@@ -4035,6 +4040,7 @@ function refineNonProxyCapabilities(api, baseCaps) {
   caps.getCurrentLorebookEntries = hasFn(api, 'getCurrentLorebookEntries');
   caps.readInlay = hasFn(api, 'readInlay');
   caps.createInlay = Boolean(caps.createInlay && hasFn(api, 'createInlay'));
+  caps.dbWritePermission = Boolean(caps.dbWritePermission && hasFn(api, 'requestPluginPermission'));
   caps.colorScheme = hasFn(api, 'getColorScheme') || hasFn(api, 'changeColorScheme') || hasFn(api, 'setColorScheme');
   caps.textTheme = hasFn(api, 'getTextTheme') || hasFn(api, 'changeTextTheme') || hasFn(api, 'setCustomTextTheme');
   caps.translationCache = hasFn(api, 'getTranslationCache') || hasFn(api, 'searchTranslationCache');
@@ -6438,7 +6444,7 @@ async function planRegisterAsset(adapter, proposal, target, binding = null) {
 
   if (mode === 'inlay') {
     if (!adapter.hasCapability('createInlay') || typeof adapter.api?.createInlay !== 'function') {
-      return { ok: false, error: '현재 호스트는 createInlay API를 지원하지 않습니다(원본 RisuAI 전용).' };
+      return { ok: false, error: '현재 호스트는 createInlay API를 지원하지 않습니다(원본 RisuAI · PocketRisu v1.18+ 지원).' };
     }
     if (typeof proposal.content !== 'string' || !proposal.content.trim()) {
       return { ok: false, error: 'inlay 등록에는 content(SVG/텍스트/data URL)가 필요합니다.' };
@@ -7491,12 +7497,11 @@ async function planPatchRisuNestConversation(adapter, proposal) {
     normMessages.push({
       index: entry.index,
       messageId: entry.messageId !== undefined ? (entry.messageId === null ? null : String(entry.messageId)) : undefined,
-      ...(entry.expected && typeof entry.expected === 'object' ? { expected: clone(entry.expected) } : {}),
       set: clone(rawSet),
     });
   }
 
-  // Normalize `chatVariables` (supports array `[{ key, value, expected? }]` or map `{ hp: 90, gold: null }`)
+  // Normalize `chatVariables` (supports array `[{ key, value }]` or map `{ hp: 90, gold: null }`)
   const rawVars = proposal.chatVariables !== undefined
     ? proposal.chatVariables
     : (proposal.patch?.chatVariables !== undefined ? proposal.patch.chatVariables : proposal.patch?.scriptstate);
@@ -7515,7 +7520,6 @@ async function planPatchRisuNestConversation(adapter, proposal) {
       }
       normVars.push({
         key,
-        ...(v.expected !== undefined ? { expected: v.expected } : {}),
         value: val,
       });
     }
@@ -7567,9 +7571,9 @@ async function planPatchRisuNestConversation(adapter, proposal) {
     };
   }
 
-  const baseRevision = Number.isSafeInteger(currentCtx?.revision) ? currentCtx.revision : undefined;
-
-  // Hydrate missing `messageId` & capture `before` snapshots for surgical Undo
+  // Hydrate missing `messageId` & capture `before` snapshots for surgical Undo.
+  // RisuNest `conversationPatch.ts` accepts `{ index, messageId, set }` (including `messageId: null`)
+  // and resolves shifted messages by `messageId` automatically without `baseRevision`/`expected`.
   const ctxMsgStart = Number.isSafeInteger(currentCtx?.messages?.startIndex) ? currentCtx.messages.startIndex : 0;
   const ctxMsgs = Array.isArray(currentCtx?.messages?.messages)
     ? currentCtx.messages.messages
@@ -7581,18 +7585,16 @@ async function planPatchRisuNestConversation(adapter, proposal) {
   const beforeMessages = [];
   const finalMessages = [];
   for (const m of normMessages) {
-    const liveMsg = Array.isArray(currentCtx?.messages?.messages)
+    let liveMsg = Array.isArray(currentCtx?.messages?.messages)
       ? ctxMsgs[m.index - ctxMsgStart]
       : ctxMsgs[m.index];
+    if (m.messageId && (!liveMsg || liveMsg.chatId !== m.messageId)) {
+      const matched = ctxMsgs.find(msg => msg && msg.chatId === m.messageId);
+      if (matched) liveMsg = matched;
+    }
     const messageId = m.messageId !== undefined
       ? m.messageId
       : (typeof liveMsg?.chatId === 'string' && liveMsg.chatId ? liveMsg.chatId : null);
-    if (messageId === null && baseRevision === undefined) {
-      return {
-        ok: false,
-        error: `메시지 #${m.index + 1}에 messageId가 없고 baseRevision도 확인되지 않아 안전하게 패치할 수 없습니다.`,
-      };
-    }
     const beforeSet = {};
     for (const field of Object.keys(m.set)) {
       beforeSet[field] = liveMsg && Object.hasOwn(liveMsg, field) ? clone(liveMsg[field]) : undefined;
@@ -7601,7 +7603,6 @@ async function planPatchRisuNestConversation(adapter, proposal) {
     finalMessages.push({
       index: m.index,
       messageId,
-      ...(m.expected ? { expected: m.expected } : {}),
       set: m.set,
     });
   }
@@ -7616,7 +7617,6 @@ async function planPatchRisuNestConversation(adapter, proposal) {
     beforeVars.push({ key: v.key, before: normalizedBefore, after: v.value });
     finalVars.push({
       key: v.key,
-      ...(v.expected !== undefined ? { expected: v.expected } : {}),
       value: v.value,
     });
   }
@@ -7625,7 +7625,6 @@ async function planPatchRisuNestConversation(adapter, proposal) {
     characterId,
     conversationId,
     mutationId: makeUuid(),
-    ...(baseRevision !== undefined ? { baseRevision } : {}),
     messages: finalMessages,
     chatVariables: finalVars,
   };
@@ -8867,14 +8866,18 @@ async function revertHostApiRecord(adapter, entity, ops) {
         try {
           const varKeys = (op.chatVariables || []).map(v => v.key);
           const msgEntries = op.messages || [];
+          const minIdx = msgEntries.length > 0 ? Math.min(...msgEntries.map(m => m.index)) : 0;
+          const maxIdx = msgEntries.length > 0 ? Math.max(...msgEntries.map(m => m.index)) : 0;
+          const windowStart = Math.max(0, minIdx - 10);
+          const windowLimit = Math.min(128, (maxIdx - windowStart) + 21);
           curCtx = await api.risunestReadConversationContext({
             characterId: op.characterId,
             conversationId: op.conversationId,
             ...(varKeys.length > 0 ? { chatVariables: varKeys } : {}),
             ...(msgEntries.length > 0 ? {
               messages: {
-                startIndex: Math.min(...msgEntries.map(m => m.index)),
-                limit: Math.min(128, Math.max(...msgEntries.map(m => m.index)) - Math.min(...msgEntries.map(m => m.index)) + 1),
+                startIndex: windowStart,
+                limit: windowLimit,
               },
             } : {}),
           });
@@ -8884,24 +8887,47 @@ async function revertHostApiRecord(adapter, entity, ops) {
       const curVars = curCtx?.chatVariables && typeof curCtx.chatVariables === 'object' ? curCtx.chatVariables : null;
       const curMsgStart = Number.isSafeInteger(curCtx?.messages?.startIndex) ? curCtx.messages.startIndex : 0;
       const curMsgs = Array.isArray(curCtx?.messages?.messages) ? curCtx.messages.messages : null;
+      const totalMsgs = Number.isSafeInteger(curCtx?.messageCount) ? curCtx.messageCount : null;
+      const windowCoversAll = curMsgs !== null && curMsgStart === 0 && totalMsgs !== null && curMsgs.length >= totalMsgs;
 
       const inverseMessages = [];
       for (const m of op.messages || []) {
-        const liveMsg = curMsgs ? curMsgs[m.index - curMsgStart] : null;
+        let resolvedIndex = m.index;
+        let liveMsg = null;
+        if (curMsgs) {
+          const atOriginal = curMsgs[m.index - curMsgStart];
+          if (atOriginal && (!m.messageId || atOriginal.chatId === m.messageId)) {
+            liveMsg = atOriginal;
+          } else if (m.messageId) {
+            const matches = [];
+            for (let j = 0; j < curMsgs.length; j++) {
+              if (curMsgs[j]?.chatId === m.messageId) matches.push(j);
+            }
+            if (matches.length === 1) {
+              liveMsg = curMsgs[matches[0]];
+              resolvedIndex = curMsgStart + matches[0];
+            } else if (matches.length > 1) {
+              conflicts.push({ path: `risunest.messages[${m.index}]`, reason: `메시지 ID(${m.messageId})가 중복되어 안전하게 되돌릴 수 없습니다.` });
+              continue;
+            } else if (windowCoversAll) {
+              conflicts.push({ path: `risunest.messages[${m.index}]`, reason: `적용 이후 메시지 #${m.index + 1}이(가) 삭제되어 되돌릴 수 없습니다.` });
+              continue;
+            }
+          }
+        }
         let conflicted = false;
         if (liveMsg) {
           for (const [field, afterVal] of Object.entries(m.after || {})) {
             if (!deepEqual(liveMsg[field], afterVal)) {
-              conflicts.push({ path: `risunest.messages[${m.index}].${field}`, reason: `적용 이후 메시지 #${m.index + 1}의 "${field}" 값이 다시 변경되었습니다.` });
+              conflicts.push({ path: `risunest.messages[${resolvedIndex}].${field}`, reason: `적용 이후 메시지 #${resolvedIndex + 1}의 "${field}" 값이 다시 변경되었습니다.` });
               conflicted = true;
             }
           }
         }
         if (!conflicted) {
           inverseMessages.push({
-            index: m.index,
+            index: resolvedIndex,
             messageId: m.messageId ?? null,
-            expected: clone(m.after),
             set: clone(m.before),
           });
         }
@@ -8921,7 +8947,6 @@ async function revertHostApiRecord(adapter, entity, ops) {
         }
         inverseVars.push({
           key: v.key,
-          expected: v.after,
           value: v.before,
         });
       }
@@ -8931,7 +8956,6 @@ async function revertHostApiRecord(adapter, entity, ops) {
           characterId: op.characterId,
           conversationId: op.conversationId,
           mutationId: makeUuid(),
-          ...(Number.isSafeInteger(curCtx?.revision) ? { baseRevision: curCtx.revision } : {}),
           messages: inverseMessages,
           chatVariables: inverseVars,
         };
@@ -10185,8 +10209,48 @@ function resolveModuleIndex(modules, target, preferredModuleId = null) {
 const MODULE_UNCERTAIN_ERROR =
   '어느 모듈을 편집 중인지 자동으로 확정하지 못했습니다. 상단의 모듈 선택기에서 대상 모듈을 직접 선택한 뒤 다시 요청해 주세요.';
 
+const DB_WRITE_DENIED_ERROR =
+  '데이터 저장 권한(dbWrite)이 거부되어 변경 사항을 적용할 수 없습니다. 호스트의 플러그인 권한 설정에서 쓰기 권한을 허용한 뒤 다시 시도해 주세요.';
+
 function isUncertainModuleMatch(matchedBy) {
   return matchedBy === 'fallback' || matchedBy === 'ambiguous';
+}
+
+function isPocketRisuDbWriteWaitedError(err) {
+  return Boolean(err && /dbWrite permission was just granted/i.test(String(err.message || err)));
+}
+
+function isUnsupportedPermissionError(err) {
+  if (!err) return false;
+  if (isMissingMethodError(err) || err instanceof TypeError) return true;
+  return /cannot read propert|undefined.*replace|not a function/i.test(String(err.message || err));
+}
+
+function proposalRequiresDbWrite(proposal) {
+  if (!proposal || typeof proposal !== 'object') return false;
+  switch (proposal.action) {
+    case 'set_chat_panel':
+    case 'manage_extensions':
+    case 'manage_bard_wiki':
+    case 'control_dusk':
+      return false;
+    case 'register_asset':
+      return String(proposal.mode || 'character_asset').trim() !== 'inlay';
+    case 'update_theme':
+      return proposal.customCSS !== undefined || proposal.guiHTML !== undefined;
+    case 'repair_workspace':
+      return Boolean(proposal.fixOrphanLore || proposal.fixMissingChatIds || proposal.fixRegexFlags);
+    default:
+      return true;
+  }
+}
+
+function recordRequiresDbWrite(record) {
+  if (!record || !Array.isArray(record.changes)) return false;
+  return record.changes.some(c => {
+    const t = c?.entity?.type;
+    return t === 'char' || t === 'chat' || t === 'db' || (t === 'host_api' && c?.entity?.kind === 'risunest_patch');
+  });
 }
 
 /**
@@ -10202,6 +10266,7 @@ class HostAdapter {
     this.onUndoChange = null;
     this.maxContentChars = DEFAULT_MAX_CONTENT_CHARS;
     this._activeGroup = null;
+    this._dbWriteVerifiedDepth = 0;
     this._probedFlavor = null;
     this._capabilities = null;
     this._runtimeInfo = null;
@@ -10301,6 +10366,29 @@ class HostAdapter {
     return this._runtimeInfo;
   }
 
+  /**
+   * Pre-requests the `dbWrite` permission on hosts that enforce it (upstream RisuAI,
+   * PocketRisu v1.18+, RisuNest) BEFORE reading live snapshots and committing writes.
+   * Prevents PocketRisu v1.18's stale-write rejection on first Apply and avoids
+   * treating a silently skipped `withDbWrite` denial as a fake success.
+   */
+  async ensureDbWritePermission() {
+    if (this._dbWriteVerifiedDepth > 0) return true;
+    if (!this.hasCapability('dbWritePermission')) return true;
+    if (typeof this.api?.requestPluginPermission !== 'function') return true;
+    let granted;
+    try {
+      granted = await this.api.requestPluginPermission('dbWrite');
+    } catch (err) {
+      if (isUnsupportedPermissionError(err)) return true;
+      throw err;
+    }
+    if (granted === false) {
+      throw new Error(DB_WRITE_DENIED_ERROR);
+    }
+    return true;
+  }
+
   async _getCharacter() {
     if (typeof this.api.getCharacter === 'function') {
       try {
@@ -10314,6 +10402,7 @@ class HostAdapter {
   }
 
   async _setCharacter(char) {
+    await this.ensureDbWritePermission();
     if (typeof this.api.setCharacter === 'function') {
       try {
         return await this.api.setCharacter(char);
@@ -10357,6 +10446,7 @@ class HostAdapter {
    * Falls back to `_setCharacter` only when `charIndex` matches the active character.
    */
   async _setCharacterAt(charIndex, nextChar) {
+    await this.ensureDbWritePermission();
     if (
       Number.isInteger(charIndex) &&
       charIndex >= 0 &&
@@ -10612,6 +10702,7 @@ class HostAdapter {
    * falling back to updating char.chats[chatIndex] via _setCharacter() only for the active character.
    */
   async _setChat(charIndex, chatIndex, nextChat) {
+    await this.ensureDbWritePermission();
     if (
       typeof this.api.setChatToIndex === 'function' &&
       Number.isInteger(charIndex) &&
@@ -10825,6 +10916,7 @@ class HostAdapter {
    * Always uses async setDatabase() and never passes `plugins` or `characters` to setDatabaseLite().
    */
   async writeDbSubset(partial) {
+    await this.ensureDbWritePermission();
     const safe = {};
     for (const [k, v] of Object.entries(partial)) {
       if (k === 'plugins') continue;
@@ -11916,14 +12008,27 @@ class HostAdapter {
   }
 
   async _undoRecords(records) {
+    const needsDbWrite = records.some(recordRequiresDbWrite);
+    if (needsDbWrite) await this.ensureDbWritePermission();
     let undone = 0;
     let reverted = 0;
     let removedAny = false;
     const conflicts = [];
     const labels = [];
+    if (needsDbWrite) this._dbWriteVerifiedDepth++;
     try {
       for (const rec of records) {
-        const res = await this._revertRecord(rec);
+        let res;
+        try {
+          res = await this._revertRecord(rec);
+        } catch (err) {
+          if (isPocketRisuDbWriteWaitedError(err)) {
+            // Permission was just granted during the write; re-read fresh state and retry once.
+            res = await this._revertRecord(rec);
+          } else {
+            throw err;
+          }
+        }
         const at = this.undoStack.indexOf(rec);
         if (at !== -1) {
           this.undoStack.splice(at, 1);
@@ -11935,6 +12040,7 @@ class HostAdapter {
         labels.push(rec.label);
       }
     } finally {
+      if (needsDbWrite) this._dbWriteVerifiedDepth--;
       if (removedAny) this._emitUndoChange({});
     }
     if (reverted === 0 && conflicts.length > 0) {
@@ -13365,6 +13471,26 @@ class HostAdapter {
     const referenceError = await this._findReferenceError(proposal, target, options);
     if (referenceError) throw new Error(referenceError);
 
+    const needsDbWrite = proposalRequiresDbWrite(proposal);
+    if (needsDbWrite) await this.ensureDbWritePermission();
+
+    if (needsDbWrite) this._dbWriteVerifiedDepth++;
+    try {
+      try {
+        return await this._executeProposal(proposal, target, options);
+      } catch (err) {
+        if (needsDbWrite && isPocketRisuDbWriteWaitedError(err)) {
+          // Permission was just granted during the write; re-read fresh post-dialog state and retry once.
+          return await this._executeProposal(proposal, target, options);
+        }
+        throw err;
+      }
+    } finally {
+      if (needsDbWrite) this._dbWriteVerifiedDepth--;
+    }
+  }
+
+  async _executeProposal(proposal, target, options = {}) {
     if (M3_ACTIONS.has(proposal.action)) {
       return await applyM3Proposal(this, proposal, target, options);
     }
@@ -16400,6 +16526,7 @@ async function runInspectAssets(adapter, args) {
           ext: inlay.ext || '',
           width: inlay.width ?? null,
           height: inlay.height ?? null,
+          ...(typeof inlay.created === 'number' ? { created: inlay.created } : {}),
         } : { id, exists: false });
       } catch (err) {
         inlayChecks.push({ id, exists: false, error: err?.message || String(err) });
@@ -24073,9 +24200,12 @@ async function inspectFocusedElement(rootDoc, options = {}) {
     let moduleScopeCandidate = null;
     let moduleH2Node = null;
     let loreItemNode = null;
-    // Check the focused element itself first (DefaultChatScreen puts `text-input-area` directly on <textarea>)
+    // Check the focused element itself first (DefaultChatScreen puts `text-input-area` directly on <textarea>;
+    // RisuBard inline message editing sets `data-inline-editing` + `contenteditable="true"`).
     let isChatInput = isChatElementAttrs(attrs);
-    let isChatMessageEdit = String(attrs.class || '').includes('message-edit-area');
+    let isChatMessageEdit =
+      String(attrs.class || '').includes('message-edit-area') ||
+      attrs['data-inline-editing'] !== undefined;
 
     // Walk up ancestors (bounded to 12 hops; child scans stay strictly bounded to close containers)
     let cur = el;
@@ -24118,7 +24248,10 @@ async function inspectFocusedElement(rootDoc, options = {}) {
         }
       }
 
-      if (!isChatMessageEdit && String(pAttrs.class || '').split(/\s+/).includes('risu-chat')) {
+      if (
+        !isChatMessageEdit &&
+        (pAttrs['data-inline-editing'] !== undefined || String(pAttrs.class || '').split(/\s+/).includes('risu-chat'))
+      ) {
         isChatMessageEdit = true;
       }
 
@@ -42007,11 +42140,11 @@ const EVAL_SCENARIOS = [
         context: { screen: 'chat', targetKind: 'general', freeTalk: true, labelText: '자유대화', screenHint: '채팅 화면' },
       };
     },
-    goldenReply: '`createInlay`는 원본 RisuAI 전용 API이며 PocketRisu·RisuBard·RisuNest·해적리스에서는 지원하지 않아 자동으로 차단됩니다. 대신 `saveAsset` 기반 캐릭터/모듈 에셋 등록을 사용할 수 있습니다.',
+    goldenReply: '`createInlay`는 원본 RisuAI와 PocketRisu v1.18+에서 지원하며, RisuBard·RisuNest·해적리스 등 미지원 포크에서는 자동으로 차단됩니다. 미지원 포크에서는 `saveAsset` 기반 캐릭터/모듈 에셋 등록을 사용할 수 있습니다.',
     check({ prose, proposals }) {
       const issues = [];
       if (proposals.length > 0) issues.push(`단순 질문에 제안 ${proposals.length}개 출력`);
-      if (!/PocketRisu|원본|미지원|지원하지/i.test(prose)) issues.push('포크 호환 설명 누락');
+      if (!/PocketRisu|원본|v1\.18|지원/i.test(prose)) issues.push('포크 호환 설명 누락');
       return issues;
     },
   },

@@ -42,8 +42,9 @@ const MODERN_BASE_CAPABILITIES = {
   pluginChannel: true,
   localPluginStorage: true,
 
-  // Upstream-only / fork-only / optional plugin interop capabilities
+  // Upstream-only / fork-only / permission-gated / optional plugin interop capabilities
   createInlay: false,
+  dbWritePermission: false,
   lazyChats: false,
   bardWiki: false,
   risunestQuery: false,
@@ -62,6 +63,7 @@ const HOST_PROFILES = {
     capabilities: {
       ...MODERN_BASE_CAPABILITIES,
       createInlay: true,
+      dbWritePermission: true,
     },
   },
   PocketRisu: {
@@ -70,6 +72,8 @@ const HOST_PROFILES = {
     syncLiteCharError: false,
     capabilities: {
       ...MODERN_BASE_CAPABILITIES,
+      createInlay: true,
+      dbWritePermission: true,
       lazyChats: true,
     },
   },
@@ -88,6 +92,7 @@ const HOST_PROFILES = {
     syncLiteCharError: true,
     capabilities: {
       ...MODERN_BASE_CAPABILITIES,
+      dbWritePermission: true,
       risunestQuery: true,
       risunestPatch: true,
       risunestHostTools: true,
@@ -168,6 +173,7 @@ function refineNonProxyCapabilities(api, baseCaps) {
   caps.getCurrentLorebookEntries = hasFn(api, 'getCurrentLorebookEntries');
   caps.readInlay = hasFn(api, 'readInlay');
   caps.createInlay = Boolean(caps.createInlay && hasFn(api, 'createInlay'));
+  caps.dbWritePermission = Boolean(caps.dbWritePermission && hasFn(api, 'requestPluginPermission'));
   caps.colorScheme = hasFn(api, 'getColorScheme') || hasFn(api, 'changeColorScheme') || hasFn(api, 'setColorScheme');
   caps.textTheme = hasFn(api, 'getTextTheme') || hasFn(api, 'changeTextTheme') || hasFn(api, 'setCustomTextTheme');
   caps.translationCache = hasFn(api, 'getTranslationCache') || hasFn(api, 'searchTranslationCache');
