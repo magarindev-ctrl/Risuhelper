@@ -13,6 +13,8 @@ import {
   findOrphanedLorebooks,
   summarizeLoreList,
   buildShownItemKey,
+  buildPinnedLoreIdentity,
+  hashTextExact,
 } from './host-adapter.js';
 import {
   computeLineStarts,
@@ -635,12 +637,21 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     let ownerLabel = '';
     let unlockKeyOpts = { scope, loreIndex };
     let isCurrentOwner = true;
+    let pinOwnerMeta = {};
     if (scope === 'chat') {
-      const { chat, charIndex, chatIndex, crossCharacter, crossChat } = await adapter._resolveTargetChat(chatHint, null, '조회');
+      const { chat, char, charIndex, chatIndex, crossCharacter, crossChat } = await adapter._resolveTargetChat(chatHint, null, '조회');
       list = Array.isArray(chat.localLore) ? chat.localLore : [];
       ownerLabel = `채팅 "${chatName(chat, chatIndex)}"`;
       unlockKeyOpts = { scope: 'chat', charIndex, chatIndex, loreIndex };
       isCurrentOwner = !crossCharacter && !crossChat;
+      pinOwnerMeta = {
+        targetKind: 'chat_lorebook',
+        charIndex,
+        charId: char?.chaId ?? char?.id ?? null,
+        charName: char?.name ?? null,
+        chatIndex,
+        chatId: chat?.id || null,
+      };
     } else if (scope === 'module') {
       const { modules, permissionDenied } = await adapter.readModules();
       if (permissionDenied) return { ok: false, error: 'DB 읽기 권한이 없습니다.' };
@@ -650,17 +661,38 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
       list = Array.isArray(mod.lorebook) ? mod.lorebook : [];
       ownerLabel = `모듈 "${mod.name}"`;
       unlockKeyOpts = { scope: 'module', moduleIndex: modIdx, loreIndex };
+      pinOwnerMeta = {
+        targetKind: 'module_lorebook',
+        moduleIndex: modIdx,
+        moduleId: mod.id || null,
+      };
     } else {
       const { char, charIndex, crossCharacter } = await adapter._resolveTargetCharacter(charHint, null, '조회');
       list = Array.isArray(char.globalLore) ? char.globalLore : [];
       ownerLabel = `캐릭터 "${char.name || '무제'}"`;
       unlockKeyOpts = { scope: 'character', charIndex, loreIndex };
       isCurrentOwner = !crossCharacter;
+      pinOwnerMeta = {
+        targetKind: 'char_lorebook',
+        charIndex,
+        charId: char?.chaId ?? char?.id ?? null,
+        charName: char?.name ?? null,
+      };
     }
     const entry = list[loreIndex];
     if (!entry) return { ok: false, error: `${ownerLabel} 로어북 #${loreIndex + 1}을(를) 찾을 수 없습니다. (총 ${list.length}개)` };
     const rawLore = String(entry.content ?? '');
     const win = buildReadWindowPayload(rawLore, args, 'lorebook', maxChars, 'content');
+    if (pendingUnlocks) {
+      if (!Array.isArray(pendingUnlocks.lorePins)) pendingUnlocks.lorePins = [];
+      pendingUnlocks.lorePins.push({
+        ...pinOwnerMeta,
+        scope,
+        pinnedLore: buildPinnedLoreIdentity(entry, loreIndex, list),
+        contentHash: hashTextExact(rawLore),
+        isFull: Boolean(win.isFull),
+      });
+    }
     if (win.isFull) {
       addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('lorebook', unlockKeyOpts), rawLore);
       if (isCurrentOwner && scope !== 'module') {
@@ -2573,6 +2605,7 @@ async function executeReadTool(adapter, call, toolContext = {}, unlocks = null, 
     fieldsShownFull: [],
     greetingsShownFull: [],
     itemsShownFull: [],
+    lorePins: [],
     evidence: { fields: {}, greetings: {}, items: {} },
   };
 
@@ -2675,6 +2708,7 @@ async function executeReadToolBatch(adapter, calls = [], toolContext = {}) {
     fieldsShownFull: new Set(),
     greetingsShownFull: new Set(),
     itemsShownFull: new Set(),
+    lorePins: [],
     evidence: { fields: {}, greetings: {}, items: {} },
   };
 
@@ -2698,9 +2732,12 @@ async function executeReadToolBatch(adapter, calls = [], toolContext = {}) {
     usedChars += clipped.text.length;
     blocks.push(`### [${i + 1}] ${run.tool} (${run.label}) — ${run.ok ? '성공' : '실패'}\n${clipped.text}`);
 
-    // Skill loads always commit; full-item unlocks ONLY commit when final delivered block was NOT clipped!
+    // Skill loads and lore read pins always commit; full-item unlocks ONLY commit when final delivered block was NOT clipped!
     if (run.ok && run._pendingUnlocks) {
       for (const id of run._pendingUnlocks.skillIds || []) unlocks.skillIds.add(id);
+      if (Array.isArray(run._pendingUnlocks.lorePins) && run._pendingUnlocks.lorePins.length > 0) {
+        unlocks.lorePins.push(...run._pendingUnlocks.lorePins);
+      }
       if (!clipped.truncated) {
         commitPendingUnlocks(run._pendingUnlocks, unlocks);
       }
@@ -2721,6 +2758,7 @@ async function executeReadToolBatch(adapter, calls = [], toolContext = {}) {
     greetingsShownFull: [...unlocks.greetingsShownFull],
     itemsShownFull: [...unlocks.itemsShownFull],
     unlockEvidence: unlocks.evidence,
+    loreReadPins: unlocks.lorePins,
     droppedCount: Math.max(0, (Array.isArray(calls) ? calls.length : 0) - limited.length),
   };
 }
@@ -2758,18 +2796,34 @@ function inferReadToolBindingScope(toolCalls, requestBinding = null) {
     const name = String(call.tool || call.name || '');
     if (GLOBAL_INDEPENDENT_READ_TOOLS.has(name)) continue;
     const args = call.args && typeof call.args === 'object' ? call.args : call;
-    const explicitChar = hasExplicitIndexArg(args, 'targetCharIndex', 'charIndex', 'sourceCharIndex');
-    if (explicitChar) continue;
 
+    // Tools that ALWAYS query the active chat regardless of any targetCharIndex/targetChatIndex args
+    if (name === 'active_lorebook') {
+      if (hasChatPin) return 'chat';
+      needsChar = true;
+      continue;
+    }
     if (name === 'test_regex_cbs') {
-      const readsActiveChat = (!args.text && args.sampleFromChat !== false) || Boolean(args.cbs);
-      if (!readsActiveChat) continue;
+      const sampleText = typeof args.text === 'string' ? args.text : '';
+      const readsSampleFromChat = !sampleText && args.sampleFromChat !== false;
+      const runsCbsOnActiveChat = args.runCbs !== false && Boolean(
+        args.cbs ||
+        hasCbsSyntax(String(args.regex?.out || '')) ||
+        hasCbsSyntax(sampleText)
+      );
+      if (!readsSampleFromChat && !runsCbsOnActiveChat) continue;
       if (hasChatPin) return 'chat';
       needsChar = true;
       continue;
     }
 
-    const explicitChat = hasExplicitIndexArg(args, 'targetChatIndex', 'chatIndex', 'sourceChatIndex');
+    const explicitCharIdx = resolveCharIndexArg(args);
+    const explicitChar = explicitCharIdx !== undefined;
+    const explicitChat = resolveChatIndexArg(args) !== undefined;
+    const targetsDifferentChar = explicitChar &&
+      Number.isInteger(requestBinding.charIndex) &&
+      explicitCharIdx !== requestBinding.charIndex;
+
     const scope = String(args.scope || '').trim().toLowerCase();
     const rawKind = String(args.kind || '').trim();
     let kind = name === 'read_item'
@@ -2796,7 +2850,6 @@ function inferReadToolBindingScope(toolCalls, requestBinding = null) {
     )) continue;
 
     const isChatTool =
-      name === 'active_lorebook' ||
       name === 'read_chat' ||
       name === 'read_vars' ||
       (name === 'read_item' && (
@@ -2812,16 +2865,17 @@ function inferReadToolBindingScope(toolCalls, requestBinding = null) {
       (name === 'audit_workspace' && (!scope || scope === 'all' || scope === 'chat'));
 
     if (isChatTool) {
+      if (targetsDifferentChar) continue;
       if (explicitChat) {
-        needsChar = true;
+        if (!explicitChar) needsChar = true;
         continue;
       }
       if (hasChatPin) return 'chat';
-      needsChar = true;
+      if (!explicitChar) needsChar = true;
       continue;
     }
 
-    needsChar = true;
+    if (!explicitChar) needsChar = true;
   }
   return needsChar ? 'character' : 'none';
 }

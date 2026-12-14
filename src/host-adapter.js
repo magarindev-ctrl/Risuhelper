@@ -276,6 +276,9 @@ function collectLoreBeforeFields(proposal, entry, fieldKey) {
   const nextMode = proposal.mode && ['normal', 'constant', 'multiple', 'child', 'folder'].includes(proposal.mode)
     ? proposal.mode
     : String(entry.mode || 'normal');
+  // Always pin `mode` so a user switching an entry between 'normal' and 'folder' after preview
+  // cannot cause normalizeLorebookEntry() to silently wipe content/secondkey/folder on apply.
+  keysToRecord.add('mode');
   if (nextMode === 'folder') {
     keysToRecord.add('key');
     keysToRecord.add('content');
@@ -3802,8 +3805,8 @@ class HostAdapter {
       const reqBinding = options?.requestBinding || target?.requestBinding || null;
       let loaded;
       let resolvedIdx;
-      if (!options?.hostBinding?.deleteLore && reqBinding?.pinnedLore) {
-        const inFlight = await this._resolveInFlightPinnedLore(targetKind, proposal.loreIndex, proposal, target, reqBinding);
+      if (!options?.hostBinding?.deleteLore && (reqBinding?.pinnedLore || options?.readLorePins?.length || reqBinding?.readLorePins?.length)) {
+        const inFlight = await this._resolveInFlightPinnedLore(targetKind, proposal.loreIndex, proposal, target, reqBinding, options?.readLorePins || null);
         if (inFlight.used) {
           if (!inFlight.ok) return inFlight.error;
           loaded = inFlight.loaded;
@@ -3878,51 +3881,91 @@ class HostAdapter {
     return res;
   }
 
-  async _resolveInFlightPinnedLore(targetKind, rawLoreIndex, proposal, target, requestBinding) {
-    if (!requestBinding?.pinnedLore || requestBinding.pinnedLoreKind !== targetKind) {
+  async _resolveInFlightPinnedLore(targetKind, rawLoreIndex, proposal, target, requestBinding, extraReadLorePins = null) {
+    const readLorePins = Array.isArray(extraReadLorePins) && extraReadLorePins.length > 0
+      ? extraReadLorePins
+      : (Array.isArray(requestBinding?.readLorePins) ? requestBinding.readLorePins : null);
+    if ((!requestBinding || typeof requestBinding !== 'object') && !readLorePins?.length) {
       return { used: false };
     }
-    if (
-      proposal?.targetCharIndex !== undefined &&
-      proposal?.targetCharIndex !== null &&
-      (!Number.isInteger(requestBinding.charIndex) || proposal.targetCharIndex !== requestBinding.charIndex)
-    ) {
+    const isCharOrChat = targetKind === 'char_lorebook' || targetKind === 'chat_lorebook';
+    const isChatOnly = targetKind === 'chat_lorebook';
+    const isModuleOnly = targetKind === 'module_lorebook';
+
+    const matchesOwnerHints = (pinOwner) => {
+      if (isCharOrChat && proposal?.targetCharIndex !== undefined && proposal?.targetCharIndex !== null) {
+        if (!Number.isInteger(pinOwner?.charIndex) || proposal.targetCharIndex !== pinOwner.charIndex) {
+          return false;
+        }
+      }
+      if (isChatOnly && proposal?.targetChatIndex !== undefined && proposal?.targetChatIndex !== null) {
+        if (!Number.isInteger(pinOwner?.chatIndex) || proposal.targetChatIndex !== pinOwner.chatIndex) {
+          return false;
+        }
+      }
+      if (isModuleOnly && proposal?.moduleIndex !== undefined && proposal?.moduleIndex !== null) {
+        if (Number.isInteger(pinOwner?.moduleIndex) && proposal.moduleIndex !== pinOwner.moduleIndex) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    // 1) Check focused lorebook pin on requestBinding first; 2) fall back to tool-read lorebook pins
+    let selectedPinnedLore = null;
+    let selectedOwnerBinding = requestBinding || null;
+    let selectedContentHash = null;
+
+    if (requestBinding?.pinnedLore && requestBinding.pinnedLoreKind === targetKind) {
+      const origIdx = requestBinding.pinnedLore.originalIndex;
+      const idxMatches = !Number.isInteger(rawLoreIndex) || !Number.isInteger(origIdx) || rawLoreIndex === origIdx;
+      if (idxMatches && matchesOwnerHints(requestBinding)) {
+        selectedPinnedLore = requestBinding.pinnedLore;
+        selectedOwnerBinding = requestBinding;
+        selectedContentHash = requestBinding.pinnedLore.fingerprint?.contentHash || null;
+      }
+    }
+
+    if (!selectedPinnedLore && readLorePins && readLorePins.length > 0) {
+      for (let i = readLorePins.length - 1; i >= 0; i--) {
+        const pin = readLorePins[i];
+        if (!pin || pin.targetKind !== targetKind || !pin.pinnedLore) continue;
+        const origIdx = pin.pinnedLore.originalIndex;
+        const idxMatches = Number.isInteger(rawLoreIndex) && Number.isInteger(origIdx) && rawLoreIndex === origIdx;
+        if (!idxMatches) continue;
+        if (!matchesOwnerHints(pin)) continue;
+        selectedPinnedLore = pin.pinnedLore;
+        selectedOwnerBinding = pin;
+        selectedContentHash = pin.contentHash || pin.pinnedLore.fingerprint?.contentHash || null;
+        break;
+      }
+    }
+
+    if (!selectedPinnedLore) {
       return { used: false };
     }
-    if (
-      proposal?.targetChatIndex !== undefined &&
-      proposal?.targetChatIndex !== null &&
-      (!Number.isInteger(requestBinding.chatIndex) || proposal.targetChatIndex !== requestBinding.chatIndex)
-    ) {
-      return { used: false };
-    }
-    if (
-      targetKind === 'module_lorebook' &&
-      proposal?.moduleIndex !== undefined &&
-      proposal?.moduleIndex !== null &&
-      Number.isInteger(requestBinding.moduleIndex) &&
-      proposal.moduleIndex !== requestBinding.moduleIndex
-    ) {
-      return { used: false };
-    }
-    const origIdx = requestBinding.pinnedLore.originalIndex;
-    if (Number.isInteger(rawLoreIndex) && Number.isInteger(origIdx) && rawLoreIndex !== origIdx) {
-      return { used: false };
-    }
-    const scope = targetKind === 'chat_lorebook' ? 'chat' : targetKind === 'module_lorebook' ? 'module' : 'character';
-    const loaded = await this._loadLorebookForPreview(scope, proposal, target, requestBinding);
+
+    const scope = isChatOnly ? 'chat' : isModuleOnly ? 'module' : 'character';
+    // Ignore scope-irrelevant cross indices (e.g., targetChatIndex on a character lorebook)
+    const scopedProposal = {
+      ...proposal,
+      ...(!isCharOrChat ? { targetCharIndex: undefined } : {}),
+      ...(!isChatOnly ? { targetChatIndex: undefined } : {}),
+      ...(!isModuleOnly ? { moduleIndex: undefined } : {}),
+    };
+    const loaded = await this._loadLorebookForPreview(scope, scopedProposal, target, selectedOwnerBinding);
     if (!loaded.ok) {
       return { used: true, ok: false, error: loaded.error };
     }
-    // Verify the loaded list actually belongs to the pinned owner before re-identifying by lore fingerprint/ID.
-    const bindingScope = targetKind === 'module_lorebook' ? 'module' : targetKind === 'chat_lorebook' ? 'chat' : 'character';
-    if (loaded.hostBinding && !this.doesHostBindingMatch(requestBinding, loaded.hostBinding, bindingScope)) {
+    const bindingScope = isModuleOnly ? 'module' : isChatOnly ? 'chat' : 'character';
+    if (loaded.hostBinding && !this.doesHostBindingMatch(selectedOwnerBinding, loaded.hostBinding, bindingScope)) {
       return { used: false };
     }
-    const resolved = resolvePinnedLoreIndex(loaded.list, rawLoreIndex, requestBinding.pinnedLore, { actionVerb: '미리보기' });
+    const resolved = resolvePinnedLoreIndex(loaded.list, rawLoreIndex, selectedPinnedLore, { actionVerb: '미리보기' });
     if (!resolved.ok) {
       return { used: true, ok: false, code: 'TARGET_CHANGED', error: resolved.error };
     }
+    const origIdx = selectedPinnedLore.originalIndex;
     return {
       used: true,
       ok: true,
@@ -3931,6 +3974,8 @@ class HostAdapter {
       list: loaded.list,
       entry: loaded.list[resolved.index] || null,
       loaded,
+      pinnedLore: selectedPinnedLore,
+      contentHash: selectedContentHash,
     };
   }
 
@@ -3965,9 +4010,9 @@ class HostAdapter {
       let snap;
       if (
         (target.targetKind === 'char_lorebook' || target.targetKind === 'chat_lorebook' || target.targetKind === 'module_lorebook') &&
-        requestBinding?.pinnedLore
+        (requestBinding?.pinnedLore || options?.readLorePins?.length || requestBinding?.readLorePins?.length)
       ) {
-        inFlightLore = await this._resolveInFlightPinnedLore(target.targetKind, target.loreIndex, proposal, target, requestBinding);
+        inFlightLore = await this._resolveInFlightPinnedLore(target.targetKind, target.loreIndex, proposal, target, requestBinding, options?.readLorePins || null);
         if (inFlightLore.used && !inFlightLore.ok) {
           return {
             ok: false,
@@ -4103,6 +4148,23 @@ class HostAdapter {
         : snap.hostBinding;
       const replaceKeys = this._keysForTextTarget(snap.target, keyBindingHint);
       if (proposal.action === 'replace_text') {
+        const fkCheck = snap.target?.fieldKey || 'content';
+        if (inFlightLore.used && snap.entry && inFlightLore.pinnedLore?.fingerprint) {
+          const fp = inFlightLore.pinnedLore.fingerprint;
+          const fieldChangedInFlight = fkCheck === 'content'
+            ? (inFlightLore.contentHash && hashTextExact(snap.entry.content ?? '') !== inFlightLore.contentHash)
+            : ((fkCheck === 'comment' || fkCheck === 'key' || fkCheck === 'secondkey') && String(snap.entry[fkCheck] ?? '') !== fp[fkCheck]);
+          if (fieldChangedInFlight) {
+            return {
+              ok: false,
+              code: 'TARGET_CHANGED',
+              error: `요청/조회 이후 로어북 "${fkCheck}" 원문이 직접 변경되어 전체 덮어쓰기를 중단했습니다. 변경된 원문을 다시 확인한 뒤 요청해 주세요.`,
+              before,
+              label: snap.label,
+              target: this._propagateTargetGuards(snap.target, target),
+            };
+          }
+        }
         const truncErr = this._checkReplaceTargetGuard(before, target, '전체 덮어쓰기(replace_text)', replaceKeys);
         if (truncErr) {
           return { ok: false, error: truncErr, before, label: snap.label, target: this._propagateTargetGuards(snap.target, target) };
@@ -4210,7 +4272,7 @@ class HostAdapter {
       const fieldKey = proposal.fieldKey || 'content';
       const fieldErr = validateAllowedFieldKey(targetKind, fieldKey);
       if (fieldErr) return { ok: false, error: fieldErr };
-      const inFlightLore = await this._resolveInFlightPinnedLore(targetKind, rawLoreIndex, proposal, target, requestBinding);
+      const inFlightLore = await this._resolveInFlightPinnedLore(targetKind, rawLoreIndex, proposal, target, requestBinding, options?.readLorePins || null);
       if (inFlightLore.used && !inFlightLore.ok) {
         return {
           ok: false,
@@ -4279,6 +4341,22 @@ class HostAdapter {
       const nextMode = proposal.mode && ['normal', 'constant', 'multiple', 'child', 'folder'].includes(proposal.mode)
         ? proposal.mode
         : String(entry.mode || 'normal');
+      const fullContentWrite =
+        (!proposal.edits && fieldKey === 'content' && proposal.content !== undefined) ||
+        (fieldKey !== 'content' && proposal.content !== undefined) ||
+        (nextMode === 'folder' && String(entry.content ?? '').length > 0);
+      if (fullContentWrite && inFlightLore.used && inFlightLore.contentHash) {
+        if (hashTextExact(entry.content ?? '') !== inFlightLore.contentHash) {
+          return {
+            ok: false,
+            code: 'TARGET_CHANGED',
+            error: '요청/조회 이후 로어북 본문이 직접 변경되어 전체 덮어쓰기를 중단했습니다. 변경된 원문을 다시 확인한 뒤 요청해 주세요.',
+            before,
+            label: snapLabel,
+            target: this._propagateTargetGuards(snapTarget, target),
+          };
+        }
+      }
       if (nextMode === 'folder' && String(entry.content ?? '').length > 0) {
         const truncErr = this._itemOverwriteError(loreKeys, String(entry.content ?? ''), target, '폴더 변환에 따른 로어북 본문 삭제', {
           isDirectFocus: isDirectFocusFor('content'),
@@ -4353,6 +4431,12 @@ class HostAdapter {
       const fieldKey = proposal.fieldKey || 'personaPrompt';
       const fieldErr = validateAllowedFieldKey('persona', fieldKey);
       if (fieldErr) return { ok: false, error: fieldErr };
+      if (proposal.edits && proposal.personaPrompt !== undefined) {
+        return { ok: false, error: '페르소나 "personaPrompt" 필드에 전체 값과 부분 편집(edits)을 동시에 지정할 수 없습니다.' };
+      }
+      if (proposal.fieldEdits && proposal.fieldKey && proposal[proposal.fieldKey] !== undefined) {
+        return { ok: false, error: `페르소나 "${proposal.fieldKey}" 필드에 전체 값과 부분 편집(fieldEdits)을 동시에 지정할 수 없습니다.` };
+      }
       const snap = await this.readTargetSnapshot({
         targetKind: 'persona',
         personaIndex: proposal.personaIndex ?? target.personaIndex,
@@ -4795,7 +4879,7 @@ class HostAdapter {
     if (proposal.action === 'delete_lorebook') {
       const scope = this._loreScopeOf(proposal, target);
       const targetKind = scope === 'chat' ? 'chat_lorebook' : scope === 'module' ? 'module_lorebook' : 'char_lorebook';
-      const inFlightLore = await this._resolveInFlightPinnedLore(targetKind, proposal.loreIndex, proposal, target, requestBinding);
+      const inFlightLore = await this._resolveInFlightPinnedLore(targetKind, proposal.loreIndex, proposal, target, requestBinding, options?.readLorePins || null);
       if (inFlightLore.used && !inFlightLore.ok) {
         return {
           ok: false,
@@ -5272,19 +5356,15 @@ class HostAdapter {
     };
 
     if (kind === 'config' && target.fieldKey && ALLOWED_CONFIG_KEYS.includes(target.fieldKey)) {
-      const cfg = await this.readAllowedConfig();
-      if (!cfg) throw new Error(DB_PERMISSION_ERROR);
-      const currentStr = String(cfg[target.fieldKey] ?? '');
-      if (proposal.action === 'replace_text' && options.hostBinding?.beforeFields) {
-        const expectedTok = options.hostBinding.beforeFields[target.fieldKey];
-        if (expectedTok !== undefined && snapshotFieldToken(currentStr) !== expectedTok) {
-          throw new Error(
-            `미리보기 이후 사용자가 "설정(${target.fieldKey})" 내용을 직접 수정해 덮어쓰기를 중단했습니다. 변경된 원문을 기준으로 다시 요청해 주세요.`
-          );
+      return await this._applyUpdateConfig(
+        { changes: { [target.fieldKey]: null } },
+        {
+          ...options,
+          _keyTransforms: {
+            [target.fieldKey]: (liveVal) => compute(String(liveVal ?? ''), target.fieldKey),
+          },
         }
-      }
-      const nextVal = compute(currentStr, target.fieldKey);
-      return await this._applyUpdateConfig({ changes: { [target.fieldKey]: nextVal } }, options);
+      );
     }
 
     // --- kinds that rewrite exactly one text slot of the character, the chat or a module ---
@@ -6168,6 +6248,16 @@ class HostAdapter {
       folderRes.resolvedFolder !== undefined ? { ...proposal, folder: folderRes.resolvedFolder } : proposal,
       existing
     );
+    if (next.mode === 'folder' && proposal.mode !== 'folder') {
+      const implicitWipe =
+        (String(existing.content ?? '') !== '' && next.content === '') ||
+        (String(existing.secondkey ?? '') !== '' && next.secondkey === '');
+      if (implicitWipe) {
+        throw new Error(
+          `대상 로어북 #${resolvedIndex + 1}이(가) 폴더 상태여서 정규화 시 기존 본문/보조키가 삭제되므로 수정할 수 없습니다. 다시 요청해 주세요.`
+        );
+      }
+    }
     if (proposal.edits) {
       const nextStr = applyTextEdits(String(existing[fieldKey] ?? ''), proposal.edits, '로어북');
       if (fieldKey === 'insertorder') {
@@ -6365,6 +6455,12 @@ class HostAdapter {
     if (proposal.fieldKey !== undefined) {
       assertAllowedFieldKey('persona', proposal.fieldKey);
     }
+    if (proposal.edits && proposal.personaPrompt !== undefined) {
+      throw new Error('페르소나 "personaPrompt" 필드에 전체 값과 부분 편집(edits)을 동시에 지정할 수 없습니다.');
+    }
+    if (proposal.fieldEdits && proposal.fieldKey && proposal[proposal.fieldKey] !== undefined) {
+      throw new Error(`페르소나 "${proposal.fieldKey}" 필드에 전체 값과 부분 편집(fieldEdits)을 동시에 지정할 수 없습니다.`);
+    }
 
     const nextPersonas = clone(personas);
     const cur = nextPersonas[idx];
@@ -6445,6 +6541,7 @@ class HostAdapter {
       }
     }
 
+    const keyTransforms = options._keyTransforms || null;
     const prev = {};
     const next = {};
     for (const k of keys) {
@@ -6452,7 +6549,9 @@ class HostAdapter {
         throw new Error(`허용되지 않는 설정 키입니다: ${k}`);
       }
       const expectedType = CONFIG_KEY_TYPES[k];
-      const val = changes[k];
+      const val = keyTransforms && typeof keyTransforms[k] === 'function'
+        ? keyTransforms[k](cfg[k])
+        : changes[k];
       if (expectedType === 'array') {
         if (!Array.isArray(val)) throw new Error(`${k}는 배열이어야 합니다.`);
       } else if (expectedType === 'number') {
@@ -6803,5 +6902,7 @@ export {
   normalizeRegexEntry,
   resolveModuleIndex,
   buildShownItemKey,
+  buildPinnedLoreIdentity,
+  hashTextExact,
   HostAdapter,
 };

@@ -1325,21 +1325,169 @@ test('P0 residual hardening: persona/module char identity, read_item aliases, no
     await app.destroy();
   }
 
-  // 8f) H-03 (Medium): config re-read TOCTOU between read #1 and _applyUpdateConfig read #2 is blocked
+  // 8f) H-03 (Medium): config replace_text & patch_text use a single DB read (no re-read TOCTOU),
+  // blocking replace_text on manual edit and preserving non-overlapping manual edits on patch_text
   {
     const { db, api, app, ad } = makeDualHost();
     const repl = { action: 'replace_text', title: 'css', content: 'NEW_CSS' };
     const prev = await ad.previewProposal(repl, { targetKind: 'config', fieldKey: 'customCSS' });
     let readCount = 0;
     api.getDatabase = async () => {
-      if (++readCount === 2) db.customCSS = 'MANUAL_RACE_CSS';
+      readCount++;
+      db.customCSS = 'MANUAL_RACE_CSS';
       return structuredClone(db);
     };
     await assert.rejects(
       () => ad.applyProposal(repl, prev.target, { hostBinding: prev.hostBinding }),
       /직접 수정/
     );
+    assert.equal(readCount, 1, 'config replace_text must only read DB once during apply');
     assert.equal(db.customCSS, 'MANUAL_RACE_CSS');
+
+    db.customCSS = 'orig-css';
+    api.getDatabase = async () => structuredClone(db);
+    const patch = { action: 'patch_text', title: 'css patch', edits: [{ before: 'orig', after: 'new' }] };
+    const patchPrev = await ad.previewProposal(patch, { targetKind: 'config', fieldKey: 'customCSS' });
+    let patchReads = 0;
+    api.getDatabase = async () => {
+      patchReads++;
+      db.customCSS = 'orig-css-MANUAL';
+      return structuredClone(db);
+    };
+    await ad.applyProposal(patch, patchPrev.target, { hostBinding: patchPrev.hostBinding });
+    assert.equal(patchReads, 1, 'config patch_text must apply on single final DB read');
+    assert.equal(db.customCSS, 'new-css-MANUAL', 'non-overlapping manual edit must be preserved');
+    await app.destroy();
+  }
+
+  // 9) Final P0 boundary hardening:
+  // 9a) H-03/H-04: free-talk read_item(L1) -> reorder/edit -> update_lorebook/delete_lorebook never overwrites/deletes L2 or modified L1
+  for (const mode of ['tool-reorder', 'tool-delete', 'tool-change', 'user-edit-large']) {
+    const { state, api, app, ad } = makeDualHost();
+    const hidden = 'HIDDEN-' + 'Q'.repeat(21500) + '-TAIL';
+    state.chars[0].globalLore[0].content = 'SOURCE-' + 'Z'.repeat(900) + '-TAIL';
+    state.chars[0].globalLore.push({ id: 'L2', comment: 'lore2', key: 'k2', content: hidden });
+    app.manualTarget = mode === 'user-edit-large'
+      ? { targetKind: 'char_lorebook', loreIndex: 0, fieldKey: 'content' }
+      : { targetKind: 'general', freeTalk: true };
+    app._maxCallsOverride = 2;
+    let n = 0;
+    api.runLLMModel = async () => {
+      n++;
+      if (mode.startsWith('tool-') && n === 1) {
+        return toolBlock('read_item', { kind: 'lorebook', scope: 'character', loreIndex: 0 });
+      }
+      if (mode === 'tool-reorder' || mode === 'tool-delete') {
+        state.chars[0].globalLore.reverse();
+      } else {
+        state.chars[0].globalLore[0].content = hidden;
+      }
+      return proposalBlock(
+        mode === 'tool-delete'
+          ? { action: 'delete_lorebook', scope: 'character', loreIndex: 0 }
+          : { action: 'update_lorebook', scope: 'character', loreIndex: 0, content: 'NEW_L1' }
+      );
+    };
+    await app.sendMessage('edit lore');
+    const item = app.messages.at(-1).proposals[0];
+    if (mode === 'tool-change' || mode === 'user-edit-large') {
+      assert.equal(item.preview.ok, false, `${mode}: in-flight modified lorebook must block full overwrite`);
+      assert.equal(state.chars[0].globalLore[0].content, hidden);
+    } else if (mode === 'tool-delete') {
+      assert.equal(item.preview.ok, true);
+      await ad.applyProposal(item.proposal, item.pinnedTarget, { hostBinding: item.hostBinding });
+      assert.deepEqual(state.chars[0].globalLore.map(e => e.id), ['L2'], 'tool-delete must delete L1 and keep L2');
+    } else {
+      assert.equal(item.preview.ok, true);
+      await ad.applyProposal(item.proposal, item.pinnedTarget, { hostBinding: item.hostBinding });
+      assert.equal(state.chars[0].globalLore.find(e => e.id === 'L2').content, hidden, 'tool-reorder must leave L2 21K untouched');
+      assert.equal(state.chars[0].globalLore.find(e => e.id === 'L1').content, 'NEW_L1', 'tool-reorder must update L1');
+    }
+    await app.destroy();
+  }
+
+  // 9b) H-01: explicit targetCharIndex:0 + implicit active chat AND implicit CBS execution in test_regex_cbs block chat switch
+  for (const [toolName, args, shouldBlock] of [
+    ['test_regex_cbs', { targetCharIndex: 0 }, true],
+    ['test_regex_cbs', { text: '{{getvar::foo}}' }, true],
+    ['test_regex_cbs', { text: 'hola', regex: { in: 'hola', out: '{{getvar::foo}}' } }, true],
+    ['list_items', { kind: 'lorebooks', scope: 'chat', targetCharIndex: 0 }, true],
+    ['read_item', { kind: 'memory', targetCharIndex: 0 }, true],
+    ['test_regex_cbs', { text: 'plain-no-cbs' }, false],
+  ]) {
+    const { state, api, app } = makeDualHost();
+    api.parseRisuChat = async () => state.chars[state.ci].chats[state.ti].scriptstate.$var;
+    app.manualTarget = { targetKind: 'chat_note', fieldKey: 'note' };
+    let calls = 0;
+    api.runLLMModel = async () => {
+      calls++;
+      if (calls === 1) {
+        state.ti = 1;
+        state.chars[0].chatPage = 1;
+        return toolBlock(toolName, args);
+      }
+      return 'done';
+    };
+    await app.sendMessage('inspect');
+    if (shouldBlock) {
+      assert.equal(calls, 1, `${toolName}(${JSON.stringify(args)}): must block chat switch`);
+      assert.match(app.messages.at(-1).error, /다른 채팅으로 전환/);
+    } else {
+      assert.equal(calls, 2, `${toolName}(${JSON.stringify(args)}): pure plain text test_regex_cbs stays allowed`);
+    }
+    await app.destroy();
+  }
+
+  // 9c) H-03: scope-irrelevant targetChatIndex on character lorebook must NOT bypass L1 re-identification
+  for (const action of ['update_lorebook', 'delete_lorebook']) {
+    const { state, api, app, ad } = makeDualHost();
+    state.chars[0].globalLore.push({ id: 'L2', comment: 'lore2', content: 'KEEP_L2' });
+    app.manualTarget = { targetKind: 'char_lorebook', loreIndex: 0, fieldKey: 'content' };
+    api.runLLMModel = async () => {
+      state.chars[0].globalLore.reverse();
+      return proposalBlock(
+        action === 'delete_lorebook'
+          ? { action: 'delete_lorebook', scope: 'character', loreIndex: 0, targetChatIndex: 1 }
+          : { action: 'update_lorebook', scope: 'character', loreIndex: 0, targetChatIndex: 1, content: 'NEW_L1' }
+      );
+    };
+    await app.sendMessage('edit lore');
+    const item = app.messages.at(-1).proposals[0];
+    assert.equal(item.preview.ok, true);
+    await ad.applyProposal(item.proposal, item.pinnedTarget, { hostBinding: item.hostBinding });
+    if (action === 'delete_lorebook') {
+      assert.deepEqual(state.chars[0].globalLore.map(e => e.id), ['L2']);
+    } else {
+      assert.equal(state.chars[0].globalLore.find(e => e.id === 'L2').content, 'KEEP_L2');
+      assert.equal(state.chars[0].globalLore.find(e => e.id === 'L1').content, 'NEW_L1');
+    }
+    await app.destroy();
+  }
+
+  // 9d) H-03 (Medium): persona same-field full value + fieldEdits/edits rejected; post-preview mode:'folder' switch blocked
+  {
+    const { state, app, ad } = makeDualHost();
+    const badPersona = {
+      action: 'update_persona',
+      personaIndex: 0,
+      name: 'FullName',
+      fieldKey: 'name',
+      fieldEdits: [{ before: 'P1', after: 'Patched' }],
+    };
+    const pPrev = await ad.previewProposal(badPersona, { targetKind: 'persona', personaIndex: 0, fieldKey: 'name' });
+    assert.equal(pPrev.ok, false, 'same-field full value + fieldEdits must be rejected in preview');
+    await assert.rejects(() => ad.applyProposal(badPersona, { targetKind: 'persona', personaIndex: 0, fieldKey: 'name' }), /동시에 지정/);
+
+    const metaOnly = { action: 'update_lorebook', scope: 'character', loreIndex: 0, comment: 'Renamed' };
+    const lPrev = await ad.previewProposal(metaOnly, { targetKind: 'char_lorebook', loreIndex: 0, fieldKey: 'content' });
+    assert.equal(lPrev.ok, true);
+    state.chars[0].globalLore[0].mode = 'folder';
+    state.chars[0].globalLore[0].content = 'MANUAL_AFTER_FOLDER';
+    await assert.rejects(
+      () => ad.applyProposal(metaOnly, lPrev.target, { hostBinding: lPrev.hostBinding }),
+      /직접 수정|폴더 상태/
+    );
+    assert.equal(state.chars[0].globalLore[0].content, 'MANUAL_AFTER_FOLDER');
     await app.destroy();
   }
 });

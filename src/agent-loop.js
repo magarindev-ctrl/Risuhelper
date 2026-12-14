@@ -202,6 +202,7 @@ async function runAgentLoop({
   const greetingsShownFull = new Set(Array.isArray(livePinnedCtx.greetingsShownFull) ? livePinnedCtx.greetingsShownFull : []);
   const itemsShownFull = new Set(Array.isArray(livePinnedCtx.itemsShownFull) ? livePinnedCtx.itemsShownFull : []);
   let liveUnlockEvidence = mergeUnlockEvidence(null, unlockEvidence);
+  let liveReadLorePins = Array.isArray(_resumeMeta?.readLorePins) ? [..._resumeMeta.readLorePins] : [];
 
   let totalPromptChars = Number(_resumeMeta?.totalPromptChars) || 0;
   let budgetTrimmedNotes = Array.isArray(_resumeMeta?.budgetTrimmedNotes) ? [..._resumeMeta.budgetTrimmedNotes] : [];
@@ -472,6 +473,9 @@ async function runAgentLoop({
       if (batch.unlockEvidence) {
         liveUnlockEvidence = mergeUnlockEvidence(liveUnlockEvidence, batch.unlockEvidence);
       }
+      if (Array.isArray(batch.loreReadPins) && batch.loreReadPins.length > 0) {
+        liveReadLorePins = [...liveReadLorePins, ...batch.loreReadPins].slice(-32);
+      }
       livePinnedCtx.fieldsShownFull = [...fieldsShownFull];
       livePinnedCtx.greetingsShownFull = [...greetingsShownFull];
       livePinnedCtx.itemsShownFull = [...itemsShownFull];
@@ -535,9 +539,13 @@ async function runAgentLoop({
     // Dry-run preview every parsed proposal (strictly Read-Only)
     const previewedProposals = [];
     const reqBinding = livePinnedCtx?.requestBinding || null;
+    const previewOpts = {
+      ...(reqBinding ? { requestBinding: reqBinding } : {}),
+      ...(liveReadLorePins.length > 0 ? { readLorePins: liveReadLorePins } : {}),
+    };
     for (const prop of parsed.proposals) {
       throwIfCancelled(job);
-      const preview = await adapter.previewProposal(prop, livePinnedCtx, reqBinding ? { requestBinding: reqBinding } : {});
+      const preview = await adapter.previewProposal(prop, livePinnedCtx, previewOpts);
       previewedProposals.push({ proposal: prop, preview });
     }
 
@@ -673,6 +681,7 @@ async function runAgentLoop({
           greetingsShownFull: [...greetingsShownFull],
           itemsShownFull: [...itemsShownFull],
           unlockEvidence: liveUnlockEvidence,
+          readLorePins: [...liveReadLorePins],
           lastSourceExcerpt,
           callsUsed: displayCall,
           maxCalls: displayMaxCalls,
@@ -756,6 +765,7 @@ async function continueAgentLoop({
   const greetingsShownFull = new Set(Array.isArray(continuation.greetingsShownFull) ? continuation.greetingsShownFull : []);
   const itemsShownFull = new Set(Array.isArray(continuation.itemsShownFull) ? continuation.itemsShownFull : []);
   let contUnlockEvidence = mergeUnlockEvidence(null, continuation.unlockEvidence);
+  let contReadLorePins = Array.isArray(continuation.readLorePins) ? [...continuation.readLorePins] : [];
   const steps = Array.isArray(continuation.steps) ? [...continuation.steps] : [];
   const toolRuns = Array.isArray(continuation.toolRuns) ? [...continuation.toolRuns] : [];
   const repairHistory = Array.isArray(continuation.repairHistory) ? [...continuation.repairHistory] : [];
@@ -801,6 +811,9 @@ async function continueAgentLoop({
     for (const k of batch.itemsShownFull || []) itemsShownFull.add(k);
     if (batch.unlockEvidence) {
       contUnlockEvidence = mergeUnlockEvidence(contUnlockEvidence, batch.unlockEvidence);
+    }
+    if (Array.isArray(batch.loreReadPins) && batch.loreReadPins.length > 0) {
+      contReadLorePins = [...contReadLorePins, ...batch.loreReadPins].slice(-32);
     }
     livePinnedCtx.fieldsShownFull = [...fieldsShownFull];
     livePinnedCtx.greetingsShownFull = [...greetingsShownFull];
@@ -905,6 +918,7 @@ async function continueAgentLoop({
       initialPhase,
       twoTierFallbackReason: continuation.twoTierFallbackReason || '',
       discoveryCallsUsed: Number(continuation.discoveryCallsUsed) || 0,
+      readLorePins: contReadLorePins,
     },
   });
 }
