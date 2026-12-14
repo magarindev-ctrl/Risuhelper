@@ -647,7 +647,16 @@ function resolveBoundModuleForRead(adapter, modules, args, toolContext) {
           : '요청 처리 중 대상 모듈이 삭제되었거나 변경되어 조회를 중단했습니다. 다시 요청해 주세요.',
       };
     }
-    return { ok: true, modIdx: hits[0], mod: list[hits[0]], originalIndex: hasExplicitIdx ? rawIdx : hits[0] };
+    const modelModuleIndex = hasExplicitIdx
+      ? rawIdx
+      : (Number.isInteger(sel.index) ? sel.index : hits[0]);
+    return {
+      ok: true,
+      modIdx: hits[0],
+      liveModuleIndex: hits[0],
+      mod: list[hits[0]],
+      originalIndex: modelModuleIndex,
+    };
   }
   const modIdx = hasExplicitIdx ? rawIdx : (Number.isInteger(sel?.index) ? sel.index : 0);
   const verifyFn = typeof adapter?.verifyPinnedModuleOwnerAt === 'function'
@@ -895,16 +904,17 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
       if (permissionDenied) return { ok: false, error: 'DB 읽기 권한이 없습니다.' };
       const boundMod = resolveBoundModuleForRead(adapter, modules, args, toolContext);
       if (!boundMod.ok) return boundMod;
-      const { modIdx, mod } = boundMod;
+      const { modIdx, mod, originalIndex } = boundMod;
       list = Array.isArray(mod.lorebook) ? mod.lorebook : [];
       ownerLabel = `모듈 "${mod.name}"`;
-      unlockKeyOpts = { scope: 'module', moduleIndex: modIdx, loreIndex };
+      unlockKeyOpts = { scope: 'module', moduleIndex: originalIndex, loreIndex };
       const pinnedModuleOwner = !mod.id && typeof adapter?.buildPinnedModuleOwner === 'function'
         ? adapter.buildPinnedModuleOwner(modules, modIdx)
         : null;
       pinOwnerMeta = {
         targetKind: 'module_lorebook',
-        moduleIndex: modIdx,
+        moduleIndex: originalIndex,
+        ...(modIdx !== originalIndex ? { liveModuleIndex: modIdx } : {}),
         moduleId: mod.id || null,
         ...(pinnedModuleOwner ? { pinnedModuleOwner } : {}),
       };
@@ -1000,7 +1010,8 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
           kind: 'lua',
           scope: 'module',
           originalIndex,
-          moduleIndex: modIdx,
+          moduleIndex: originalIndex,
+          ...(modIdx !== originalIndex ? { liveModuleIndex: modIdx } : {}),
           moduleId: mod.id || null,
           moduleName: mod.name ?? null,
           ...(pinnedModuleOwner ? { pinnedModuleOwner } : {}),
@@ -1011,10 +1022,23 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
         });
       }
       if (win.isFull) {
-        addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('lua', { scope: 'module', moduleIndex: modIdx }), lua.code);
+        addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('lua', { scope: 'module', moduleIndex: originalIndex }), lua.code);
+        if (modIdx !== originalIndex) {
+          addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('lua', { scope: 'module', moduleIndex: modIdx }), lua.code);
+        }
         addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildContentBoundUnlockKey('lua', { scope: 'module', moduleId: mod.id || null, moduleIndex: modIdx }, lua.code), lua.code);
       }
-      return { ok: true, kind, scope, moduleIndex: modIdx, name: mod.name, isLua: lua.isLua, hasOtherTriggers: lua.hasOtherTriggers, ...win.fields };
+      return {
+        ok: true,
+        kind,
+        scope,
+        moduleIndex: originalIndex,
+        ...(modIdx !== originalIndex ? { liveModuleIndex: modIdx } : {}),
+        name: mod.name,
+        isLua: lua.isLua,
+        hasOtherTriggers: lua.hasOtherTriggers,
+        ...win.fields,
+      };
     }
     const { char, charIndex, crossCharacter } = await resolveCharBound(adapter, charHint, toolContext, '조회');
     const lua = extractLuaFromTriggers(char.triggerscript);
@@ -1060,16 +1084,17 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
       if (permissionDenied) return { ok: false, error: 'DB 읽기 권한이 없습니다.' };
       const boundMod = resolveBoundModuleForRead(adapter, modules, args, toolContext);
       if (!boundMod.ok) return boundMod;
-      const { modIdx, mod } = boundMod;
+      const { modIdx, mod, originalIndex } = boundMod;
       list = Array.isArray(mod.regex) ? mod.regex : [];
-      unlockKeyOpts = { scope: 'module', moduleIndex: modIdx, regexIndex };
+      unlockKeyOpts = { scope: 'module', moduleIndex: originalIndex, regexIndex };
       const pinnedModuleOwner = !mod.id && typeof adapter?.buildPinnedModuleOwner === 'function'
         ? adapter.buildPinnedModuleOwner(modules, modIdx)
         : null;
       boundOwnerOpts = {
         scope: 'module',
         moduleId: mod.id || null,
-        moduleIndex: modIdx,
+        moduleIndex: originalIndex,
+        ...(modIdx !== originalIndex ? { liveModuleIndex: modIdx } : {}),
         regexIndex,
         ...(pinnedModuleOwner ? { pinnedModuleOwner } : {}),
       };
@@ -1173,12 +1198,13 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     if (permissionDenied) return { ok: false, error: 'DB 읽기 권한이 없습니다.' };
     const boundMod = resolveBoundModuleForRead(adapter, modules, args, toolContext);
     if (!boundMod.ok) return boundMod;
-    const { modIdx, mod } = boundMod;
+    const { modIdx, mod, originalIndex } = boundMod;
     const lua = extractLuaFromTriggers(mod.trigger);
     return {
       ok: true,
       kind,
-      moduleIndex: modIdx,
+      moduleIndex: originalIndex,
+      ...(modIdx !== originalIndex ? { liveModuleIndex: modIdx } : {}),
       id: mod.id || '',
       name: mod.name || '',
       namespace: mod.namespace || '',
@@ -1386,9 +1412,13 @@ async function runListItems(adapter, args, toolContext = {}) {
       if (permissionDenied) return { ok: false, error: 'DB 읽기 권한이 없습니다.' };
       const boundMod = resolveBoundModuleForRead(adapter, modules, args, toolContext);
       if (!boundMod.ok) return boundMod;
-      const { modIdx, mod } = boundMod;
+      const { modIdx, mod, originalIndex } = boundMod;
       list = Array.isArray(mod.lorebook) ? mod.lorebook : [];
-      ownerMeta = { moduleIndex: modIdx, moduleName: mod.name || '(무제)' };
+      ownerMeta = {
+        moduleIndex: originalIndex,
+        ...(modIdx !== originalIndex ? { liveModuleIndex: modIdx } : {}),
+        moduleName: mod.name || '(무제)',
+      };
     } else {
       const { char, charIndex } = await resolveCharBound(adapter, charHint, toolContext, '목록 조회');
       list = Array.isArray(char.globalLore) ? char.globalLore : [];
@@ -1409,9 +1439,13 @@ async function runListItems(adapter, args, toolContext = {}) {
       if (permissionDenied) return { ok: false, error: 'DB 읽기 권한이 없습니다.' };
       const boundMod = resolveBoundModuleForRead(adapter, modules, args, toolContext);
       if (!boundMod.ok) return boundMod;
-      const { modIdx, mod } = boundMod;
+      const { modIdx, mod, originalIndex } = boundMod;
       list = Array.isArray(mod.regex) ? mod.regex : [];
-      ownerMeta = { moduleIndex: modIdx, moduleName: mod.name || '(무제)' };
+      ownerMeta = {
+        moduleIndex: originalIndex,
+        ...(modIdx !== originalIndex ? { liveModuleIndex: modIdx } : {}),
+        moduleName: mod.name || '(무제)',
+      };
     } else {
       const { char, charIndex } = await resolveCharBound(adapter, charHint, toolContext, '목록 조회');
       list = Array.isArray(char.customscript) ? char.customscript : [];
@@ -2524,7 +2558,7 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
         const targetModIdx = optionalInt(args.moduleIndex);
         const searchRb = toolContext?.requestBinding || null;
         const hasBoundSearchMod = Boolean(selectReadModuleBinding(adapter, searchRb, targetModIdx !== undefined ? targetModIdx : null));
-        let indices;
+        let moduleSlots;
         if (targetModIdx !== undefined || (scope === 'module' && hasBoundSearchMod)) {
           const boundMod = resolveBoundModuleForRead(adapter, modules, args, toolContext);
           if (!boundMod.ok) {
@@ -2532,16 +2566,17 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
               return { ok: false, code: 'TARGET_CHANGED', error: boundMod.error };
             }
             if (scope === 'module') return boundMod;
-            indices = [];
+            moduleSlots = [];
           } else {
-            indices = [boundMod.modIdx];
+            moduleSlots = [{ liveIdx: boundMod.modIdx, reportIdx: boundMod.originalIndex }];
           }
         } else {
-          indices = modules.map((_, i) => i);
+          moduleSlots = modules.map((_, i) => ({ liveIdx: i, reportIdx: i }));
         }
-        for (const modIdx of indices) {
-          const mod = modules[modIdx];
+        for (const { liveIdx, reportIdx } of moduleSlots) {
+          const mod = modules[liveIdx];
           if (!mod) continue;
+          const modIdx = reportIdx;
           if (want('module')) {
             const modHeader = [mod.name, mod.namespace, mod.description].filter(Boolean).join('\n');
             if (modHeader) {

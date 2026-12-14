@@ -812,8 +812,38 @@ function isPlainMemoryObject(value) {
 }
 
 /**
- * Validates raw (pre-JSON-clone) HypaV3 container shape so non-plain containers like `Map` / `Set`
- * are rejected with `TARGET_CHANGED` before `JSON.parse(JSON.stringify(...))` can erase them (R25 H3).
+ * Returns `true` when `value` contains any non-JSON-lossless value (`Map`, `Set`, `Date`,
+ * `RegExp`, `BigInt`, `Symbol`, `Function`, `NaN`/`Infinity`, custom class instance, or circular
+ * reference) that the JSON-serialisable Undo journal cannot losslessly restore (R26 H3).
+ */
+function hasNonJsonLosslessValue(value, seen = new Set()) {
+  if (value === null || value === undefined) return false;
+  const t = typeof value;
+  if (t === 'string' || t === 'boolean') return false;
+  if (t === 'number') return !Number.isFinite(value);
+  if (t !== 'object') return true;
+  if (seen.has(value)) return true;
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) {
+        if (hasNonJsonLosslessValue(value[i], seen)) return true;
+      }
+      return false;
+    }
+    if (!isPlainMemoryObject(value)) return true;
+    for (const k of Object.keys(value)) {
+      if (hasNonJsonLosslessValue(value[k], seen)) return true;
+    }
+    return false;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+/**
+ * Validates raw (pre-clone) HypaV3 container shape so non-plain containers like `Map` / `Set`
+ * are rejected with `TARGET_CHANGED` before any cloning or mutation can erase them (R25 H3).
  */
 function assertValidHypaV3Container(chatObj, adapter, contextLabel = '') {
   const data = chatObj?.hypaV3Data;
@@ -846,7 +876,10 @@ async function planUpdateMemory(adapter, proposal, binding = null) {
     assertValidHypaV3Container(chat, adapter);
   }
   const crossPrefix = adapter._formatCrossPrefix({ char, charIndex, chat, chatIndex, crossCharacter, crossChat });
-  const nextChat = clone(chat);
+  // Use targeted spine copying instead of `JSON.parse(JSON.stringify(chat))` so untouched
+  // structured values (`Map`/`Set` in `metrics`, other summaries, or unrelated chat fields)
+  // are preserved verbatim without silent data loss (R26 H3).
+  let nextChat;
   let label;
   let before;
   let after;
@@ -866,17 +899,14 @@ async function planUpdateMemory(adapter, proposal, binding = null) {
     pinnedMemory = binding?.pinnedMemory || adapter.buildMemoryPin(chat, 'supa');
     before = String(chat.supaMemoryData ?? '');
     after = proposal.text;
-    nextChat.supaMemoryData = proposal.text;
+    nextChat = { ...chat, supaMemoryData: proposal.text };
     label = `${crossPrefix}Supa 메모리 요약 수정`;
   } else if (memoryType === 'hypaV3') {
     notice = '⚠️ HypaV3 임베딩 안내: 요약 본문·중요도만 수정되며 기존 검색 임베딩 벡터는 플러그인이 재계산하지 않아 일시적으로 어긋날 수 있습니다.';
-    if (nextChat.hypaV3Data === undefined || nextChat.hypaV3Data === null) {
-      nextChat.hypaV3Data = { summaries: [], metrics: {} };
-    }
-    if (nextChat.hypaV3Data.summaries === undefined || nextChat.hypaV3Data.summaries === null) {
-      nextChat.hypaV3Data.summaries = [];
-    }
-    const summaries = nextChat.hypaV3Data.summaries;
+    const baseHypa = chat.hypaV3Data === undefined || chat.hypaV3Data === null
+      ? { summaries: [], metrics: {} }
+      : chat.hypaV3Data;
+    const baseSummaries = Array.isArray(baseHypa.summaries) ? baseHypa.summaries : [];
     const op = String(proposal.operation || (Number.isInteger(proposal.summaryIndex) ? 'edit' : 'add')).trim();
     memOp = op;
 
@@ -890,46 +920,70 @@ async function planUpdateMemory(adapter, proposal, binding = null) {
         isImportant: Boolean(proposal.isImportant),
         ...(Array.isArray(proposal.tags) ? { tags: proposal.tags.map(String) } : {}),
       };
-      before = `(기존 요약 ${summaries.length}개)`;
+      before = `(기존 요약 ${baseSummaries.length}개)`;
       after = `${JSON.stringify(entry, null, 2)}\n\n${notice}`;
-      summaries.push(entry);
+      const nextSummaries = [...baseSummaries, entry];
+      nextChat = { ...chat, hypaV3Data: { ...baseHypa, summaries: nextSummaries } };
       addedEntry = entry;
-      targetSummaryIndex = summaries.length - 1;
-      label = `${crossPrefix}HypaV3 요약 추가 (#${summaries.length})`;
+      targetSummaryIndex = nextSummaries.length - 1;
+      label = `${crossPrefix}HypaV3 요약 추가 (#${nextSummaries.length})`;
     } else {
       const idx = proposal.summaryIndex;
-      if (!Number.isInteger(idx) || idx < 0 || idx >= summaries.length) {
-        return { ok: false, error: `HypaV3 요약 #${Number.isInteger(idx) ? idx + 1 : '?'}을(를) 찾을 수 없습니다(총 ${summaries.length}개).` };
+      if (!Number.isInteger(idx) || idx < 0 || idx >= baseSummaries.length) {
+        return { ok: false, error: `HypaV3 요약 #${Number.isInteger(idx) ? idx + 1 : '?'}을(를) 찾을 수 없습니다(총 ${baseSummaries.length}개).` };
       }
       targetSummaryIndex = idx;
       if (binding?.pinnedMemory) {
         adapter.verifyMemoryPin(chat, binding.pinnedMemory, '적용');
       }
       pinnedMemory = binding?.pinnedMemory || adapter.buildMemoryPin(chat, 'hypaV3', idx);
-      const cur = summaries[idx];
-      before = JSON.stringify(cur, null, 2);
+      const cur = baseSummaries[idx];
+      if (!isPlainMemoryObject(cur)) {
+        throw adapter.targetChangedError('HypaV3 요약 항목 형식이 호환되지 않아 작업을 중단했습니다.');
+      }
       if (op === 'remove') {
-        summaries.splice(idx, 1);
+        if (hasNonJsonLosslessValue(cur)) {
+          throw adapter.targetChangedError('HypaV3 요약 항목에 JSON으로 무손실 복원할 수 없는 특수 데이터(Map/Set 등)가 포함되어 있어 삭제를 중단했습니다.');
+        }
+        before = JSON.stringify(cur, null, 2);
+        const nextSummaries = baseSummaries.filter((_, i) => i !== idx);
+        nextChat = { ...chat, hypaV3Data: { ...baseHypa, summaries: nextSummaries } };
         after = `(요약 #${idx + 1} 삭제됨)\n\n${notice}`;
         label = `${crossPrefix}HypaV3 요약 #${idx + 1} 삭제`;
       } else {
-        if (typeof proposal.text === 'string') cur.text = proposal.text;
-        if (proposal.isImportant !== undefined) cur.isImportant = Boolean(proposal.isImportant);
-        if (Array.isArray(proposal.tags)) cur.tags = proposal.tags.map(String);
-        after = `${JSON.stringify(cur, null, 2)}\n\n${notice}`;
+        if (typeof proposal.text === 'string' && hasNonJsonLosslessValue(cur.text)) {
+          throw adapter.targetChangedError('HypaV3 요약 본문 형식이 JSON으로 무손실 복원할 수 없어 수정을 중단했습니다.');
+        }
+        if (proposal.isImportant !== undefined && hasNonJsonLosslessValue(cur.isImportant)) {
+          throw adapter.targetChangedError('HypaV3 요약 중요도 형식이 JSON으로 무손실 복원할 수 없어 수정을 중단했습니다.');
+        }
+        if (Array.isArray(proposal.tags) && hasNonJsonLosslessValue(cur.tags)) {
+          throw adapter.targetChangedError('HypaV3 요약 태그 형식이 JSON으로 무손실 복원할 수 없어 수정을 중단했습니다.');
+        }
+        before = JSON.stringify(cur, null, 2);
+        const nextEntry = {
+          ...cur,
+          ...(typeof proposal.text === 'string' ? { text: proposal.text } : {}),
+          ...(proposal.isImportant !== undefined ? { isImportant: Boolean(proposal.isImportant) } : {}),
+          ...(Array.isArray(proposal.tags) ? { tags: proposal.tags.map(String) } : {}),
+        };
+        const nextSummaries = baseSummaries.map((s, i) => (i === idx ? nextEntry : s));
+        nextChat = { ...chat, hypaV3Data: { ...baseHypa, summaries: nextSummaries } };
+        after = `${JSON.stringify(nextEntry, null, 2)}\n\n${notice}`;
         label = `${crossPrefix}HypaV3 요약 #${idx + 1} 수정`;
       }
     }
   } else if (memoryType === 'hypaV2') {
     notice = '⚠️ HypaV2 임베딩 안내: 청크 본문만 수정되며 임베딩 벡터는 재계산되지 않아 검색 결과와 일시적으로 어긋날 수 있습니다.';
-    if (!nextChat.hypaV2Data || typeof nextChat.hypaV2Data !== 'object') {
-      nextChat.hypaV2Data = { chunks: [], mainChunks: [], lastMainChunkID: 0 };
+    const rawV2 = chat.hypaV2Data;
+    if (rawV2 !== undefined && rawV2 !== null && !isPlainMemoryObject(rawV2)) {
+      throw adapter.targetChangedError('HypaV2 메모리 데이터 형식이 호환되지 않아 작업을 중단했습니다.');
     }
-    if (!Array.isArray(nextChat.hypaV2Data.chunks)) nextChat.hypaV2Data.chunks = [];
-    const chunks = nextChat.hypaV2Data.chunks;
+    const baseV2 = rawV2 ?? { chunks: [], mainChunks: [], lastMainChunkID: 0 };
+    const baseChunks = Array.isArray(baseV2.chunks) ? baseV2.chunks : [];
     const idx = proposal.summaryIndex;
-    if (!Number.isInteger(idx) || idx < 0 || idx >= chunks.length) {
-      return { ok: false, error: `HypaV2 청크 #${Number.isInteger(idx) ? idx + 1 : '?'}을(를) 찾을 수 없습니다(총 ${chunks.length}개).` };
+    if (!Number.isInteger(idx) || idx < 0 || idx >= baseChunks.length) {
+      return { ok: false, error: `HypaV2 청크 #${Number.isInteger(idx) ? idx + 1 : '?'}을(를) 찾을 수 없습니다(총 ${baseChunks.length}개).` };
     }
     if (typeof proposal.text !== 'string') {
       return { ok: false, error: 'HypaV2 청크 수정에는 text 문자열이 필요합니다.' };
@@ -939,8 +993,10 @@ async function planUpdateMemory(adapter, proposal, binding = null) {
       adapter.verifyMemoryPin(chat, binding.pinnedMemory, '적용');
     }
     pinnedMemory = binding?.pinnedMemory || adapter.buildMemoryPin(chat, 'hypaV2', idx);
-    before = String(chunks[idx]?.text ?? '');
-    chunks[idx].text = proposal.text;
+    const curChunk = baseChunks[idx];
+    before = String(curChunk?.text ?? '');
+    const nextChunks = baseChunks.map((c, i) => (i === idx ? { ...c, text: proposal.text } : c));
+    nextChat = { ...chat, hypaV2Data: { ...baseV2, chunks: nextChunks } };
     after = `${proposal.text}\n\n${notice}`;
     label = `${crossPrefix}HypaV2 요약 청크 #${idx + 1} 수정`;
   }
@@ -2745,22 +2801,24 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
             ? (liveChat) => {
                 assertValidHypaV3Container(liveChat, adapter, '저장 직전');
                 adapter.verifyMemoryPin(liveChat, memPin, '삭제');
-                const nextLive = clone(liveChat);
-                nextLive.hypaV3Data.summaries.splice(plan.summaryIndex, 1);
-                return nextLive;
+                const liveHypa = liveChat.hypaV3Data;
+                const liveSummaries = Array.isArray(liveHypa?.summaries) ? liveHypa.summaries : [];
+                const liveEntry = liveSummaries[plan.summaryIndex];
+                if (!isPlainMemoryObject(liveEntry) || hasNonJsonLosslessValue(liveEntry)) {
+                  throw adapter.targetChangedError('저장 직전 HypaV3 요약 항목에 JSON으로 무손실 복원할 수 없는 특수 데이터(Map/Set 등)가 포함되어 있어 삭제를 중단했습니다.');
+                }
+                const nextSummaries = liveSummaries.filter((_, i) => i !== plan.summaryIndex);
+                return { ...liveChat, hypaV3Data: { ...liveHypa, summaries: nextSummaries } };
               }
             : (plan.memoryType === 'hypaV3' && plan.op === 'add' && plan.addedEntry
                 ? (liveChat) => {
                     assertValidHypaV3Container(liveChat, adapter, '저장 직전');
-                    const nextLive = clone(liveChat);
-                    if (nextLive.hypaV3Data === undefined || nextLive.hypaV3Data === null) {
-                      nextLive.hypaV3Data = { summaries: [], metrics: {} };
-                    }
-                    if (nextLive.hypaV3Data.summaries === undefined || nextLive.hypaV3Data.summaries === null) {
-                      nextLive.hypaV3Data.summaries = [];
-                    }
-                    nextLive.hypaV3Data.summaries.push(clone(plan.addedEntry));
-                    return nextLive;
+                    const liveHypa = liveChat.hypaV3Data === undefined || liveChat.hypaV3Data === null
+                      ? { summaries: [], metrics: {} }
+                      : liveChat.hypaV3Data;
+                    const liveSummaries = Array.isArray(liveHypa.summaries) ? liveHypa.summaries : [];
+                    const nextSummaries = [...liveSummaries, clone(plan.addedEntry)];
+                    return { ...liveChat, hypaV3Data: { ...liveHypa, summaries: nextSummaries } };
                   }
                 : null),
           buildPostMemoryPin: plan.op !== 'remove' && (memPin || (plan.memoryType === 'hypaV3' && plan.op === 'add'))

@@ -317,6 +317,54 @@ function inferPlanBindingScope(plan, pinnedCtx = {}) {
 }
 
 /**
+ * Derives exact binding validation checks for BOTH `chunked_rewrite` and `batch_proposals` plans
+ * so Branch P preflight validates each planned read/target owner independently without blocking an
+ * open-module batch plan on an unrelated deleted focused module (R26 M2).
+ */
+function inferPlanBindingChecks(plan, pinnedCtx = {}) {
+  const binding = pinnedCtx?.requestBinding || null;
+  if (!binding || !plan || typeof plan !== 'object') return { checks: [], hasPlanSpecificRequirements: false };
+  if (plan.mode === 'chunked_rewrite') {
+    const planScope = inferPlanBindingScope(plan, pinnedCtx);
+    const planTargetKind = String(plan?.target?.kind || 'current').trim();
+    const checks = [];
+    if (planScope !== 'none') {
+      const planModIdx = planScope === 'module'
+        ? (Number.isInteger(plan?.target?.moduleIndex) && plan.target.moduleIndex >= 0
+            ? plan.target.moduleIndex
+            : (planTargetKind === 'current' && Number.isInteger(pinnedCtx?.moduleIndex) && pinnedCtx.moduleIndex >= 0
+                ? pinnedCtx.moduleIndex
+                : null))
+        : null;
+      checks.push({
+        scope: planScope,
+        ...(planModIdx !== null ? { moduleIndex: planModIdx } : {}),
+      });
+    }
+    return {
+      checks,
+      hasPlanSpecificRequirements: planTargetKind !== 'current',
+    };
+  }
+  if (plan.mode === 'batch_proposals') {
+    const allReads = [];
+    for (const task of Array.isArray(plan.step2Tasks) ? plan.step2Tasks : []) {
+      if (Array.isArray(task?.readCalls)) allReads.push(...task.readCalls);
+    }
+    for (const task of Array.isArray(plan.step3Tasks) ? plan.step3Tasks : []) {
+      if (Array.isArray(task?.readCalls)) allReads.push(...task.readCalls);
+    }
+    if (allReads.length > 0) {
+      return {
+        checks: inferReadToolBindingChecks(allReads, binding),
+        hasPlanSpecificRequirements: true,
+      };
+    }
+  }
+  return { checks: [], hasPlanSpecificRequirements: false };
+}
+
+/**
  * Resolves a `chunked_rewrite` plan target strictly Read-Only via HostAdapter and returns:
  *   - `beforeText`: full original string
  *   - `label`: display label
@@ -1842,6 +1890,7 @@ export {
   parseStep3ChunkOutput,
   stitchChunks,
   inferPlanBindingScope,
+  inferPlanBindingChecks,
   resolveChunkedRewriteTarget,
   runStagedPipeline,
 };

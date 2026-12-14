@@ -3509,11 +3509,42 @@ function cloneDeep(value) {
 }
 
 function isPlainObject(v) {
-  return v !== null && typeof v === 'object' && !Array.isArray(v);
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  if (proto === null || proto === Object.prototype) return true;
+  return (
+    Object.getPrototypeOf(proto) === null &&
+    typeof proto.constructor === 'function' &&
+    proto.constructor.name === 'Object' &&
+    proto.constructor.prototype === proto &&
+    Object.prototype.toString.call(v) === '[object Object]'
+  );
 }
 
 function deepEqual(a, b) {
   if (a === b) return true;
+  if (a instanceof Date && b instanceof Date) {
+    return a.getTime() === b.getTime() || (Number.isNaN(a.getTime()) && Number.isNaN(b.getTime()));
+  }
+  if (a instanceof RegExp && b instanceof RegExp) {
+    return a.source === b.source && a.flags === b.flags;
+  }
+  if (a instanceof Set && b instanceof Set) {
+    if (a.size !== b.size) return false;
+    const arrA = [...a];
+    const arrB = [...b];
+    for (let i = 0; i < arrA.length; i++) if (!deepEqual(arrA[i], arrB[i])) return false;
+    return true;
+  }
+  if (a instanceof Map && b instanceof Map) {
+    if (a.size !== b.size) return false;
+    const entA = [...a.entries()];
+    const entB = [...b.entries()];
+    for (let i = 0; i < entA.length; i++) {
+      if (!deepEqual(entA[i][0], entB[i][0]) || !deepEqual(entA[i][1], entB[i][1])) return false;
+    }
+    return true;
+  }
   if (Array.isArray(a) && Array.isArray(b)) {
     if (a.length !== b.length) return false;
     for (let i = 0; i < a.length; i++) if (!deepEqual(a[i], b[i])) return false;
@@ -7187,8 +7218,38 @@ function isPlainMemoryObject(value) {
 }
 
 /**
- * Validates raw (pre-JSON-clone) HypaV3 container shape so non-plain containers like `Map` / `Set`
- * are rejected with `TARGET_CHANGED` before `JSON.parse(JSON.stringify(...))` can erase them (R25 H3).
+ * Returns `true` when `value` contains any non-JSON-lossless value (`Map`, `Set`, `Date`,
+ * `RegExp`, `BigInt`, `Symbol`, `Function`, `NaN`/`Infinity`, custom class instance, or circular
+ * reference) that the JSON-serialisable Undo journal cannot losslessly restore (R26 H3).
+ */
+function hasNonJsonLosslessValue(value, seen = new Set()) {
+  if (value === null || value === undefined) return false;
+  const t = typeof value;
+  if (t === 'string' || t === 'boolean') return false;
+  if (t === 'number') return !Number.isFinite(value);
+  if (t !== 'object') return true;
+  if (seen.has(value)) return true;
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) {
+        if (hasNonJsonLosslessValue(value[i], seen)) return true;
+      }
+      return false;
+    }
+    if (!isPlainMemoryObject(value)) return true;
+    for (const k of Object.keys(value)) {
+      if (hasNonJsonLosslessValue(value[k], seen)) return true;
+    }
+    return false;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+/**
+ * Validates raw (pre-clone) HypaV3 container shape so non-plain containers like `Map` / `Set`
+ * are rejected with `TARGET_CHANGED` before any cloning or mutation can erase them (R25 H3).
  */
 function assertValidHypaV3Container(chatObj, adapter, contextLabel = '') {
   const data = chatObj?.hypaV3Data;
@@ -7221,7 +7282,10 @@ async function planUpdateMemory(adapter, proposal, binding = null) {
     assertValidHypaV3Container(chat, adapter);
   }
   const crossPrefix = adapter._formatCrossPrefix({ char, charIndex, chat, chatIndex, crossCharacter, crossChat });
-  const nextChat = clone(chat);
+  // Use targeted spine copying instead of `JSON.parse(JSON.stringify(chat))` so untouched
+  // structured values (`Map`/`Set` in `metrics`, other summaries, or unrelated chat fields)
+  // are preserved verbatim without silent data loss (R26 H3).
+  let nextChat;
   let label;
   let before;
   let after;
@@ -7241,17 +7305,14 @@ async function planUpdateMemory(adapter, proposal, binding = null) {
     pinnedMemory = binding?.pinnedMemory || adapter.buildMemoryPin(chat, 'supa');
     before = String(chat.supaMemoryData ?? '');
     after = proposal.text;
-    nextChat.supaMemoryData = proposal.text;
+    nextChat = { ...chat, supaMemoryData: proposal.text };
     label = `${crossPrefix}Supa 메모리 요약 수정`;
   } else if (memoryType === 'hypaV3') {
     notice = '⚠️ HypaV3 임베딩 안내: 요약 본문·중요도만 수정되며 기존 검색 임베딩 벡터는 플러그인이 재계산하지 않아 일시적으로 어긋날 수 있습니다.';
-    if (nextChat.hypaV3Data === undefined || nextChat.hypaV3Data === null) {
-      nextChat.hypaV3Data = { summaries: [], metrics: {} };
-    }
-    if (nextChat.hypaV3Data.summaries === undefined || nextChat.hypaV3Data.summaries === null) {
-      nextChat.hypaV3Data.summaries = [];
-    }
-    const summaries = nextChat.hypaV3Data.summaries;
+    const baseHypa = chat.hypaV3Data === undefined || chat.hypaV3Data === null
+      ? { summaries: [], metrics: {} }
+      : chat.hypaV3Data;
+    const baseSummaries = Array.isArray(baseHypa.summaries) ? baseHypa.summaries : [];
     const op = String(proposal.operation || (Number.isInteger(proposal.summaryIndex) ? 'edit' : 'add')).trim();
     memOp = op;
 
@@ -7265,46 +7326,70 @@ async function planUpdateMemory(adapter, proposal, binding = null) {
         isImportant: Boolean(proposal.isImportant),
         ...(Array.isArray(proposal.tags) ? { tags: proposal.tags.map(String) } : {}),
       };
-      before = `(기존 요약 ${summaries.length}개)`;
+      before = `(기존 요약 ${baseSummaries.length}개)`;
       after = `${JSON.stringify(entry, null, 2)}\n\n${notice}`;
-      summaries.push(entry);
+      const nextSummaries = [...baseSummaries, entry];
+      nextChat = { ...chat, hypaV3Data: { ...baseHypa, summaries: nextSummaries } };
       addedEntry = entry;
-      targetSummaryIndex = summaries.length - 1;
-      label = `${crossPrefix}HypaV3 요약 추가 (#${summaries.length})`;
+      targetSummaryIndex = nextSummaries.length - 1;
+      label = `${crossPrefix}HypaV3 요약 추가 (#${nextSummaries.length})`;
     } else {
       const idx = proposal.summaryIndex;
-      if (!Number.isInteger(idx) || idx < 0 || idx >= summaries.length) {
-        return { ok: false, error: `HypaV3 요약 #${Number.isInteger(idx) ? idx + 1 : '?'}을(를) 찾을 수 없습니다(총 ${summaries.length}개).` };
+      if (!Number.isInteger(idx) || idx < 0 || idx >= baseSummaries.length) {
+        return { ok: false, error: `HypaV3 요약 #${Number.isInteger(idx) ? idx + 1 : '?'}을(를) 찾을 수 없습니다(총 ${baseSummaries.length}개).` };
       }
       targetSummaryIndex = idx;
       if (binding?.pinnedMemory) {
         adapter.verifyMemoryPin(chat, binding.pinnedMemory, '적용');
       }
       pinnedMemory = binding?.pinnedMemory || adapter.buildMemoryPin(chat, 'hypaV3', idx);
-      const cur = summaries[idx];
-      before = JSON.stringify(cur, null, 2);
+      const cur = baseSummaries[idx];
+      if (!isPlainMemoryObject(cur)) {
+        throw adapter.targetChangedError('HypaV3 요약 항목 형식이 호환되지 않아 작업을 중단했습니다.');
+      }
       if (op === 'remove') {
-        summaries.splice(idx, 1);
+        if (hasNonJsonLosslessValue(cur)) {
+          throw adapter.targetChangedError('HypaV3 요약 항목에 JSON으로 무손실 복원할 수 없는 특수 데이터(Map/Set 등)가 포함되어 있어 삭제를 중단했습니다.');
+        }
+        before = JSON.stringify(cur, null, 2);
+        const nextSummaries = baseSummaries.filter((_, i) => i !== idx);
+        nextChat = { ...chat, hypaV3Data: { ...baseHypa, summaries: nextSummaries } };
         after = `(요약 #${idx + 1} 삭제됨)\n\n${notice}`;
         label = `${crossPrefix}HypaV3 요약 #${idx + 1} 삭제`;
       } else {
-        if (typeof proposal.text === 'string') cur.text = proposal.text;
-        if (proposal.isImportant !== undefined) cur.isImportant = Boolean(proposal.isImportant);
-        if (Array.isArray(proposal.tags)) cur.tags = proposal.tags.map(String);
-        after = `${JSON.stringify(cur, null, 2)}\n\n${notice}`;
+        if (typeof proposal.text === 'string' && hasNonJsonLosslessValue(cur.text)) {
+          throw adapter.targetChangedError('HypaV3 요약 본문 형식이 JSON으로 무손실 복원할 수 없어 수정을 중단했습니다.');
+        }
+        if (proposal.isImportant !== undefined && hasNonJsonLosslessValue(cur.isImportant)) {
+          throw adapter.targetChangedError('HypaV3 요약 중요도 형식이 JSON으로 무손실 복원할 수 없어 수정을 중단했습니다.');
+        }
+        if (Array.isArray(proposal.tags) && hasNonJsonLosslessValue(cur.tags)) {
+          throw adapter.targetChangedError('HypaV3 요약 태그 형식이 JSON으로 무손실 복원할 수 없어 수정을 중단했습니다.');
+        }
+        before = JSON.stringify(cur, null, 2);
+        const nextEntry = {
+          ...cur,
+          ...(typeof proposal.text === 'string' ? { text: proposal.text } : {}),
+          ...(proposal.isImportant !== undefined ? { isImportant: Boolean(proposal.isImportant) } : {}),
+          ...(Array.isArray(proposal.tags) ? { tags: proposal.tags.map(String) } : {}),
+        };
+        const nextSummaries = baseSummaries.map((s, i) => (i === idx ? nextEntry : s));
+        nextChat = { ...chat, hypaV3Data: { ...baseHypa, summaries: nextSummaries } };
+        after = `${JSON.stringify(nextEntry, null, 2)}\n\n${notice}`;
         label = `${crossPrefix}HypaV3 요약 #${idx + 1} 수정`;
       }
     }
   } else if (memoryType === 'hypaV2') {
     notice = '⚠️ HypaV2 임베딩 안내: 청크 본문만 수정되며 임베딩 벡터는 재계산되지 않아 검색 결과와 일시적으로 어긋날 수 있습니다.';
-    if (!nextChat.hypaV2Data || typeof nextChat.hypaV2Data !== 'object') {
-      nextChat.hypaV2Data = { chunks: [], mainChunks: [], lastMainChunkID: 0 };
+    const rawV2 = chat.hypaV2Data;
+    if (rawV2 !== undefined && rawV2 !== null && !isPlainMemoryObject(rawV2)) {
+      throw adapter.targetChangedError('HypaV2 메모리 데이터 형식이 호환되지 않아 작업을 중단했습니다.');
     }
-    if (!Array.isArray(nextChat.hypaV2Data.chunks)) nextChat.hypaV2Data.chunks = [];
-    const chunks = nextChat.hypaV2Data.chunks;
+    const baseV2 = rawV2 ?? { chunks: [], mainChunks: [], lastMainChunkID: 0 };
+    const baseChunks = Array.isArray(baseV2.chunks) ? baseV2.chunks : [];
     const idx = proposal.summaryIndex;
-    if (!Number.isInteger(idx) || idx < 0 || idx >= chunks.length) {
-      return { ok: false, error: `HypaV2 청크 #${Number.isInteger(idx) ? idx + 1 : '?'}을(를) 찾을 수 없습니다(총 ${chunks.length}개).` };
+    if (!Number.isInteger(idx) || idx < 0 || idx >= baseChunks.length) {
+      return { ok: false, error: `HypaV2 청크 #${Number.isInteger(idx) ? idx + 1 : '?'}을(를) 찾을 수 없습니다(총 ${baseChunks.length}개).` };
     }
     if (typeof proposal.text !== 'string') {
       return { ok: false, error: 'HypaV2 청크 수정에는 text 문자열이 필요합니다.' };
@@ -7314,8 +7399,10 @@ async function planUpdateMemory(adapter, proposal, binding = null) {
       adapter.verifyMemoryPin(chat, binding.pinnedMemory, '적용');
     }
     pinnedMemory = binding?.pinnedMemory || adapter.buildMemoryPin(chat, 'hypaV2', idx);
-    before = String(chunks[idx]?.text ?? '');
-    chunks[idx].text = proposal.text;
+    const curChunk = baseChunks[idx];
+    before = String(curChunk?.text ?? '');
+    const nextChunks = baseChunks.map((c, i) => (i === idx ? { ...c, text: proposal.text } : c));
+    nextChat = { ...chat, hypaV2Data: { ...baseV2, chunks: nextChunks } };
     after = `${proposal.text}\n\n${notice}`;
     label = `${crossPrefix}HypaV2 요약 청크 #${idx + 1} 수정`;
   }
@@ -9120,22 +9207,24 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
             ? (liveChat) => {
                 assertValidHypaV3Container(liveChat, adapter, '저장 직전');
                 adapter.verifyMemoryPin(liveChat, memPin, '삭제');
-                const nextLive = clone(liveChat);
-                nextLive.hypaV3Data.summaries.splice(plan.summaryIndex, 1);
-                return nextLive;
+                const liveHypa = liveChat.hypaV3Data;
+                const liveSummaries = Array.isArray(liveHypa?.summaries) ? liveHypa.summaries : [];
+                const liveEntry = liveSummaries[plan.summaryIndex];
+                if (!isPlainMemoryObject(liveEntry) || hasNonJsonLosslessValue(liveEntry)) {
+                  throw adapter.targetChangedError('저장 직전 HypaV3 요약 항목에 JSON으로 무손실 복원할 수 없는 특수 데이터(Map/Set 등)가 포함되어 있어 삭제를 중단했습니다.');
+                }
+                const nextSummaries = liveSummaries.filter((_, i) => i !== plan.summaryIndex);
+                return { ...liveChat, hypaV3Data: { ...liveHypa, summaries: nextSummaries } };
               }
             : (plan.memoryType === 'hypaV3' && plan.op === 'add' && plan.addedEntry
                 ? (liveChat) => {
                     assertValidHypaV3Container(liveChat, adapter, '저장 직전');
-                    const nextLive = clone(liveChat);
-                    if (nextLive.hypaV3Data === undefined || nextLive.hypaV3Data === null) {
-                      nextLive.hypaV3Data = { summaries: [], metrics: {} };
-                    }
-                    if (nextLive.hypaV3Data.summaries === undefined || nextLive.hypaV3Data.summaries === null) {
-                      nextLive.hypaV3Data.summaries = [];
-                    }
-                    nextLive.hypaV3Data.summaries.push(clone(plan.addedEntry));
-                    return nextLive;
+                    const liveHypa = liveChat.hypaV3Data === undefined || liveChat.hypaV3Data === null
+                      ? { summaries: [], metrics: {} }
+                      : liveChat.hypaV3Data;
+                    const liveSummaries = Array.isArray(liveHypa.summaries) ? liveHypa.summaries : [];
+                    const nextSummaries = [...liveSummaries, clone(plan.addedEntry)];
+                    return { ...liveChat, hypaV3Data: { ...liveHypa, summaries: nextSummaries } };
                   }
                 : null),
           buildPostMemoryPin: plan.op !== 'remove' && (memPin || (plan.memoryType === 'hypaV3' && plan.op === 'add'))
@@ -13159,7 +13248,12 @@ class HostAdapter {
     ) {
       try {
         await this.api.setChatToIndex(charIndex, chatIndex, nextChat);
-        return;
+        return {
+          baseChat: opts?.baseChat ?? null,
+          committedChat: nextChat,
+          ownerChar: opts?.ownerChar ?? null,
+          rebasedInFallback: false,
+        };
       } catch (err) {
         if (!isMissingMethodError(err)) throw err;
       }
@@ -13203,9 +13297,19 @@ class HostAdapter {
         chatForWrite = rebased.value;
       }
     }
-    const nextChar = clone(char);
-    nextChar.chats[chatIndex] = clone(chatForWrite);
+    // Preserve untouched structured values (`Map`/`Set` in other chats or untouched fields)
+    // instead of running lossy `JSON.parse(JSON.stringify(...))` over the entire character (R26 H3).
+    const nextChar = {
+      ...char,
+      chats: char.chats.map((c, i) => (i === chatIndex ? chatForWrite : c)),
+    };
     await this._setCharacter(nextChar);
+    return {
+      baseChat: liveSlotChat,
+      committedChat: chatForWrite,
+      ownerChar: nextChar,
+      rebasedInFallback: true,
+    };
   }
 
   async captureActiveRequestBinding({ includePersona = true } = {}) {
@@ -15251,34 +15355,44 @@ class HostAdapter {
       }
     }
     if (ops.length === 0) return null;
-    await this._setChat(charIndex, chatIndex, chatToWrite, {
+    const setRes = await this._setChat(charIndex, chatIndex, chatToWrite, {
       expectedCharIdentity: identity,
       expectedChatBinding: liveVerifyBinding,
       baseChat: liveChat || chat,
+      ownerChar,
       verifyLive: opts.verifyLive,
       rebaseLive: opts.rebaseLive,
     });
+    // Derive final Undo ops, post-write pins, and chat identity transitions from the ACTUAL
+    // base & committed chat saved by `_setChat` (handles fallback character-write rebasing, R26 H2).
+    const finalBaseChat = setRes?.baseChat || liveChat || chat;
+    const finalCommittedChat = setRes?.committedChat || chatToWrite;
+    const finalOwnerChar = setRes?.ownerChar || ownerChar;
+    if (setRes?.rebasedInFallback) {
+      ops = diffValues(finalBaseChat, finalCommittedChat);
+      if (ops.length === 0) return null;
+    }
     const postMessagePin = typeof opts.buildPostMessagePin === 'function'
-      ? opts.buildPostMessagePin(chatToWrite)
+      ? opts.buildPostMessagePin(finalCommittedChat)
       : null;
     const postMemoryPin = typeof opts.buildPostMemoryPin === 'function'
-      ? opts.buildPostMemoryPin(chatToWrite)
+      ? opts.buildPostMemoryPin(finalCommittedChat)
       : null;
     let postChatIdentity;
-    if (chatToWrite?.id || chat?.id) {
-      postChatIdentity = { chatId: chatToWrite?.id || chat?.id };
+    if (finalCommittedChat?.id || finalBaseChat?.id || chat?.id) {
+      postChatIdentity = { chatId: finalCommittedChat?.id || finalBaseChat?.id || chat?.id };
     } else {
-      const postOwnerForUniq = ownerChar && Array.isArray(ownerChar.chats)
-        ? { ...ownerChar, chats: ownerChar.chats.map((c, i) => (i === chatIndex ? chatToWrite : c)) }
-        : ownerChar;
-      postChatIdentity = getChatBindingIdentity(chatToWrite, chatIndex, postOwnerForUniq);
+      const postOwnerForUniq = finalOwnerChar && Array.isArray(finalOwnerChar.chats)
+        ? { ...finalOwnerChar, chats: finalOwnerChar.chats.map((c, i) => (i === chatIndex ? finalCommittedChat : c)) }
+        : finalOwnerChar;
+      postChatIdentity = getChatBindingIdentity(finalCommittedChat, chatIndex, postOwnerForUniq);
       if (this._trackChatTransition) {
         this._lastChatTransition = {
           charIndex,
           chatIndex,
           charId: identity.charId ?? null,
           charName: identity.charName ?? null,
-          beforeFingerprint: buildChatFingerprint(chat, chatIndex),
+          beforeFingerprint: buildChatFingerprint(finalBaseChat, chatIndex),
           afterIdentity: postChatIdentity,
         };
       }
@@ -16024,11 +16138,17 @@ class HostAdapter {
     };
     const hasInFlightModPin = (rawModIdx) => {
       if (options?.hostBinding || !Number.isInteger(rawModIdx)) return false;
+      if (proposal.action === 'update_lua') {
+        const sc = proposal.scope || (target?.targetKind === 'module_lua' ? 'module' : 'character');
+        if (sc === 'module') {
+          return Boolean(this._findInFlightItemPin('lua', rawModIdx, { scope: 'module', moduleIndex: rawModIdx }, reqB, itemPinsArg));
+        }
+      }
       if ((proposal.action === 'delete_regex' || proposal.action === 'upsert_regex') && Number.isInteger(proposal.regexIndex)) {
         return Boolean(this._findInFlightItemPin('regex', proposal.regexIndex, { targetKind: 'module_regex', scope: 'module', moduleIndex: rawModIdx }, reqB, itemPinsArg));
       }
       const lp = Array.isArray(lorePinsArg) && lorePinsArg.length > 0 ? lorePinsArg : reqB?.readLorePins;
-      if (Array.isArray(lp) && lp.some(p => p && p.scope === 'module' && p.moduleIndex === rawModIdx && p.moduleId)) {
+      if (Array.isArray(lp) && lp.some(p => p && p.scope === 'module' && (p.moduleIndex === rawModIdx || p.liveModuleIndex === rawModIdx) && p.moduleId)) {
         return true;
       }
       return false;
@@ -16076,13 +16196,19 @@ class HostAdapter {
       }
       const { modules, permissionDenied } = await loadModules();
       if (permissionDenied) return DB_PERMISSION_ERROR;
-      const pinnedModId = options?.hostBinding?.moduleId || null;
+      const { hasChunkModuleSource, chunkSrcModIdx } = this._resolvePreviewModuleContext(options);
+      const effectiveRefModIdx = hasChunkModuleSource ? chunkSrcModIdx : proposal.moduleIndex;
+      const reqBoundModId = selectEffectiveModuleBinding(reqB, effectiveRefModIdx)?.moduleId || null;
+      const chunkBoundModId = options?.expectedChunkSource?.sourceWasRequestBound
+        ? (options?.expectedChunkSource?.sourceHostBinding?.moduleId || null)
+        : null;
+      const pinnedModId = options?.hostBinding?.moduleId || chunkBoundModId || reqBoundModId || null;
       if (pinnedModId) {
         const modHits = modules.filter(m => m && m.id === pinnedModId);
         if (modHits.length !== 1) {
           return { code: 'TARGET_CHANGED', error: '대상 모듈이 삭제되었거나 중복되어 작업을 중단했습니다. 다시 요청해 주세요.' };
         }
-      } else if (!hasInFlightModPin(proposal.moduleIndex) && !modules[proposal.moduleIndex]) {
+      } else if (!hasInFlightModPin(effectiveRefModIdx) && !hasInFlightModPin(proposal.moduleIndex) && !modules[proposal.moduleIndex]) {
         return `제안이 가리키는 모듈(${formatBadIndex(proposal.moduleIndex)})이 없습니다. (설치된 모듈 ${modules.length}개)`;
       }
     }
@@ -16337,6 +16463,19 @@ class HostAdapter {
     return null;
   }
 
+  _resolvePreviewModuleContext(options = {}) {
+    const hasChunkModuleSource =
+      options?.expectedChunkSource?.sourceScope === 'module' ||
+      Object.hasOwn(options || {}, 'chunkSourceModuleIndex');
+    const rawChunkModIdx = Object.hasOwn(options || {}, 'chunkSourceModuleIndex')
+      ? options.chunkSourceModuleIndex
+      : options?.expectedChunkSource?.sourceModuleIndex;
+    const chunkSrcModIdx = hasChunkModuleSource
+      ? (Number.isInteger(rawChunkModIdx) && rawChunkModIdx >= 0 ? rawChunkModIdx : null)
+      : undefined;
+    return { hasChunkModuleSource, chunkSrcModIdx };
+  }
+
   /**
    * Computes the preview for a proposal. The returned `target` is what the card pins and later
    * passes back to applyProposal, so it must describe the item the proposal changes — not carry
@@ -16347,15 +16486,7 @@ class HostAdapter {
     const requestBinding = options?.requestBinding || activeTarget?.requestBinding || null;
     if (res?.ok && requestBinding && res.hostBinding) {
       const effectiveTarget = res.target || activeTarget;
-      const hasChunkModuleSource =
-        options?.expectedChunkSource?.sourceScope === 'module' ||
-        Object.hasOwn(options || {}, 'chunkSourceModuleIndex');
-      const rawChunkModIdx = Object.hasOwn(options || {}, 'chunkSourceModuleIndex')
-        ? options.chunkSourceModuleIndex
-        : options?.expectedChunkSource?.sourceModuleIndex;
-      const chunkSrcModIdx = hasChunkModuleSource
-        ? (Number.isInteger(rawChunkModIdx) && rawChunkModIdx >= 0 ? rawChunkModIdx : null)
-        : undefined;
+      const { hasChunkModuleSource, chunkSrcModIdx } = this._resolvePreviewModuleContext(options);
       const scopeProposal = hasChunkModuleSource
         ? { ...proposal, moduleIndex: chunkSrcModIdx }
         : proposal;
@@ -16471,6 +16602,7 @@ class HostAdapter {
     }
 
     let matchedPin = null;
+    let liveModuleSlotConflictPin = null;
     let hasOverflowForKind = false;
     let conflictingSelectedPin = false;
     const implicitAuthorNotePins = [];
@@ -16526,7 +16658,17 @@ class HostAdapter {
               continue;
             }
             if (matchOpts.moduleId && p.moduleId) {
-              if (p.moduleId !== matchOpts.moduleId) continue;
+              if (p.moduleId !== matchOpts.moduleId) {
+                if (
+                  !liveModuleSlotConflictPin &&
+                  Number.isInteger(matchOpts.moduleIndex) &&
+                  Number.isInteger(p.liveModuleIndex) &&
+                  p.liveModuleIndex === matchOpts.moduleIndex
+                ) {
+                  liveModuleSlotConflictPin = p;
+                }
+                continue;
+              }
             } else if (Number.isInteger(matchOpts.moduleIndex) && Number.isInteger(p.moduleIndex) && p.moduleIndex !== matchOpts.moduleIndex) {
               continue;
             }
@@ -16545,7 +16687,17 @@ class HostAdapter {
           if (matchOpts.scope === 'module') {
             if (!matchOpts.moduleId && !Number.isInteger(matchOpts.moduleIndex)) continue;
             if (matchOpts.moduleId && p.moduleId) {
-              if (p.moduleId !== matchOpts.moduleId) continue;
+              if (p.moduleId !== matchOpts.moduleId) {
+                if (
+                  !liveModuleSlotConflictPin &&
+                  Number.isInteger(matchOpts.moduleIndex) &&
+                  Number.isInteger(p.liveModuleIndex) &&
+                  p.liveModuleIndex === matchOpts.moduleIndex
+                ) {
+                  liveModuleSlotConflictPin = p;
+                }
+                continue;
+              }
             } else if (Number.isInteger(matchOpts.moduleIndex) && Number.isInteger(p.moduleIndex) && p.moduleIndex !== matchOpts.moduleIndex) {
               continue;
             }
@@ -16598,6 +16750,9 @@ class HostAdapter {
       return { ...matchedPin, conflictWithPrior: true };
     }
     if (matchedPin) return matchedPin;
+    if (liveModuleSlotConflictPin && !focusPin) {
+      return { ...liveModuleSlotConflictPin, conflictWithPrior: true };
+    }
     if (focusPin) return focusPin;
     if (hasOverflowForKind && (Number.isInteger(rawIndex) || kind === 'persona' || kind === 'char_field' || kind === 'authorNote' || kind === 'lua')) {
       return { kind, originalIndex: Number.isInteger(rawIndex) ? rawIndex : null, conflictWithPrior: true, truncatedOverflow: true };
@@ -17946,6 +18101,10 @@ class HostAdapter {
 
       let readMatch = null;
       let conflictingReadPins = false;
+      let liveModuleSlotLoreConflict = false;
+      const reqModIdForLore = isModuleOnly && Number.isInteger(proposal?.moduleIndex)
+        ? (selectEffectiveModuleBinding(requestBinding, proposal.moduleIndex)?.moduleId || null)
+        : null;
       if (readLorePins && readLorePins.length > 0) {
         for (let i = readLorePins.length - 1; i >= 0; i--) {
           const pin = readLorePins[i];
@@ -17953,7 +18112,19 @@ class HostAdapter {
           const origIdx = pin.pinnedLore.originalIndex;
           const idxMatches = Number.isInteger(rawLoreIndex) && Number.isInteger(origIdx) && rawLoreIndex === origIdx;
           if (!idxMatches) continue;
-          if (!matchesOwnerHints(pin)) continue;
+          if (!matchesOwnerHints(pin)) {
+            if (
+              isModuleOnly &&
+              reqModIdForLore &&
+              pin.moduleId &&
+              pin.moduleId !== reqModIdForLore &&
+              Number.isInteger(pin.liveModuleIndex) &&
+              pin.liveModuleIndex === proposal.moduleIndex
+            ) {
+              liveModuleSlotLoreConflict = true;
+            }
+            continue;
+          }
           if (pin.conflictWithPrior) {
             conflictingReadPins = true;
             break;
@@ -17969,7 +18140,7 @@ class HostAdapter {
         }
       }
 
-      if (conflictingReadPins) {
+      if (conflictingReadPins || (!focusMatch && !readMatch && liveModuleSlotLoreConflict)) {
         return {
           used: true,
           ok: false,
@@ -18068,10 +18239,17 @@ class HostAdapter {
     }
     const requestBinding = options?.requestBinding || activeTarget?.requestBinding || null;
     if (requestBinding) {
-      const bindingScope = this.getProposalBindingScope(proposal, target, requestBinding, { forActiveCheck: true });
+      const { hasChunkModuleSource, chunkSrcModIdx } = this._resolvePreviewModuleContext(options);
+      const scopeProposal = hasChunkModuleSource
+        ? { ...proposal, moduleIndex: chunkSrcModIdx }
+        : proposal;
+      const scopeTarget = hasChunkModuleSource
+        ? { ...target, moduleIndex: chunkSrcModIdx }
+        : target;
+      const bindingScope = this.getProposalBindingScope(scopeProposal, scopeTarget, requestBinding, { forActiveCheck: true });
       if (bindingScope !== 'none') {
         const requestedModIdx = bindingScope === 'module'
-          ? resolveEffectiveExplicitModuleIndex(proposal, target).index
+          ? (hasChunkModuleSource ? chunkSrcModIdx : resolveEffectiveExplicitModuleIndex(proposal, target).index)
           : null;
         const bindingCheck = await this.validateRequestBinding(
           requestBinding,
@@ -23077,7 +23255,16 @@ function resolveBoundModuleForRead(adapter, modules, args, toolContext) {
           : '요청 처리 중 대상 모듈이 삭제되었거나 변경되어 조회를 중단했습니다. 다시 요청해 주세요.',
       };
     }
-    return { ok: true, modIdx: hits[0], mod: list[hits[0]], originalIndex: hasExplicitIdx ? rawIdx : hits[0] };
+    const modelModuleIndex = hasExplicitIdx
+      ? rawIdx
+      : (Number.isInteger(sel.index) ? sel.index : hits[0]);
+    return {
+      ok: true,
+      modIdx: hits[0],
+      liveModuleIndex: hits[0],
+      mod: list[hits[0]],
+      originalIndex: modelModuleIndex,
+    };
   }
   const modIdx = hasExplicitIdx ? rawIdx : (Number.isInteger(sel?.index) ? sel.index : 0);
   const verifyFn = typeof adapter?.verifyPinnedModuleOwnerAt === 'function'
@@ -23325,16 +23512,17 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
       if (permissionDenied) return { ok: false, error: 'DB 읽기 권한이 없습니다.' };
       const boundMod = resolveBoundModuleForRead(adapter, modules, args, toolContext);
       if (!boundMod.ok) return boundMod;
-      const { modIdx, mod } = boundMod;
+      const { modIdx, mod, originalIndex } = boundMod;
       list = Array.isArray(mod.lorebook) ? mod.lorebook : [];
       ownerLabel = `모듈 "${mod.name}"`;
-      unlockKeyOpts = { scope: 'module', moduleIndex: modIdx, loreIndex };
+      unlockKeyOpts = { scope: 'module', moduleIndex: originalIndex, loreIndex };
       const pinnedModuleOwner = !mod.id && typeof adapter?.buildPinnedModuleOwner === 'function'
         ? adapter.buildPinnedModuleOwner(modules, modIdx)
         : null;
       pinOwnerMeta = {
         targetKind: 'module_lorebook',
-        moduleIndex: modIdx,
+        moduleIndex: originalIndex,
+        ...(modIdx !== originalIndex ? { liveModuleIndex: modIdx } : {}),
         moduleId: mod.id || null,
         ...(pinnedModuleOwner ? { pinnedModuleOwner } : {}),
       };
@@ -23430,7 +23618,8 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
           kind: 'lua',
           scope: 'module',
           originalIndex,
-          moduleIndex: modIdx,
+          moduleIndex: originalIndex,
+          ...(modIdx !== originalIndex ? { liveModuleIndex: modIdx } : {}),
           moduleId: mod.id || null,
           moduleName: mod.name ?? null,
           ...(pinnedModuleOwner ? { pinnedModuleOwner } : {}),
@@ -23441,10 +23630,23 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
         });
       }
       if (win.isFull) {
-        addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('lua', { scope: 'module', moduleIndex: modIdx }), lua.code);
+        addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('lua', { scope: 'module', moduleIndex: originalIndex }), lua.code);
+        if (modIdx !== originalIndex) {
+          addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('lua', { scope: 'module', moduleIndex: modIdx }), lua.code);
+        }
         addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildContentBoundUnlockKey('lua', { scope: 'module', moduleId: mod.id || null, moduleIndex: modIdx }, lua.code), lua.code);
       }
-      return { ok: true, kind, scope, moduleIndex: modIdx, name: mod.name, isLua: lua.isLua, hasOtherTriggers: lua.hasOtherTriggers, ...win.fields };
+      return {
+        ok: true,
+        kind,
+        scope,
+        moduleIndex: originalIndex,
+        ...(modIdx !== originalIndex ? { liveModuleIndex: modIdx } : {}),
+        name: mod.name,
+        isLua: lua.isLua,
+        hasOtherTriggers: lua.hasOtherTriggers,
+        ...win.fields,
+      };
     }
     const { char, charIndex, crossCharacter } = await resolveCharBound(adapter, charHint, toolContext, '조회');
     const lua = extractLuaFromTriggers(char.triggerscript);
@@ -23490,16 +23692,17 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
       if (permissionDenied) return { ok: false, error: 'DB 읽기 권한이 없습니다.' };
       const boundMod = resolveBoundModuleForRead(adapter, modules, args, toolContext);
       if (!boundMod.ok) return boundMod;
-      const { modIdx, mod } = boundMod;
+      const { modIdx, mod, originalIndex } = boundMod;
       list = Array.isArray(mod.regex) ? mod.regex : [];
-      unlockKeyOpts = { scope: 'module', moduleIndex: modIdx, regexIndex };
+      unlockKeyOpts = { scope: 'module', moduleIndex: originalIndex, regexIndex };
       const pinnedModuleOwner = !mod.id && typeof adapter?.buildPinnedModuleOwner === 'function'
         ? adapter.buildPinnedModuleOwner(modules, modIdx)
         : null;
       boundOwnerOpts = {
         scope: 'module',
         moduleId: mod.id || null,
-        moduleIndex: modIdx,
+        moduleIndex: originalIndex,
+        ...(modIdx !== originalIndex ? { liveModuleIndex: modIdx } : {}),
         regexIndex,
         ...(pinnedModuleOwner ? { pinnedModuleOwner } : {}),
       };
@@ -23603,12 +23806,13 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     if (permissionDenied) return { ok: false, error: 'DB 읽기 권한이 없습니다.' };
     const boundMod = resolveBoundModuleForRead(adapter, modules, args, toolContext);
     if (!boundMod.ok) return boundMod;
-    const { modIdx, mod } = boundMod;
+    const { modIdx, mod, originalIndex } = boundMod;
     const lua = extractLuaFromTriggers(mod.trigger);
     return {
       ok: true,
       kind,
-      moduleIndex: modIdx,
+      moduleIndex: originalIndex,
+      ...(modIdx !== originalIndex ? { liveModuleIndex: modIdx } : {}),
       id: mod.id || '',
       name: mod.name || '',
       namespace: mod.namespace || '',
@@ -23816,9 +24020,13 @@ async function runListItems(adapter, args, toolContext = {}) {
       if (permissionDenied) return { ok: false, error: 'DB 읽기 권한이 없습니다.' };
       const boundMod = resolveBoundModuleForRead(adapter, modules, args, toolContext);
       if (!boundMod.ok) return boundMod;
-      const { modIdx, mod } = boundMod;
+      const { modIdx, mod, originalIndex } = boundMod;
       list = Array.isArray(mod.lorebook) ? mod.lorebook : [];
-      ownerMeta = { moduleIndex: modIdx, moduleName: mod.name || '(무제)' };
+      ownerMeta = {
+        moduleIndex: originalIndex,
+        ...(modIdx !== originalIndex ? { liveModuleIndex: modIdx } : {}),
+        moduleName: mod.name || '(무제)',
+      };
     } else {
       const { char, charIndex } = await resolveCharBound(adapter, charHint, toolContext, '목록 조회');
       list = Array.isArray(char.globalLore) ? char.globalLore : [];
@@ -23839,9 +24047,13 @@ async function runListItems(adapter, args, toolContext = {}) {
       if (permissionDenied) return { ok: false, error: 'DB 읽기 권한이 없습니다.' };
       const boundMod = resolveBoundModuleForRead(adapter, modules, args, toolContext);
       if (!boundMod.ok) return boundMod;
-      const { modIdx, mod } = boundMod;
+      const { modIdx, mod, originalIndex } = boundMod;
       list = Array.isArray(mod.regex) ? mod.regex : [];
-      ownerMeta = { moduleIndex: modIdx, moduleName: mod.name || '(무제)' };
+      ownerMeta = {
+        moduleIndex: originalIndex,
+        ...(modIdx !== originalIndex ? { liveModuleIndex: modIdx } : {}),
+        moduleName: mod.name || '(무제)',
+      };
     } else {
       const { char, charIndex } = await resolveCharBound(adapter, charHint, toolContext, '목록 조회');
       list = Array.isArray(char.customscript) ? char.customscript : [];
@@ -24954,7 +25166,7 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
         const targetModIdx = optionalInt(args.moduleIndex);
         const searchRb = toolContext?.requestBinding || null;
         const hasBoundSearchMod = Boolean(selectReadModuleBinding(adapter, searchRb, targetModIdx !== undefined ? targetModIdx : null));
-        let indices;
+        let moduleSlots;
         if (targetModIdx !== undefined || (scope === 'module' && hasBoundSearchMod)) {
           const boundMod = resolveBoundModuleForRead(adapter, modules, args, toolContext);
           if (!boundMod.ok) {
@@ -24962,16 +25174,17 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
               return { ok: false, code: 'TARGET_CHANGED', error: boundMod.error };
             }
             if (scope === 'module') return boundMod;
-            indices = [];
+            moduleSlots = [];
           } else {
-            indices = [boundMod.modIdx];
+            moduleSlots = [{ liveIdx: boundMod.modIdx, reportIdx: boundMod.originalIndex }];
           }
         } else {
-          indices = modules.map((_, i) => i);
+          moduleSlots = modules.map((_, i) => ({ liveIdx: i, reportIdx: i }));
         }
-        for (const modIdx of indices) {
-          const mod = modules[modIdx];
+        for (const { liveIdx, reportIdx } of moduleSlots) {
+          const mod = modules[liveIdx];
           if (!mod) continue;
+          const modIdx = reportIdx;
           if (want('module')) {
             const modHeader = [mod.name, mod.namespace, mod.description].filter(Boolean).join('\n');
             if (modHeader) {
@@ -35464,6 +35677,54 @@ function inferPlanBindingScope(plan, pinnedCtx = {}) {
 }
 
 /**
+ * Derives exact binding validation checks for BOTH `chunked_rewrite` and `batch_proposals` plans
+ * so Branch P preflight validates each planned read/target owner independently without blocking an
+ * open-module batch plan on an unrelated deleted focused module (R26 M2).
+ */
+function inferPlanBindingChecks(plan, pinnedCtx = {}) {
+  const binding = pinnedCtx?.requestBinding || null;
+  if (!binding || !plan || typeof plan !== 'object') return { checks: [], hasPlanSpecificRequirements: false };
+  if (plan.mode === 'chunked_rewrite') {
+    const planScope = inferPlanBindingScope(plan, pinnedCtx);
+    const planTargetKind = String(plan?.target?.kind || 'current').trim();
+    const checks = [];
+    if (planScope !== 'none') {
+      const planModIdx = planScope === 'module'
+        ? (Number.isInteger(plan?.target?.moduleIndex) && plan.target.moduleIndex >= 0
+            ? plan.target.moduleIndex
+            : (planTargetKind === 'current' && Number.isInteger(pinnedCtx?.moduleIndex) && pinnedCtx.moduleIndex >= 0
+                ? pinnedCtx.moduleIndex
+                : null))
+        : null;
+      checks.push({
+        scope: planScope,
+        ...(planModIdx !== null ? { moduleIndex: planModIdx } : {}),
+      });
+    }
+    return {
+      checks,
+      hasPlanSpecificRequirements: planTargetKind !== 'current',
+    };
+  }
+  if (plan.mode === 'batch_proposals') {
+    const allReads = [];
+    for (const task of Array.isArray(plan.step2Tasks) ? plan.step2Tasks : []) {
+      if (Array.isArray(task?.readCalls)) allReads.push(...task.readCalls);
+    }
+    for (const task of Array.isArray(plan.step3Tasks) ? plan.step3Tasks : []) {
+      if (Array.isArray(task?.readCalls)) allReads.push(...task.readCalls);
+    }
+    if (allReads.length > 0) {
+      return {
+        checks: inferReadToolBindingChecks(allReads, binding),
+        hasPlanSpecificRequirements: true,
+      };
+    }
+  }
+  return { checks: [], hasPlanSpecificRequirements: false };
+}
+
+/**
  * Resolves a `chunked_rewrite` plan target strictly Read-Only via HostAdapter and returns:
  *   - `beforeText`: full original string
  *   - `label`: display label
@@ -36988,6 +37249,7 @@ async function runStagedPipeline({
   __exports.parseStep3ChunkOutput = parseStep3ChunkOutput;
   __exports.stitchChunks = stitchChunks;
   __exports.inferPlanBindingScope = inferPlanBindingScope;
+  __exports.inferPlanBindingChecks = inferPlanBindingChecks;
   __exports.resolveChunkedRewriteTarget = resolveChunkedRewriteTarget;
   __exports.runStagedPipeline = runStagedPipeline;
 
@@ -37003,7 +37265,7 @@ const { DEFAULT_MAX_REQUEST_CHARS } = __require("src/version.js");
 const { callRisuModel, parseAssistantReply, buildToolResultsFollowUpMessage, buildAutoRepairFollowUpMessage, enforceRequestCharBudget, reconcileTrackingStateForMessages } = __require("src/llm.js");
 const { executeReadToolBatch, describeToolCall, inferSkillsFromToolBatch, inferReadToolBindingChecks, selectReadModuleBinding, createReadTrackingState, applyReadBatchToTrackingState } = __require("src/read-tools.js");
 const { getOwnerSkillForAction, loadSkillPack, formatCompactSkillAttachment } = __require("src/skills.js");
-const { runStagedPipeline, inferPlanBindingScope } = __require("src/staged-pipeline.js");
+const { runStagedPipeline, inferPlanBindingScope, inferPlanBindingChecks } = __require("src/staged-pipeline.js");
 
 const DEFAULT_AGENT_CALLS = 6;
 const MAX_AGENT_CALLS = 6;
@@ -37361,39 +37623,25 @@ async function runAgentLoop({
     // Branch P: Dynamic 3-Stage Planned Pipeline (`risuhelper-plan`)
     if (enablePipeline && displayMaxCalls > 1 && parsed.plan) {
       const pinnedScope = inferPinnedTargetBindingScope(livePinnedCtx);
-      const planScope = inferPlanBindingScope(parsed.plan, livePinnedCtx);
-      const planTargetKind = String(parsed.plan?.target?.kind || 'current').trim();
-      const planChecks = [];
-      if (planScope !== 'none') {
-        const planModIdx = planScope === 'module'
-          ? (Number.isInteger(parsed.plan?.target?.moduleIndex) && parsed.plan.target.moduleIndex >= 0
-              ? parsed.plan.target.moduleIndex
-              : (planTargetKind === 'current' && Number.isInteger(livePinnedCtx?.moduleIndex) && livePinnedCtx.moduleIndex >= 0
-                  ? livePinnedCtx.moduleIndex
-                  : null))
-          : null;
-        planChecks.push({
-          scope: planScope,
-          ...(planModIdx !== null ? { moduleIndex: planModIdx } : {}),
-        });
-      }
-      const explicitNonCurrentChunkPlan = parsed.plan?.mode === 'chunked_rewrite' && planTargetKind !== 'current';
-      if (pinnedScope !== 'none' && !explicitNonCurrentChunkPlan) {
-        const alreadyCovered =
-          (pinnedScope === 'module' && planScope === 'module') ||
-          (pinnedScope === planScope) ||
-          (pinnedScope === 'character' && planScope === 'chat');
+      const { checks: planChecks, hasPlanSpecificRequirements } = inferPlanBindingChecks(parsed.plan, livePinnedCtx);
+      const combinedChecks = [...planChecks];
+      if (pinnedScope !== 'none' && !hasPlanSpecificRequirements) {
+        const alreadyCovered = combinedChecks.some(c =>
+          (pinnedScope === 'module' && c.scope === 'module') ||
+          c.scope === pinnedScope ||
+          (pinnedScope === 'character' && c.scope === 'chat')
+        );
         if (!alreadyCovered) {
           const pinnedModIdx = pinnedScope === 'module' && Number.isInteger(livePinnedCtx?.moduleIndex) && livePinnedCtx.moduleIndex >= 0
             ? livePinnedCtx.moduleIndex
             : null;
-          planChecks.push({
+          combinedChecks.push({
             scope: pinnedScope,
             ...(pinnedModIdx !== null ? { moduleIndex: pinnedModIdx } : {}),
           });
         }
       }
-      await assertInFlightBinding(adapter, livePinnedCtx, planChecks, '다단계 계획 실행');
+      await assertInFlightBinding(adapter, livePinnedCtx, combinedChecks, '다단계 계획 실행');
       const pipeRes = await runStagedPipeline({
         api,
         adapter,

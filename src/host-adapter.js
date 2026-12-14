@@ -3224,7 +3224,12 @@ class HostAdapter {
     ) {
       try {
         await this.api.setChatToIndex(charIndex, chatIndex, nextChat);
-        return;
+        return {
+          baseChat: opts?.baseChat ?? null,
+          committedChat: nextChat,
+          ownerChar: opts?.ownerChar ?? null,
+          rebasedInFallback: false,
+        };
       } catch (err) {
         if (!isMissingMethodError(err)) throw err;
       }
@@ -3268,9 +3273,19 @@ class HostAdapter {
         chatForWrite = rebased.value;
       }
     }
-    const nextChar = clone(char);
-    nextChar.chats[chatIndex] = clone(chatForWrite);
+    // Preserve untouched structured values (`Map`/`Set` in other chats or untouched fields)
+    // instead of running lossy `JSON.parse(JSON.stringify(...))` over the entire character (R26 H3).
+    const nextChar = {
+      ...char,
+      chats: char.chats.map((c, i) => (i === chatIndex ? chatForWrite : c)),
+    };
     await this._setCharacter(nextChar);
+    return {
+      baseChat: liveSlotChat,
+      committedChat: chatForWrite,
+      ownerChar: nextChar,
+      rebasedInFallback: true,
+    };
   }
 
   async captureActiveRequestBinding({ includePersona = true } = {}) {
@@ -5316,34 +5331,44 @@ class HostAdapter {
       }
     }
     if (ops.length === 0) return null;
-    await this._setChat(charIndex, chatIndex, chatToWrite, {
+    const setRes = await this._setChat(charIndex, chatIndex, chatToWrite, {
       expectedCharIdentity: identity,
       expectedChatBinding: liveVerifyBinding,
       baseChat: liveChat || chat,
+      ownerChar,
       verifyLive: opts.verifyLive,
       rebaseLive: opts.rebaseLive,
     });
+    // Derive final Undo ops, post-write pins, and chat identity transitions from the ACTUAL
+    // base & committed chat saved by `_setChat` (handles fallback character-write rebasing, R26 H2).
+    const finalBaseChat = setRes?.baseChat || liveChat || chat;
+    const finalCommittedChat = setRes?.committedChat || chatToWrite;
+    const finalOwnerChar = setRes?.ownerChar || ownerChar;
+    if (setRes?.rebasedInFallback) {
+      ops = diffValues(finalBaseChat, finalCommittedChat);
+      if (ops.length === 0) return null;
+    }
     const postMessagePin = typeof opts.buildPostMessagePin === 'function'
-      ? opts.buildPostMessagePin(chatToWrite)
+      ? opts.buildPostMessagePin(finalCommittedChat)
       : null;
     const postMemoryPin = typeof opts.buildPostMemoryPin === 'function'
-      ? opts.buildPostMemoryPin(chatToWrite)
+      ? opts.buildPostMemoryPin(finalCommittedChat)
       : null;
     let postChatIdentity;
-    if (chatToWrite?.id || chat?.id) {
-      postChatIdentity = { chatId: chatToWrite?.id || chat?.id };
+    if (finalCommittedChat?.id || finalBaseChat?.id || chat?.id) {
+      postChatIdentity = { chatId: finalCommittedChat?.id || finalBaseChat?.id || chat?.id };
     } else {
-      const postOwnerForUniq = ownerChar && Array.isArray(ownerChar.chats)
-        ? { ...ownerChar, chats: ownerChar.chats.map((c, i) => (i === chatIndex ? chatToWrite : c)) }
-        : ownerChar;
-      postChatIdentity = getChatBindingIdentity(chatToWrite, chatIndex, postOwnerForUniq);
+      const postOwnerForUniq = finalOwnerChar && Array.isArray(finalOwnerChar.chats)
+        ? { ...finalOwnerChar, chats: finalOwnerChar.chats.map((c, i) => (i === chatIndex ? finalCommittedChat : c)) }
+        : finalOwnerChar;
+      postChatIdentity = getChatBindingIdentity(finalCommittedChat, chatIndex, postOwnerForUniq);
       if (this._trackChatTransition) {
         this._lastChatTransition = {
           charIndex,
           chatIndex,
           charId: identity.charId ?? null,
           charName: identity.charName ?? null,
-          beforeFingerprint: buildChatFingerprint(chat, chatIndex),
+          beforeFingerprint: buildChatFingerprint(finalBaseChat, chatIndex),
           afterIdentity: postChatIdentity,
         };
       }
@@ -6089,11 +6114,17 @@ class HostAdapter {
     };
     const hasInFlightModPin = (rawModIdx) => {
       if (options?.hostBinding || !Number.isInteger(rawModIdx)) return false;
+      if (proposal.action === 'update_lua') {
+        const sc = proposal.scope || (target?.targetKind === 'module_lua' ? 'module' : 'character');
+        if (sc === 'module') {
+          return Boolean(this._findInFlightItemPin('lua', rawModIdx, { scope: 'module', moduleIndex: rawModIdx }, reqB, itemPinsArg));
+        }
+      }
       if ((proposal.action === 'delete_regex' || proposal.action === 'upsert_regex') && Number.isInteger(proposal.regexIndex)) {
         return Boolean(this._findInFlightItemPin('regex', proposal.regexIndex, { targetKind: 'module_regex', scope: 'module', moduleIndex: rawModIdx }, reqB, itemPinsArg));
       }
       const lp = Array.isArray(lorePinsArg) && lorePinsArg.length > 0 ? lorePinsArg : reqB?.readLorePins;
-      if (Array.isArray(lp) && lp.some(p => p && p.scope === 'module' && p.moduleIndex === rawModIdx && p.moduleId)) {
+      if (Array.isArray(lp) && lp.some(p => p && p.scope === 'module' && (p.moduleIndex === rawModIdx || p.liveModuleIndex === rawModIdx) && p.moduleId)) {
         return true;
       }
       return false;
@@ -6141,13 +6172,19 @@ class HostAdapter {
       }
       const { modules, permissionDenied } = await loadModules();
       if (permissionDenied) return DB_PERMISSION_ERROR;
-      const pinnedModId = options?.hostBinding?.moduleId || null;
+      const { hasChunkModuleSource, chunkSrcModIdx } = this._resolvePreviewModuleContext(options);
+      const effectiveRefModIdx = hasChunkModuleSource ? chunkSrcModIdx : proposal.moduleIndex;
+      const reqBoundModId = selectEffectiveModuleBinding(reqB, effectiveRefModIdx)?.moduleId || null;
+      const chunkBoundModId = options?.expectedChunkSource?.sourceWasRequestBound
+        ? (options?.expectedChunkSource?.sourceHostBinding?.moduleId || null)
+        : null;
+      const pinnedModId = options?.hostBinding?.moduleId || chunkBoundModId || reqBoundModId || null;
       if (pinnedModId) {
         const modHits = modules.filter(m => m && m.id === pinnedModId);
         if (modHits.length !== 1) {
           return { code: 'TARGET_CHANGED', error: '대상 모듈이 삭제되었거나 중복되어 작업을 중단했습니다. 다시 요청해 주세요.' };
         }
-      } else if (!hasInFlightModPin(proposal.moduleIndex) && !modules[proposal.moduleIndex]) {
+      } else if (!hasInFlightModPin(effectiveRefModIdx) && !hasInFlightModPin(proposal.moduleIndex) && !modules[proposal.moduleIndex]) {
         return `제안이 가리키는 모듈(${formatBadIndex(proposal.moduleIndex)})이 없습니다. (설치된 모듈 ${modules.length}개)`;
       }
     }
@@ -6402,6 +6439,19 @@ class HostAdapter {
     return null;
   }
 
+  _resolvePreviewModuleContext(options = {}) {
+    const hasChunkModuleSource =
+      options?.expectedChunkSource?.sourceScope === 'module' ||
+      Object.hasOwn(options || {}, 'chunkSourceModuleIndex');
+    const rawChunkModIdx = Object.hasOwn(options || {}, 'chunkSourceModuleIndex')
+      ? options.chunkSourceModuleIndex
+      : options?.expectedChunkSource?.sourceModuleIndex;
+    const chunkSrcModIdx = hasChunkModuleSource
+      ? (Number.isInteger(rawChunkModIdx) && rawChunkModIdx >= 0 ? rawChunkModIdx : null)
+      : undefined;
+    return { hasChunkModuleSource, chunkSrcModIdx };
+  }
+
   /**
    * Computes the preview for a proposal. The returned `target` is what the card pins and later
    * passes back to applyProposal, so it must describe the item the proposal changes — not carry
@@ -6412,15 +6462,7 @@ class HostAdapter {
     const requestBinding = options?.requestBinding || activeTarget?.requestBinding || null;
     if (res?.ok && requestBinding && res.hostBinding) {
       const effectiveTarget = res.target || activeTarget;
-      const hasChunkModuleSource =
-        options?.expectedChunkSource?.sourceScope === 'module' ||
-        Object.hasOwn(options || {}, 'chunkSourceModuleIndex');
-      const rawChunkModIdx = Object.hasOwn(options || {}, 'chunkSourceModuleIndex')
-        ? options.chunkSourceModuleIndex
-        : options?.expectedChunkSource?.sourceModuleIndex;
-      const chunkSrcModIdx = hasChunkModuleSource
-        ? (Number.isInteger(rawChunkModIdx) && rawChunkModIdx >= 0 ? rawChunkModIdx : null)
-        : undefined;
+      const { hasChunkModuleSource, chunkSrcModIdx } = this._resolvePreviewModuleContext(options);
       const scopeProposal = hasChunkModuleSource
         ? { ...proposal, moduleIndex: chunkSrcModIdx }
         : proposal;
@@ -6536,6 +6578,7 @@ class HostAdapter {
     }
 
     let matchedPin = null;
+    let liveModuleSlotConflictPin = null;
     let hasOverflowForKind = false;
     let conflictingSelectedPin = false;
     const implicitAuthorNotePins = [];
@@ -6591,7 +6634,17 @@ class HostAdapter {
               continue;
             }
             if (matchOpts.moduleId && p.moduleId) {
-              if (p.moduleId !== matchOpts.moduleId) continue;
+              if (p.moduleId !== matchOpts.moduleId) {
+                if (
+                  !liveModuleSlotConflictPin &&
+                  Number.isInteger(matchOpts.moduleIndex) &&
+                  Number.isInteger(p.liveModuleIndex) &&
+                  p.liveModuleIndex === matchOpts.moduleIndex
+                ) {
+                  liveModuleSlotConflictPin = p;
+                }
+                continue;
+              }
             } else if (Number.isInteger(matchOpts.moduleIndex) && Number.isInteger(p.moduleIndex) && p.moduleIndex !== matchOpts.moduleIndex) {
               continue;
             }
@@ -6610,7 +6663,17 @@ class HostAdapter {
           if (matchOpts.scope === 'module') {
             if (!matchOpts.moduleId && !Number.isInteger(matchOpts.moduleIndex)) continue;
             if (matchOpts.moduleId && p.moduleId) {
-              if (p.moduleId !== matchOpts.moduleId) continue;
+              if (p.moduleId !== matchOpts.moduleId) {
+                if (
+                  !liveModuleSlotConflictPin &&
+                  Number.isInteger(matchOpts.moduleIndex) &&
+                  Number.isInteger(p.liveModuleIndex) &&
+                  p.liveModuleIndex === matchOpts.moduleIndex
+                ) {
+                  liveModuleSlotConflictPin = p;
+                }
+                continue;
+              }
             } else if (Number.isInteger(matchOpts.moduleIndex) && Number.isInteger(p.moduleIndex) && p.moduleIndex !== matchOpts.moduleIndex) {
               continue;
             }
@@ -6663,6 +6726,9 @@ class HostAdapter {
       return { ...matchedPin, conflictWithPrior: true };
     }
     if (matchedPin) return matchedPin;
+    if (liveModuleSlotConflictPin && !focusPin) {
+      return { ...liveModuleSlotConflictPin, conflictWithPrior: true };
+    }
     if (focusPin) return focusPin;
     if (hasOverflowForKind && (Number.isInteger(rawIndex) || kind === 'persona' || kind === 'char_field' || kind === 'authorNote' || kind === 'lua')) {
       return { kind, originalIndex: Number.isInteger(rawIndex) ? rawIndex : null, conflictWithPrior: true, truncatedOverflow: true };
@@ -8011,6 +8077,10 @@ class HostAdapter {
 
       let readMatch = null;
       let conflictingReadPins = false;
+      let liveModuleSlotLoreConflict = false;
+      const reqModIdForLore = isModuleOnly && Number.isInteger(proposal?.moduleIndex)
+        ? (selectEffectiveModuleBinding(requestBinding, proposal.moduleIndex)?.moduleId || null)
+        : null;
       if (readLorePins && readLorePins.length > 0) {
         for (let i = readLorePins.length - 1; i >= 0; i--) {
           const pin = readLorePins[i];
@@ -8018,7 +8088,19 @@ class HostAdapter {
           const origIdx = pin.pinnedLore.originalIndex;
           const idxMatches = Number.isInteger(rawLoreIndex) && Number.isInteger(origIdx) && rawLoreIndex === origIdx;
           if (!idxMatches) continue;
-          if (!matchesOwnerHints(pin)) continue;
+          if (!matchesOwnerHints(pin)) {
+            if (
+              isModuleOnly &&
+              reqModIdForLore &&
+              pin.moduleId &&
+              pin.moduleId !== reqModIdForLore &&
+              Number.isInteger(pin.liveModuleIndex) &&
+              pin.liveModuleIndex === proposal.moduleIndex
+            ) {
+              liveModuleSlotLoreConflict = true;
+            }
+            continue;
+          }
           if (pin.conflictWithPrior) {
             conflictingReadPins = true;
             break;
@@ -8034,7 +8116,7 @@ class HostAdapter {
         }
       }
 
-      if (conflictingReadPins) {
+      if (conflictingReadPins || (!focusMatch && !readMatch && liveModuleSlotLoreConflict)) {
         return {
           used: true,
           ok: false,
@@ -8133,10 +8215,17 @@ class HostAdapter {
     }
     const requestBinding = options?.requestBinding || activeTarget?.requestBinding || null;
     if (requestBinding) {
-      const bindingScope = this.getProposalBindingScope(proposal, target, requestBinding, { forActiveCheck: true });
+      const { hasChunkModuleSource, chunkSrcModIdx } = this._resolvePreviewModuleContext(options);
+      const scopeProposal = hasChunkModuleSource
+        ? { ...proposal, moduleIndex: chunkSrcModIdx }
+        : proposal;
+      const scopeTarget = hasChunkModuleSource
+        ? { ...target, moduleIndex: chunkSrcModIdx }
+        : target;
+      const bindingScope = this.getProposalBindingScope(scopeProposal, scopeTarget, requestBinding, { forActiveCheck: true });
       if (bindingScope !== 'none') {
         const requestedModIdx = bindingScope === 'module'
-          ? resolveEffectiveExplicitModuleIndex(proposal, target).index
+          ? (hasChunkModuleSource ? chunkSrcModIdx : resolveEffectiveExplicitModuleIndex(proposal, target).index)
           : null;
         const bindingCheck = await this.validateRequestBinding(
           requestBinding,

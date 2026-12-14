@@ -32,6 +32,7 @@ import {
 import {
   runStagedPipeline,
   inferPlanBindingScope,
+  inferPlanBindingChecks,
 } from './staged-pipeline.js';
 
 const DEFAULT_AGENT_CALLS = 6;
@@ -390,39 +391,25 @@ async function runAgentLoop({
     // Branch P: Dynamic 3-Stage Planned Pipeline (`risuhelper-plan`)
     if (enablePipeline && displayMaxCalls > 1 && parsed.plan) {
       const pinnedScope = inferPinnedTargetBindingScope(livePinnedCtx);
-      const planScope = inferPlanBindingScope(parsed.plan, livePinnedCtx);
-      const planTargetKind = String(parsed.plan?.target?.kind || 'current').trim();
-      const planChecks = [];
-      if (planScope !== 'none') {
-        const planModIdx = planScope === 'module'
-          ? (Number.isInteger(parsed.plan?.target?.moduleIndex) && parsed.plan.target.moduleIndex >= 0
-              ? parsed.plan.target.moduleIndex
-              : (planTargetKind === 'current' && Number.isInteger(livePinnedCtx?.moduleIndex) && livePinnedCtx.moduleIndex >= 0
-                  ? livePinnedCtx.moduleIndex
-                  : null))
-          : null;
-        planChecks.push({
-          scope: planScope,
-          ...(planModIdx !== null ? { moduleIndex: planModIdx } : {}),
-        });
-      }
-      const explicitNonCurrentChunkPlan = parsed.plan?.mode === 'chunked_rewrite' && planTargetKind !== 'current';
-      if (pinnedScope !== 'none' && !explicitNonCurrentChunkPlan) {
-        const alreadyCovered =
-          (pinnedScope === 'module' && planScope === 'module') ||
-          (pinnedScope === planScope) ||
-          (pinnedScope === 'character' && planScope === 'chat');
+      const { checks: planChecks, hasPlanSpecificRequirements } = inferPlanBindingChecks(parsed.plan, livePinnedCtx);
+      const combinedChecks = [...planChecks];
+      if (pinnedScope !== 'none' && !hasPlanSpecificRequirements) {
+        const alreadyCovered = combinedChecks.some(c =>
+          (pinnedScope === 'module' && c.scope === 'module') ||
+          c.scope === pinnedScope ||
+          (pinnedScope === 'character' && c.scope === 'chat')
+        );
         if (!alreadyCovered) {
           const pinnedModIdx = pinnedScope === 'module' && Number.isInteger(livePinnedCtx?.moduleIndex) && livePinnedCtx.moduleIndex >= 0
             ? livePinnedCtx.moduleIndex
             : null;
-          planChecks.push({
+          combinedChecks.push({
             scope: pinnedScope,
             ...(pinnedModIdx !== null ? { moduleIndex: pinnedModIdx } : {}),
           });
         }
       }
-      await assertInFlightBinding(adapter, livePinnedCtx, planChecks, '다단계 계획 실행');
+      await assertInFlightBinding(adapter, livePinnedCtx, combinedChecks, '다단계 계획 실행');
       const pipeRes = await runStagedPipeline({
         api,
         adapter,
