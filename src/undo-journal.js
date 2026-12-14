@@ -7,7 +7,7 @@
 // instead of being overwritten.
 
 const ID_KEYS = ['id', 'chatId', 'chaId'];
-const ANCHOR_KEYS = ['comment', 'key', 'name', 'title'];
+const ANCHOR_KEYS = ['comment', 'key', 'name', 'title', 'role', 'in', 'type'];
 const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function cloneJson(value) {
@@ -299,28 +299,43 @@ function revertOps(current, ops) {
   // Keep anchored element identity stable within a single revert pass so reverting an anchor
   // property (e.g. `comment` or `key`) never breaks locating the same element for its sibling ops.
   const anchorCache = new WeakMap();
+  const revertOptsCfg = { strictUniqueId: true };
 
   for (let n = ops.length - 1; n >= 0; n--) {
     const op = ops[n];
     const where = describePath(op.path);
 
     if (op.op === 'insert') {
-      const target = resolveValue(root, op.path, anchorCache);
+      const target = resolveValue(root, op.path, anchorCache, revertOptsCfg);
       if (!target.found || !Array.isArray(target.value)) {
         conflicts.push({ path: where, reason: '추가했던 항목이 들어 있던 목록을 찾을 수 없습니다.' });
         continue;
       }
       const list = target.value;
+      const insertedIdKey = isPlainObject(op.value)
+        ? ID_KEYS.find(k => typeof op.value[k] === 'string' && op.value[k])
+        : null;
       let at = -1;
-      if (op.index < list.length && matchesWritten(list[op.index], op.value)) {
+      if (insertedIdKey) {
+        const idVal = op.value[insertedIdKey];
+        const idHits = [];
+        for (let i = 0; i < list.length; i++) {
+          if (isPlainObject(list[i]) && list[i][insertedIdKey] === idVal) idHits.push(i);
+        }
+        if (idHits.length === 1 && matchesWritten(list[idHits[0]], op.value)) {
+          at = idHits[0];
+        }
+      } else if (op.index < list.length && matchesWritten(list[op.index], op.value)) {
         at = op.index;
       } else {
-        for (let i = list.length - 1; i >= 0; i--) {
-          if (matchesWritten(list[i], op.value)) { at = i; break; }
+        const hits = [];
+        for (let i = 0; i < list.length; i++) {
+          if (matchesWritten(list[i], op.value)) hits.push(i);
         }
+        if (hits.length === 1) at = hits[0];
       }
       if (at === -1) {
-        conflicts.push({ path: where, reason: '추가했던 항목이 이후 수정되었거나 삭제되었습니다.' });
+        conflicts.push({ path: where, reason: '추가했던 항목이 이후 수정되었거나 삭제·중복되었습니다.' });
         continue;
       }
       list.splice(at, 1);
@@ -329,7 +344,7 @@ function revertOps(current, ops) {
     }
 
     if (op.op === 'remove') {
-      const target = resolveValue(root, op.path, anchorCache);
+      const target = resolveValue(root, op.path, anchorCache, revertOptsCfg);
       if (!target.found || !Array.isArray(target.value)) {
         conflicts.push({ path: where, reason: '삭제했던 항목이 들어 있던 목록을 찾을 수 없습니다.' });
         continue;
@@ -361,7 +376,7 @@ function revertOps(current, ops) {
       continue;
     }
 
-    const slot = locate(root, op.path, anchorCache);
+    const slot = locate(root, op.path, anchorCache, revertOptsCfg);
     if (!slot) {
       conflicts.push({ path: where, reason: '대상 항목을 찾을 수 없습니다.' });
       continue;

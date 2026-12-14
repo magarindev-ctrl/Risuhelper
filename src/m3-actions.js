@@ -716,6 +716,10 @@ async function planManageChatMessages(adapter, proposal, binding = null) {
     return { ok: false, error: `메시지 #${msgIdx + 1}을(를) 찾을 수 없습니다(총 ${messages.length}개).` };
   }
   const targetMsg = messages[msgIdx];
+  if (binding?.pinnedMessage) {
+    adapter.verifyMessagePin(chat, msgIdx, binding.pinnedMessage, '적용');
+  }
+  const pinnedMessage = binding?.pinnedMessage || adapter.buildMessagePin(chat, msgIdx);
   if (typeof proposal.expectedSnippet === 'string' && proposal.expectedSnippet.trim()) {
     if (!String(targetMsg?.data ?? '').includes(proposal.expectedSnippet.trim())) {
       return { ok: false, error: `메시지 #${msgIdx + 1}의 내용이 지정된 expectedSnippet과 일치하지 않아 중단했습니다.` };
@@ -764,6 +768,8 @@ async function planManageChatMessages(adapter, proposal, binding = null) {
   return {
     ok: true,
     op,
+    msgIdx,
+    pinnedMessage,
     char,
     charIndex,
     chat,
@@ -774,7 +780,15 @@ async function planManageChatMessages(adapter, proposal, binding = null) {
     label,
     before,
     after,
-    hostBinding: { charIndex, chatIndex, chatId: chat?.id || null, crossCharacter, crossChat },
+    hostBinding: {
+      charIndex,
+      chatIndex,
+      ...adapter.getChatBindingIdentity(chat, chatIndex, char),
+      ...adapter.getCharIdentity(char),
+      ...(pinnedMessage ? { pinnedMessage } : {}),
+      ...(crossCharacter ? { targetCharIndex: charIndex, crossCharacter: true } : {}),
+      ...(crossChat ? { targetChatIndex: chatIndex, crossChat: true } : {}),
+    },
   };
 }
 
@@ -879,7 +893,14 @@ async function planUpdateMemory(adapter, proposal, binding = null) {
     before,
     after,
     notice,
-    hostBinding: { charIndex, chatIndex, chatId: chat?.id || null, crossCharacter, crossChat },
+    hostBinding: {
+      charIndex,
+      chatIndex,
+      ...adapter.getChatBindingIdentity(chat, chatIndex, char),
+      ...adapter.getCharIdentity(char),
+      ...(crossCharacter ? { targetCharIndex: charIndex, crossCharacter: true } : {}),
+      ...(crossChat ? { targetChatIndex: chatIndex, crossChat: true } : {}),
+    },
   };
 }
 
@@ -1091,9 +1112,66 @@ async function planOrganizeChatFolders(adapter, proposal, binding = null) {
   };
 
   const placeholderUpdates = [];
-  const setChatFolder = (idx, targetFolderId) => {
+  const movedChatPins = [];
+  const pinMap = new Map(
+    (Array.isArray(binding?.movedChatPins) ? binding.movedChatPins : []).map(p => [p.chatIndex, p])
+  );
+  const captureOrVerifyMovedChat = async (idx) => {
+    const rawChat = char.chats[idx];
+    const existingPin = pinMap.get(idx) || null;
+    if (existingPin) {
+      if (!rawChat) {
+        throw adapter.targetChangedError(`이동할 채팅 #${idx + 1}을(를) 찾을 수 없어 적용을 중단했습니다.`);
+      }
+      if (existingPin.chatId) {
+        if (rawChat.id !== existingPin.chatId) {
+          throw adapter.targetChangedError(`미리보기 이후 채팅 #${idx + 1}의 순서가 변경되어 폴더 이동을 중단했습니다.`);
+        }
+        const idHits = char.chats.filter(c => c && c.id === existingPin.chatId).length;
+        if (idHits !== 1) {
+          throw adapter.targetChangedError(`동일한 ID를 가진 채팅이 중복되어 폴더 이동을 중단했습니다.`);
+        }
+      } else if (rawChat._placeholder) {
+        const hydrated = await adapter._readChatAt(charIndex, idx, char, { strict: true });
+        if (!hydrated) {
+          throw adapter.targetChangedError(`미리보기 이후 채팅 #${idx + 1}을(를) 확인할 수 없어 폴더 이동을 중단했습니다.`);
+        }
+        adapter._verifyPinnedChatIdentity(hydrated, idx, char, existingPin, '적용', { allowAppendedMessages: true });
+      } else {
+        adapter._verifyPinnedChatIdentity(rawChat, idx, char, existingPin, '적용', { allowAppendedMessages: true });
+      }
+      movedChatPins.push(existingPin);
+      return existingPin;
+    }
+    let pin;
+    if (rawChat?._placeholder) {
+      if (rawChat.id) {
+        pin = { chatIndex: idx, chatId: rawChat.id, isPlaceholder: true };
+      } else {
+        let hydrated = null;
+        try {
+          hydrated = await adapter._readChatAt(charIndex, idx, char);
+        } catch {}
+        pin = {
+          chatIndex: idx,
+          ...adapter.getChatBindingIdentity(hydrated || rawChat, idx, char),
+          isPlaceholder: true,
+        };
+      }
+    } else {
+      pin = {
+        chatIndex: idx,
+        ...adapter.getChatBindingIdentity(rawChat, idx, char),
+        isPlaceholder: false,
+      };
+    }
+    movedChatPins.push(pin);
+    return pin;
+  };
+  const setChatFolder = async (idx, targetFolderId) => {
+    const pin = await captureOrVerifyMovedChat(idx);
     if (nextChar.chats[idx]?._placeholder) {
-      placeholderUpdates.push({ chatIndex: idx, folderId: targetFolderId });
+      placeholderUpdates.push({ chatIndex: idx, folderId: targetFolderId, pin });
     } else {
       nextChar.chats[idx].folderId = targetFolderId;
     }
@@ -1111,7 +1189,7 @@ async function planOrganizeChatFolders(adapter, proposal, binding = null) {
         if (!Number.isInteger(idx) || idx < 0 || idx >= nextChar.chats.length) {
           return { ok: false, error: `채팅 #${Number.isInteger(idx) ? idx + 1 : '?'}을(를) 찾을 수 없습니다.` };
         }
-        setChatFolder(idx, folder.id);
+        await setChatFolder(idx, folder.id);
       }
     }
     label = `${crossPrefix}채팅 폴더 생성: ${name}`;
@@ -1135,7 +1213,8 @@ async function planOrganizeChatFolders(adapter, proposal, binding = null) {
         try {
           const hydrated = await adapter._readChatAt(charIndex, idx, char);
           if (hydrated && hydrated.folderId === folder.id) {
-            placeholderUpdates.push({ chatIndex: idx, folderId: null });
+            const pin = await captureOrVerifyMovedChat(idx);
+            placeholderUpdates.push({ chatIndex: idx, folderId: null, pin });
           }
         } catch {}
       } else if (c.folderId === folder.id) {
@@ -1168,7 +1247,7 @@ async function planOrganizeChatFolders(adapter, proposal, binding = null) {
       if (!Number.isInteger(idx) || idx < 0 || idx >= nextChar.chats.length) {
         return { ok: false, error: `채팅 #${Number.isInteger(idx) ? idx + 1 : '?'}을(를) 찾을 수 없습니다.` };
       }
-      setChatFolder(idx, targetFolderId);
+      await setChatFolder(idx, targetFolderId);
     }
     label = `${crossPrefix}채팅 ${proposal.chatIndices.length}건 폴더 이동 → ${folderLabel}`;
   }
@@ -1190,10 +1269,16 @@ async function planOrganizeChatFolders(adapter, proposal, binding = null) {
     crossCharacter,
     nextChar,
     placeholderUpdates,
+    movedChatPins,
     label,
     before: JSON.stringify(snap(char, false), null, 2),
     after: JSON.stringify(snap(nextChar, true), null, 2),
-    hostBinding: { charIndex, crossCharacter },
+    hostBinding: {
+      charIndex,
+      ...adapter.getCharIdentity(char),
+      ...(crossCharacter ? { targetCharIndex: charIndex, crossCharacter: true } : {}),
+      ...(movedChatPins.length > 0 ? { movedChatPins } : {}),
+    },
   };
 }
 
@@ -2448,13 +2533,31 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
     case 'manage_chat_messages': {
       const plan = await planManageChatMessages(adapter, proposal, binding);
       if (!plan.ok) throw new Error(plan.error);
+      const msgPin = plan.pinnedMessage;
       const undoId = await adapter._commitChat(
         plan.chat,
         plan.charIndex,
         plan.chatIndex,
         plan.nextChat,
         plan.label,
-        { char: plan.char, crossCharacter: plan.crossCharacter, crossChat: plan.crossChat }
+        {
+          char: plan.char,
+          crossCharacter: plan.crossCharacter,
+          crossChat: plan.crossChat,
+          expectedChatBinding: plan.hostBinding,
+          verifyLive: msgPin ? (liveChat) => adapter.verifyMessagePin(liveChat, plan.msgIdx, msgPin, '저장') : null,
+          rebaseLive: plan.op === 'delete' && msgPin
+            ? (liveChat) => {
+                adapter.verifyMessagePin(liveChat, plan.msgIdx, msgPin, '삭제');
+                const nextLive = clone(liveChat);
+                nextLive.message.splice(plan.msgIdx, 1);
+                return nextLive;
+              }
+            : null,
+          buildPostMessagePin: plan.op === 'edit' && msgPin && !msgPin.messageId
+            ? (savedChat) => adapter.buildMessagePin(savedChat, plan.msgIdx)
+            : null,
+        }
       );
       return { ok: true, message: `${plan.label} 완료`, undoId };
     }
@@ -2468,7 +2571,12 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
         plan.chatIndex,
         plan.nextChat,
         plan.label,
-        { char: plan.char, crossCharacter: plan.crossCharacter, crossChat: plan.crossChat }
+        {
+          char: plan.char,
+          crossCharacter: plan.crossCharacter,
+          crossChat: plan.crossChat,
+          expectedChatBinding: plan.hostBinding,
+        }
       );
       return { ok: true, message: `${plan.label} 완료`, undoId };
     }
@@ -2502,16 +2610,43 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
     case 'organize_chat_folders': {
       const plan = await planOrganizeChatFolders(adapter, proposal, binding);
       if (!plan.ok) throw new Error(plan.error);
+      const movedPins = Array.isArray(plan.movedChatPins) ? plan.movedChatPins : [];
       let undoId = await adapter._commitCharacterAt(
         plan.char,
         plan.charIndex,
         plan.nextChar,
         plan.label,
-        { crossCharacter: plan.crossCharacter }
+        {
+          crossCharacter: plan.crossCharacter,
+          verifyLive: movedPins.length > 0
+            ? (liveChar) => {
+                const liveChats = Array.isArray(liveChar?.chats) ? liveChar.chats : [];
+                for (const pin of movedPins) {
+                  const lc = liveChats[pin.chatIndex];
+                  if (!lc) {
+                    throw adapter.targetChangedError(`저장 직전 이동할 채팅 #${pin.chatIndex + 1}이(가) 사라져 중단했습니다.`);
+                  }
+                  if (pin.chatId) {
+                    if (lc.id !== pin.chatId) {
+                      throw adapter.targetChangedError(`저장 직전 채팅 #${pin.chatIndex + 1}의 순서가 변경되어 폴더 이동을 중단했습니다.`);
+                    }
+                    if (liveChats.filter(c => c && c.id === pin.chatId).length !== 1) {
+                      throw adapter.targetChangedError('저장 직전 동일한 ID의 채팅이 중복되어 폴더 이동을 중단했습니다.');
+                    }
+                  } else if (!lc._placeholder) {
+                    adapter._verifyPinnedChatIdentity(lc, pin.chatIndex, liveChar, pin, '저장', { allowAppendedMessages: true });
+                  }
+                }
+              }
+            : null,
+        }
       );
       for (const upd of plan.placeholderUpdates || []) {
-        const realChat = await adapter._readChatAt(plan.charIndex, upd.chatIndex, plan.char);
-        if (!realChat) continue;
+        const realChat = await adapter._readChatAt(plan.charIndex, upd.chatIndex, plan.char, { strict: true });
+        if (!realChat) throw adapter.targetChangedError(`이동할 채팅 #${upd.chatIndex + 1}을(를) 확인할 수 없어 중단했습니다.`);
+        if (upd.pin) {
+          adapter._verifyPinnedChatIdentity(realChat, upd.chatIndex, plan.char, upd.pin, '적용', { allowAppendedMessages: true });
+        }
         const nextChat = clone(realChat);
         nextChat.folderId = upd.folderId;
         const chatUndoId = await adapter._commitChat(
@@ -2520,7 +2655,13 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
           upd.chatIndex,
           nextChat,
           plan.label,
-          { char: plan.char, crossCharacter: plan.crossCharacter, crossChat: true, appendTo: undoId }
+          {
+            char: plan.char,
+            crossCharacter: plan.crossCharacter,
+            crossChat: true,
+            expectedChatBinding: upd.pin || null,
+            appendTo: undoId,
+          }
         );
         if (!undoId && chatUndoId) undoId = chatUndoId;
       }

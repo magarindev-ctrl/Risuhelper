@@ -858,6 +858,17 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
       if (!mod) return { ok: false, error: `모듈 #${modIdx + 1}을(를) 찾을 수 없습니다.` };
       const lua = extractLuaFromTriggers(mod.trigger);
       const win = buildReadWindowPayload(lua.code, args, 'lua', maxChars, 'code');
+      const codeHash = hashTextExact(lua.code);
+      const pinnedModuleLua = !mod.id
+        ? {
+            moduleName: String(mod.name ?? ''),
+            codeHash,
+            exactUniqueAtCapture:
+              modules.filter(
+                m => m && !m.id && String(m.name ?? '') === String(mod.name ?? '') && hashTextExact(extractLuaFromTriggers(m.trigger).code) === codeHash
+              ).length === 1,
+          }
+        : null;
       if (Array.isArray(pendingUnlocks?.itemPins)) {
         pendingUnlocks.itemPins.push({
           kind: 'lua',
@@ -866,7 +877,8 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
           moduleIndex: modIdx,
           moduleId: mod.id || null,
           moduleName: mod.name ?? null,
-          contentHash: hashTextExact(lua.code),
+          ...(pinnedModuleLua ? { pinnedModuleLua } : {}),
+          contentHash: codeHash,
           isFull: win.isFull,
           source: 'read_item',
         });
@@ -3365,6 +3377,9 @@ function mergeReadItemPins(existingPins, incomingPins, { maxPins = MAX_READ_ITEM
         if (np.isFull && !out[exactIdx].isFull) out[exactIdx] = { ...out[exactIdx], isFull: true };
         if (np.implicitChatAtCapture && !out[exactIdx].implicitChatAtCapture) {
           out[exactIdx] = { ...out[exactIdx], implicitChatAtCapture: true };
+        }
+        if (np.pinnedModuleLua?.exactUniqueAtCapture === false && out[exactIdx].pinnedModuleLua?.exactUniqueAtCapture !== false) {
+          out[exactIdx] = { ...out[exactIdx], pinnedModuleLua: { ...out[exactIdx].pinnedModuleLua, exactUniqueAtCapture: false } };
         }
         if (np.selectedAtCapture && !out[exactIdx].selectedAtCapture) {
           const alreadyHasOtherSelected = out.some((p, i) => i !== exactIdx && p.kind === 'persona' && p.selectedAtCapture && !sameItemPinEntry(p, np));

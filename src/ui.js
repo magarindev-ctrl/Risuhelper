@@ -2700,10 +2700,12 @@ class RisuHelperApp {
             }
             extra.openModule = om;
             const resolvedOpenModId = snap.hostBinding?.moduleId ?? snap.module?.id ?? null;
-            if (resolvedOpenModId) {
+            const openModIdx = Number.isInteger(snap.target?.moduleIndex) ? snap.target.moduleIndex : null;
+            if (resolvedOpenModId || snap.hostBinding?.pinnedModuleLua) {
               extra.openModuleBinding = {
-                openModuleId: resolvedOpenModId,
-                openModuleIndex: Number.isInteger(snap.target?.moduleIndex) ? snap.target.moduleIndex : null,
+                ...(resolvedOpenModId ? { openModuleId: resolvedOpenModId } : {}),
+                ...(snap.hostBinding?.pinnedModuleLua ? { openPinnedModuleLua: JSON.parse(JSON.stringify(snap.hostBinding.pinnedModuleLua)) } : {}),
+                openModuleIndex: openModIdx,
               };
             }
           }
@@ -2960,10 +2962,11 @@ class RisuHelperApp {
       ...(Array.isArray(atResolved.readItemPins) ? atResolved.readItemPins : []),
     ];
     assembled.initialSkillIds = initialSkillIds;
-    if (extraContext.openModuleBinding?.openModuleId) {
+    if (extraContext.openModuleBinding?.openModuleId || extraContext.openModuleBinding?.openPinnedModuleLua) {
       assembled.openModuleBinding = extraContext.openModuleBinding;
-      if (reqBinding && !reqBinding.openModuleId) {
-        reqBinding.openModuleId = extraContext.openModuleBinding.openModuleId;
+      if (reqBinding && !reqBinding.openModuleId && !reqBinding.openPinnedModuleLua) {
+        if (extraContext.openModuleBinding.openModuleId) reqBinding.openModuleId = extraContext.openModuleBinding.openModuleId;
+        if (extraContext.openModuleBinding.openPinnedModuleLua) reqBinding.openPinnedModuleLua = extraContext.openModuleBinding.openPinnedModuleLua;
         reqBinding.openModuleIndex = extraContext.openModuleBinding.openModuleIndex;
       }
     }
@@ -3362,15 +3365,17 @@ class RisuHelperApp {
       pinnedCtx.contentTruncated = Boolean(assembled.contentTruncated);
       pinnedCtx.strictEntryBoundLore = true;
       pinnedCtx._activeUnlock = assembled._activeUnlock || { fields: [], greetings: [], items: [] };
-      if (assembled.openModuleBinding?.openModuleId) {
+      if (assembled.openModuleBinding?.openModuleId || assembled.openModuleBinding?.openPinnedModuleLua) {
         if (!requestBinding) requestBinding = {};
-        if (!requestBinding.openModuleId) {
-          requestBinding.openModuleId = assembled.openModuleBinding.openModuleId;
+        if (!requestBinding.openModuleId && !requestBinding.openPinnedModuleLua) {
+          if (assembled.openModuleBinding.openModuleId) requestBinding.openModuleId = assembled.openModuleBinding.openModuleId;
+          if (assembled.openModuleBinding.openPinnedModuleLua) requestBinding.openPinnedModuleLua = assembled.openModuleBinding.openPinnedModuleLua;
           requestBinding.openModuleIndex = assembled.openModuleBinding.openModuleIndex;
         }
         if (!assistantMsg._requestBinding) assistantMsg._requestBinding = {};
-        if (!assistantMsg._requestBinding.openModuleId) {
-          assistantMsg._requestBinding.openModuleId = requestBinding.openModuleId;
+        if (!assistantMsg._requestBinding.openModuleId && !assistantMsg._requestBinding.openPinnedModuleLua) {
+          if (requestBinding.openModuleId) assistantMsg._requestBinding.openModuleId = requestBinding.openModuleId;
+          if (requestBinding.openPinnedModuleLua) assistantMsg._requestBinding.openPinnedModuleLua = requestBinding.openPinnedModuleLua;
           assistantMsg._requestBinding.openModuleIndex = requestBinding.openModuleIndex;
         }
       }
