@@ -1002,38 +1002,56 @@ function buildCompactionPromptMessages(opts = {}) {
 /**
  * Deterministic 0-LLM fallback summary used if the model call fails during compaction.
  */
-function buildLocalFallbackSummary({ existingSummary = '', messagesToCompact = [] } = {}) {
-  const newLines = ['## 추가 요약 (로컬 자동 정리)'];
+function buildLocalFallbackSummaryWithMeta({ existingSummary = '', messagesToCompact = [] } = {}) {
+  const header = '## 추가 요약 (로컬 자동 정리)';
+  const prev = String(existingSummary || '').trim();
+  const maxNewBudget = prev ? Math.floor(MAX_CONV_SUMMARY_CHARS * 0.6) : MAX_CONV_SUMMARY_CHARS;
+  const newLines = [header];
+  let usedNew = header.length;
+  let includedCount = 0;
+
   for (const m of messagesToCompact || []) {
     if (!m || m.streaming || m.error) continue;
     const role = m.role === 'assistant' ? 'RisuHelper' : '사용자';
     const oneLine = String(m.content || '').replace(/\s+/g, ' ').trim();
-    if (!oneLine) continue;
+    if (!oneLine) {
+      includedCount++;
+      continue;
+    }
     const clipped = oneLine.length > 140 ? `${oneLine.slice(0, 139)}…` : oneLine;
     const applied = (m.proposals || []).filter(p => p.applied).map(p => p.proposal?.title || p.proposal?.action);
     const suffix = applied.length > 0 ? ` [적용: ${applied.join(', ')}]` : '';
-    newLines.push(`- ${role}: ${clipped}${suffix}`);
+    const line = `- ${role}: ${clipped}${suffix}`;
+    if (includedCount > 0 && usedNew + 1 + line.length > maxNewBudget) {
+      break;
+    }
+    newLines.push(line);
+    usedNew += 1 + line.length;
+    includedCount++;
   }
+
   const newSection = newLines.join('\n');
-  const prev = String(existingSummary || '').trim();
-  if (!prev) return clampSummaryText(newSection);
+  if (!prev) {
+    return { summary: clampSummaryText(newSection), includedCount };
+  }
 
   const combined = `${prev}\n\n${newSection}`;
-  if (combined.length <= MAX_CONV_SUMMARY_CHARS) return combined;
+  if (combined.length <= MAX_CONV_SUMMARY_CHARS) {
+    return { summary: combined, includedCount };
+  }
 
-  // Preserve newly compacted fallback entries even when existingSummary is already near MAX_CONV_SUMMARY_CHARS.
-  const reservedForNew = Math.min(newSection.length, Math.floor(MAX_CONV_SUMMARY_CHARS * 0.6));
-  const clippedNew = newSection.length > reservedForNew
-    ? `${newSection.slice(0, Math.max(80, reservedForNew - 24))}\n… (일부 생략)`
-    : newSection;
-  const prevBudget = Math.max(0, MAX_CONV_SUMMARY_CHARS - clippedNew.length - 4);
+  const prevBudget = Math.max(0, MAX_CONV_SUMMARY_CHARS - newSection.length - 4);
   if (prevBudget < 120) {
-    return clampSummaryText(clippedNew);
+    return { summary: clampSummaryText(newSection), includedCount };
   }
   const trimmedPrev = prev.length > prevBudget
     ? `… (이전 요약 앞부분 축약)\n${prev.slice(prev.length - Math.max(60, prevBudget - 24))}`
     : prev;
-  return clampSummaryText(`${trimmedPrev}\n\n${clippedNew}`);
+  return { summary: clampSummaryText(`${trimmedPrev}\n\n${newSection}`), includedCount };
+}
+
+function buildLocalFallbackSummary(opts = {}) {
+  return buildLocalFallbackSummaryWithMeta(opts).summary;
 }
 
 /**
@@ -1105,13 +1123,18 @@ async function compactConversationMessages({
       error: '',
     };
   } catch (err) {
-    const fallback = buildLocalFallbackSummary({ existingSummary, messagesToCompact: includedMessages });
+    const fb = buildLocalFallbackSummaryWithMeta({ existingSummary, messagesToCompact: includedMessages });
+    const fbIncluded = Math.max(1, Math.min(fb.includedCount, actuallyIncluded));
+    const fbCompactedCount =
+      fbIncluded < candidateEntries.length
+        ? candidateEntries[fbIncluded - 1].origIdx + 1
+        : compactEndIndex;
     return {
       ok: true,
-      summary: fallback,
-      compactedCount: actualCompactedCount,
-      newlyCompactedCount: actuallyIncluded,
-      hasMoreToCompact: actualCompactedCount < compactEndIndex,
+      summary: fb.summary,
+      compactedCount: fbCompactedCount,
+      newlyCompactedCount: fbIncluded,
+      hasMoreToCompact: fbCompactedCount < compactEndIndex,
       usedFallback: true,
       error: err?.message || String(err),
     };

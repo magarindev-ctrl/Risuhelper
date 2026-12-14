@@ -13709,12 +13709,28 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
             remainingBefore.customTextTheme = undoBefore.customTextTheme;
             remainingAfter.customTextTheme = undoAfter.customTextTheme;
           } else {
+            let customTextValueRestored = false;
             try {
               await api.setCustomTextTheme(unwrapTextTheme(undoBefore.customTextTheme));
+              customTextValueRestored = true;
+            } catch (rbErr) {
+              failedRollbacks.push(`customTextTheme(${rbErr?.message || rbErr})`);
+              remainingBefore.customTextTheme = undoBefore.customTextTheme;
+              remainingAfter.customTextTheme = undoAfter.customTextTheme;
+              remainingBefore.textThemeName = undoBefore.textThemeName;
+              remainingAfter.textThemeName = undoAfter.textThemeName ?? 'custom';
+            }
+            if (customTextValueRestored) {
               if (undoBefore.textThemeName && ALLOWED_TEXT_THEME_PRESETS.has(undoBefore.textThemeName)) {
                 if (typeof api?.changeTextTheme === 'function') {
-                  await api.changeTextTheme(undoBefore.textThemeName);
-                  textPresetRestored = true;
+                  try {
+                    await api.changeTextTheme(undoBefore.textThemeName);
+                    textPresetRestored = true;
+                  } catch (presetErr) {
+                    failedRollbacks.push(`textThemeName(${presetErr?.message || presetErr})`);
+                    remainingBefore.textThemeName = undoBefore.textThemeName;
+                    remainingAfter.textThemeName = 'custom';
+                  }
                 } else {
                   failedRollbacks.push('textThemeName(복구 API 없음)');
                   remainingBefore.textThemeName = undoBefore.textThemeName;
@@ -13725,12 +13741,6 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
                 remainingBefore.textThemeName = undoBefore.textThemeName;
                 remainingAfter.textThemeName = 'custom';
               }
-            } catch (rbErr) {
-              failedRollbacks.push(`customTextTheme(${rbErr?.message || rbErr})`);
-              remainingBefore.customTextTheme = undoBefore.customTextTheme;
-              remainingAfter.customTextTheme = undoAfter.customTextTheme;
-              remainingBefore.textThemeName = undoBefore.textThemeName;
-              remainingAfter.textThemeName = undoAfter.textThemeName ?? 'custom';
             }
           }
         }
@@ -13756,12 +13766,28 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
             remainingBefore.colorScheme = undoBefore.colorScheme;
             remainingAfter.colorScheme = undoAfter.colorScheme;
           } else {
+            let colorValueRestored = false;
             try {
               await api.setColorScheme(unwrapColorScheme(undoBefore.colorScheme));
+              colorValueRestored = true;
+            } catch (rbErr) {
+              failedRollbacks.push(`colorScheme(${rbErr?.message || rbErr})`);
+              remainingBefore.colorScheme = undoBefore.colorScheme;
+              remainingAfter.colorScheme = undoAfter.colorScheme;
+              remainingBefore.colorSchemeName = undoBefore.colorSchemeName;
+              remainingAfter.colorSchemeName = undoAfter.colorSchemeName ?? 'custom';
+            }
+            if (colorValueRestored) {
               if (undoBefore.colorSchemeName && ALLOWED_COLOR_SCHEME_PRESETS.has(undoBefore.colorSchemeName)) {
                 if (typeof api?.changeColorScheme === 'function') {
-                  await api.changeColorScheme(undoBefore.colorSchemeName);
-                  colorPresetRestored = true;
+                  try {
+                    await api.changeColorScheme(undoBefore.colorSchemeName);
+                    colorPresetRestored = true;
+                  } catch (presetErr) {
+                    failedRollbacks.push(`colorSchemeName(${presetErr?.message || presetErr})`);
+                    remainingBefore.colorSchemeName = undoBefore.colorSchemeName;
+                    remainingAfter.colorSchemeName = 'custom';
+                  }
                 } else {
                   failedRollbacks.push('colorSchemeName(복구 API 없음)');
                   remainingBefore.colorSchemeName = undoBefore.colorSchemeName;
@@ -13772,12 +13798,6 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
                 remainingBefore.colorSchemeName = undoBefore.colorSchemeName;
                 remainingAfter.colorSchemeName = 'custom';
               }
-            } catch (rbErr) {
-              failedRollbacks.push(`colorScheme(${rbErr?.message || rbErr})`);
-              remainingBefore.colorScheme = undoBefore.colorScheme;
-              remainingAfter.colorScheme = undoAfter.colorScheme;
-              remainingBefore.colorSchemeName = undoBefore.colorSchemeName;
-              remainingAfter.colorSchemeName = undoAfter.colorSchemeName ?? 'custom';
             }
           }
         }
@@ -13796,7 +13816,13 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
             }
           }
         }
-        return { failedRollbacks, remainingBefore, remainingAfter };
+        const hasRecoverableInverse = Boolean(
+          remainingBefore.colorScheme ||
+          (remainingBefore.colorSchemeName && ALLOWED_COLOR_SCHEME_PRESETS.has(remainingBefore.colorSchemeName)) ||
+          remainingBefore.customTextTheme ||
+          (remainingBefore.textThemeName && ALLOWED_TEXT_THEME_PRESETS.has(remainingBefore.textThemeName))
+        );
+        return { failedRollbacks, remainingBefore, remainingAfter, hasRecoverableInverse };
       };
 
       try {
@@ -13821,13 +13847,18 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
         if (hadAnyApplied) {
           const rb = await rollbackThemeSteps();
           if (rb.failedRollbacks.length > 0) {
-            const partialUndoId = adapter._recordChange(
-              { type: 'host_api', kind: 'theme' },
-              [{ op: 'host_api', before: rb.remainingBefore, after: rb.remainingAfter }],
-              `${label} (부분 적용)`
-            );
+            const partialUndoId = rb.hasRecoverableInverse
+              ? adapter._recordChange(
+                  { type: 'host_api', kind: 'theme' },
+                  [{ op: 'host_api', before: rb.remainingBefore, after: rb.remainingAfter }],
+                  `${label} (부분 적용)`
+                )
+              : null;
+            const recoveryHint = partialUndoId
+              ? '남은 변경은 되돌리기로 재시도할 수 있습니다.'
+              : '적용 전 상태를 확보하지 못해 자동 되돌리기를 생성할 수 없으니 RisuAI 설정에서 수동 복원해 주세요.';
             const wrapped = new Error(
-              `테마 적용 중 오류가 발생했고 일부 자동 복구에 실패했습니다(${rb.failedRollbacks.join(', ')}): ${err?.message || err}`
+              `테마 적용 중 오류가 발생했고 일부 자동 복구에 실패했습니다(${rb.failedRollbacks.join(', ')}). ${recoveryHint} 원인: ${err?.message || err}`
             );
             wrapped.undoId = partialUndoId;
             wrapped.partialApplied = true;
@@ -13872,11 +13903,13 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
             if (undoId) {
               adapter.clearUndoHistory({ undoId });
             }
-            const partialUndoId = adapter._recordChange(
-              { type: 'host_api', kind: 'theme' },
-              [{ op: 'host_api', before: rb.remainingBefore, after: rb.remainingAfter }],
-              `${label} (부분 적용)`
-            );
+            const partialUndoId = rb.hasRecoverableInverse
+              ? adapter._recordChange(
+                  { type: 'host_api', kind: 'theme' },
+                  [{ op: 'host_api', before: rb.remainingBefore, after: rb.remainingAfter }],
+                  `${label} (부분 적용)`
+                )
+              : null;
             const wrapped = new Error(
               `테마 DB 스타일 저장에 실패했고 앞선 테마 일부 자동 복구에 실패했습니다(${rb.failedRollbacks.join(', ')}): ${dbErr?.message || dbErr}`
             );
@@ -14523,6 +14556,9 @@ async function revertHostApiRecord(adapter, entity, ops) {
         } else if (before.colorScheme) {
           await api.setColorScheme(unwrapColorScheme(before.colorScheme));
           reverted++;
+        } else {
+          conflicts.push({ path: 'theme.colorScheme', reason: '적용 전 커스텀 색상 기록이 없어 자동으로 복원할 수 없습니다.' });
+          colorConflict = true;
         }
       }
       if (!colorConflict && effectiveAfterColorName !== null && typeof api?.changeColorScheme === 'function') {
@@ -14553,6 +14589,9 @@ async function revertHostApiRecord(adapter, entity, ops) {
         } else if (before.customTextTheme) {
           await api.setCustomTextTheme(unwrapTextTheme(before.customTextTheme));
           reverted++;
+        } else {
+          conflicts.push({ path: 'theme.customTextTheme', reason: '적용 전 커스텀 텍스트 테마 기록이 없어 자동으로 복원할 수 없습니다.' });
+          textConflict = true;
         }
       }
       if (!textConflict && effectiveAfterTextName !== null && typeof api?.changeTextTheme === 'function') {
@@ -45016,38 +45055,56 @@ function buildCompactionPromptMessages(opts = {}) {
 /**
  * Deterministic 0-LLM fallback summary used if the model call fails during compaction.
  */
-function buildLocalFallbackSummary({ existingSummary = '', messagesToCompact = [] } = {}) {
-  const newLines = ['## 추가 요약 (로컬 자동 정리)'];
+function buildLocalFallbackSummaryWithMeta({ existingSummary = '', messagesToCompact = [] } = {}) {
+  const header = '## 추가 요약 (로컬 자동 정리)';
+  const prev = String(existingSummary || '').trim();
+  const maxNewBudget = prev ? Math.floor(MAX_CONV_SUMMARY_CHARS * 0.6) : MAX_CONV_SUMMARY_CHARS;
+  const newLines = [header];
+  let usedNew = header.length;
+  let includedCount = 0;
+
   for (const m of messagesToCompact || []) {
     if (!m || m.streaming || m.error) continue;
     const role = m.role === 'assistant' ? 'RisuHelper' : '사용자';
     const oneLine = String(m.content || '').replace(/\s+/g, ' ').trim();
-    if (!oneLine) continue;
+    if (!oneLine) {
+      includedCount++;
+      continue;
+    }
     const clipped = oneLine.length > 140 ? `${oneLine.slice(0, 139)}…` : oneLine;
     const applied = (m.proposals || []).filter(p => p.applied).map(p => p.proposal?.title || p.proposal?.action);
     const suffix = applied.length > 0 ? ` [적용: ${applied.join(', ')}]` : '';
-    newLines.push(`- ${role}: ${clipped}${suffix}`);
+    const line = `- ${role}: ${clipped}${suffix}`;
+    if (includedCount > 0 && usedNew + 1 + line.length > maxNewBudget) {
+      break;
+    }
+    newLines.push(line);
+    usedNew += 1 + line.length;
+    includedCount++;
   }
+
   const newSection = newLines.join('\n');
-  const prev = String(existingSummary || '').trim();
-  if (!prev) return clampSummaryText(newSection);
+  if (!prev) {
+    return { summary: clampSummaryText(newSection), includedCount };
+  }
 
   const combined = `${prev}\n\n${newSection}`;
-  if (combined.length <= MAX_CONV_SUMMARY_CHARS) return combined;
+  if (combined.length <= MAX_CONV_SUMMARY_CHARS) {
+    return { summary: combined, includedCount };
+  }
 
-  // Preserve newly compacted fallback entries even when existingSummary is already near MAX_CONV_SUMMARY_CHARS.
-  const reservedForNew = Math.min(newSection.length, Math.floor(MAX_CONV_SUMMARY_CHARS * 0.6));
-  const clippedNew = newSection.length > reservedForNew
-    ? `${newSection.slice(0, Math.max(80, reservedForNew - 24))}\n… (일부 생략)`
-    : newSection;
-  const prevBudget = Math.max(0, MAX_CONV_SUMMARY_CHARS - clippedNew.length - 4);
+  const prevBudget = Math.max(0, MAX_CONV_SUMMARY_CHARS - newSection.length - 4);
   if (prevBudget < 120) {
-    return clampSummaryText(clippedNew);
+    return { summary: clampSummaryText(newSection), includedCount };
   }
   const trimmedPrev = prev.length > prevBudget
     ? `… (이전 요약 앞부분 축약)\n${prev.slice(prev.length - Math.max(60, prevBudget - 24))}`
     : prev;
-  return clampSummaryText(`${trimmedPrev}\n\n${clippedNew}`);
+  return { summary: clampSummaryText(`${trimmedPrev}\n\n${newSection}`), includedCount };
+}
+
+function buildLocalFallbackSummary(opts = {}) {
+  return buildLocalFallbackSummaryWithMeta(opts).summary;
 }
 
 /**
@@ -45119,13 +45176,18 @@ async function compactConversationMessages({
       error: '',
     };
   } catch (err) {
-    const fallback = buildLocalFallbackSummary({ existingSummary, messagesToCompact: includedMessages });
+    const fb = buildLocalFallbackSummaryWithMeta({ existingSummary, messagesToCompact: includedMessages });
+    const fbIncluded = Math.max(1, Math.min(fb.includedCount, actuallyIncluded));
+    const fbCompactedCount =
+      fbIncluded < candidateEntries.length
+        ? candidateEntries[fbIncluded - 1].origIdx + 1
+        : compactEndIndex;
     return {
       ok: true,
-      summary: fallback,
-      compactedCount: actualCompactedCount,
-      newlyCompactedCount: actuallyIncluded,
-      hasMoreToCompact: actualCompactedCount < compactEndIndex,
+      summary: fb.summary,
+      compactedCount: fbCompactedCount,
+      newlyCompactedCount: fbIncluded,
+      hasMoreToCompact: fbCompactedCount < compactEndIndex,
       usedFallback: true,
       error: err?.message || String(err),
     };
@@ -47288,6 +47350,33 @@ class RisuHelperApp {
       return this.activeSnapshot;
     }
     return this.moduleHintSnapshot || null;
+  }
+
+  /** Resolves the exact committed text from the concrete proposal-bound module target (never unrelated activeSnapshot). */
+  async _resolveCommittedModuleSyncText(pinnedTarget, hostBinding = null) {
+    if (!pinnedTarget || typeof pinnedTarget !== 'object') {
+      return { ok: false, text: '', reason: '모듈 대상을 확인할 수 없어 입력칸 자동 채우기를 건너뛰었습니다.' };
+    }
+    try {
+      const snap = await this.adapter.readTargetSnapshot(
+        pinnedTarget,
+        hostBinding ? { requestBinding: hostBinding } : {}
+      );
+      if (snap?.ok) {
+        return { ok: true, text: this._moduleSyncText(snap) };
+      }
+      return {
+        ok: false,
+        text: '',
+        reason: snap?.reason || '모듈 최신 본문을 불러오지 못해 입력칸 자동 채우기를 건너뛰었습니다.',
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        text: '',
+        reason: err?.message || '모듈 최신 본문을 불러오지 못해 입력칸 자동 채우기를 건너뛰었습니다.',
+      };
+    }
   }
 
   /** Text that belongs in the open module editor's contenteditable box (regex uses entry.out, not JSON). */
@@ -49983,25 +50072,24 @@ class RisuHelperApp {
       if (isModuleEdit) {
         item.moduleDbSaved = true;
         item.moduleDomSynced = false;
-        let savedText = (!item.preview?.previewDeferred && item.preview?.after !== undefined)
-          ? item.preview.after
-          : this._moduleSyncText(this.activeSnapshot);
-        if (!savedText) {
-          const resolvedFull = await this._resolveProposalFullText(item, { allowLivePreview: false });
-          if (resolvedFull.ok && resolvedFull.text) savedText = resolvedFull.text;
-        }
         const canFillDom = this.tracker?.enabled && this._isModuleDomFillable(pinnedTarget, item.proposal);
         if (this.settings.autoFillModuleEditor && canFillDom) {
-          const syncRes = await this.syncOpenModuleEditor(pinnedTarget, savedText, {
-            moduleId: hostBinding?.moduleId || this.activeSnapshot?.hostBinding?.moduleId || null,
-          });
-          if (syncRes.ok) {
-            item.moduleDomSynced = true;
-            item.moduleSyncNotice = syncRes.message;
-            this.showToast('✅ DB 저장 + 입력칸 채우기 완료! tempModule 반영은 스페이스→백스페이스 1회 또는 창 닫기');
+          const syncTextRes = await this._resolveCommittedModuleSyncText(pinnedTarget, hostBinding);
+          if (syncTextRes.ok) {
+            const syncRes = await this.syncOpenModuleEditor(pinnedTarget, syncTextRes.text, {
+              moduleId: hostBinding?.moduleId || this.activeSnapshot?.hostBinding?.moduleId || null,
+            });
+            if (syncRes.ok) {
+              item.moduleDomSynced = true;
+              item.moduleSyncNotice = syncRes.message;
+              this.showToast('✅ DB 저장 + 입력칸 채우기 완료! tempModule 반영은 스페이스→백스페이스 1회 또는 창 닫기');
+            } else {
+              item.moduleSyncNotice = '⚠️ DB에 저장 완료! 열려 있는 "모듈 수정" 화면(tempModule)에는 이전 내용이 남아 있습니다. 하단 "모듈 수정" 버튼을 누르면 되돌아가니 누르지 말고 다른 설정 탭을 다녀와 다시 여세요.';
+              this.showToast(`${res.summary} — ⚠️ 하단 "모듈 수정" 버튼을 누르지 마세요!`);
+            }
           } else {
-            item.moduleSyncNotice = '⚠️ DB에 저장 완료! 열려 있는 "모듈 수정" 화면(tempModule)에는 이전 내용이 남아 있습니다. 하단 "모듈 수정" 버튼을 누르면 되돌아가니 누르지 말고 다른 설정 탭을 다녀와 다시 여세요.';
-            this.showToast(`${res.summary} — ⚠️ 하단 "모듈 수정" 버튼을 누르지 마세요!`);
+            item.moduleSyncNotice = `⚠️ DB에 저장 완료! (${syncTextRes.reason}) 하단 "모듈 수정" 버튼을 누르지 말고 다른 설정 탭을 다녀와 다시 여세요.`;
+            this.showToast(`${res.summary} — ⚠️ 입력칸 자동 채우기 건너뜀 (다른 탭을 다녀와 다시 여세요)`);
           }
         } else {
           item.moduleSyncNotice = '⚠️ DB에 저장 완료! 열려 있는 "모듈 수정" 화면(tempModule)에는 이전 내용이 남아 있습니다. 하단 "모듈 수정" 버튼을 누르면 이전 값으로 덮어써지니 누르지 말고 다른 설정 탭을 다녀와 다시 여세요.';
@@ -50058,15 +50146,17 @@ class RisuHelperApp {
         const pinnedTarget = item.pinnedTarget || item.preview?.target;
         const hostBinding = item.hostBinding || item.preview?.hostBinding || null;
         if (this.settings.autoFillModuleEditor && this.tracker?.enabled && this._isModuleDomFillable(pinnedTarget, item.proposal)) {
-          const restoredText = (!item.preview?.previewDeferred && item.preview?.before !== undefined)
-            ? item.preview.before
-            : this._moduleSyncText(this.activeSnapshot);
-          const syncRes = await this.syncOpenModuleEditor(pinnedTarget, restoredText, {
-            moduleId: hostBinding?.moduleId || this.activeSnapshot?.hostBinding?.moduleId || null,
-          });
-          item.moduleSyncNotice = syncRes.ok
-            ? syncRes.message
-            : '⚠️ DB에서 되돌렸습니다. 열려 있는 "모듈 수정" 화면에 이전 내용이 남아 있으면 하단 "모듈 수정"을 누르지 말고 다른 설정 탭을 다녀오세요.';
+          const restoredRes = await this._resolveCommittedModuleSyncText(pinnedTarget, hostBinding);
+          if (restoredRes.ok) {
+            const syncRes = await this.syncOpenModuleEditor(pinnedTarget, restoredRes.text, {
+              moduleId: hostBinding?.moduleId || this.activeSnapshot?.hostBinding?.moduleId || null,
+            });
+            item.moduleSyncNotice = syncRes.ok
+              ? syncRes.message
+              : '⚠️ DB에서 되돌렸습니다. 열려 있는 "모듈 수정" 화면에 이전 내용이 남아 있으면 하단 "모듈 수정"을 누르지 말고 다른 설정 탭을 다녀오세요.';
+          } else {
+            item.moduleSyncNotice = `⚠️ DB에서 되돌렸습니다. (${restoredRes.reason}) 다른 설정 탭을 다녀와 다시 여세요.`;
+          }
         } else {
           item.moduleSyncNotice = '⚠️ DB에서 되돌렸습니다. 열려 있는 "모듈 수정" 화면에 이전 내용이 남아 있으면 하단 "모듈 수정"을 누르지 말고 다른 설정 탭을 다녀오세요.';
         }
@@ -50612,12 +50702,18 @@ class RisuHelperApp {
           h(doc, 'button', {
             class: 'rh-btn',
             onclick: async () => {
+              const refillBinding = item.hostBinding || preview.hostBinding || null;
+              const refillRes = await this._resolveCommittedModuleSyncText(syncTarget, refillBinding);
+              if (!refillRes.ok) {
+                item.moduleSyncNotice = `⚠️ ${refillRes.reason}`;
+                this.showToast(refillRes.reason);
+                this.render();
+                return;
+              }
               const syncRes = await this.syncOpenModuleEditor(
                 syncTarget,
-                (!preview.previewDeferred && preview.after !== undefined)
-                  ? preview.after
-                  : this._moduleSyncText(this.activeSnapshot),
-                { moduleId: item.hostBinding?.moduleId || preview.hostBinding?.moduleId || null }
+                refillRes.text,
+                { moduleId: refillBinding?.moduleId || null }
               );
               if (syncRes.ok) {
                 item.moduleDomSynced = true;

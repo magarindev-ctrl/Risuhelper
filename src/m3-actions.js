@@ -2780,12 +2780,28 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
             remainingBefore.customTextTheme = undoBefore.customTextTheme;
             remainingAfter.customTextTheme = undoAfter.customTextTheme;
           } else {
+            let customTextValueRestored = false;
             try {
               await api.setCustomTextTheme(unwrapTextTheme(undoBefore.customTextTheme));
+              customTextValueRestored = true;
+            } catch (rbErr) {
+              failedRollbacks.push(`customTextTheme(${rbErr?.message || rbErr})`);
+              remainingBefore.customTextTheme = undoBefore.customTextTheme;
+              remainingAfter.customTextTheme = undoAfter.customTextTheme;
+              remainingBefore.textThemeName = undoBefore.textThemeName;
+              remainingAfter.textThemeName = undoAfter.textThemeName ?? 'custom';
+            }
+            if (customTextValueRestored) {
               if (undoBefore.textThemeName && ALLOWED_TEXT_THEME_PRESETS.has(undoBefore.textThemeName)) {
                 if (typeof api?.changeTextTheme === 'function') {
-                  await api.changeTextTheme(undoBefore.textThemeName);
-                  textPresetRestored = true;
+                  try {
+                    await api.changeTextTheme(undoBefore.textThemeName);
+                    textPresetRestored = true;
+                  } catch (presetErr) {
+                    failedRollbacks.push(`textThemeName(${presetErr?.message || presetErr})`);
+                    remainingBefore.textThemeName = undoBefore.textThemeName;
+                    remainingAfter.textThemeName = 'custom';
+                  }
                 } else {
                   failedRollbacks.push('textThemeName(복구 API 없음)');
                   remainingBefore.textThemeName = undoBefore.textThemeName;
@@ -2796,12 +2812,6 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
                 remainingBefore.textThemeName = undoBefore.textThemeName;
                 remainingAfter.textThemeName = 'custom';
               }
-            } catch (rbErr) {
-              failedRollbacks.push(`customTextTheme(${rbErr?.message || rbErr})`);
-              remainingBefore.customTextTheme = undoBefore.customTextTheme;
-              remainingAfter.customTextTheme = undoAfter.customTextTheme;
-              remainingBefore.textThemeName = undoBefore.textThemeName;
-              remainingAfter.textThemeName = undoAfter.textThemeName ?? 'custom';
             }
           }
         }
@@ -2827,12 +2837,28 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
             remainingBefore.colorScheme = undoBefore.colorScheme;
             remainingAfter.colorScheme = undoAfter.colorScheme;
           } else {
+            let colorValueRestored = false;
             try {
               await api.setColorScheme(unwrapColorScheme(undoBefore.colorScheme));
+              colorValueRestored = true;
+            } catch (rbErr) {
+              failedRollbacks.push(`colorScheme(${rbErr?.message || rbErr})`);
+              remainingBefore.colorScheme = undoBefore.colorScheme;
+              remainingAfter.colorScheme = undoAfter.colorScheme;
+              remainingBefore.colorSchemeName = undoBefore.colorSchemeName;
+              remainingAfter.colorSchemeName = undoAfter.colorSchemeName ?? 'custom';
+            }
+            if (colorValueRestored) {
               if (undoBefore.colorSchemeName && ALLOWED_COLOR_SCHEME_PRESETS.has(undoBefore.colorSchemeName)) {
                 if (typeof api?.changeColorScheme === 'function') {
-                  await api.changeColorScheme(undoBefore.colorSchemeName);
-                  colorPresetRestored = true;
+                  try {
+                    await api.changeColorScheme(undoBefore.colorSchemeName);
+                    colorPresetRestored = true;
+                  } catch (presetErr) {
+                    failedRollbacks.push(`colorSchemeName(${presetErr?.message || presetErr})`);
+                    remainingBefore.colorSchemeName = undoBefore.colorSchemeName;
+                    remainingAfter.colorSchemeName = 'custom';
+                  }
                 } else {
                   failedRollbacks.push('colorSchemeName(복구 API 없음)');
                   remainingBefore.colorSchemeName = undoBefore.colorSchemeName;
@@ -2843,12 +2869,6 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
                 remainingBefore.colorSchemeName = undoBefore.colorSchemeName;
                 remainingAfter.colorSchemeName = 'custom';
               }
-            } catch (rbErr) {
-              failedRollbacks.push(`colorScheme(${rbErr?.message || rbErr})`);
-              remainingBefore.colorScheme = undoBefore.colorScheme;
-              remainingAfter.colorScheme = undoAfter.colorScheme;
-              remainingBefore.colorSchemeName = undoBefore.colorSchemeName;
-              remainingAfter.colorSchemeName = undoAfter.colorSchemeName ?? 'custom';
             }
           }
         }
@@ -2867,7 +2887,13 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
             }
           }
         }
-        return { failedRollbacks, remainingBefore, remainingAfter };
+        const hasRecoverableInverse = Boolean(
+          remainingBefore.colorScheme ||
+          (remainingBefore.colorSchemeName && ALLOWED_COLOR_SCHEME_PRESETS.has(remainingBefore.colorSchemeName)) ||
+          remainingBefore.customTextTheme ||
+          (remainingBefore.textThemeName && ALLOWED_TEXT_THEME_PRESETS.has(remainingBefore.textThemeName))
+        );
+        return { failedRollbacks, remainingBefore, remainingAfter, hasRecoverableInverse };
       };
 
       try {
@@ -2892,13 +2918,18 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
         if (hadAnyApplied) {
           const rb = await rollbackThemeSteps();
           if (rb.failedRollbacks.length > 0) {
-            const partialUndoId = adapter._recordChange(
-              { type: 'host_api', kind: 'theme' },
-              [{ op: 'host_api', before: rb.remainingBefore, after: rb.remainingAfter }],
-              `${label} (부분 적용)`
-            );
+            const partialUndoId = rb.hasRecoverableInverse
+              ? adapter._recordChange(
+                  { type: 'host_api', kind: 'theme' },
+                  [{ op: 'host_api', before: rb.remainingBefore, after: rb.remainingAfter }],
+                  `${label} (부분 적용)`
+                )
+              : null;
+            const recoveryHint = partialUndoId
+              ? '남은 변경은 되돌리기로 재시도할 수 있습니다.'
+              : '적용 전 상태를 확보하지 못해 자동 되돌리기를 생성할 수 없으니 RisuAI 설정에서 수동 복원해 주세요.';
             const wrapped = new Error(
-              `테마 적용 중 오류가 발생했고 일부 자동 복구에 실패했습니다(${rb.failedRollbacks.join(', ')}): ${err?.message || err}`
+              `테마 적용 중 오류가 발생했고 일부 자동 복구에 실패했습니다(${rb.failedRollbacks.join(', ')}). ${recoveryHint} 원인: ${err?.message || err}`
             );
             wrapped.undoId = partialUndoId;
             wrapped.partialApplied = true;
@@ -2943,11 +2974,13 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
             if (undoId) {
               adapter.clearUndoHistory({ undoId });
             }
-            const partialUndoId = adapter._recordChange(
-              { type: 'host_api', kind: 'theme' },
-              [{ op: 'host_api', before: rb.remainingBefore, after: rb.remainingAfter }],
-              `${label} (부분 적용)`
-            );
+            const partialUndoId = rb.hasRecoverableInverse
+              ? adapter._recordChange(
+                  { type: 'host_api', kind: 'theme' },
+                  [{ op: 'host_api', before: rb.remainingBefore, after: rb.remainingAfter }],
+                  `${label} (부분 적용)`
+                )
+              : null;
             const wrapped = new Error(
               `테마 DB 스타일 저장에 실패했고 앞선 테마 일부 자동 복구에 실패했습니다(${rb.failedRollbacks.join(', ')}): ${dbErr?.message || dbErr}`
             );
@@ -3594,6 +3627,9 @@ async function revertHostApiRecord(adapter, entity, ops) {
         } else if (before.colorScheme) {
           await api.setColorScheme(unwrapColorScheme(before.colorScheme));
           reverted++;
+        } else {
+          conflicts.push({ path: 'theme.colorScheme', reason: '적용 전 커스텀 색상 기록이 없어 자동으로 복원할 수 없습니다.' });
+          colorConflict = true;
         }
       }
       if (!colorConflict && effectiveAfterColorName !== null && typeof api?.changeColorScheme === 'function') {
@@ -3624,6 +3660,9 @@ async function revertHostApiRecord(adapter, entity, ops) {
         } else if (before.customTextTheme) {
           await api.setCustomTextTheme(unwrapTextTheme(before.customTextTheme));
           reverted++;
+        } else {
+          conflicts.push({ path: 'theme.customTextTheme', reason: '적용 전 커스텀 텍스트 테마 기록이 없어 자동으로 복원할 수 없습니다.' });
+          textConflict = true;
         }
       }
       if (!textConflict && effectiveAfterTextName !== null && typeof api?.changeTextTheme === 'function') {

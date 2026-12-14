@@ -491,7 +491,7 @@ test('P1-8 (P1 Review #1 regressions): H1 pruned previewDeferred, H2 full theme 
     await app.destroy();
   }
   {
-    // Initial getColorScheme fails -> rollback cannot prove restoration -> must report partialApplied + partial Undo
+    // Initial getColorScheme fails -> rollback cannot prove restoration -> must report partialApplied with NO dead undoId
     const { api, ad, app } = makeSim();
     api.getColorScheme = async () => { throw new Error('read unavailable'); };
     api.changeTextTheme = async () => { throw new Error('text failed'); };
@@ -499,8 +499,8 @@ test('P1-8 (P1 Review #1 regressions): H1 pruned previewDeferred, H2 full theme 
     const pre = await ad.previewProposal(p, { targetKind: 'general' });
     let err = null;
     try { await ad.applyProposal(p, pre.target, { hostBinding: pre.hostBinding }); } catch (e) { err = e; }
-    assert.ok(err && err.partialApplied === true && err.undoId, 'H2: unavailable pre-change state must report incomplete rollback with undoId');
-    assert.equal(ad.undoStack.length, 1);
+    assert.ok(err && err.partialApplied === true && err.undoId === null, 'H2: unavailable pre-change state must report partialApplied without creating an un-executable dead Undo record');
+    assert.equal(ad.undoStack.length, 0);
     await app.destroy();
   }
 
@@ -657,5 +657,114 @@ test('P1-8 (P1 Review #1 regressions): H1 pruned previewDeferred, H2 full theme 
     assert.equal(res.usedFallback, true);
     assert.ok(res.summary.includes('NEW_COMPACT_FACT_XYZ'), 'Low #2: fallback summary must retain newly compacted fact');
     assert.ok(res.summary.length <= 3000);
+  }
+});
+
+test('P1-9 (P1 Review #2 regressions): H1 deferred partial-edit & unrelated-target editor sync + Undo, H2 preset rollback retry via Undo, Low multi-entry fallback cursor', async () => {
+  const { createE2eState, createSimulatedForkApi } = await import('../tools/e2e/hosts.mjs');
+
+  const makeSim = () => {
+    const state = createE2eState();
+    const api = createSimulatedForkApi('risuai', state, {
+      storage: createMemoryStorage(),
+      registeredButtons: [],
+      onUnloadRef: {},
+      runLLMModel: async () => ({ type: 'success', result: 'ok' }),
+    });
+    const app = new RisuHelperApp(api, createMockDocument());
+    return { state, api, app, ad: app.adapter, db: state.db };
+  };
+
+  // H1: Deferred partial-edit Lua proposal in free-talk AND with unrelated manualTarget char_field syncs full committed Lua on Apply & Undo
+  for (const ctxMode of ['general', 'char_field']) {
+    const { app, ad, state } = makeSim();
+    const luaCode = '-- story event handler\n' + 'local x = "story"\n'.repeat(70) + 'return "END"';
+    const original = luaCode.replace('END', 'OLD');
+    state.db.modules = [{ id: 'A', name: 'ModA', lorebook: [], assets: [], regex: [], trigger: [{ type: 'start', effect: [{ type: 'triggerlua', code: original }] }] }];
+    const proposal = { action: 'update_lua', scope: 'module', moduleIndex: 0, edits: [{ before: 'return "OLD"', after: 'return "END"' }] };
+    const pre = await ad.previewProposal(proposal, { targetKind: 'general', itemsShownFull: ['lua:module:0'] });
+    assert.equal(pre.ok, true);
+    const props = [{ proposal, preview: pre, pinnedTarget: pre.target, hostBinding: pre.hostBinding }];
+    const messages = Array.from({ length: 80 }, (_, i) => ({
+      role: i % 2 ? 'assistant' : 'user',
+      content: '한국어 시나리오 번역문입니다. '.repeat(1250),
+    }));
+    messages.push({ role: 'user', content: 'edit' }, { role: 'assistant', content: 'done', proposals: props });
+    const exported = exportConversationStore(upsertConversation(createEmptyStore(), createConversation({ messages })));
+    app._hydrateConversationRecord(JSON.parse(exported).conversations[0]);
+    const item = app.messages.at(-1).proposals[0];
+    assert.equal(item.preview.previewDeferred, true);
+
+    const syncedTexts = [];
+    app.settings.autoFillModuleEditor = true;
+    app.tracker.enabled = true;
+    app.tracker.syncModuleEditorDom = async ({ text }) => {
+      syncedTexts.push(text);
+      return { ok: true, message: 'synced' };
+    };
+    app.detectedContext = { screen: 'module', targetKind: 'general', freeTalk: true, moduleDomHints: { name: 'ModA' } };
+    if (ctxMode === 'char_field') {
+      app.manualTarget = { screen: 'character', targetKind: 'char_field', fieldKey: 'desc' };
+    }
+
+    await app.applyProposalItem(item);
+    assert.equal(item.applied, true);
+    assert.equal(syncedTexts[0], luaCode, `H1 (${ctxMode}): Apply editor sync must receive exact committed Lua code (${luaCode.length} chars)`);
+
+    app.askConfirm = async () => true;
+    await app.undoProposalItem(item);
+    assert.equal(syncedTexts[1], original, `H1 (${ctxMode}): Undo editor sync must restore exact original Lua code`);
+    await app.destroy();
+  }
+
+  // H2: Custom color values roll back cleanly while preset restoration fails once -> Undo retries ONLY preset without UNDO_CONFLICT
+  {
+    const { api, ad, db, app, state } = makeSim();
+    const origBg = state.hostMeta.colorScheme.scheme.bgcolor;
+    let presetCalls = 0;
+    const origChangeColor = api.changeColorScheme;
+    api.changeColorScheme = async (name) => {
+      presetCalls++;
+      if (presetCalls === 1) throw new Error('preset transiently unavailable');
+      return origChangeColor(name);
+    };
+    api.changeTextTheme = async () => { throw new Error('text failed'); };
+
+    const p = { action: 'update_theme', colorScheme: { bgcolor: '#220044' }, textThemeName: 'highcontrast' };
+    const pre = await ad.previewProposal(p, { targetKind: 'general' });
+    let caught = null;
+    try { await ad.applyProposal(p, pre.target, { hostBinding: pre.hostBinding }); } catch (e) { caught = e; }
+    assert.ok(caught && caught.partialApplied === true && caught.undoId, 'H2: transient preset rollback failure must keep recoverable undoId');
+    assert.equal(state.hostMeta.colorScheme.scheme.bgcolor, origBg, 'H2: custom colors already restored');
+    assert.equal(db.colorSchemeName, 'custom', 'H2: preset still custom before retry');
+
+    const undoRes = await ad.undo(caught.undoId);
+    assert.equal(undoRes.ok, true, 'H2: retrying Undo after preset API recovers must succeed without UNDO_CONFLICT');
+    assert.equal(undoRes.reverted, 1);
+    assert.equal(db.colorSchemeName, 'default', 'H2: preset must be restored back to default');
+    await app.destroy();
+  }
+
+  // Low: Fallback compaction with 13 long messages and existingSummary near 3,000 chars advances cursor ONLY through represented messages
+  {
+    const msgs = Array.from({ length: 17 }, (_, i) => ({
+      role: i % 2 ? 'assistant' : 'user',
+      content: `MSG_${i}_ ` + '가'.repeat(2050),
+    }));
+    const r = await compactConversationMessages({
+      api: {},
+      callModel: async () => { throw new Error('offline'); },
+      existingSummary: '이전 요약입니다. '.repeat(295),
+      messages: msgs,
+      compactedCount: 0,
+      keepRecent: 4,
+    });
+    assert.equal(r.ok, true);
+    assert.equal(r.usedFallback, true);
+    assert.ok(r.compactedCount >= 1 && r.compactedCount <= 13);
+    assert.ok(r.summary.includes(`MSG_${r.compactedCount - 1}_`), 'Low: every message up to compactedCount must be represented in fallback summary');
+    if (r.compactedCount < 13) {
+      assert.equal(r.hasMoreToCompact, true, 'Low: unrepresented messages must remain pending for next pass');
+    }
   }
 });

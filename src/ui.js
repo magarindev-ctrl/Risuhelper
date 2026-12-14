@@ -1976,6 +1976,33 @@ class RisuHelperApp {
     return this.moduleHintSnapshot || null;
   }
 
+  /** Resolves the exact committed text from the concrete proposal-bound module target (never unrelated activeSnapshot). */
+  async _resolveCommittedModuleSyncText(pinnedTarget, hostBinding = null) {
+    if (!pinnedTarget || typeof pinnedTarget !== 'object') {
+      return { ok: false, text: '', reason: '모듈 대상을 확인할 수 없어 입력칸 자동 채우기를 건너뛰었습니다.' };
+    }
+    try {
+      const snap = await this.adapter.readTargetSnapshot(
+        pinnedTarget,
+        hostBinding ? { requestBinding: hostBinding } : {}
+      );
+      if (snap?.ok) {
+        return { ok: true, text: this._moduleSyncText(snap) };
+      }
+      return {
+        ok: false,
+        text: '',
+        reason: snap?.reason || '모듈 최신 본문을 불러오지 못해 입력칸 자동 채우기를 건너뛰었습니다.',
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        text: '',
+        reason: err?.message || '모듈 최신 본문을 불러오지 못해 입력칸 자동 채우기를 건너뛰었습니다.',
+      };
+    }
+  }
+
   /** Text that belongs in the open module editor's contenteditable box (regex uses entry.out, not JSON). */
   _moduleSyncText(snap) {
     if (!snap) return '';
@@ -4669,25 +4696,24 @@ class RisuHelperApp {
       if (isModuleEdit) {
         item.moduleDbSaved = true;
         item.moduleDomSynced = false;
-        let savedText = (!item.preview?.previewDeferred && item.preview?.after !== undefined)
-          ? item.preview.after
-          : this._moduleSyncText(this.activeSnapshot);
-        if (!savedText) {
-          const resolvedFull = await this._resolveProposalFullText(item, { allowLivePreview: false });
-          if (resolvedFull.ok && resolvedFull.text) savedText = resolvedFull.text;
-        }
         const canFillDom = this.tracker?.enabled && this._isModuleDomFillable(pinnedTarget, item.proposal);
         if (this.settings.autoFillModuleEditor && canFillDom) {
-          const syncRes = await this.syncOpenModuleEditor(pinnedTarget, savedText, {
-            moduleId: hostBinding?.moduleId || this.activeSnapshot?.hostBinding?.moduleId || null,
-          });
-          if (syncRes.ok) {
-            item.moduleDomSynced = true;
-            item.moduleSyncNotice = syncRes.message;
-            this.showToast('✅ DB 저장 + 입력칸 채우기 완료! tempModule 반영은 스페이스→백스페이스 1회 또는 창 닫기');
+          const syncTextRes = await this._resolveCommittedModuleSyncText(pinnedTarget, hostBinding);
+          if (syncTextRes.ok) {
+            const syncRes = await this.syncOpenModuleEditor(pinnedTarget, syncTextRes.text, {
+              moduleId: hostBinding?.moduleId || this.activeSnapshot?.hostBinding?.moduleId || null,
+            });
+            if (syncRes.ok) {
+              item.moduleDomSynced = true;
+              item.moduleSyncNotice = syncRes.message;
+              this.showToast('✅ DB 저장 + 입력칸 채우기 완료! tempModule 반영은 스페이스→백스페이스 1회 또는 창 닫기');
+            } else {
+              item.moduleSyncNotice = '⚠️ DB에 저장 완료! 열려 있는 "모듈 수정" 화면(tempModule)에는 이전 내용이 남아 있습니다. 하단 "모듈 수정" 버튼을 누르면 되돌아가니 누르지 말고 다른 설정 탭을 다녀와 다시 여세요.';
+              this.showToast(`${res.summary} — ⚠️ 하단 "모듈 수정" 버튼을 누르지 마세요!`);
+            }
           } else {
-            item.moduleSyncNotice = '⚠️ DB에 저장 완료! 열려 있는 "모듈 수정" 화면(tempModule)에는 이전 내용이 남아 있습니다. 하단 "모듈 수정" 버튼을 누르면 되돌아가니 누르지 말고 다른 설정 탭을 다녀와 다시 여세요.';
-            this.showToast(`${res.summary} — ⚠️ 하단 "모듈 수정" 버튼을 누르지 마세요!`);
+            item.moduleSyncNotice = `⚠️ DB에 저장 완료! (${syncTextRes.reason}) 하단 "모듈 수정" 버튼을 누르지 말고 다른 설정 탭을 다녀와 다시 여세요.`;
+            this.showToast(`${res.summary} — ⚠️ 입력칸 자동 채우기 건너뜀 (다른 탭을 다녀와 다시 여세요)`);
           }
         } else {
           item.moduleSyncNotice = '⚠️ DB에 저장 완료! 열려 있는 "모듈 수정" 화면(tempModule)에는 이전 내용이 남아 있습니다. 하단 "모듈 수정" 버튼을 누르면 이전 값으로 덮어써지니 누르지 말고 다른 설정 탭을 다녀와 다시 여세요.';
@@ -4744,15 +4770,17 @@ class RisuHelperApp {
         const pinnedTarget = item.pinnedTarget || item.preview?.target;
         const hostBinding = item.hostBinding || item.preview?.hostBinding || null;
         if (this.settings.autoFillModuleEditor && this.tracker?.enabled && this._isModuleDomFillable(pinnedTarget, item.proposal)) {
-          const restoredText = (!item.preview?.previewDeferred && item.preview?.before !== undefined)
-            ? item.preview.before
-            : this._moduleSyncText(this.activeSnapshot);
-          const syncRes = await this.syncOpenModuleEditor(pinnedTarget, restoredText, {
-            moduleId: hostBinding?.moduleId || this.activeSnapshot?.hostBinding?.moduleId || null,
-          });
-          item.moduleSyncNotice = syncRes.ok
-            ? syncRes.message
-            : '⚠️ DB에서 되돌렸습니다. 열려 있는 "모듈 수정" 화면에 이전 내용이 남아 있으면 하단 "모듈 수정"을 누르지 말고 다른 설정 탭을 다녀오세요.';
+          const restoredRes = await this._resolveCommittedModuleSyncText(pinnedTarget, hostBinding);
+          if (restoredRes.ok) {
+            const syncRes = await this.syncOpenModuleEditor(pinnedTarget, restoredRes.text, {
+              moduleId: hostBinding?.moduleId || this.activeSnapshot?.hostBinding?.moduleId || null,
+            });
+            item.moduleSyncNotice = syncRes.ok
+              ? syncRes.message
+              : '⚠️ DB에서 되돌렸습니다. 열려 있는 "모듈 수정" 화면에 이전 내용이 남아 있으면 하단 "모듈 수정"을 누르지 말고 다른 설정 탭을 다녀오세요.';
+          } else {
+            item.moduleSyncNotice = `⚠️ DB에서 되돌렸습니다. (${restoredRes.reason}) 다른 설정 탭을 다녀와 다시 여세요.`;
+          }
         } else {
           item.moduleSyncNotice = '⚠️ DB에서 되돌렸습니다. 열려 있는 "모듈 수정" 화면에 이전 내용이 남아 있으면 하단 "모듈 수정"을 누르지 말고 다른 설정 탭을 다녀오세요.';
         }
@@ -5298,12 +5326,18 @@ class RisuHelperApp {
           h(doc, 'button', {
             class: 'rh-btn',
             onclick: async () => {
+              const refillBinding = item.hostBinding || preview.hostBinding || null;
+              const refillRes = await this._resolveCommittedModuleSyncText(syncTarget, refillBinding);
+              if (!refillRes.ok) {
+                item.moduleSyncNotice = `⚠️ ${refillRes.reason}`;
+                this.showToast(refillRes.reason);
+                this.render();
+                return;
+              }
               const syncRes = await this.syncOpenModuleEditor(
                 syncTarget,
-                (!preview.previewDeferred && preview.after !== undefined)
-                  ? preview.after
-                  : this._moduleSyncText(this.activeSnapshot),
-                { moduleId: item.hostBinding?.moduleId || preview.hostBinding?.moduleId || null }
+                refillRes.text,
+                { moduleId: refillBinding?.moduleId || null }
               );
               if (syncRes.ok) {
                 item.moduleDomSynced = true;
