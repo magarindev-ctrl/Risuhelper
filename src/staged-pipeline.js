@@ -564,6 +564,34 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
       }
     }
 
+    if (!snap && kindType === 'lua' && typeof adapter._resolvePinnedLuaTarget === 'function') {
+      const luaScope = meta.scope === 'module' ? 'module' : 'character';
+      const hasExplicitCrossChar = Number.isInteger(meta.charIndex) && meta.charIndex >= 0;
+      const hasExplicitModIdx = Number.isInteger(meta.moduleIndex) && meta.moduleIndex >= 0;
+      const pinnedLua = await adapter._resolvePinnedLuaTarget({
+        scope: luaScope,
+        proposalOrMeta: {
+          ...(hasExplicitCrossChar ? { targetCharIndex: meta.charIndex } : {}),
+          ...(hasExplicitModIdx ? { moduleIndex: meta.moduleIndex } : {}),
+        },
+        target: snapTarget,
+        requestBinding: reqBinding,
+        readItemPins,
+        actionVerb: '분할 개편',
+      });
+      if (pinnedLua.used) {
+        if (!pinnedLua.ok) {
+          return { ok: false, code: pinnedLua.code || 'TARGET_CHANGED', error: pinnedLua.error };
+        }
+        resolvedMeta = {
+          ...meta,
+          ...(luaScope === 'module' && Number.isInteger(pinnedLua.moduleIndex) ? { moduleIndex: pinnedLua.moduleIndex } : {}),
+          ...(luaScope !== 'module' && pinnedLua.crossCharacter ? { charIndex: pinnedLua.charIndex } : {}),
+        };
+        snap = pinnedLua.snap;
+      }
+    }
+
     if (!snap) {
       snap = await adapter.readTargetSnapshot(snapTarget, reqBinding ? { requestBinding: reqBinding } : {});
     }
@@ -587,6 +615,9 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
     }
     if (Number.isInteger(snap.hostBinding?.charIndex)) {
       resolvedMeta.charIndex = crossChar ? snap.hostBinding.charIndex : undefined;
+    }
+    if (kindType === 'lua' && resolvedMeta.scope === 'module' && Number.isInteger(snap.target?.moduleIndex)) {
+      resolvedMeta.moduleIndex = snap.target.moduleIndex;
     }
 
     const itemKeys = adapter._candidateItemKeys(kindType, {

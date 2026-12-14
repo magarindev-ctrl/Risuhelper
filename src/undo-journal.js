@@ -137,7 +137,7 @@ function findRemovedIndices(before, after) {
  * Path segments: object key (string), list index (number), `{ k, v }` (list element whose
  * id-like property `k` equals `v`), or `{ i, a }` (list index plus identifying properties).
  */
-function diffValues(before, after, path = [], ops = []) {
+function diffValues(before, after, path = [], ops = [], opts = null) {
   if (deepEqual(before, after)) return ops;
 
   if (isPlainObject(before) && isPlainObject(after)) {
@@ -147,7 +147,7 @@ function diffValues(before, after, path = [], ops = []) {
       const inBefore = Object.hasOwn(before, key) && before[key] !== undefined;
       const inAfter = Object.hasOwn(after, key) && after[key] !== undefined;
       if (inBefore && inAfter) {
-        diffValues(before[key], after[key], [...path, key], ops);
+        diffValues(before[key], after[key], [...path, key], ops, opts);
       } else if (inAfter) {
         ops.push({ op: 'set', path: [...path, key], had: false, value: cloneJson(after[key]) });
       } else if (inBefore) {
@@ -165,7 +165,7 @@ function diffValues(before, after, path = [], ops = []) {
       const survived = before.filter(el => afterById.has(el[idKey]));
       if (survived.length > 0 || before.length === 0 || after.length === 0) {
         for (const el of survived) {
-          diffValues(el, afterById.get(el[idKey]), [...path, { k: idKey, v: el[idKey] }], ops);
+          diffValues(el, afterById.get(el[idKey]), [...path, { k: idKey, v: el[idKey] }], ops, opts);
         }
         // Emit removals in descending index order so reverse-order revert re-inserts in ascending order.
         for (let i = before.length - 1; i >= 0; i--) {
@@ -179,8 +179,9 @@ function diffValues(before, after, path = [], ops = []) {
         return ops;
       }
     } else if (after.length >= before.length) {
+      const anchorBefore = opts?.anchorFrom === 'before';
       for (let i = 0; i < before.length; i++) {
-        diffValues(before[i], after[i], [...path, indexSegment(i, after[i])], ops);
+        diffValues(before[i], after[i], [...path, indexSegment(i, anchorBefore ? before[i] : after[i])], ops, opts);
       }
       for (let i = before.length; i < after.length; i++) {
         ops.push({ op: 'insert', path: [...path], index: i, value: cloneJson(after[i]) });
@@ -373,4 +374,87 @@ function revertOps(current, ops) {
   return { value: root, reverted, conflicts };
 }
 
-export { diffValues, revertOps, deepEqual, matchesWritten };
+/**
+ * Re-applies forward `ops` (from `diffValues(base, next)`) onto a fresher `live` snapshot of the
+ * same entity, preserving concurrent edits to unrelated fields/paths while failing closed with
+ * `ok: false` whenever any mutated path or array boundary was concurrently changed.
+ */
+function applyOps(current, ops) {
+  let root = cloneDeep(current);
+  const conflicts = [];
+  const anchorCache = new WeakMap();
+  if (!Array.isArray(ops) || ops.length === 0) {
+    return { ok: true, value: root, applied: 0, conflicts };
+  }
+
+  let applied = 0;
+  for (let n = 0; n < ops.length; n++) {
+    const op = ops[n];
+    const where = describePath(op.path);
+
+    if (op.op === 'insert') {
+      const target = resolveValue(root, op.path, anchorCache);
+      if (!target.found || !Array.isArray(target.value)) {
+        conflicts.push({ path: where, reason: '항목을 추가할 목록을 찾을 수 없습니다.' });
+        return { ok: false, value: root, applied, conflicts };
+      }
+      const list = target.value;
+      if (!Number.isInteger(op.index) || op.index !== list.length) {
+        conflicts.push({ path: where, reason: '저장 직전 대상 목록의 길이가 변경되었습니다.' });
+        return { ok: false, value: root, applied, conflicts };
+      }
+      list.splice(op.index, 0, cloneJson(op.value));
+      applied++;
+      continue;
+    }
+
+    if (op.op === 'remove') {
+      const target = resolveValue(root, op.path, anchorCache);
+      if (!target.found || !Array.isArray(target.value)) {
+        conflicts.push({ path: where, reason: '항목을 삭제할 목록을 찾을 수 없습니다.' });
+        return { ok: false, value: root, applied, conflicts };
+      }
+      const list = target.value;
+      if (!Number.isInteger(op.index) || op.index < 0 || op.index >= list.length || !deepEqual(list[op.index], op.value)) {
+        conflicts.push({ path: where, reason: '저장 직전 삭제 대상 목록이 변경되었습니다.' });
+        return { ok: false, value: root, applied, conflicts };
+      }
+      list.splice(op.index, 1);
+      applied++;
+      continue;
+    }
+
+    if (op.path.length === 0) {
+      if (op.had && !deepEqual(root, op.old)) {
+        conflicts.push({ path: '(전체)', reason: '저장 직전 대상 전체가 변경되었습니다.' });
+        return { ok: false, value: root, applied, conflicts };
+      }
+      root = cloneJson(op.value);
+      applied++;
+      continue;
+    }
+
+    const slot = locate(root, op.path, anchorCache);
+    if (!slot) {
+      conflicts.push({ path: where, reason: '저장 직전 대상 경로를 찾을 수 없습니다.' });
+      return { ok: false, value: root, applied, conflicts };
+    }
+    const exists = Array.isArray(slot.parent)
+      ? slot.key >= 0 && slot.key < slot.parent.length
+      : Object.hasOwn(slot.parent, slot.key) && slot.parent[slot.key] !== undefined;
+    const matchesBefore = op.had
+      ? (exists && deepEqual(slot.parent[slot.key], op.old))
+      : !exists;
+    if (!matchesBefore) {
+      conflicts.push({ path: where, reason: '저장 직전 대상 필드 값이 동시에 변경되었습니다.' });
+      return { ok: false, value: root, applied, conflicts };
+    }
+    if (op.gone) delete slot.parent[slot.key];
+    else slot.parent[slot.key] = cloneJson(op.value);
+    applied++;
+  }
+
+  return { ok: true, value: root, applied, conflicts };
+}
+
+export { diffValues, revertOps, applyOps, deepEqual, matchesWritten };

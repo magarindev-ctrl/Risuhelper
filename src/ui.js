@@ -4491,9 +4491,13 @@ class RisuHelperApp {
     };
     for (const sibling of ownerMsg.proposals) {
       if (sibling === appliedItem || sibling.applied) continue;
-      if (sibling.hostBinding) updateBinding(sibling.hostBinding);
+      if (sibling.hostBinding) {
+        updateBinding(sibling.hostBinding);
+        if (sibling.hostBinding.chatBinding) updateBinding(sibling.hostBinding.chatBinding);
+      }
       if (sibling.preview?.hostBinding && sibling.preview.hostBinding !== sibling.hostBinding) {
         updateBinding(sibling.preview.hostBinding);
+        if (sibling.preview.hostBinding.chatBinding) updateBinding(sibling.preview.hostBinding.chatBinding);
       }
     }
   }

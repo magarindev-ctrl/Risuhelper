@@ -190,7 +190,7 @@ test('PocketRisu v1.18+ pre-requests dbWrite BEFORE reading live character so fi
   assert.equal(res.ok, true);
   assert.equal(state.characters[0].desc, '업데이트된 설명');
   const permIdx = events.indexOf('perm:dbWrite');
-  const writeIdx = events.indexOf('write:char');
+  const writeIdx = events.findIndex(e => e === 'write:char' || e.startsWith('write:char:'));
   const postPermReadIdx = events.lastIndexOf('read:char');
   assert.ok(permIdx !== -1, 'dbWrite must be pre-requested');
   assert.ok(permIdx < postPermReadIdx, 'a fresh live read must happen AFTER dbWrite is granted');

@@ -982,7 +982,7 @@ test('P0 residual hardening: persona/module char identity, read_item aliases, no
       setCharacter: async c => { state.chars[state.ci] = structuredClone(c); },
       getChatFromIndex: async (i, j) => structuredClone(state.chars[i].chats[j]),
       setChatToIndex: async (i, j, chat) => { state.chars[i].chats[j] = structuredClone(chat); },
-      getDatabase: async () => structuredClone(db),
+      getDatabase: async () => ({ ...structuredClone(db), characters: structuredClone(state.chars) }),
       setDatabase: async (patch) => { Object.assign(db, structuredClone(patch)); },
     };
     const app = new RisuHelperApp(api, createMockDocument());
@@ -1706,7 +1706,7 @@ test('P0 Review #7 hardening: persistent block codes & directFocus separation, p
       setCharacterToIndex: async (i, c) => { state.chars[i] = structuredClone(c); },
       getChatFromIndex: async (i, j) => structuredClone(state.chars[i].chats[j]),
       setChatToIndex: async (i, j, chat) => { state.chars[i].chats[j] = structuredClone(chat); },
-      getDatabase: async () => ({ modules: structuredClone(state.modules), temperature: 50 }),
+      getDatabase: async () => ({ modules: structuredClone(state.modules), characters: structuredClone(state.chars), temperature: 50 }),
       setDatabase: async (p) => { if (p?.modules) state.modules = structuredClone(p.modules); },
       ...(storage ? { pluginStorage: storage } : {}),
     };
@@ -2072,7 +2072,7 @@ test('P0 Review #8 hardening: chunked_rewrite pin/scope, directFocus identity, c
       setCharacterToIndex: async (i, c) => { state.chars[i] = structuredClone(c); },
       getChatFromIndex: async (i, j) => structuredClone(state.chars[i].chats[j]),
       setChatToIndex: async (i, j, chat) => { state.chars[i].chats[j] = structuredClone(chat); },
-      getDatabase: async () => ({ modules: [], temperature: 50 }),
+      getDatabase: async () => ({ modules: [], characters: structuredClone(state.chars), temperature: 50 }),
       setDatabase: async () => {},
       ...(storage ? { pluginStorage: storage } : {}),
     };
@@ -3503,6 +3503,7 @@ test('P0 Review #12 hardening: chat_input/chat_message TOCTOU, referenceChat pin
       getDatabase: async () => ({
         modules: structuredClone(state.modules),
         personas: structuredClone(state.personas),
+        characters: structuredClone(state.chars),
         selectedPersona: state.selectedPersona,
         enabledModules: [],
       }),
@@ -3954,6 +3955,7 @@ test('P0 Review #13 hardening: omitted personaIndex, single-snapshot resolve, pi
       getDatabase: async () => ({
         modules: structuredClone(state.modules),
         personas: structuredClone(state.personas),
+        characters: structuredClone(state.chars),
         selectedPersona: state.selectedPersona,
         enabledModules: [],
       }),
@@ -4492,6 +4494,7 @@ test('P0 Review #14 hardening: cross-char greeting reorder, omitted moduleIndex 
       getDatabase: async () => ({
         modules: structuredClone(state.modules),
         personas: structuredClone(state.personas),
+        characters: structuredClone(state.chars),
         selectedPersona: state.selectedPersona,
         enabledModules: [],
       }),
@@ -4936,6 +4939,7 @@ test('19) Review #15: unbounded char uniqueness, post-preview dup char, field/au
       getDatabase: async () => ({
         modules: structuredClone(state.modules),
         personas: structuredClone(state.personas),
+        characters: structuredClone(state.chars),
         selectedPersona: state.selectedPersona,
         enabledModules: [],
       }),
@@ -4969,6 +4973,12 @@ test('19) Review #15: unbounded char uniqueness, post-preview dup char, field/au
       if (mode === 'dup67') state.chars.splice(1, 0, dupB);
       if (mode === 'hole_dup') state.chars.splice(1, 0, dupB, null);
       if (mode === 'read_error') {
+        const baseDb = api.getDatabase;
+        api.getDatabase = async () => {
+          const d = await baseDb();
+          delete d.characters;
+          return d;
+        };
         state.chars.splice(1, 0, dupB);
         const orig = api.getCharacterFromIndex;
         api.getCharacterFromIndex = async (i) => {
@@ -5641,7 +5651,7 @@ test('P0 audit #20: Review #16 fixes — scan TOCTOU, import_chat TOCTOU/source 
 
   // 20h) H8: import_chat source identity blocks duplicate source chat.id and pins ID-less same-name source chat
   {
-    // Duplicate source chat.id swapped after preview -> rejected
+    // Duplicate source chat.id rejected right at preview (H4 capture-time uniqueness!)
     const { state, api, app } = makeHost();
     state.chars[0].chats.push({ ...structuredClone(state.chars[0].chats[1]), note: 'TWO' });
     state.chars[0].chats[1].note = 'ONE';
@@ -5649,11 +5659,8 @@ test('P0 audit #20: Review #16 fixes — scan TOCTOU, import_chat TOCTOU/source 
     api.runLLMModel = async () => proposalBlock({ action: 'import_chat', sourceChatIndex: 1, items: ['authorNote'] });
     await app.sendMessage('이사해줘');
     const item = app.messages.at(-1).proposals[0];
-    assert.equal(item.preview.ok, true);
-    item.destructiveConfirmed = true;
-    [state.chars[0].chats[1], state.chars[0].chats[2]] = [state.chars[0].chats[2], state.chars[0].chats[1]];
-    await app.applyProposalItem(item);
-    assert.equal(item.applied, false, 'duplicate source chat.id must abort import_chat');
+    assert.equal(item.preview.ok, false, 'duplicate source chat.id must fail closed at preview time');
+    assert.equal(item.preview.code, 'TARGET_CHANGED');
     assert.equal(state.chars[0].chats[0].note, 'NOTE_A_0');
     await app.destroy();
   }
@@ -5834,6 +5841,430 @@ test('P0 audit #20: Review #16 fixes — scan TOCTOU, import_chat TOCTOU/source 
     // Delete chat0 so chat1 (which already had messages + identical name & note) shifts into slot 0!
     state.chars[0].chats.shift();
     await assert.rejects(() => ad.undo(item.undoId), /ID 없는 채팅/, 'non-unique empty-chat header must not undo into another chat with messages');
+    await app.destroy();
+  }
+});
+
+// -----------------------------------------------------------------------------
+// 21) Review #17 regressions & deep boundary matrix (H1–H10, M1–M2)
+// -----------------------------------------------------------------------------
+test('P0 audit #21: Review #17 fixes — pre-write active index/setCharacterToIndex, live-rebase preserving concurrent messages, import_chat mid-source targetSwap/append/previewSwap/dup-ID, getCharacterFromIndex-only 16-null destructive block, ID-less regex charName, explicit vs implicit authorNote, Lua owner pins, ID-less chat_message role/dup, legacy empty-chat Undo, RisuNest 200+ queryCharacters, and batch nested chatBinding', async () => {
+  const toolBlock = (tool, args = {}) =>
+    '```risuhelper-tool\n' + JSON.stringify([{ tool, args }]) + '\n```';
+  const planBlock = (obj) =>
+    '```risuhelper-plan\n' + JSON.stringify(obj) + '\n```';
+  const chunkReply = (txt) => `<<<CHUNK>>>\n${txt}\n<<<END_CHUNK>>>`;
+
+  function makeHost({ includeDbChars = false } = {}) {
+    const state = {
+      ci: 0,
+      ti: 0,
+      modules: [
+        {
+          id: 'MOD_0',
+          name: 'ModZero',
+          lorebook: [],
+          regex: [{ comment: 'M0_R0', type: 'editdisplay', in: 'm0_in', out: 'm0_out', flag: 'g', ableFlag: true }],
+          trigger: [{ type: 'start', effect: [{ type: 'triggerlua', code: 'print("MOD_LUA_ORIG0")' }] }],
+        },
+        {
+          id: 'MOD_1',
+          name: 'ModOne',
+          lorebook: [],
+          regex: [{ comment: 'M1_R0', type: 'editdisplay', in: 'm1_in', out: 'm1_out', flag: 'g', ableFlag: true }],
+          trigger: [{ type: 'start', effect: [{ type: 'triggerlua', code: 'print("MOD_LUA_ORIG1")' }] }],
+        },
+      ],
+      personas: [
+        { id: 'P0_ID', name: 'Persona0', note: 'note0', personaPrompt: 'SHORT_P0', largePortrait: false },
+      ],
+      selectedPersona: 0,
+      chars: ['A', 'B'].map(c => ({
+        chaId: c,
+        name: `Char${c}`,
+        desc: `DESC_${c}_ORIG`,
+        firstMessage: `FM_${c}_ORIG`,
+        alternateGreetings: [`ALT_${c}_0_SHORT`, `ALT_${c}_1_SHORT`],
+        triggerscript: [{ type: 'start', effect: [{ type: 'triggerlua', code: `print("CHAR_LUA_${c}_ORIG")` }] }],
+        customscript: [{ comment: `R0_${c}`, type: 'editdisplay', in: 'aaa', out: 'zzz', flag: 'g', ableFlag: true }],
+        chatPage: 0,
+        globalLore: [{ comment: `L0_${c}`, key: 'k0', content: `LORE_${c}_ORIG`, insertorder: 100, alwaysActive: true }],
+        chats: [
+          {
+            id: `${c}_chat0`,
+            name: `Chat${c}0`,
+            note: `NOTE_${c}_0`,
+            fmIndex: -1,
+            bindedPersona: '',
+            modules: [],
+            localLore: [],
+            scriptstate: {},
+            message: [{ role: 'user', data: `MSG_${c}_0_ORIG`, chatId: `m_${c}_0` }],
+          },
+          {
+            id: `${c}_chat1`,
+            name: `Chat${c}1`,
+            note: `NOTE_${c}_1`,
+            fmIndex: -1,
+            bindedPersona: '',
+            modules: [],
+            localLore: [],
+            scriptstate: {},
+            message: [{ role: 'user', data: `MSG_${c}_1_ORIG`, chatId: `m_${c}_1` }],
+          },
+        ],
+      })),
+    };
+    const api = {
+      pluginStorage: createMemoryStorage(),
+      getCurrentCharacterIndex: async () => state.ci,
+      getCurrentChatIndex: async () => state.ti,
+      getCharacter: async () => structuredClone(state.chars[state.ci]),
+      getCharacterFromIndex: async i => (state.chars[i] ? structuredClone(state.chars[i]) : null),
+      setCharacter: async c => { state.chars[state.ci] = structuredClone(c); },
+      setCharacterToIndex: async (i, c) => { state.chars[i] = structuredClone(c); },
+      getChatFromIndex: async (i, j) => structuredClone(state.chars[i].chats[j]),
+      setChatToIndex: async (i, j, chat) => { state.chars[i].chats[j] = structuredClone(chat); },
+      getDatabase: async () => ({
+        modules: structuredClone(state.modules),
+        personas: structuredClone(state.personas),
+        selectedPersona: state.selectedPersona,
+        enabledModules: [],
+        ...(includeDbChars ? { characters: structuredClone(state.chars) } : {}),
+      }),
+      setDatabase: async (p) => {
+        if (p?.modules) state.modules = structuredClone(p.modules);
+        if (p?.personas) state.personas = structuredClone(p.personas);
+        if (p?.selectedPersona !== undefined) state.selectedPersona = p.selectedPersona;
+      },
+    };
+    const app = new RisuHelperApp(api, createMockDocument());
+    app.settings.confirmLargePlan = false;
+    app.manualTarget = { targetKind: 'general', freeTalk: true };
+    return { state, api, app, ad: app.adapter };
+  }
+
+  // 21a) H1: Pre-write active char index mismatch (saveIdx / saveRead) aborts without overwriting B
+  for (const mode of ['saveIdx', 'saveRead']) {
+    const { state, api, app } = makeHost();
+    app._maxCallsOverride = 1;
+    api.runLLMModel = async () => proposalBlock({ action: 'update_field', field: 'desc', edits: [{ before: 'ORIG', after: 'CHANGED' }] });
+    await app.sendMessage('설명 수정');
+    const item = app.messages.at(-1).proposals[0];
+    assert.equal(item.preview.ok, true);
+    const origGetChar = api.getCharacter;
+    const origGetIdx = api.getCurrentCharacterIndex;
+    api.getCharacter = async () => {
+      const isCommit = new Error().stack.includes('_commitCharacterAt');
+      const v = await origGetChar();
+      if (isCommit && mode === 'saveRead') state.ci = 1;
+      return v;
+    };
+    api.getCurrentCharacterIndex = async () => {
+      const isCommit = new Error().stack.includes('_commitCharacterAt');
+      if (isCommit && mode === 'saveIdx') state.ci = 1;
+      return origGetIdx();
+    };
+    await app.applyProposalItem(item);
+    assert.equal(item.applied, false, `${mode}: pre-write active switch must abort`);
+    assert.equal(state.chars[1].chaId, 'B');
+    assert.equal(state.chars[1].desc, 'DESC_B_ORIG');
+    await app.destroy();
+  }
+
+  // 21b) H2: Concurrent non-conflicting chat message added right before commit is PRESERVED (active, cross, create_chat)
+  for (const mode of ['active', 'cross', 'create']) {
+    const { state, api, app } = makeHost();
+    app._maxCallsOverride = 1;
+    const prop = mode === 'create'
+      ? { action: 'create_chat', name: 'NewChat', importFromChatIndex: 1, importItems: ['authorNote'] }
+      : { action: 'update_field', field: 'desc', ...(mode === 'cross' ? { targetCharIndex: 1 } : {}), edits: [{ before: 'ORIG', after: 'CHANGED' }] };
+    api.runLLMModel = async () => proposalBlock(prop);
+    await app.sendMessage('작업');
+    const item = app.messages.at(-1).proposals[0];
+    assert.equal(item.preview.ok, true);
+    let injected = false;
+    const targetIdx = mode === 'cross' ? 1 : 0;
+    const origGetChar = api.getCharacter;
+    const origGetCharAt = api.getCharacterFromIndex;
+    api.getCharacter = async () => {
+      const isCommit = new Error().stack.includes('_commitCharacterAt');
+      if (isCommit && !injected && mode !== 'cross') {
+        injected = true;
+        state.chars[targetIdx].chats[0].message.push({ role: 'user', data: 'CONCURRENT_NEW_MSG' });
+      }
+      return origGetChar();
+    };
+    api.getCharacterFromIndex = async (i) => {
+      const isCommit = new Error().stack.includes('_commitCharacterAt');
+      if (isCommit && !injected && mode === 'cross' && i === 1) {
+        injected = true;
+        state.chars[1].chats[0].message.push({ role: 'user', data: 'CONCURRENT_NEW_MSG' });
+      }
+      return origGetCharAt(i);
+    };
+    await app.applyProposalItem(item);
+    assert.equal(item.applied, true);
+    assert.equal(state.chars[targetIdx].chats[0].message.length, 2, `${mode}: concurrent message MUST be preserved`);
+    assert.equal(state.chars[targetIdx].chats[0].message[1].data, 'CONCURRENT_NEW_MSG');
+    await app.destroy();
+  }
+
+  // 21c) H3 + H4: import_chat mid-source targetSwap/switch abort, append preserves msg, and previewSwap rejected
+  for (const mode of ['switch', 'targetSwap', 'append', 'previewSwap']) {
+    const { state, api, app } = makeHost();
+    const c = state.chars[0];
+    c.chats[0].note = '';
+    c.chats[1].note = 'ONE';
+    c.chats.push({
+      ...structuredClone(c.chats[1]),
+      id: 'A_chat2',
+      name: 'ChatA2',
+      note: 'TWO',
+      message: [{ role: 'user', data: 'TWO_MSG', chatId: 'm_A_2' }],
+    });
+    app._maxCallsOverride = 1;
+    let cnt = 0;
+    const hook = () => {
+      const orig = api.getChatFromIndex;
+      api.getChatFromIndex = async (i, j) => {
+        if (j === 1 && !cnt++) {
+          if (mode === 'switch') { state.ti = 2; c.chatPage = 2; }
+          if (mode === 'targetSwap') { [c.chats[0], c.chats[2]] = [c.chats[2], c.chats[0]]; }
+          if (mode === 'previewSwap') { [c.chats[1], c.chats[2]] = [c.chats[2], c.chats[1]]; }
+          if (mode === 'append') { c.chats[0].message.push({ role: 'user', data: 'APPENDED_DURING_IMPORT' }); }
+        }
+        return orig(i, j);
+      };
+    };
+    api.runLLMModel = async () => {
+      if (mode === 'previewSwap') hook();
+      return proposalBlock({ action: 'import_chat', sourceChatIndex: 1, items: ['authorNote'] });
+    };
+    await app.sendMessage('노트 이사');
+    const item = app.messages.at(-1).proposals[0];
+    if (mode === 'previewSwap') {
+      assert.equal(item.preview.ok, false, 'previewSwap must fail closed instead of pinning A2 under A1 label');
+      assert.equal(item.preview.code, 'TARGET_CHANGED');
+    } else {
+      assert.equal(item.preview.ok, true);
+      hook();
+      await app.applyProposalItem(item);
+      if (mode === 'append') {
+        assert.equal(item.applied, true);
+        assert.equal(c.chats[0].note, 'ONE');
+        assert.equal(c.chats[0].message.length, 2, 'appended message during import_chat must be preserved');
+      } else {
+        assert.equal(item.applied, false, `${mode} must abort import_chat`);
+        assert.equal(c.chats.some(x => x.id === 'A_chat2' && x.note === 'TWO'), true, 'A2 must NEVER be destroyed');
+        assert.equal(c.chats.filter(x => x.id === 'A_chat0').length, 1, 'A0 must NEVER be duplicated');
+      }
+    }
+    await app.destroy();
+  }
+
+  // 21d) H5: Without authoritative db.characters/queryCharacters, destructive delete blocks across 16+ null gaps
+  for (const mode of ['greeting', 'regex']) {
+    const { state, api, app } = makeHost({ includeDbChars: false });
+    app._maxCallsOverride = 2;
+    const p = mode === 'greeting'
+      ? { targetCharIndex: 1, greetingIndex: 0 }
+      : { targetCharIndex: 1, scope: 'character', regexIndex: 0 };
+    let n = 0;
+    api.runLLMModel = async () => {
+      if (++n === 1) return toolBlock('read_item', { kind: mode, ...p });
+      state.chars.splice(1, 0, { ...structuredClone(state.chars[1]), name: 'CharC' }, ...Array(16).fill(null));
+      return proposalBlock({ action: `delete_${mode}`, ...p });
+    };
+    await app.sendMessage('삭제해줘');
+    const item = app.messages.at(-1).proposals[0];
+    assert.equal(item.preview.ok, false, `getCharacterFromIndex-only ${mode} delete must fail closed across 16 null gap`);
+    assert.equal(item.preview.code, 'TARGET_CHANGED');
+    assert.equal(state.chars.filter(Boolean).every(x => x.alternateGreetings.length === 2 && x.customscript.length === 1), true);
+    await app.destroy();
+  }
+
+  // 21e) H6: ID-less regex pin includes charName and rejects ID-less intruder C with different name
+  {
+    const { state, api, app } = makeHost({ includeDbChars: true });
+    delete state.chars[1].chaId;
+    app._maxCallsOverride = 2;
+    let n = 0;
+    api.runLLMModel = async () => {
+      if (++n === 1) return toolBlock('read_item', { kind: 'regex', scope: 'character', targetCharIndex: 1, regexIndex: 0 });
+      state.chars.splice(1, 0, { ...structuredClone(state.chars[1]), name: 'CharC' });
+      return proposalBlock({ action: 'delete_regex', scope: 'character', targetCharIndex: 1, regexIndex: 0 });
+    };
+    await app.sendMessage('정규식 삭제');
+    const item = app.messages.at(-1).proposals[0];
+    assert.equal(item.preview.ok, false, 'ID-less regex pin must reject ID-less intruder with different charName');
+    assert.equal(item.preview.code, 'TARGET_CHANGED');
+    assert.equal(state.chars[1].customscript.length, 1);
+    await app.destroy();
+  }
+
+  // 21f) H7: Explicit read_item(authorNote, targetChatIndex: 0) must NOT hijack omitted targetChatIndex (current B1)
+  {
+    const { state, api, app } = makeHost();
+    state.chars[1].chatPage = 1;
+    app._maxCallsOverride = 2;
+    let n = 0;
+    api.runLLMModel = async () => {
+      if (++n === 1) return toolBlock('read_item', { kind: 'authorNote', targetCharIndex: 1, targetChatIndex: 0 });
+      return proposalBlock({ action: 'update_field', field: 'authorNote', targetCharIndex: 1, edits: [{ before: 'NOTE', after: 'EDITED' }] });
+    };
+    await app.sendMessage('B 현재 채팅 노트만 수정');
+    const item = app.messages.at(-1).proposals[0];
+    assert.equal(item.preview.ok, true);
+    await app.applyProposalItem(item);
+    assert.equal(state.chars[1].chats[0].note, 'NOTE_B_0', 'explicitly-read B0 must NOT be hijacked');
+    assert.equal(state.chars[1].chats[1].note, 'EDITED_B_1', 'implicit current chat B1 must be edited');
+    await app.destroy();
+  }
+
+  // 21g) H8: Explicit openModuleIndex:0 Lua & read_item(lua) module/char/chunk follow pinned owner across reorder
+  for (const mode of ['explicitOpen', 'readMod', 'readChar', 'readChunk']) {
+    const { state, api, app } = makeHost();
+    app._maxCallsOverride = 4;
+    if (mode === 'explicitOpen') {
+      app.manualTarget.moduleDomHints = { tab: 'regex', openIdx: 0, totalIdxCount: 1, items: [{ idx: 0, title: 'M0_R0' }], textPreview: 'm0_out' };
+    }
+    const p = mode === 'readChar'
+      ? { scope: 'character', targetCharIndex: 1 }
+      : { scope: 'module', moduleIndex: 0 };
+    let n = 0;
+    let leakedOther = false;
+    api.runLLMModel = async (req) => {
+      n++;
+      if (mode !== 'explicitOpen' && n === 1) return toolBlock('read_item', { kind: 'lua', ...p });
+      if (n === (mode === 'explicitOpen' ? 1 : 2)) {
+        if (mode === 'readChar') {
+          state.chars.splice(1, 0, {
+            ...structuredClone(state.chars[1]),
+            chaId: 'C',
+            name: 'CharC',
+            triggerscript: [{ type: 'start', effect: [{ type: 'triggerlua', code: 'print("CHAR_LUA_C_ORIG")' }] }],
+          });
+        } else {
+          state.modules.reverse(); // [M1, M0]
+        }
+        if (mode === 'readChunk') {
+          return planBlock({ mode: 'chunked_rewrite', target: { kind: 'lua', ...p }, step2Tasks: [], goal: 'rewrite', chunkSizeChars: 4000 });
+        }
+        return proposalBlock({ action: 'update_lua', ...p, edits: [{ before: 'ORIG', after: 'CHANGED' }] });
+      }
+      if (JSON.stringify(req.messages).includes('MOD_LUA_ORIG1')) leakedOther = true;
+      return chunkReply('print("REWRITTEN_M0")');
+    };
+    await app.sendMessage('Lua 수정');
+    const item = app.messages.at(-1).proposals[0];
+    assert.equal(leakedOther, false, `${mode} must NEVER leak M1 Lua`);
+    assert.equal(item.preview.ok, true, `${mode} must follow pinned owner`);
+    await app.applyProposalItem(item);
+    assert.equal(item.applied, true);
+    if (mode === 'readChar') {
+      assert.equal(state.chars[1].triggerscript[0].effect[0].code, 'print("CHAR_LUA_C_ORIG")', 'intruder C Lua untouched');
+      assert.equal(state.chars[2].triggerscript[0].effect[0].code, 'print("CHAR_LUA_B_CHANGED")');
+    } else {
+      assert.equal(state.modules[0].trigger[0].effect[0].code, 'print("MOD_LUA_ORIG1")', 'M1 Lua untouched');
+      assert.equal(state.modules[1].trigger[0].effect[0].code, mode === 'readChunk' ? 'print("REWRITTEN_M0")' : 'print("MOD_LUA_CHANGED0")');
+    }
+    await app.destroy();
+  }
+
+  // 21h) H9: ID-less chat_message checks role & rejects indistinguishable duplicate (same/early/identical)
+  for (const mode of ['same', 'early', 'identical']) {
+    const { state, api, app } = makeHost();
+    const list = (state.chars[0].chats[0].message = [
+      { role: 'user', data: 'OK_ORIG' },
+      { role: mode === 'identical' ? 'user' : 'char', data: 'OK_ORIG' },
+    ]);
+    app.manualTarget = { targetKind: 'chat_message', messageIndex: 1, fieldKey: 'data' };
+    app._maxCallsOverride = 1;
+    api.runLLMModel = async () => {
+      if (mode === 'early') list.reverse();
+      return proposalBlock({ action: 'patch_text', edits: [{ before: 'ORIG', after: 'EDITED' }] });
+    };
+    await app.sendMessage('메시지 수정');
+    const item = app.messages.at(-1).proposals[0];
+    if (mode === 'same') {
+      assert.equal(item.preview.ok, true);
+      list.reverse();
+      await app.applyProposalItem(item);
+      assert.equal(item.applied, false, 'role swap after preview must abort apply');
+    } else {
+      assert.equal(item.preview.ok, false, `${mode} must fail closed at preview`);
+      assert.equal(item.preview.code, 'TARGET_CHANGED');
+    }
+    assert.equal(list.every(m => m.data === 'OK_ORIG'), true);
+    await app.destroy();
+  }
+
+  // 21i) H10: Legacy Undo record lacking chatHeaderUniqueAtCapture fails closed on empty-chat deletion/swap
+  {
+    const { state, app, ad } = makeHost();
+    delete state.chars[0].chats[0].id;
+    delete state.chars[0].chats[1].id;
+    state.chars[0].chats[0].message = [];
+    state.chars[0].chats[1].name = 'ChatA0';
+    state.chars[0].chats[1].note = 'NOTE_A_0_EDIT';
+    const pr = await ad.previewProposal(
+      { action: 'update_field', field: 'authorNote', edits: [{ before: 'NOTE_A_0', after: 'NOTE_A_0_EDIT' }] },
+      { targetKind: 'general' }
+    );
+    const res = await ad.applyProposal(
+      { action: 'update_field', field: 'authorNote', edits: [{ before: 'NOTE_A_0', after: 'NOTE_A_0_EDIT' }] },
+      pr.target,
+      { hostBinding: pr.hostBinding }
+    );
+    // Simulate legacy c9d8dac Undo record (no chatHeaderUniqueAtCapture property!)
+    const rec = ad.undoStack.find(r => r.id === res.undoId);
+    delete rec.changes[0].entity.binding.chatHeaderUniqueAtCapture;
+    state.chars[0].chats.shift(); // A0 deleted, A1 (with messages & same name+note) takes slot 0!
+    await assert.rejects(() => ad.undo(res.undoId), /ID 없는 채팅/, 'legacy empty-chat Undo without chatHeaderUniqueAtCapture must fail closed');
+    assert.equal(state.chars[0].chats[0].note, 'NOTE_A_0_EDIT');
+    await app.destroy();
+  }
+
+  // 21j) M1: RisuNest queryCharacters without offset/total succeeds for 199, 200, and 201 chars without false duplicate
+  for (const n of [199, 200, 201]) {
+    const { state, api, app, ad } = makeHost();
+    for (let i = 2; i < n; i++) {
+      state.chars.push({ ...structuredClone(state.chars[1]), chaId: `X${i}`, name: `CharX${i}` });
+    }
+    let queryCalls = 0;
+    api.queryCharacters = async ({ limit = 50 } = {}) => {
+      queryCalls++;
+      return {
+        revision: 1,
+        items: state.chars.slice(0, limit).map((c, i) => ({ index: i, chaId: c.chaId, name: c.name, type: c.type })),
+      };
+    };
+    const res = await ad._resolvePinnedCharacterById('A', '적용', { knownIndex: 0 });
+    assert.equal(res.ok, true, `n=${n} must NOT false-duplicate or hang: ${res.error}`);
+    assert.equal(res.charIndex, 0);
+    assert.ok(queryCalls <= 2, `n=${n} must detect non-paginating queryCharacters in <=2 calls, got ${queryCalls}`);
+    await app.destroy();
+  }
+
+  // 21k) M2: Batch apply updates nested hostBinding.chatBinding for create_greeting(useInCurrentChat: true) on ID-less chat
+  {
+    const { state, api, app } = makeHost();
+    delete state.chars[0].chats[0].id;
+    app._maxCallsOverride = 1;
+    api.runLLMModel = async () => [
+      proposalBlock({ action: 'update_field', field: 'authorNote', edits: [{ before: 'NOTE_A_0', after: 'NOTE_A_0_EDIT' }] }),
+      proposalBlock({ action: 'create_greeting', content: 'THIRD_GREETING', useInCurrentChat: true }),
+    ].join('\n');
+    await app.sendMessage('노트 수정 후 첫 메시지 추가 및 적용');
+    const msg = app.messages.at(-1);
+    msg.proposals[1].useInCurrentChat = true;
+    await app.applyAllProposals(msg);
+    assert.equal(msg.proposals[0].applied, true);
+    assert.equal(msg.proposals[1].applied, true);
+    assert.equal(state.chars[0].chats[0].note, 'NOTE_A_0_EDIT');
+    assert.equal(state.chars[0].alternateGreetings.length, 3);
+    assert.equal(state.chars[0].chats[0].fmIndex, 2, 'nested chatBinding must advance so current chat switches to new greeting');
     await app.destroy();
   }
 });

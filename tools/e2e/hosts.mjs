@@ -279,6 +279,17 @@ function createSimulatedForkApi(hostId, state, { storage, runLLMModel, registere
   const COLOR_KEYS = ['bgcolor', 'darkbg', 'borderc', 'selected', 'draculared', 'textcolor', 'textcolor2', 'darkBorderc', 'darkbutton', 'type'];
   const TEXT_KEYS = ['FontColorStandard', 'FontColorBold', 'FontColorItalic', 'FontColorItalicBold', 'FontColorQuote1', 'FontColorQuote2'];
 
+  const preserveLazyPlaceholders = (idx, incoming) => {
+    // Preserve real unhydrated chats if host is lazy-placeholder and caller didn't touch them
+    if (profile.lazyChatPlaceholders && Array.isArray(incoming?.chats)) {
+      const prev = state.characters[idx]?.chats || [];
+      incoming.chats = incoming.chats.map((chat, i) => (
+        chat?._placeholder && prev[i] ? deepClone(prev[i]) : chat
+      ));
+    }
+    return incoming;
+  };
+
   const handlers = {
     pluginStorage: storage,
     async requestPluginPermission(permission) {
@@ -300,14 +311,7 @@ function createSimulatedForkApi(hostId, state, { storage, runLLMModel, registere
     },
     async getCharacter() { return readCharForExport(state.charIndex); },
     setCharacter: withDbWrite(async (c) => {
-      const incoming = deepClone(c);
-      // Preserve real unhydrated chats if host is lazy-placeholder and caller didn't touch them
-      if (profile.lazyChatPlaceholders && Array.isArray(incoming.chats)) {
-        const prev = state.characters[state.charIndex].chats || [];
-        incoming.chats = incoming.chats.map((chat, i) => (
-          chat?._placeholder && prev[i] ? deepClone(prev[i]) : chat
-        ));
-      }
+      const incoming = preserveLazyPlaceholders(state.charIndex, deepClone(c));
       state.characters[state.charIndex] = incoming;
       if (Number.isInteger(incoming.chatPage)) state.chatIndex = incoming.chatPage;
     }),
@@ -317,8 +321,9 @@ function createSimulatedForkApi(hostId, state, { storage, runLLMModel, registere
     },
     setCharacterToIndex: withDbWrite(async (idx, c) => {
       if (!state.characters[idx]) return;
-      state.characters[idx] = deepClone(c);
-      if (idx === state.charIndex && Number.isInteger(c?.chatPage)) state.chatIndex = c.chatPage;
+      const incoming = preserveLazyPlaceholders(idx, deepClone(c));
+      state.characters[idx] = incoming;
+      if (idx === state.charIndex && Number.isInteger(incoming?.chatPage)) state.chatIndex = incoming.chatPage;
     }),
     async getCurrentCharacterIndex() { return state.charIndex; },
     async getCurrentChatIndex() { return state.chatIndex; },

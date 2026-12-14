@@ -858,6 +858,19 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
       if (!mod) return { ok: false, error: `모듈 #${modIdx + 1}을(를) 찾을 수 없습니다.` };
       const lua = extractLuaFromTriggers(mod.trigger);
       const win = buildReadWindowPayload(lua.code, args, 'lua', maxChars, 'code');
+      if (Array.isArray(pendingUnlocks?.itemPins)) {
+        pendingUnlocks.itemPins.push({
+          kind: 'lua',
+          scope: 'module',
+          originalIndex: modIdx,
+          moduleIndex: modIdx,
+          moduleId: mod.id || null,
+          moduleName: mod.name ?? null,
+          contentHash: hashTextExact(lua.code),
+          isFull: win.isFull,
+          source: 'read_item',
+        });
+      }
       if (win.isFull) {
         addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('lua', { scope: 'module', moduleIndex: modIdx }), lua.code);
         addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildContentBoundUnlockKey('lua', { scope: 'module', moduleId: mod.id || null, moduleIndex: modIdx }, lua.code), lua.code);
@@ -867,8 +880,21 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     const { char, charIndex, crossCharacter } = await resolveCharBound(adapter, charHint, toolContext, '조회');
     const lua = extractLuaFromTriggers(char.triggerscript);
     const win = buildReadWindowPayload(lua.code, args, 'lua', maxChars, 'code');
+    const charId = char?.chaId ?? char?.id ?? null;
+    if (Array.isArray(pendingUnlocks?.itemPins)) {
+      pendingUnlocks.itemPins.push({
+        kind: 'lua',
+        scope: 'character',
+        originalIndex: charIndex,
+        charIndex,
+        charId,
+        charName: char?.name ?? null,
+        contentHash: hashTextExact(lua.code),
+        isFull: win.isFull,
+        source: 'read_item',
+      });
+    }
     if (win.isFull) {
-      const charId = char?.chaId ?? char?.id ?? null;
       addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('lua', { scope: 'character', charIndex }), lua.code);
       addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildContentBoundUnlockKey('lua', { scope: 'character', charId, charIndex }, lua.code), lua.code);
       if (!crossCharacter) {
@@ -903,7 +929,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
       const { char, charIndex, crossCharacter } = await resolveCharBound(adapter, charHint, toolContext, '조회');
       list = Array.isArray(char.customscript) ? char.customscript : [];
       unlockKeyOpts = { scope: 'character', charIndex, regexIndex };
-      boundOwnerOpts = { scope: 'character', charId: char?.chaId ?? char?.id ?? null, charIndex, regexIndex };
+      boundOwnerOpts = { scope: 'character', charId: char?.chaId ?? char?.id ?? null, charName: char?.name ?? null, charIndex, regexIndex };
       isCurrentOwner = !crossCharacter;
     }
     const entry = list[regexIndex];

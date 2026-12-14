@@ -3005,6 +3005,9 @@ function createScenarioHost(setupRes, callModelFn) {
     chatIndex: Number.isInteger(setupRes.chatIndex) ? setupRes.chatIndex : (setupRes.character.chatPage || 0),
     hostMeta,
   };
+  if (!Array.isArray(state.db.characters)) {
+    state.db.characters = [deepClone(state.character)];
+  }
   const syncActiveIntoDb = () => {
     if (Array.isArray(state.db.characters) && state.db.characters[0]) {
       state.db.characters[0] = deepClone(state.character);
