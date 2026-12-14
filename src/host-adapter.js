@@ -1945,7 +1945,28 @@ class HostAdapter {
       if (!Number.isInteger(proposal.moduleIndex) || proposal.moduleIndex < 0 || !modules[proposal.moduleIndex]) {
         throw new Error(`대상 모듈 #${Number(proposal.moduleIndex) + 1}을(를) 찾을 수 없습니다. (설치된 모듈 ${modules.length}개)`);
       }
-      return proposal.moduleIndex;
+      const modIdx = proposal.moduleIndex;
+      const pml = options?.hostBinding?.pinnedModuleLua || null;
+      if (pml) {
+        if (pml.exactUniqueAtCapture === false) {
+          throw targetChangedError('미리보기 시점부터 동일한 ID 없는 모듈이 여러 개 존재해 안전하게 특정할 수 없어 적용을 중단했습니다.');
+        }
+        const cand = modules[modIdx];
+        if (
+          cand.id ||
+          String(cand.name ?? '') !== String(pml.moduleName ?? '') ||
+          hashTextExact(extractLuaFromTriggers(cand.trigger).code) !== pml.codeHash
+        ) {
+          throw targetChangedError('미리보기 이후 ID 없는 대상 모듈의 위치나 Lua 원문이 변경되어 적용을 중단했습니다. 다시 요청해 주세요.');
+        }
+        const liveMatches = modules.filter(
+          m => m && !m.id && String(m.name ?? '') === String(pml.moduleName ?? '') && hashTextExact(extractLuaFromTriggers(m.trigger).code) === pml.codeHash
+        ).length;
+        if (liveMatches !== 1) {
+          throw targetChangedError('동일한 ID 없는 모듈이 여러 개 존재해 안전하게 특정할 수 없어 적용을 중단했습니다.');
+        }
+      }
+      return modIdx;
     }
     const res = resolveModuleIndex(modules, target, this._lastMatchedModuleId);
     if (isUncertainModuleMatch(res.matchedBy)) {
@@ -1953,6 +1974,26 @@ class HostAdapter {
     }
     if (res.matchedBy === 'out_of_range' || !Number.isInteger(res.index) || !modules[res.index]) {
       throw new Error('대상 모듈을 찾을 수 없습니다.');
+    }
+    const pml = options?.hostBinding?.pinnedModuleLua || null;
+    if (pml) {
+      if (pml.exactUniqueAtCapture === false) {
+        throw targetChangedError('미리보기 시점부터 동일한 ID 없는 모듈이 여러 개 존재해 안전하게 특정할 수 없어 적용을 중단했습니다.');
+      }
+      const cand = modules[res.index];
+      if (
+        cand.id ||
+        String(cand.name ?? '') !== String(pml.moduleName ?? '') ||
+        hashTextExact(extractLuaFromTriggers(cand.trigger).code) !== pml.codeHash
+      ) {
+        throw targetChangedError('미리보기 이후 ID 없는 대상 모듈의 위치나 Lua 원문이 변경되어 적용을 중단했습니다. 다시 요청해 주세요.');
+      }
+      const liveMatches = modules.filter(
+        m => m && !m.id && String(m.name ?? '') === String(pml.moduleName ?? '') && hashTextExact(extractLuaFromTriggers(m.trigger).code) === pml.codeHash
+      ).length;
+      if (liveMatches !== 1) {
+        throw targetChangedError('동일한 ID 없는 모듈이 여러 개 존재해 안전하게 특정할 수 없어 적용을 중단했습니다.');
+      }
     }
     return res.index;
   }
@@ -4140,6 +4181,18 @@ class HostAdapter {
         hostBinding: {
           moduleIndex: modIdx,
           moduleId: mod.id || null,
+          ...(t.targetKind === 'module_lua' && !mod.id
+            ? {
+                pinnedModuleLua: {
+                  moduleName: String(mod.name ?? ''),
+                  codeHash: hashTextExact(content),
+                  exactUniqueAtCapture:
+                    modules.filter(
+                      m => m && !m.id && String(m.name ?? '') === String(mod.name ?? '') && hashTextExact(extractLuaFromTriggers(m.trigger).code) === hashTextExact(content)
+                    ).length === 1,
+                },
+              }
+            : {}),
           ...(t.targetKind === 'module_lorebook' && entry
             ? { pinnedLore: buildPinnedLoreIdentity(entry, resolvedLoreIdx, mod.lorebook), pinnedLoreKind: 'module_lorebook' }
             : {}),
@@ -4301,7 +4354,10 @@ class HostAdapter {
   }
 
   async _commitCharacterAt(char, charIndex, nextChar, label, opts = {}) {
-    const ops = diffValues(char, nextChar);
+    let ops = diffValues(char, nextChar);
+    if (ops.length === 0 && typeof opts.rebaseLive !== 'function') {
+      return null;
+    }
     const isCross = Boolean(opts.crossCharacter);
     const expectedIdentity = {
       ...(Number.isInteger(charIndex) ? { charIndex } : {}),
@@ -4330,16 +4386,48 @@ class HostAdapter {
       if (Number.isInteger(live.charIndex) && live.charIndex >= 0) {
         verifiedWriteIndex = live.charIndex;
       }
+      // Re-read the exact slot at verifiedWriteIndex so a `[A, B] -> [B, A]` reorder while
+      // active index stays 0 cannot overwrite B with A (H1).
+      if (
+        verifiedWriteIndex !== null &&
+        this.hasCapability('getCharacterFromIndex') &&
+        typeof this.api.getCharacterFromIndex === 'function'
+      ) {
+        let liveAtSlot;
+        let hasGetAt = true;
+        try {
+          liveAtSlot = await this.api.getCharacterFromIndex(verifiedWriteIndex);
+        } catch (err) {
+          if (isMissingMethodError(err)) hasGetAt = false;
+          else throw err;
+        }
+        if (hasGetAt) {
+          if (!liveAtSlot || !isSameCharacter(liveAtSlot, verifiedWriteIndex, expectedIdentity)) {
+            throw targetChangedError('저장 직전 활성 캐릭터 슬롯의 소유자가 변경되어 저장을 중단했습니다. 원래 캐릭터를 확인한 뒤 다시 시도해 주세요.');
+          }
+          liveChar = liveAtSlot;
+        }
+      }
     }
     let charToWrite = nextChar;
-    if (liveChar && ops.length > 0) {
-      const forwardOps = diffValues(char, nextChar, [], [], { anchorFrom: 'before' });
-      const rebased = applyOps(liveChar, forwardOps);
-      if (!rebased.ok) {
-        throw targetChangedError('저장 직전 대상 캐릭터 내용이 동시에 변경되어 저장을 중단했습니다. 변경된 내용을 확인한 뒤 다시 시도해 주세요.');
+    if (liveChar) {
+      if (typeof opts.verifyLive === 'function') {
+        opts.verifyLive(liveChar);
       }
-      charToWrite = rebased.value;
+      if (typeof opts.rebaseLive === 'function') {
+        charToWrite = opts.rebaseLive(liveChar);
+        ops = diffValues(liveChar, charToWrite);
+        if (ops.length === 0) return null;
+      } else if (ops.length > 0) {
+        const forwardOps = diffValues(char, nextChar, [], [], { anchorFrom: 'before' });
+        const rebased = applyOps(liveChar, forwardOps);
+        if (!rebased.ok) {
+          throw targetChangedError('저장 직전 대상 캐릭터 내용이 동시에 변경되어 저장을 중단했습니다. 변경된 내용을 확인한 뒤 다시 시도해 주세요.');
+        }
+        charToWrite = rebased.value;
+      }
     }
+    if (ops.length === 0) return null;
     if (
       verifiedWriteIndex !== null &&
       this.hasCapability('setCharacterToIndex') &&
@@ -4355,7 +4443,7 @@ class HostAdapter {
       {
         type: 'char',
         binding: {
-          charIndex,
+          charIndex: verifiedWriteIndex !== null ? verifiedWriteIndex : charIndex,
           ...getCharIdentity(char),
           ...(isCross ? { targetCharIndex: charIndex, crossCharacter: true } : {}),
         },
@@ -4371,10 +4459,14 @@ class HostAdapter {
   }
 
   async _commitChat(chat, charIndex, chatIndex, nextChat, label, opts = {}) {
-    const ops = diffValues(chat, nextChat);
+    let ops = diffValues(chat, nextChat);
+    if (ops.length === 0 && typeof opts.rebaseLive !== 'function') {
+      return null;
+    }
     const isCrossChar = Boolean(opts.crossCharacter);
     const isCrossChat = Boolean(opts.crossChat || isCrossChar);
-    let ownerChar = opts.char || null;
+    const ownerCharBefore = opts.char || null;
+    let ownerChar = ownerCharBefore;
     let identity = ownerChar ? getCharIdentity(ownerChar) : { charId: null, charName: null };
     if (!ownerChar || (!identity.charId && !identity.charName)) {
       try {
@@ -4383,31 +4475,65 @@ class HostAdapter {
       } catch {}
     }
     let chatToWrite = nextChat;
-    if (ops.length > 0 && Number.isInteger(charIndex) && charIndex >= 0 && Number.isInteger(chatIndex) && chatIndex >= 0) {
+    if (Number.isInteger(charIndex) && charIndex >= 0 && Number.isInteger(chatIndex) && chatIndex >= 0) {
+      // Verify owning character at `charIndex` right before writing so a character reorder
+      // cannot write into a same-chatId chat belonging to another character (H5).
+      if (this.hasCapability('getCharacterFromIndex') && typeof this.api.getCharacterFromIndex === 'function') {
+        let liveOwner;
+        let hasGetAt = true;
+        try {
+          liveOwner = await this.api.getCharacterFromIndex(charIndex);
+        } catch (err) {
+          if (isMissingMethodError(err)) hasGetAt = false;
+          else throw err;
+        }
+        if (hasGetAt) {
+          if (
+            !liveOwner ||
+            ((identity.charId || identity.charName) && !isSameCharacter(liveOwner, charIndex, { charIndex, ...identity }))
+          ) {
+            throw targetChangedError('저장 직전 대상 채팅의 소유 캐릭터가 변경되어 저장을 중단했습니다. 다시 시도해 주세요.');
+          }
+          ownerChar = liveOwner;
+        }
+      }
       let liveChat = null;
+      let hasGetChatApi = false;
       if (typeof this.api.getChatFromIndex === 'function') {
+        hasGetChatApi = true;
         try {
           liveChat = await this.api.getChatFromIndex(charIndex, chatIndex);
         } catch (err) {
-          if (!isMissingMethodError(err)) throw err;
+          if (isMissingMethodError(err)) hasGetChatApi = false;
+          else throw err;
         }
       }
-      if (liveChat && !liveChat._placeholder && !isColdStoredChat(liveChat)) {
-        if (chat?.id) {
-          if (liveChat.id !== chat.id) {
-            throw targetChangedError('저장 직전 대상 채팅이 변경되어 저장을 중단했습니다. 다시 시도해 주세요.');
+      if (hasGetChatApi) {
+        if (!liveChat || liveChat._placeholder || isColdStoredChat(liveChat)) {
+          throw targetChangedError('저장 직전 대상 채팅을 확인할 수 없거나(삭제·미로드·재정렬) 변경되어 저장을 중단했습니다. 다시 시도해 주세요.');
+        }
+        const liveVerifyBinding = chat?.id
+          ? { chatId: chat.id }
+          : getChatBindingIdentity(chat, chatIndex, ownerCharBefore || ownerChar);
+        this._verifyPinnedChatIdentity(liveChat, chatIndex, ownerChar, liveVerifyBinding, '저장', { allowAppendedMessages: true });
+        if (typeof opts.verifyLive === 'function') {
+          opts.verifyLive(liveChat);
+        }
+        if (typeof opts.rebaseLive === 'function') {
+          chatToWrite = opts.rebaseLive(liveChat);
+          ops = diffValues(liveChat, chatToWrite);
+          if (ops.length === 0) return null;
+        } else {
+          const forwardOps = diffValues(chat, nextChat, [], [], { anchorFrom: 'before' });
+          const rebased = applyOps(liveChat, forwardOps);
+          if (!rebased.ok) {
+            throw targetChangedError('저장 직전 대상 채팅 내용이 동시에 변경되어 저장을 중단했습니다. 변경된 내용을 확인한 뒤 다시 시도해 주세요.');
           }
-        } else if (liveChat.id) {
-          throw targetChangedError('저장 직전 ID 없는 대상 채팅이 다른 채팅으로 교체되어 저장을 중단했습니다.');
+          chatToWrite = rebased.value;
         }
-        const forwardOps = diffValues(chat, nextChat, [], [], { anchorFrom: 'before' });
-        const rebased = applyOps(liveChat, forwardOps);
-        if (!rebased.ok) {
-          throw targetChangedError('저장 직전 대상 채팅 내용이 동시에 변경되어 저장을 중단했습니다. 변경된 내용을 확인한 뒤 다시 시도해 주세요.');
-        }
-        chatToWrite = rebased.value;
       }
     }
+    if (ops.length === 0) return null;
     await this._setChat(charIndex, chatIndex, chatToWrite);
     let postChatIdentity;
     if (chatToWrite?.id || chat?.id) {
@@ -4527,13 +4653,52 @@ class HostAdapter {
                 throw targetChangedError('되돌리기 검증 도중 다른 캐릭터로 전환되어 중단했습니다.');
               }
               latest = postActive.char;
+              if (Number.isInteger(postActive.charIndex) && postActive.charIndex >= 0) {
+                resolvedCharIdx = postActive.charIndex;
+              }
             }
+          }
+        }
+        const verifiedUndoIdx = saveCrossIndex !== null
+          ? saveCrossIndex
+          : (Number.isInteger(resolvedCharIdx) && resolvedCharIdx >= 0 ? resolvedCharIdx : null);
+        if (
+          verifiedUndoIdx !== null &&
+          this.hasCapability('getCharacterFromIndex') &&
+          typeof this.api.getCharacterFromIndex === 'function'
+        ) {
+          let liveSlot;
+          let hasGetAt = true;
+          try {
+            liveSlot = await this.api.getCharacterFromIndex(verifiedUndoIdx);
+          } catch (err) {
+            if (isMissingMethodError(err)) hasGetAt = false;
+            else throw err;
+          }
+          if (hasGetAt) {
+            if (
+              !liveSlot ||
+              (entity.binding && !isSameCharacter(liveSlot, verifiedUndoIdx, entity.binding)) ||
+              (entity.binding?.charId && (liveSlot.chaId ?? liveSlot.id ?? null) !== entity.binding.charId)
+            ) {
+              throw targetChangedError('되돌리기 직전 대상 캐릭터 슬롯이 변경되어 중단했습니다.');
+            }
+            latest = liveSlot;
           }
         }
         const res = revertOps(latest, ops);
         if (res.reverted > 0) {
-          if (saveCrossIndex !== null) await this._setCharacterAt(saveCrossIndex, res.value);
-          else await this._setCharacter(res.value);
+          if (
+            verifiedUndoIdx !== null &&
+            this.hasCapability('setCharacterToIndex') &&
+            typeof this.api.setCharacterToIndex === 'function'
+          ) {
+            await this._setCharacterAt(verifiedUndoIdx, res.value);
+          } else if (saveCrossIndex !== null) {
+            await this._setCharacterAt(saveCrossIndex, res.value);
+          } else {
+            await this._setCharacter(res.value);
+          }
         }
         reverted += res.reverted;
         conflicts.push(...res.conflicts);
@@ -5343,6 +5508,7 @@ class HostAdapter {
     let hasOverflowForKind = false;
     let conflictingSelectedPin = false;
     const implicitAuthorNotePins = [];
+    const omittedModuleLuaPins = [];
     if (pins && pins.length > 0) {
       for (let i = pins.length - 1; i >= 0; i--) {
         const p = pins[i];
@@ -5389,6 +5555,10 @@ class HostAdapter {
         } else if (kind === 'lua') {
           if (matchOpts.scope && p.scope !== matchOpts.scope) continue;
           if (matchOpts.scope === 'module') {
+            if (!matchOpts.moduleId && !Number.isInteger(matchOpts.moduleIndex)) {
+              omittedModuleLuaPins.push(p);
+              continue;
+            }
             if (matchOpts.moduleId && p.moduleId) {
               if (p.moduleId !== matchOpts.moduleId) continue;
             } else if (Number.isInteger(matchOpts.moduleIndex) && Number.isInteger(p.moduleIndex) && p.moduleIndex !== matchOpts.moduleIndex) {
@@ -5445,6 +5615,17 @@ class HostAdapter {
       }
     }
 
+    if (!matchedPin && kind === 'lua' && matchOpts.scope === 'module' && !matchOpts.moduleId && !Number.isInteger(matchOpts.moduleIndex)) {
+      if (omittedModuleLuaPins.length > 0) {
+        matchedPin = omittedModuleLuaPins[0];
+        for (let k = 1; k < omittedModuleLuaPins.length; k++) {
+          if (omittedModuleLuaPins[k].conflictWithPrior || !sameItemPinEntry(matchedPin, omittedModuleLuaPins[k])) {
+            return { kind: 'lua', scope: 'module', conflictWithPrior: true, ambiguousMultiplePins: true };
+          }
+        }
+      }
+    }
+
     if (conflictingSelectedPin && matchedPin) return { ...matchedPin, conflictWithPrior: true };
     if (matchedPin?.conflictWithPrior) return matchedPin;
     if (focusPin && matchedPin && !sameItemPinEntry(focusPin, matchedPin)) {
@@ -5452,7 +5633,7 @@ class HostAdapter {
     }
     if (matchedPin) return matchedPin;
     if (focusPin) return focusPin;
-    if (hasOverflowForKind && (Number.isInteger(rawIndex) || kind === 'persona' || kind === 'char_field' || kind === 'authorNote')) {
+    if (hasOverflowForKind && (Number.isInteger(rawIndex) || kind === 'persona' || kind === 'char_field' || kind === 'authorNote' || kind === 'lua')) {
       return { kind, originalIndex: Number.isInteger(rawIndex) ? rawIndex : null, conflictWithPrior: true, truncatedOverflow: true };
     }
     return null;
@@ -5579,7 +5760,7 @@ class HostAdapter {
    * truncate the scan, proving scan completion before certifying uniqueness, and re-verifying live
    * post-scan state to prevent mid-scan TOCTOU switches).
    */
-  async _resolvePinnedCharacterById(charId, actionVerb = '미리보기', { knownIndex = null } = {}) {
+  async _resolvePinnedCharacterById(charId, actionVerb = '미리보기', { knownIndex = null, readOnly = false } = {}) {
     const activeRes = await this.readActiveCharacter();
     if (!charId) {
       return { ok: false, code: 'TARGET_CHANGED', error: `대상 캐릭터 식별 정보가 없어 ${actionVerb}을(를) 중단했습니다.` };
@@ -5590,54 +5771,107 @@ class HostAdapter {
       Number.isInteger(activeRes?.charIndex) ? activeRes.charIndex : -1,
       Number.isInteger(knownIndex) ? knownIndex : -1
     );
-    const isReadOnlyVerb = actionVerb === '조회' || actionVerb === '컨텍스트 수집';
-    const isDestructiveVerb = String(actionVerb || '').includes('삭제');
+    const isReadOnlyVerb = Boolean(readOnly) || actionVerb === '조회' || actionVerb === '컨텍스트 수집';
     let completedScan = false;
     let usedAuthoritativeList = false;
 
-    // 1. Prefer RisuNest `queryCharacters` exact-total pagination when available (avoids full db.characters reads)
+    // 1. Prefer RisuNest `queryCharacters` exact-total pagination when available (avoids full db.characters reads).
+    // Supports both `item.index` and `item.charIndex`, detects offset-ignoring hosts cleanly without 500-call
+    // loops, bumps limit once for >200 non-paginating RisuNest hosts, and detects silent server clamps (H8 & M1).
     if (!usedAuthoritativeList && typeof this.api.queryCharacters === 'function') {
       matches.length = 0;
       seenIdx.clear();
       try {
         const PAGE = 200;
+        const BUMP_LIMIT = 10000;
         let offset = 0;
         let total = null;
         let queryOk = false;
+        let maxSeenIdx = -1;
+        let lastRequestedLimit = PAGE;
+        let prevPageSig = null;
         const seenQueryIndices = new Set();
-        for (let pageGuard = 0; pageGuard < 500; pageGuard++) {
-          const res = await this.api.queryCharacters({ offset, limit: PAGE });
-          const items = Array.isArray(res?.items) ? res.items : (Array.isArray(res) ? res : null);
-          if (!items) break;
-          if (Number.isInteger(res?.total) && res.total >= 0) total = res.total;
-          let newItemsCount = 0;
+        const ingestQueryItems = (items, baseOffset) => {
+          let newCount = 0;
+          const sigParts = [];
           for (let k = 0; k < items.length; k++) {
             const item = items[k];
-            const ci = Number.isInteger(item?.index) ? item.index : offset + k;
+            const ci = Number.isInteger(item?.index)
+              ? item.index
+              : (Number.isInteger(item?.charIndex) ? item.charIndex : baseOffset + k);
+            const id = item?.chaId ?? item?.id ?? null;
+            sigParts.push(`${ci}:${id ?? ''}`);
+            if (ci > maxSeenIdx) maxSeenIdx = ci;
             if (!seenQueryIndices.has(ci)) {
               seenQueryIndices.add(ci);
-              newItemsCount++;
+              newCount++;
             }
-            const id = item?.chaId ?? item?.id ?? null;
             if (id === charId && !seenIdx.has(ci)) {
               matches.push({ char: item, charIndex: ci });
               seenIdx.add(ci);
             }
           }
-          if (items.length > 0 && newItemsCount === 0) {
-            // Host ignored `offset` and repeated the exact same page -> pagination incomplete, fall back cleanly!
+          return { newCount, pageSig: sigParts.join('|') };
+        };
+
+        let stalled = false;
+        for (let pageGuard = 0; pageGuard < 500; pageGuard++) {
+          lastRequestedLimit = PAGE;
+          const res = await this.api.queryCharacters({ offset, limit: PAGE });
+          const items = Array.isArray(res?.items) ? res.items : (Array.isArray(res) ? res : null);
+          if (!items) break;
+          if (Number.isInteger(res?.total) && res.total >= 0) total = res.total;
+          if (items.length === 0) {
+            queryOk = total === null || seenQueryIndices.size >= total;
             break;
           }
+          const { newCount, pageSig } = ingestQueryItems(items, offset);
+          if (newCount === 0 || (prevPageSig !== null && pageSig === prevPageSig)) {
+            stalled = true;
+            break;
+          }
+          prevPageSig = pageSig;
           offset += items.length;
-          if (total !== null ? offset >= total : items.length < PAGE) {
+          if (total !== null && (seenQueryIndices.size >= total || offset >= total)) {
             queryOk = true;
-            usedAuthoritativeList = true;
-            completedScan = true;
             break;
           }
-          if (items.length === 0) break;
         }
-        if (!queryOk) {
+
+        // Host ignored `offset` (returned same page) and did not provide `total`:
+        // bump `limit` once if we filled the first page (200+), then probe `maxSeenIdx + 1`
+        // to distinguish genuine end-of-catalog (e.g. RisuNest 2/199/200/201 chars) from a
+        // silent server limit clamp (e.g. clamped at 50 when 200 exist)!
+        if (!queryOk && stalled && total === null) {
+          if (seenQueryIndices.size >= PAGE) {
+            lastRequestedLimit = BUMP_LIMIT;
+            const resBump = await this.api.queryCharacters({ offset: 0, limit: BUMP_LIMIT });
+            const bumpItems = Array.isArray(resBump?.items) ? resBump.items : (Array.isArray(resBump) ? resBump : null);
+            if (bumpItems) {
+              if (Number.isInteger(resBump?.total) && resBump.total >= 0) total = resBump.total;
+              ingestQueryItems(bumpItems, 0);
+            }
+          }
+          if (total !== null) {
+            queryOk = seenQueryIndices.size >= total;
+          } else if (seenQueryIndices.size < lastRequestedLimit) {
+            let clamped = false;
+            if (typeof this.api.getCharacterFromIndex === 'function') {
+              try {
+                const probeAfter = await this.api.getCharacterFromIndex(maxSeenIdx + 1);
+                if (probeAfter) clamped = true;
+              } catch (err) {
+                if (!isMissingMethodError(err)) clamped = true;
+              }
+            }
+            if (!clamped) queryOk = true;
+          }
+        }
+
+        if (queryOk) {
+          usedAuthoritativeList = true;
+          completedScan = true;
+        } else {
           matches.length = 0;
           seenIdx.clear();
           usedAuthoritativeList = false;
@@ -5733,12 +5967,16 @@ class HostAdapter {
         completedScan = true;
       }
       // Without an authoritative total/full list from the host, consecutive `null`s cannot prove
-      // no duplicate ID exists past a null gap — fail closed on destructive operations!
-      if (!methodMissing && isDestructiveVerb) {
+      // no duplicate ID exists past a null gap — fail closed on mutating/cross-character targets (H8)!
+      const isCrossOrAmbiguousTarget =
+        matches.length === 1 &&
+        Number.isInteger(activeRes?.charIndex) &&
+        matches[0].charIndex !== activeRes.charIndex;
+      if (!methodMissing && !isReadOnlyVerb && (isCrossOrAmbiguousTarget || (Number.isInteger(knownIndex) && knownIndex !== activeRes?.charIndex))) {
         return {
           ok: false,
           code: 'TARGET_CHANGED',
-          error: `호스트가 전체 캐릭터 목록 길이를 제공하지 않아 중복 ID 여부를 끝까지 증명할 수 없어 ${actionVerb}을(를) 중단했습니다.`,
+          error: `호스트가 전체 캐릭터 목록 길이를 제공하지 않아 교차 대상의 중복 ID 여부를 끝까지 증명할 수 없어 ${actionVerb}을(를) 중단했습니다.`,
         };
       }
     } else if (!usedAuthoritativeList) {
@@ -5956,8 +6194,29 @@ class HostAdapter {
           ? target.targetChatIndex
           : (isDifferentCharFromActive ? null : requestBinding?.chatIndex));
     const pin = this._findInFlightItemPin('authorNote', rawChatIdx, { charIndex: rawCharIdx }, requestBinding, readItemPins);
-    if (!pin) return { used: false };
-    if (pin.conflictWithPrior) {
+    let charOwnerOnlyPin = null;
+    if (!pin && !Number.isInteger(rawChatIdx) && Number.isInteger(rawCharIdx) && Array.isArray(readItemPins)) {
+      // Even if no implicit-chat authorNote pin exists (e.g. an explicit chat read occurred on B),
+      // preserve any unambiguous character-owner pin for `rawCharIdx` so a character reorder never
+      // lands on an intruder character's current chat (H9)!
+      const ownerCandidates = readItemPins.filter(
+        p => p && !p.truncatedOverflow && Number.isInteger(p.charIndex) && p.charIndex === rawCharIdx && (p.charId || p.charName !== undefined)
+      );
+      if (ownerCandidates.length > 0) {
+        const firstOwner = ownerCandidates[0];
+        const allSameOwner = ownerCandidates.every(p =>
+          !p.conflictWithPrior &&
+          (firstOwner.charId && p.charId
+            ? firstOwner.charId === p.charId
+            : (!firstOwner.charId && !p.charId && firstOwner.charName === p.charName))
+        );
+        if (allSameOwner) {
+          charOwnerOnlyPin = { charId: firstOwner.charId || null, charName: firstOwner.charName, charIndex: rawCharIdx };
+        }
+      }
+    }
+    if (!pin && !charOwnerOnlyPin) return { used: false };
+    if (pin?.conflictWithPrior) {
       return {
         used: true,
         ok: false,
@@ -5967,7 +6226,7 @@ class HostAdapter {
           : `요청/조회 사이에 대상 채팅이나 작가의 노트 원문이 변경되어 ${actionVerb}을(를) 중단했습니다.`,
       };
     }
-    const charResolved = await this._resolvePinnedCharacterOwner(pin, {
+    const charResolved = await this._resolvePinnedCharacterOwner(pin || charOwnerOnlyPin, {
       hasExplicitCrossChar,
       proposalOrMeta,
       requestBinding,
@@ -5980,15 +6239,15 @@ class HostAdapter {
     const chats = Array.isArray(char.chats) ? char.chats : [];
     const fallbackChatIdx = Number.isInteger(rawChatIdx)
       ? rawChatIdx
-      : (Number.isInteger(pin.chatIndex) ? pin.chatIndex : (Number.isInteger(char.chatPage) ? char.chatPage : 0));
+      : (pin && Number.isInteger(pin.chatIndex) ? pin.chatIndex : (Number.isInteger(char.chatPage) ? char.chatPage : 0));
     let resolvedChatIdx;
-    if (pin.chatId) {
+    if (pin?.chatId) {
       try {
         resolvedChatIdx = this._resolvePinnedChatIndex(chats, fallbackChatIdx, pin.chatId, actionVerb);
       } catch (err) {
         return { used: true, ok: false, code: err?.code || 'TARGET_CHANGED', error: err.message };
       }
-    } else if (pin.chatFingerprint) {
+    } else if (pin?.chatFingerprint) {
       if (pin.chatExactUniqueAtCapture === false) {
         return { used: true, ok: false, code: 'TARGET_CHANGED', error: `요청/조회 시점부터 동일한 ID 없는 채팅이 여러 개 존재해 안전하게 특정할 수 없어 ${actionVerb}을(를) 중단했습니다.` };
       }
@@ -6014,13 +6273,15 @@ class HostAdapter {
     if (isColdStoredChat(chat)) {
       return { used: true, ok: false, error: `대상 채팅 #${resolvedChatIdx + 1}은(는) 콜드 스토리지에 보관 중이라 읽거나 수정할 수 없습니다.` };
     }
-    try {
-      this._verifyPinnedChatIdentity(chat, resolvedChatIdx, char, pin, actionVerb);
-    } catch (err) {
-      return { used: true, ok: false, code: err?.code || 'TARGET_CHANGED', error: err.message };
+    if (pin) {
+      try {
+        this._verifyPinnedChatIdentity(chat, resolvedChatIdx, char, pin, actionVerb);
+      } catch (err) {
+        return { used: true, ok: false, code: err?.code || 'TARGET_CHANGED', error: err.message };
+      }
     }
     const liveNote = String(chat.note ?? '');
-    if (pin.contentHash && hashTextExact(liveNote) !== pin.contentHash) {
+    if (pin?.contentHash && hashTextExact(liveNote) !== pin.contentHash) {
       return { used: true, ok: false, code: 'TARGET_CHANGED', error: `요청/조회 이후 작가의 노트 원문이 변경되어 ${actionVerb}을(를) 중단했습니다.` };
     }
     const currentChatIdx = Number.isInteger(activeChatIndex)
@@ -6099,9 +6360,11 @@ class HostAdapter {
           used: true,
           ok: false,
           code: 'TARGET_CHANGED',
-          error: pin.truncatedOverflow
-            ? `모듈 Lua 핀 이력이 용량 제한으로 일부 생략되어 안전하게 특정할 수 없어 ${actionVerb}을(를) 중단했습니다.`
-            : `요청/조회 사이에 대상 모듈이나 Lua 원문이 변경되어 ${actionVerb}을(를) 중단했습니다.`,
+          error: pin.ambiguousMultiplePins
+            ? `여러 모듈의 Lua를 조회해 대상 모듈이 모호합니다. 수정할 모듈 번호(moduleIndex)를 명시해 주세요.`
+            : (pin.truncatedOverflow
+                ? `모듈 Lua 핀 이력이 용량 제한으로 일부 생략되어 안전하게 특정할 수 없어 ${actionVerb}을(를) 중단했습니다.`
+                : `요청/조회 사이에 대상 모듈이나 Lua 원문이 변경되어 ${actionVerb}을(를) 중단했습니다.`),
         };
       }
       const pinnedModId = pin?.moduleId || lookupModId || null;
@@ -6151,6 +6414,16 @@ class HostAdapter {
         };
       }
       if (mod.id) this._lastMatchedModuleId = mod.id;
+      const pinnedModuleLua = !mod.id
+        ? {
+            moduleName: String(mod.name ?? ''),
+            codeHash: hashTextExact(lua.code),
+            exactUniqueAtCapture:
+              modules.filter(
+                m => m && !m.id && String(m.name ?? '') === String(mod.name ?? '') && hashTextExact(extractLuaFromTriggers(m.trigger).code) === hashTextExact(lua.code)
+              ).length === 1,
+          }
+        : null;
       return {
         used: true,
         ok: true,
@@ -6158,7 +6431,11 @@ class HostAdapter {
         snap: {
           ok: true,
           target: { targetKind: 'module_lua', moduleIndex: modIdx },
-          hostBinding: { moduleIndex: modIdx, moduleId: mod.id || null },
+          hostBinding: {
+            moduleIndex: modIdx,
+            moduleId: mod.id || null,
+            ...(pinnedModuleLua ? { pinnedModuleLua } : {}),
+          },
           moduleMatchedBy: 'pinned',
           moduleUncertain: false,
           label: `모듈 Lua (${mod.name})`,
@@ -8729,21 +9006,23 @@ class HostAdapter {
         slot.holder[slot.key] = nextStr;
       }
       if (slot.after) slot.after(nextStr);
-      const undoId = await opened.commit(`${slot.label} 수정`);
+      const undoId = await opened.commit(`${slot.label} 수정`, slot.verifyLive ? { verifyLive: slot.verifyLive } : {});
       return { ok: true, undoId, summary: slot.summary };
     };
 
     const loreSlot = (scopeName, listKey) => (root) => {
       const fieldKey = target.fieldKey || 'content';
-      const resolvedLore = resolvePinnedLoreIndex(
-        root[listKey],
-        target.loreIndex,
-        options.hostBinding?.pinnedLore || null,
-        { actionVerb: '수정' }
-      );
-      if (!resolvedLore.ok) {
-        throw new Error(resolvedLore.error);
-      }
+      const validateLore = (r) => {
+        const res = resolvePinnedLoreIndex(
+          r?.[listKey],
+          target.loreIndex,
+          options.hostBinding?.pinnedLore || null,
+          { actionVerb: '수정' }
+        );
+        if (!res.ok) throw new Error(res.error);
+        return res;
+      };
+      const resolvedLore = validateLore(root);
       const idx = resolvedLore.index;
       return {
         holder: root[listKey][idx],
@@ -8753,6 +9032,12 @@ class HostAdapter {
         numeric: fieldKey === 'insertorder',
         label: `${scopeName} 로어북 #${idx + 1}`,
         summary: `${scopeName} 로어북 #${idx + 1}의 ${fieldKey}을(를) 수정했습니다.`,
+        verifyLive: (liveRoot) => {
+          const liveRes = validateLore(liveRoot);
+          if (liveRes.index !== idx) {
+            throw targetChangedError('저장 직전 대상 로어북 위치가 변경되어 저장을 중단했습니다. 다시 시도해 주세요.');
+          }
+        },
       };
     };
 
@@ -8845,43 +9130,54 @@ class HostAdapter {
     if (kind === 'chat_message') {
       return await writeSlot('chat', (root) => {
         const idx = target.messageIndex;
-        const message = Number.isInteger(idx) && idx >= 0 ? root.message?.[idx] : null;
-        if (!message) throw new Error('수정할 채팅 메시지 인덱스가 올바르지 않습니다.');
-        const pinnedMessageId = options.hostBinding?.messageId !== undefined
-          ? options.hostBinding.messageId
-          : (options.hostBinding?.chatId && options.hostBinding.chatId !== root.id ? options.hostBinding.chatId : null);
-        if (pinnedMessageId && message.chatId !== pinnedMessageId) {
-          throw targetChangedError('대상 채팅 메시지가 변경되어 적용을 중단했습니다. 다시 제안받아 주세요.');
-        }
-        if (options.hostBinding && Object.hasOwn(options.hostBinding, 'messageId') && options.hostBinding.messageId === null && message.chatId) {
-          throw targetChangedError('ID 없는 대상 채팅 메시지가 다른 메시지로 교체되어 적용을 중단했습니다. 다시 제안받아 주세요.');
-        }
-        if (!pinnedMessageId) {
-          if (options.hostBinding?.messageExactUniqueAtCapture === false) {
-            throw targetChangedError('미리보기 시점부터 동일한 ID 없는 채팅 메시지가 여러 개 존재해 안전하게 특정할 수 없어 적용을 중단했습니다.');
-          }
-          if (
-            options.hostBinding?.messageRole !== undefined &&
-            options.hostBinding.messageRole !== null &&
-            String(message.role ?? '') !== String(options.hostBinding.messageRole)
-          ) {
-            throw targetChangedError('미리보기 이후 대상 채팅 메시지의 화자(role)가 변경되어 적용을 중단했습니다. 다시 제안받아 주세요.');
-          }
-          if (options.hostBinding?.messageContentHash) {
-            const liveMsgHash = hashTextExact(String(message.data ?? ''));
-            if (liveMsgHash !== options.hostBinding.messageContentHash) {
-              throw targetChangedError('미리보기 이후 대상 채팅 메시지가 변경되거나 순서가 바뀌어 적용을 중단했습니다. 변경된 메시지를 다시 확인한 뒤 요청해 주세요.');
+        const validateLiveMessage = (r) => {
+          const message = Number.isInteger(idx) && idx >= 0 ? r?.message?.[idx] : null;
+          if (!message) throw new Error('수정할 채팅 메시지 인덱스가 올바르지 않습니다.');
+          const pinnedMessageId = options.hostBinding?.messageId !== undefined
+            ? options.hostBinding.messageId
+            : (options.hostBinding?.chatId && options.hostBinding.chatId !== r.id ? options.hostBinding.chatId : null);
+          if (pinnedMessageId) {
+            if (message.chatId !== pinnedMessageId) {
+              throw targetChangedError('대상 채팅 메시지가 변경되어 적용을 중단했습니다. 다시 제안받아 주세요.');
             }
-            const liveMsgRole = String(message.role ?? '');
-            const msgList = Array.isArray(root.message) ? root.message : [];
-            const sameMsgCount = msgList.filter(
-              m => m && !m.chatId && String(m.role ?? '') === liveMsgRole && hashTextExact(String(m.data ?? '')) === liveMsgHash
-            ).length;
-            if (sameMsgCount > 1) {
-              throw targetChangedError('동일한 ID 없는 채팅 메시지가 여러 개 존재해 안전하게 특정할 수 없어 적용을 중단했습니다.');
+            const msgList = Array.isArray(r.message) ? r.message : [];
+            const idMatches = msgList.filter(m => m && m.chatId === pinnedMessageId).length;
+            if (idMatches !== 1) {
+              throw targetChangedError('동일한 ID를 가진 채팅 메시지가 중복되어 적용을 중단했습니다.');
             }
           }
-        }
+          if (options.hostBinding && Object.hasOwn(options.hostBinding, 'messageId') && options.hostBinding.messageId === null && message.chatId) {
+            throw targetChangedError('ID 없는 대상 채팅 메시지가 다른 메시지로 교체되어 적용을 중단했습니다. 다시 제안받아 주세요.');
+          }
+          if (!pinnedMessageId) {
+            if (options.hostBinding?.messageExactUniqueAtCapture === false) {
+              throw targetChangedError('미리보기 시점부터 동일한 ID 없는 채팅 메시지가 여러 개 존재해 안전하게 특정할 수 없어 적용을 중단했습니다.');
+            }
+            if (
+              options.hostBinding?.messageRole !== undefined &&
+              options.hostBinding.messageRole !== null &&
+              String(message.role ?? '') !== String(options.hostBinding.messageRole)
+            ) {
+              throw targetChangedError('미리보기 이후 대상 채팅 메시지의 화자(role)가 변경되어 적용을 중단했습니다. 다시 제안받아 주세요.');
+            }
+            if (options.hostBinding?.messageContentHash) {
+              const liveMsgHash = hashTextExact(String(message.data ?? ''));
+              if (liveMsgHash !== options.hostBinding.messageContentHash) {
+                throw targetChangedError('미리보기 이후 대상 채팅 메시지가 변경되거나 순서가 바뀌어 적용을 중단했습니다. 변경된 메시지를 다시 확인한 뒤 요청해 주세요.');
+              }
+              const liveMsgRole = String(message.role ?? '');
+              const msgList = Array.isArray(r.message) ? r.message : [];
+              const sameMsgCount = msgList.filter(
+                m => m && !m.chatId && String(m.role ?? '') === liveMsgRole && hashTextExact(String(m.data ?? '')) === liveMsgHash
+              ).length;
+              if (sameMsgCount > 1) {
+                throw targetChangedError('동일한 ID 없는 채팅 메시지가 여러 개 존재해 안전하게 특정할 수 없어 적용을 중단했습니다.');
+              }
+            }
+          }
+          return message;
+        };
+        const message = validateLiveMessage(root);
         const hasSwipe = Array.isArray(message.swipes) && Number.isInteger(message.swipeId);
         return {
           holder: message,
@@ -8889,6 +9185,7 @@ class HostAdapter {
           label: `채팅 메시지 #${idx + 1}`,
           summary: `채팅 메시지 #${idx + 1}에 적용했습니다.`,
           after: (text) => { if (hasSwipe) message.swipes[message.swipeId] = text; },
+          verifyLive: validateLiveMessage,
         };
       });
     }
@@ -9538,7 +9835,7 @@ class HostAdapter {
         crossChat,
         root: next,
         listKeys: { lore: 'localLore' },
-        commit: (label) => this._commitChat(chat, charIndex, chatIndex, next, label, { char, crossCharacter, crossChat }),
+        commit: (label, commitOpts = {}) => this._commitChat(chat, charIndex, chatIndex, next, label, { char, crossCharacter, crossChat, ...commitOpts }),
       };
     }
     if (scope === 'module') {
@@ -9570,7 +9867,7 @@ class HostAdapter {
       crossChat: false,
       root: next,
       listKeys: { lore: 'globalLore', regex: 'customscript', trigger: 'triggerscript' },
-      commit: (label) => this._commitCharacterAt(char, charIndex, next, label, { crossCharacter }),
+      commit: (label, commitOpts = {}) => this._commitCharacterAt(char, charIndex, next, label, { crossCharacter, ...commitOpts }),
     };
   }
 
@@ -10024,7 +10321,21 @@ class HostAdapter {
     }
     list[resolvedIndex] = next;
 
-    const undoId = await opened.commit(`${opened.name} 로어북 #${resolvedIndex + 1} 수정`);
+    const loreListKey = opened.listKeys.lore;
+    const undoId = await opened.commit(`${opened.name} 로어북 #${resolvedIndex + 1} 수정`, {
+      verifyLive: (liveRoot) => {
+        const liveRes = resolvePinnedLoreIndex(
+          liveRoot?.[loreListKey],
+          loreIndex,
+          options.hostBinding?.pinnedLore || null,
+          { actionVerb: '수정' }
+        );
+        if (!liveRes.ok) throw new Error(liveRes.error);
+        if (liveRes.index !== resolvedIndex) {
+          throw targetChangedError('저장 직전 대상 로어북 위치가 변경되어 저장을 중단했습니다. 다시 시도해 주세요.');
+        }
+      },
+    });
     return { ok: true, undoId, summary: `${opened.name} 로어북 #${resolvedIndex + 1}을(를) 수정했습니다.` };
   }
 
@@ -10423,25 +10734,37 @@ class HostAdapter {
 
   async _applyDeleteLorebook(proposal, target, options = {}) {
     const opened = await this._openScope(this._loreScopeOf(proposal, target), proposal, target, options, '로어북 삭제');
-    const list = this._scopeList(opened, 'lore');
-    const resolved = resolvePinnedLoreDeleteIndex(
-      list,
-      proposal.loreIndex,
-      options?.hostBinding?.deleteLore || null,
-      `${opened.name} 로어북`
-    );
-    if (!resolved.ok) throw new Error(resolved.error);
-    const loreIndex = resolved.index;
-    const existing = list[loreIndex];
-    if (existing.mode === 'folder' && existing.key) {
-      const childCount = list.filter(e => e && e !== existing && e.folder === existing.key).length;
-      if (childCount > 0) {
-        throw new Error(`폴더 "${existing.comment || '(이름 없음)'}" 안에 로어북 ${childCount}개가 남아 있어 삭제할 수 없습니다.`);
+    const loreListKey = opened.listKeys.lore;
+    const applyDeleteOnList = (rootObj) => {
+      if (!Array.isArray(rootObj[loreListKey])) rootObj[loreListKey] = [];
+      const curList = rootObj[loreListKey];
+      const res = resolvePinnedLoreDeleteIndex(
+        curList,
+        proposal.loreIndex,
+        options?.hostBinding?.deleteLore || null,
+        `${opened.name} 로어북`
+      );
+      if (!res.ok) throw new Error(res.error);
+      const idx = res.index;
+      const ex = curList[idx];
+      if (ex.mode === 'folder' && ex.key) {
+        const childCount = curList.filter(e => e && e !== ex && e.folder === ex.key).length;
+        if (childCount > 0) {
+          throw new Error(`폴더 "${ex.comment || '(이름 없음)'}" 안에 로어북 ${childCount}개가 남아 있어 삭제할 수 없습니다.`);
+        }
       }
-    }
-    const labelName = existing.comment || `#${loreIndex + 1}`;
-    list.splice(loreIndex, 1);
-    const undoId = await opened.commit(`${opened.name} 로어북 삭제 (${labelName})`);
+      const labelName = ex.comment || `#${idx + 1}`;
+      curList.splice(idx, 1);
+      return labelName;
+    };
+    const labelName = applyDeleteOnList(opened.root);
+    const undoId = await opened.commit(`${opened.name} 로어북 삭제 (${labelName})`, {
+      rebaseLive: (liveRoot) => {
+        const nextLive = clone(liveRoot);
+        applyDeleteOnList(nextLive);
+        return nextLive;
+      },
+    });
     return { ok: true, undoId, summary: `${opened.name} 로어북 "${labelName}"을(를) 삭제했습니다.` };
   }
 
@@ -10511,45 +10834,51 @@ class HostAdapter {
       options.hostBinding,
       '추가 첫 메시지 삭제'
     );
-    if (char.type === 'group') throw new Error('그룹 채팅에는 첫 메시지 구조가 없습니다.');
-    const list = Array.isArray(char.alternateGreetings) ? char.alternateGreetings : [];
-    const pinnedHash = options?.hostBinding?.deleteGreetingHash || null;
-    const pinnedText = options?.hostBinding?.deleteGreetingText;
-    const resolved = pinnedHash
-      ? resolvePinnedDeleteIndex(
-          list,
-          proposal.greetingIndex,
-          { hash: pinnedHash, exactUniqueAtCapture: options.hostBinding.deleteGreetingExactUniqueAtCapture },
-          (el, fp) => hashTextExact(String(el ?? '')) === fp.hash,
-          '추가 첫 메시지'
-        )
-      : resolvePinnedDeleteIndex(
-          list,
-          proposal.greetingIndex,
-          pinnedText !== undefined && pinnedText !== null ? pinnedText : null,
-          (el, fp) => String(el ?? '') === fp,
-          '추가 첫 메시지'
-        );
-    if (!resolved.ok) throw new Error(resolved.error);
-    const idx = resolved.index;
-
-    const nextChar = clone(char);
-    nextChar.alternateGreetings.splice(idx, 1);
-    // Keep every chat's fmIndex pointing at the same greeting (or reset to default -1 if deleted)
-    if (Array.isArray(nextChar.chats)) {
-      for (const c of nextChar.chats) {
-        if (!c || !Number.isInteger(c.fmIndex)) continue;
-        if (c.fmIndex === idx) c.fmIndex = -1;
-        else if (c.fmIndex > idx) c.fmIndex -= 1;
+    const applyGreetingDeleteOnChar = (baseChar) => {
+      if (baseChar.type === 'group') throw new Error('그룹 채팅에는 첫 메시지 구조가 없습니다.');
+      const list = Array.isArray(baseChar.alternateGreetings) ? baseChar.alternateGreetings : [];
+      const pinnedHash = options?.hostBinding?.deleteGreetingHash || null;
+      const pinnedText = options?.hostBinding?.deleteGreetingText;
+      const resolved = pinnedHash
+        ? resolvePinnedDeleteIndex(
+            list,
+            proposal.greetingIndex,
+            { hash: pinnedHash, exactUniqueAtCapture: options.hostBinding.deleteGreetingExactUniqueAtCapture },
+            (el, fp) => hashTextExact(String(el ?? '')) === fp.hash,
+            '추가 첫 메시지'
+          )
+        : resolvePinnedDeleteIndex(
+            list,
+            proposal.greetingIndex,
+            pinnedText !== undefined && pinnedText !== null ? pinnedText : null,
+            (el, fp) => String(el ?? '') === fp,
+            '추가 첫 메시지'
+          );
+      if (!resolved.ok) throw new Error(resolved.error);
+      const idx = resolved.index;
+      const next = clone(baseChar);
+      next.alternateGreetings.splice(idx, 1);
+      // Keep every chat's fmIndex pointing at the same greeting (or reset to default -1 if deleted)
+      if (Array.isArray(next.chats)) {
+        for (const c of next.chats) {
+          if (!c || !Number.isInteger(c.fmIndex)) continue;
+          if (c.fmIndex === idx) c.fmIndex = -1;
+          else if (c.fmIndex > idx) c.fmIndex -= 1;
+        }
       }
-    }
+      return { idx, next };
+    };
+    const { idx, next: nextChar } = applyGreetingDeleteOnChar(char);
     const prefix = this._formatCrossPrefix({ char, charIndex, crossCharacter });
     const undoId = await this._commitCharacterAt(
       char,
       charIndex,
       nextChar,
       `${prefix}추가 첫 메시지 #${idx + 1} 삭제`,
-      { crossCharacter }
+      {
+        crossCharacter,
+        rebaseLive: (liveChar) => applyGreetingDeleteOnChar(liveChar).next,
+      }
     );
     return { ok: true, undoId, summary: `${prefix}추가 첫 메시지 #${idx + 1}을(를) 삭제했습니다.` };
   }

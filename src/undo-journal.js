@@ -209,7 +209,7 @@ function anchorMatches(element, anchor) {
   return Object.keys(anchor).every(k => element[k] === anchor[k]);
 }
 
-function stepInto(container, seg, anchorCache = null) {
+function stepInto(container, seg, anchorCache = null, opts = null) {
   if (typeof seg === 'string') {
     if (!isPlainObject(container) || BAD_KEYS.has(seg)) return null;
     return { parent: container, key: seg };
@@ -219,6 +219,14 @@ function stepInto(container, seg, anchorCache = null) {
     return seg >= 0 && seg < container.length ? { parent: container, key: seg } : null;
   }
   if (seg && typeof seg === 'object' && 'k' in seg) {
+    if (opts?.strictUniqueId) {
+      const hits = [];
+      for (let idx = 0; idx < container.length; idx++) {
+        const el = container[idx];
+        if (isPlainObject(el) && el[seg.k] === seg.v) hits.push(idx);
+      }
+      return hits.length === 1 ? { parent: container, key: hits[0] } : null;
+    }
     const idx = container.findIndex(el => isPlainObject(el) && el[seg.k] === seg.v);
     return idx === -1 ? null : { parent: container, key: idx };
   }
@@ -253,20 +261,20 @@ function stepInto(container, seg, anchorCache = null) {
   return null;
 }
 
-function locate(root, path, anchorCache = null) {
+function locate(root, path, anchorCache = null, opts = null) {
   let container = root;
   let slot = null;
   for (let n = 0; n < path.length; n++) {
-    slot = stepInto(container, path[n], anchorCache);
+    slot = stepInto(container, path[n], anchorCache, opts);
     if (!slot) return null;
     if (n < path.length - 1) container = slot.parent[slot.key];
   }
   return slot;
 }
 
-function resolveValue(root, path, anchorCache = null) {
+function resolveValue(root, path, anchorCache = null, opts = null) {
   if (path.length === 0) return { found: true, value: root };
-  const slot = locate(root, path, anchorCache);
+  const slot = locate(root, path, anchorCache, opts);
   if (!slot) return { found: false };
   return { found: true, value: slot.parent[slot.key] };
 }
@@ -388,12 +396,13 @@ function applyOps(current, ops) {
   }
 
   let applied = 0;
+  const applyOptsCfg = { strictUniqueId: true };
   for (let n = 0; n < ops.length; n++) {
     const op = ops[n];
     const where = describePath(op.path);
 
     if (op.op === 'insert') {
-      const target = resolveValue(root, op.path, anchorCache);
+      const target = resolveValue(root, op.path, anchorCache, applyOptsCfg);
       if (!target.found || !Array.isArray(target.value)) {
         conflicts.push({ path: where, reason: '항목을 추가할 목록을 찾을 수 없습니다.' });
         return { ok: false, value: root, applied, conflicts };
@@ -409,7 +418,7 @@ function applyOps(current, ops) {
     }
 
     if (op.op === 'remove') {
-      const target = resolveValue(root, op.path, anchorCache);
+      const target = resolveValue(root, op.path, anchorCache, applyOptsCfg);
       if (!target.found || !Array.isArray(target.value)) {
         conflicts.push({ path: where, reason: '항목을 삭제할 목록을 찾을 수 없습니다.' });
         return { ok: false, value: root, applied, conflicts };
@@ -434,7 +443,7 @@ function applyOps(current, ops) {
       continue;
     }
 
-    const slot = locate(root, op.path, anchorCache);
+    const slot = locate(root, op.path, anchorCache, applyOptsCfg);
     if (!slot) {
       conflicts.push({ path: where, reason: '저장 직전 대상 경로를 찾을 수 없습니다.' });
       return { ok: false, value: root, applied, conflicts };

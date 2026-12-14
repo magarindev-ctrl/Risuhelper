@@ -2502,7 +2502,7 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
     case 'organize_chat_folders': {
       const plan = await planOrganizeChatFolders(adapter, proposal, binding);
       if (!plan.ok) throw new Error(plan.error);
-      const undoId = await adapter._commitCharacterAt(
+      let undoId = await adapter._commitCharacterAt(
         plan.char,
         plan.charIndex,
         plan.nextChar,
@@ -2514,7 +2514,7 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
         if (!realChat) continue;
         const nextChat = clone(realChat);
         nextChat.folderId = upd.folderId;
-        await adapter._commitChat(
+        const chatUndoId = await adapter._commitChat(
           realChat,
           plan.charIndex,
           upd.chatIndex,
@@ -2522,6 +2522,7 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
           plan.label,
           { char: plan.char, crossCharacter: plan.crossCharacter, crossChat: true, appendTo: undoId }
         );
+        if (!undoId && chatUndoId) undoId = chatUndoId;
       }
       return { ok: true, message: `${plan.label} 완료`, undoId };
     }

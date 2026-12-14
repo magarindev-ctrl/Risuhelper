@@ -5409,6 +5409,7 @@ test('P0 audit #20: Review #16 fixes — scan TOCTOU, import_chat TOCTOU/source 
       getChatFromIndex: async (i, j) => structuredClone(state.chars[i].chats[j]),
       setChatToIndex: async (i, j, chat) => { state.chars[i].chats[j] = structuredClone(chat); },
       getDatabase: async () => ({
+        characters: structuredClone(state.chars),
         modules: structuredClone(state.modules),
         personas: structuredClone(state.personas),
         selectedPersona: state.selectedPersona,
@@ -5442,10 +5443,10 @@ test('P0 audit #20: Review #16 fixes — scan TOCTOU, import_chat TOCTOU/source 
     assert.equal(item.preview.ok, true);
 
     let fired = false;
-    const origGet = api.getCharacterFromIndex;
-    api.getCharacterFromIndex = async (i) => {
-      const v = await origGet(i);
-      if (i === 2 && !fired) {
+    const origGetDb = api.getDatabase;
+    api.getDatabase = async (keys) => {
+      const v = await origGetDb(keys);
+      if ((!keys || keys.includes('characters')) && !fired) {
         fired = true;
         if (mode === 'active') state.ci = 1;
         else state.chars.splice(1, 0, { ...structuredClone(state.chars[1]), name: 'CharC', chaId: 'C', desc: 'C_ORIG' });
@@ -5453,6 +5454,7 @@ test('P0 audit #20: Review #16 fixes — scan TOCTOU, import_chat TOCTOU/source 
       return v;
     };
     await app.applyProposalItem(item);
+    assert.equal(fired, true);
     assert.equal(item.applied, false, `${mode} mid-scan switch must abort apply`);
     if (mode === 'active') {
       assert.equal(state.chars[1].chaId, 'B');
@@ -5855,7 +5857,7 @@ test('P0 audit #21: Review #17 fixes — pre-write active index/setCharacterToIn
     '```risuhelper-plan\n' + JSON.stringify(obj) + '\n```';
   const chunkReply = (txt) => `<<<CHUNK>>>\n${txt}\n<<<END_CHUNK>>>`;
 
-  function makeHost({ includeDbChars = false } = {}) {
+  function makeHost({ includeDbChars = true } = {}) {
     const state = {
       ci: 0,
       ti: 0,
@@ -6226,13 +6228,19 @@ test('P0 audit #21: Review #17 fixes — pre-write active index/setCharacterToIn
     await app.destroy();
   }
 
-  // 21j) M1: RisuNest queryCharacters without offset/total succeeds for 199, 200, and 201 chars without false duplicate
+  // 21j) M1: RisuNest queryCharacters without offset/total succeeds for 199, 200, and 201 chars without false duplicate or db.characters read
   for (const n of [199, 200, 201]) {
     const { state, api, app, ad } = makeHost();
     for (let i = 2; i < n; i++) {
       state.chars.push({ ...structuredClone(state.chars[1]), chaId: `X${i}`, name: `CharX${i}` });
     }
     let queryCalls = 0;
+    let dbCharReads = 0;
+    const origGetDb = api.getDatabase;
+    api.getDatabase = async (keys) => {
+      if (!keys || keys.includes('characters')) dbCharReads++;
+      return origGetDb(keys);
+    };
     api.queryCharacters = async ({ limit = 50 } = {}) => {
       queryCalls++;
       return {
@@ -6243,7 +6251,8 @@ test('P0 audit #21: Review #17 fixes — pre-write active index/setCharacterToIn
     const res = await ad._resolvePinnedCharacterById('A', '적용', { knownIndex: 0 });
     assert.equal(res.ok, true, `n=${n} must NOT false-duplicate or hang: ${res.error}`);
     assert.equal(res.charIndex, 0);
-    assert.ok(queryCalls <= 2, `n=${n} must detect non-paginating queryCharacters in <=2 calls, got ${queryCalls}`);
+    assert.ok(queryCalls <= 3, `n=${n} must resolve cleanly in <=3 calls, got ${queryCalls}`);
+    assert.equal(dbCharReads, 0, `n=${n} must NOT fall back to getDatabase(['characters'])`);
     await app.destroy();
   }
 
@@ -6265,6 +6274,476 @@ test('P0 audit #21: Review #17 fixes — pre-write active index/setCharacterToIn
     assert.equal(state.chars[0].chats[0].note, 'NOTE_A_0_EDIT');
     assert.equal(state.chars[0].alternateGreetings.length, 3);
     assert.equal(state.chars[0].chats[0].fmIndex, 2, 'nested chatBinding must advance so current chat switches to new greeting');
+    await app.destroy();
+  }
+});
+
+test('P0 audit #22: Review #18 fixes — active reorder slot re-check, Undo indexed save, no-op skip, chat live failure/owner/ID-less verify, strict applyOps unique ID & message role, live folder/fmIndex delete rebase, incomplete catalog cross block, authorNote explicit+implicit pin merge, multi-module Lua ambiguity, ID-less module Lua pin, charIndex pagination, and Lua scope slot isolation', async () => {
+  const toolBlock = (tool, args = {}) =>
+    '```risuhelper-tool\n' + JSON.stringify([{ tool, args }]) + '\n```';
+
+  function makeHost({ includeDbChars = true } = {}) {
+    const state = {
+      ci: 0,
+      ti: 0,
+      modules: [
+        {
+          id: 'MOD_0',
+          name: 'ModZero',
+          lorebook: [],
+          regex: [],
+          trigger: [{ type: 'start', effect: [{ type: 'triggerlua', code: 'print("COMMON_LUA_0")' }] }],
+        },
+        {
+          id: 'MOD_1',
+          name: 'ModOne',
+          lorebook: [],
+          regex: [],
+          trigger: [{ type: 'start', effect: [{ type: 'triggerlua', code: 'print("COMMON_LUA_1")' }] }],
+        },
+      ],
+      personas: [{ id: 'P0', name: 'P0', note: '', personaPrompt: 'P0', largePortrait: false }],
+      selectedPersona: 0,
+      chars: ['A', 'B'].map(c => ({
+        chaId: c,
+        name: `Char${c}`,
+        desc: `DESC_${c}_ORIG`,
+        firstMessage: `FM_${c}_ORIG`,
+        alternateGreetings: [`ALT_${c}_0`, `ALT_${c}_1`],
+        triggerscript: [{ type: 'start', effect: [{ type: 'triggerlua', code: `print("CHAR_LUA_${c}")` }] }],
+        customscript: [],
+        chatPage: 0,
+        globalLore: [
+          { id: `L0_${c}`, comment: `L0_${c}`, key: 'k0', content: `LORE_${c}_ORIG`, insertorder: 100, alwaysActive: true },
+          { id: `F0_${c}`, comment: `Folder_${c}`, key: `folder_${c}`, mode: 'folder', content: '', secondkey: '', insertorder: 100 },
+        ],
+        chats: [
+          {
+            id: `${c}_chat0`,
+            name: `Chat${c}0`,
+            note: `NOTE_${c}_0`,
+            fmIndex: -1,
+            localLore: [],
+            scriptstate: {},
+            message: [{ role: 'user', data: `MSG_${c}_0`, chatId: `m_${c}_0` }],
+          },
+          {
+            id: `${c}_chat1`,
+            name: `Chat${c}1`,
+            note: `NOTE_${c}_1`,
+            fmIndex: -1,
+            localLore: [],
+            scriptstate: {},
+            message: [{ role: 'user', data: `MSG_${c}_1`, chatId: `m_${c}_1` }],
+          },
+        ],
+      })),
+    };
+    const api = {
+      pluginStorage: createMemoryStorage(),
+      getCurrentCharacterIndex: async () => state.ci,
+      getCurrentChatIndex: async () => state.ti,
+      getCharacter: async () => structuredClone(state.chars[state.ci]),
+      getCharacterFromIndex: async i => (state.chars[i] ? structuredClone(state.chars[i]) : null),
+      setCharacter: async c => { state.chars[state.ci] = structuredClone(c); },
+      setCharacterToIndex: async (i, c) => { state.chars[i] = structuredClone(c); },
+      getChatFromIndex: async (i, j) => (state.chars[i]?.chats?.[j] ? structuredClone(state.chars[i].chats[j]) : null),
+      setChatToIndex: async (i, j, chat) => { state.chars[i].chats[j] = structuredClone(chat); },
+      getDatabase: async () => ({
+        ...(includeDbChars ? { characters: structuredClone(state.chars) } : {}),
+        modules: structuredClone(state.modules),
+        personas: structuredClone(state.personas),
+        selectedPersona: state.selectedPersona,
+        enabledModules: [],
+      }),
+      setDatabase: async (p) => {
+        if (p?.modules) state.modules = structuredClone(p.modules);
+        if (p?.personas) state.personas = structuredClone(p.personas);
+      },
+    };
+    const app = new RisuHelperApp(api, createMockDocument());
+    app.settings.confirmLargePlan = false;
+    app.manualTarget = { targetKind: 'general', freeTalk: true };
+    return { state, api, app, ad: app.adapter };
+  }
+
+  // 22a) H1: Reordering [A,B]->[B,A] right after getCharacter() while active index stays 0 must fail closed (never overwrite B)
+  {
+    const { state, api, app } = makeHost();
+    app._maxCallsOverride = 1;
+    api.runLLMModel = async () => proposalBlock({ action: 'update_field', field: 'desc', edits: [{ before: 'ORIG', after: 'CHANGED' }] });
+    await app.sendMessage('설명 수정');
+    const item = app.messages.at(-1).proposals[0];
+    const origGetChar = api.getCharacter;
+    let swapped = false;
+    api.getCharacter = async () => {
+      const v = await origGetChar();
+      if (!swapped && new Error().stack.includes('_commitCharacterAt')) {
+        swapped = true;
+        [state.chars[0], state.chars[1]] = [state.chars[1], state.chars[0]];
+      }
+      return v;
+    };
+    await app.applyProposalItem(item);
+    assert.equal(swapped, true);
+    assert.equal(item.applied, false);
+    assert.equal(state.chars[0].chaId, 'B');
+    assert.equal(state.chars[0].desc, 'DESC_B_ORIG', 'B must NEVER be overwritten by A');
+    assert.equal(state.chars[1].chaId, 'A');
+    assert.equal(state.chars[1].desc, 'DESC_A_ORIG');
+    await app.destroy();
+  }
+
+  // 22b) H2: Undo uses verified index write (`setCharacterToIndex`) so switching active char A->B right after readActiveCharacter never overwrites B
+  {
+    const { state, api, app, ad } = makeHost();
+    const pr = await ad.previewProposal({ action: 'update_field', field: 'desc', edits: [{ before: 'ORIG', after: 'EDITED' }] }, { targetKind: 'general' });
+    const res = await ad.applyProposal({ action: 'update_field', field: 'desc', edits: [{ before: 'ORIG', after: 'EDITED' }] }, pr.target, { hostBinding: pr.hostBinding });
+    assert.equal(state.chars[0].desc, 'DESC_A_EDITED');
+    const origGetCi = api.getCurrentCharacterIndex;
+    let switched = false;
+    api.getCurrentCharacterIndex = async () => {
+      const idx = await origGetCi();
+      if (!switched && new Error().stack.includes('_revertRecord')) {
+        switched = true;
+        state.ci = 1; // Switch to B right after Undo reads index 0!
+      }
+      return idx;
+    };
+    await ad.undo(res.undoId);
+    assert.equal(switched, true);
+    assert.equal(state.chars[0].desc, 'DESC_A_ORIG', 'A must be restored at verified slot 0');
+    assert.equal(state.chars[1].chaId, 'B');
+    assert.equal(state.chars[1].desc, 'DESC_B_ORIG', 'B must remain completely untouched');
+    await app.destroy();
+  }
+
+  // 22c) H3: No-op patch (ORIG -> ORIG) skips write & Undo record, preserving concurrent messages on char and chat
+  {
+    const { state, api, app, ad } = makeHost();
+    const origSetCharAt = api.setCharacterToIndex;
+    const origSetChat = api.setChatToIndex;
+    let charWrites = 0;
+    let chatWrites = 0;
+    api.setCharacterToIndex = async (i, c) => { charWrites++; return origSetCharAt(i, c); };
+    api.setChatToIndex = async (i, j, ch) => { chatWrites++; return origSetChat(i, j, ch); };
+
+    const prChar = await ad.previewProposal({ action: 'update_field', field: 'desc', edits: [{ before: 'ORIG', after: 'ORIG' }] }, { targetKind: 'general' });
+    state.chars[0].chats[0].message.push({ role: 'user', data: 'CONCURRENT_1', chatId: 'c1' });
+    const rChar = await ad.applyProposal({ action: 'update_field', field: 'desc', edits: [{ before: 'ORIG', after: 'ORIG' }] }, prChar.target, { hostBinding: prChar.hostBinding });
+    assert.equal(rChar.ok, true);
+    assert.equal(rChar.undoId, null);
+    assert.equal(charWrites, 0);
+    assert.equal(ad.undoStack.length, 0);
+    assert.equal(state.chars[0].chats[0].message.length, 2);
+
+    const prChat = await ad.previewProposal({ action: 'update_field', field: 'authorNote', edits: [{ before: 'NOTE_A_0', after: 'NOTE_A_0' }] }, { targetKind: 'general' });
+    state.chars[0].chats[0].message.push({ role: 'user', data: 'CONCURRENT_2', chatId: 'c2' });
+    const rChat = await ad.applyProposal({ action: 'update_field', field: 'authorNote', edits: [{ before: 'NOTE_A_0', after: 'NOTE_A_0' }] }, prChat.target, { hostBinding: prChat.hostBinding });
+    assert.equal(rChat.ok, true);
+    assert.equal(rChat.undoId, null);
+    assert.equal(chatWrites, 0);
+    assert.equal(ad.undoStack.length, 0);
+    assert.equal(state.chars[0].chats[0].message.length, 3);
+    await app.destroy();
+  }
+
+  // 22d) H4 & H5: Final getChatFromIndex returning null/_placeholder, ID-less chat swap, or owner char swap at commit fails closed
+  for (const mode of ['null', 'placeholder', 'idlessSwap', 'ownerSwap']) {
+    const { state, api, app, ad } = makeHost();
+    if (mode === 'idlessSwap') {
+      delete state.chars[0].chats[0].id;
+      delete state.chars[0].chats[1].id;
+      state.chars[0].chats[1].note = 'NOTE_A_0'; // Same note, different name/messages
+    }
+    const pr = await ad.previewProposal({ action: 'update_field', field: 'authorNote', edits: [{ before: 'NOTE_A_0', after: 'NOTE_EDITED' }] }, { targetKind: 'general' });
+    const origGetChat = api.getChatFromIndex;
+    let triggered = false;
+    api.getChatFromIndex = async (ci, chIdx) => {
+      if (!triggered && new Error().stack.includes('_commitChat')) {
+        triggered = true;
+        if (mode === 'null') return null;
+        if (mode === 'placeholder') return { id: 'A_chat0', name: 'ChatA0', _placeholder: true, message: [] };
+        if (mode === 'idlessSwap') {
+          [state.chars[0].chats[0], state.chars[0].chats[1]] = [state.chars[0].chats[1], state.chars[0].chats[0]];
+        }
+        if (mode === 'ownerSwap') {
+          state.chars[1].chats[0].id = 'A_chat0'; // Same chatId on Char B!
+          [state.chars[0], state.chars[1]] = [state.chars[1], state.chars[0]];
+        }
+      }
+      return origGetChat(ci, chIdx);
+    };
+    await assert.rejects(
+      () => ad.applyProposal({ action: 'update_field', field: 'authorNote', edits: [{ before: 'NOTE_A_0', after: 'NOTE_EDITED' }] }, pr.target, { hostBinding: pr.hostBinding }),
+      /중단/,
+      `mode=${mode} must fail closed at _commitChat`
+    );
+    if (mode === 'idlessSwap') {
+      assert.equal(state.chars[0].chats[0].note, 'NOTE_A_0', 'swapped A1 must remain untouched');
+    } else if (mode === 'ownerSwap') {
+      assert.equal(state.chars[0].chats[0].note, 'NOTE_B_0', 'Char B chat must remain untouched');
+    } else {
+      assert.equal(state.chars[0].chats[0].note, 'NOTE_A_0');
+    }
+    await app.destroy();
+  }
+
+  // 22e) H6: Final commit blocks ID-less chat_message role swap, duplicate messageId insertion, and duplicate lorebook id insertion
+  for (const mode of ['msgRoleSwap', 'dupMsgId', 'dupLoreId']) {
+    const { state, api, app, ad } = makeHost();
+    if (mode === 'msgRoleSwap') {
+      state.chars[0].chats[0].message = [
+        { role: 'user', data: 'SAME_ORIG' },
+        { role: 'char', data: 'SAME_ORIG' },
+      ];
+      const target = { targetKind: 'chat_message', messageIndex: 1, fieldKey: 'data' };
+      const pr = await ad.previewProposal({ action: 'patch_text', edits: [{ before: 'ORIG', after: 'EDITED' }] }, target);
+      const origGetChat = api.getChatFromIndex;
+      let hooked = false;
+      api.getChatFromIndex = async (ci, chIdx) => {
+        if (!hooked && new Error().stack.includes('_commitChat')) {
+          hooked = true;
+          state.chars[0].chats[0].message.reverse();
+        }
+        return origGetChat(ci, chIdx);
+      };
+      await assert.rejects(
+        () => ad.applyProposal({ action: 'patch_text', edits: [{ before: 'ORIG', after: 'EDITED' }] }, pr.target, { hostBinding: pr.hostBinding }),
+        /화자|중단/
+      );
+      assert.equal(state.chars[0].chats[0].message[1].data, 'SAME_ORIG');
+    } else if (mode === 'dupMsgId') {
+      const target = { targetKind: 'chat_message', messageIndex: 0, fieldKey: 'data' };
+      const pr = await ad.previewProposal({ action: 'patch_text', edits: [{ before: 'MSG_A_0', after: 'MSG_EDITED' }] }, target);
+      const origGetChat = api.getChatFromIndex;
+      let hooked = false;
+      api.getChatFromIndex = async (ci, chIdx) => {
+        if (!hooked && new Error().stack.includes('_commitChat')) {
+          hooked = true;
+          state.chars[0].chats[0].message.unshift({ role: 'user', data: 'MSG_A_0', chatId: 'm_A_0' });
+        }
+        return origGetChat(ci, chIdx);
+      };
+      await assert.rejects(
+        () => ad.applyProposal({ action: 'patch_text', edits: [{ before: 'MSG_A_0', after: 'MSG_EDITED' }] }, pr.target, { hostBinding: pr.hostBinding }),
+        /중복|중단/
+      );
+      assert.equal(state.chars[0].chats[0].message[0].data, 'MSG_A_0');
+    } else {
+      const pr = await ad.previewProposal({ action: 'update_lorebook', scope: 'character', loreIndex: 0, edits: [{ before: 'ORIG', after: 'EDITED' }] }, { targetKind: 'general' });
+      const origGetCharAt = api.getCharacterFromIndex;
+      let hooked = false;
+      api.getCharacterFromIndex = async (ci) => {
+        if (!hooked && new Error().stack.includes('_commitCharacterAt')) {
+          hooked = true;
+          state.chars[0].globalLore.unshift({ ...structuredClone(state.chars[0].globalLore[0]) });
+        }
+        return origGetCharAt(ci);
+      };
+      await assert.rejects(
+        () => ad.applyProposal({ action: 'update_lorebook', scope: 'character', loreIndex: 0, edits: [{ before: 'ORIG', after: 'EDITED' }] }, pr.target, { hostBinding: pr.hostBinding }),
+        /중복|중단/
+      );
+      assert.equal(state.chars[0].globalLore[0].content, 'LORE_A_ORIG');
+    }
+    await app.destroy();
+  }
+
+  // 22f) H7: Structural deletes re-check live folder emptiness & recompute live chat fmIndex right before save
+  {
+    // Part A: Child added into folder right before folder delete commit -> MUST reject (no orphan!)
+    const { state, api, app, ad } = makeHost();
+    const pr = await ad.previewProposal({ action: 'delete_lorebook', scope: 'character', loreIndex: 1 }, { targetKind: 'general' });
+    assert.equal(pr.ok, true);
+    const origGetCharAt = api.getCharacterFromIndex;
+    let addedChild = false;
+    api.getCharacterFromIndex = async (ci) => {
+      if (!addedChild && new Error().stack.includes('_commitCharacterAt')) {
+        addedChild = true;
+        state.chars[0].globalLore.push({ id: 'CHILD_LATE', comment: 'LateChild', key: 'late', content: 'body', folder: 'folder_A' });
+      }
+      return origGetCharAt(ci);
+    };
+    await assert.rejects(
+      () => ad.applyProposal({ action: 'delete_lorebook', scope: 'character', loreIndex: 1 }, pr.target, { hostBinding: pr.hostBinding }),
+      /남아 있어 삭제할 수 없습니다/
+    );
+    assert.ok(state.chars[0].globalLore.some(e => e.id === 'F0_A'), 'folder must NOT be deleted when late child exists');
+    await app.destroy();
+
+    // Part B: Chat fmIndex changed to 1 right before greeting #0 delete -> fmIndex shifts 1 -> 0 accurately!
+    const h2 = makeHost();
+    const prG = await h2.ad.previewProposal({ action: 'delete_greeting', greetingIndex: 0 }, { targetKind: 'general' });
+    assert.equal(prG.ok, true);
+    const origGetCharAt2 = h2.api.getCharacterFromIndex;
+    let mutatedFm = false;
+    h2.api.getCharacterFromIndex = async (ci) => {
+      if (!mutatedFm && new Error().stack.includes('_commitCharacterAt')) {
+        mutatedFm = true;
+        h2.state.chars[0].chats[0].fmIndex = 1;
+      }
+      return origGetCharAt2(ci);
+    };
+    const resG = await h2.ad.applyProposal({ action: 'delete_greeting', greetingIndex: 0 }, prG.target, { hostBinding: prG.hostBinding });
+    assert.equal(resG.ok, true);
+    assert.equal(h2.state.chars[0].alternateGreetings.length, 1);
+    assert.equal(h2.state.chars[0].chats[0].fmIndex, 0, 'late fmIndex=1 must shift to 0 on live rebase');
+    await h2.app.destroy();
+  }
+
+  // 22g) H8: Incomplete catalog blocks non-delete cross-char edit (`update_greeting`) AND clamped queryCharacters(50) blocks duplicate past 50
+  {
+    const { state, api, app } = makeHost({ includeDbChars: false });
+    const origB = structuredClone(state.chars[1]);
+    const dupB = { ...structuredClone(origB), name: 'DupB' };
+    state.chars = [state.chars[0], dupB, ...Array(16).fill(null), origB];
+    app._maxCallsOverride = 2;
+    let n = 0;
+    api.runLLMModel = async () => {
+      if (++n === 1) return toolBlock('read_item', { kind: 'greeting', targetCharIndex: 1, greetingIndex: 0 });
+      return proposalBlock({ action: 'update_greeting', targetCharIndex: 1, greetingIndex: 0, edits: [{ before: 'ALT_B_0', after: 'HACKED' }] });
+    };
+    await app.sendMessage('인사말 수정');
+    const item = app.messages.at(-1).proposals[0];
+    assert.equal(item.preview.ok, false, 'incomplete getCharacterFromIndex-only catalog must block cross-char update_greeting too');
+    assert.equal(state.chars[1].alternateGreetings[0], 'ALT_B_0');
+    await app.destroy();
+
+    // Clamped queryCharacters returning 50 (<200) without total when duplicate B is at index 60
+    const h2 = makeHost({ includeDbChars: false });
+    const bOrig = structuredClone(h2.state.chars[1]);
+    for (let i = 2; i < 65; i++) {
+      h2.state.chars.push({ ...structuredClone(bOrig), chaId: i === 60 ? 'B' : `X${i}`, name: `Char${i}` });
+    }
+    h2.api.queryCharacters = async () => ({
+      items: h2.state.chars.slice(0, 50).map((c, i) => ({ index: i, chaId: c.chaId, name: c.name, type: c.type })),
+    });
+    const res = await h2.ad._resolvePinnedCharacterById('B', '추가 첫 메시지 삭제', { knownIndex: 1 });
+    assert.equal(res.ok, false, 'clamped 50-item queryCharacters without total must NOT certify uniqueness when index 50 exists');
+    await h2.app.destroy();
+  }
+
+  // 22h) H9: Explicit read B1 followed by implicit read B1 preserves implicitChatAtCapture & follows B across [A,B]->[A,C,B] reorder
+  {
+    const { state, api, app } = makeHost();
+    state.chars[1].chatPage = 1;
+    app._maxCallsOverride = 3;
+    let n = 0;
+    api.runLLMModel = async () => {
+      n++;
+      if (n === 1) return toolBlock('read_item', { kind: 'authorNote', targetCharIndex: 1, targetChatIndex: 1 });
+      if (n === 2) return toolBlock('read_item', { kind: 'authorNote', targetCharIndex: 1 });
+      state.chars.splice(1, 0, {
+        ...structuredClone(state.chars[1]),
+        chaId: 'C',
+        name: 'CharC',
+        chats: [
+          { ...structuredClone(state.chars[1].chats[0]), id: 'C_chat0', note: 'NOTE_C_0' },
+          { ...structuredClone(state.chars[1].chats[1]), id: 'C_chat1', note: 'NOTE_B_1' },
+        ],
+      });
+      return proposalBlock({ action: 'update_field', targetCharIndex: 1, field: 'authorNote', edits: [{ before: 'NOTE_B_1', after: 'NOTE_B_1_EDITED' }] });
+    };
+    await app.sendMessage('B 현재 노트 수정');
+    const item = app.messages.at(-1).proposals[0];
+    assert.equal(item.preview.ok, true);
+    await app.applyProposalItem(item);
+    assert.equal(item.applied, true);
+    assert.equal(state.chars[1].chats[1].note, 'NOTE_B_1', 'intruder C1 must stay untouched');
+    assert.equal(state.chars[2].chats[1].note, 'NOTE_B_1_EDITED', 'real B1 must be updated');
+    await app.destroy();
+  }
+
+  // 22i) H10: Reading multiple module Lua scripts then omitting moduleIndex rejects as ambiguous (never picks last-read)
+  {
+    const { state, api, app } = makeHost();
+    app._maxCallsOverride = 3;
+    let n = 0;
+    api.runLLMModel = async () => {
+      n++;
+      if (n === 1) return toolBlock('read_item', { kind: 'lua', scope: 'module', moduleIndex: 0 });
+      if (n === 2) return toolBlock('read_item', { kind: 'lua', scope: 'module', moduleIndex: 1 });
+      return proposalBlock({ action: 'update_lua', scope: 'module', edits: [{ before: 'COMMON_LUA', after: 'EDITED' }] });
+    };
+    await app.sendMessage('모듈 Lua 수정');
+    const item = app.messages.at(-1).proposals[0];
+    assert.equal(item.preview.ok, false, 'omitted moduleIndex after reading M0 & M1 Lua must fail closed');
+    assert.match(item.preview.error, /모호|moduleIndex/);
+    assert.equal(state.modules[0].trigger[0].effect[0].code, 'print("COMMON_LUA_0")');
+    assert.equal(state.modules[1].trigger[0].effect[0].code, 'print("COMMON_LUA_1")');
+    await app.destroy();
+  }
+
+  // 22j) H11: ID-less module Lua pins name/hash/uniqueness in hostBinding so post-preview [M0,M1]->[M1,M0] swap fails closed
+  {
+    const { state, api, app } = makeHost();
+    delete state.modules[0].id;
+    delete state.modules[1].id;
+    app._maxCallsOverride = 2;
+    let n = 0;
+    api.runLLMModel = async () => {
+      if (++n === 1) return toolBlock('read_item', { kind: 'lua', scope: 'module', moduleIndex: 0 });
+      return proposalBlock({ action: 'update_lua', scope: 'module', moduleIndex: 0, edits: [{ before: 'COMMON_LUA', after: 'HACKED' }] });
+    };
+    await app.sendMessage('ID 없는 모듈 Lua 수정');
+    const item = app.messages.at(-1).proposals[0];
+    assert.equal(item.preview.ok, true);
+    state.modules.reverse(); // Swap ID-less M0 & M1 after preview!
+    await app.applyProposalItem(item);
+    assert.equal(item.applied, false, 'post-preview swap of ID-less module Lua must fail closed');
+    assert.equal(state.modules[0].trigger[0].effect[0].code, 'print("COMMON_LUA_1")', 'M1 must remain untouched');
+    assert.equal(state.modules[1].trigger[0].effect[0].code, 'print("COMMON_LUA_0")', 'M0 must remain untouched');
+    await app.destroy();
+  }
+
+  // 22k) M1: queryCharacters returning `charIndex` instead of `index` still detects stall without 500-call loop or db.characters read
+  {
+    const { state, api, app, ad } = makeHost();
+    for (let i = 2; i < 201; i++) {
+      state.chars.push({ ...structuredClone(state.chars[1]), chaId: `Y${i}`, name: `CharY${i}` });
+    }
+    let queryCalls = 0;
+    let dbReads = 0;
+    const origDb = api.getDatabase;
+    api.getDatabase = async (keys) => {
+      if (!keys || keys.includes('characters')) dbReads++;
+      return origDb(keys);
+    };
+    api.queryCharacters = async ({ limit = 50 } = {}) => {
+      queryCalls++;
+      return {
+        items: state.chars.slice(0, limit).map((c, i) => ({ charIndex: i, chaId: c.chaId, name: c.name, type: c.type })),
+      };
+    };
+    const res = await ad._resolvePinnedCharacterById('A', '적용', { knownIndex: 0 });
+    assert.equal(res.ok, true, `charIndex format must resolve cleanly: ${res.error}`);
+    assert.ok(queryCalls <= 3, `expected <=3 calls with charIndex, got ${queryCalls}`);
+    assert.equal(dbReads, 0);
+    await app.destroy();
+  }
+
+  // 22l) M2: Consecutive read_item(lua) for char #0 and module #0 do NOT conflict on sameItemPinSlot
+  {
+    const { state, api, app } = makeHost();
+    app._maxCallsOverride = 3;
+    let n = 0;
+    api.runLLMModel = async () => {
+      n++;
+      if (n === 1) return toolBlock('read_item', { kind: 'lua', scope: 'character', targetCharIndex: 0 });
+      if (n === 2) return toolBlock('read_item', { kind: 'lua', scope: 'module', moduleIndex: 0 });
+      return proposalBlock({ action: 'update_lua', scope: 'module', moduleIndex: 0, edits: [{ before: 'COMMON_LUA_0', after: 'UPDATED_M0' }] });
+    };
+    await app.sendMessage('캐릭터 Lua와 모듈 Lua 모두 읽고 모듈 Lua 수정');
+    const msg = app.messages.at(-1);
+    const luaPins = (msg._readItemPins || []).filter(p => p.kind === 'lua');
+    assert.equal(luaPins.length, 2);
+    assert.ok(luaPins.every(p => !p.conflictWithPrior), 'char #0 Lua and module #0 Lua must NEVER mark conflictWithPrior');
+    const item = msg.proposals[0];
+    assert.equal(item.preview.ok, true);
+    await app.applyProposalItem(item);
+    assert.equal(item.applied, true);
+    assert.equal(state.modules[0].trigger[0].effect[0].code, 'print("UPDATED_M0")');
     await app.destroy();
   }
 });

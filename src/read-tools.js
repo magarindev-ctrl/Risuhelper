@@ -3253,6 +3253,14 @@ function sameItemPinSlot(a, b) {
     if (Number.isInteger(a.charIndex) && Number.isInteger(b.charIndex) && a.charIndex !== b.charIndex) return false;
     if (Number.isInteger(a.chatIndex) && Number.isInteger(b.chatIndex) && a.chatIndex !== b.chatIndex) return false;
   }
+  if (a.kind === 'lua') {
+    if (a.scope !== b.scope) return false;
+    if (a.scope === 'module') {
+      if (Number.isInteger(a.moduleIndex) && Number.isInteger(b.moduleIndex) && a.moduleIndex !== b.moduleIndex) return false;
+    } else if (Number.isInteger(a.charIndex) && Number.isInteger(b.charIndex) && a.charIndex !== b.charIndex) {
+      return false;
+    }
+  }
   return true;
 }
 
@@ -3355,6 +3363,9 @@ function mergeReadItemPins(existingPins, incomingPins, { maxPins = MAX_READ_ITEM
       const hasConflictPrev = sameSlotPrev.some(ep => ep.conflictWithPrior || !sameItemPinEntry(ep, np));
       if (exactIdx !== -1 && !hasConflictPrev && !np.conflictWithPrior) {
         if (np.isFull && !out[exactIdx].isFull) out[exactIdx] = { ...out[exactIdx], isFull: true };
+        if (np.implicitChatAtCapture && !out[exactIdx].implicitChatAtCapture) {
+          out[exactIdx] = { ...out[exactIdx], implicitChatAtCapture: true };
+        }
         if (np.selectedAtCapture && !out[exactIdx].selectedAtCapture) {
           const alreadyHasOtherSelected = out.some((p, i) => i !== exactIdx && p.kind === 'persona' && p.selectedAtCapture && !sameItemPinEntry(p, np));
           if (!alreadyHasOtherSelected) out[exactIdx] = { ...out[exactIdx], selectedAtCapture: true };
