@@ -320,6 +320,7 @@ function assertBeforeFieldsUnchanged(holder, beforeFields, label, { stringKeys =
 function loreDeleteFingerprint(entry) {
   if (!entry || typeof entry !== 'object') return null;
   return {
+    id: entry.id ? String(entry.id) : null,
     mode: String(entry.mode || 'normal'),
     comment: String(entry.comment ?? ''),
     key: String(entry.key ?? ''),
@@ -331,6 +332,7 @@ function loreDeleteFingerprint(entry) {
 
 function matchesLoreFingerprint(entry, fp) {
   if (!entry || typeof entry !== 'object' || !fp) return false;
+  if (fp.id && String(entry.id || '') !== fp.id) return false;
   return (
     String(entry.mode || 'normal') === fp.mode &&
     String(entry.comment ?? '') === fp.comment &&
@@ -339,6 +341,28 @@ function matchesLoreFingerprint(entry, fp) {
     String(entry.content ?? '') === fp.content &&
     (entry.folder ? String(entry.folder) : '') === fp.folder
   );
+}
+
+function resolvePinnedLoreDeleteIndex(list, rawIndex, deleteLore, itemLabel) {
+  const arr = Array.isArray(list) ? list : [];
+  if (deleteLore && typeof deleteLore === 'object' && deleteLore.id) {
+    const idHits = [];
+    for (let i = 0; i < arr.length; i++) {
+      if (arr[i] && String(arr[i].id || '') === deleteLore.id) idHits.push(i);
+    }
+    if (idHits.length > 1) {
+      return { ok: false, error: `동일한 ID를 가진 ${itemLabel} 항목이 중복되어 삭제를 중단했습니다. (중복 ${idHits.length}건)` };
+    }
+    if (idHits.length === 0) {
+      return { ok: false, error: `삭제할 ${itemLabel} 항목이 이미 삭제되었거나 변경되어 삭제를 중단했습니다.` };
+    }
+    const idx = idHits[0];
+    if (!matchesLoreFingerprint(arr[idx], deleteLore)) {
+      return { ok: false, error: `미리보기 이후 삭제 대상 ${itemLabel} 항목 내용이 변경되어 삭제를 중단했습니다. 다시 확인해 주세요.` };
+    }
+    return { ok: true, index: idx };
+  }
+  return resolvePinnedDeleteIndex(arr, rawIndex, deleteLore, matchesLoreFingerprint, itemLabel);
 }
 
 function regexDeleteFingerprint(entry) {
@@ -1443,13 +1467,20 @@ class HostAdapter {
   }
 
   _resolveWriteModuleIndex(modules, proposal, target, options = {}) {
-    if (Number.isInteger(proposal?.moduleIndex) && modules[proposal.moduleIndex]) {
-      return proposal.moduleIndex;
-    }
     const pinnedId = options?.hostBinding?.moduleId || null;
     if (pinnedId) {
-      const byId = modules.findIndex(m => m && m.id === pinnedId);
-      if (byId !== -1) return byId;
+      const hits = [];
+      for (let i = 0; i < modules.length; i++) {
+        if (modules[i] && modules[i].id === pinnedId) hits.push(i);
+      }
+      if (hits.length === 1) return hits[0];
+      if (hits.length > 1) {
+        throw new Error(`동일한 ID를 가진 모듈이 중복되어 적용을 중단했습니다. (중복 ${hits.length}건)`);
+      }
+      throw new Error('대상 모듈이 삭제되었거나 변경되어 적용을 중단했습니다. 다시 요청해 주세요.');
+    }
+    if (Number.isInteger(proposal?.moduleIndex) && modules[proposal.moduleIndex]) {
+      return proposal.moduleIndex;
     }
     const res = resolveModuleIndex(modules, target, this._lastMatchedModuleId);
     if (isUncertainModuleMatch(res.matchedBy)) {
@@ -3570,18 +3601,51 @@ class HostAdapter {
         moduleIndex: proposal.moduleIndex ?? target.moduleIndex,
         moduleDomHints: proposal.moduleIndex === undefined ? target.moduleDomHints : undefined,
       };
-      const resolvedMod = resolveModuleIndex(modules, modTarget, this._lastMatchedModuleId);
-      const modIdx = resolvedMod.index;
+      let modIdx = null;
+      const pinnedModId = binding?.moduleId || null;
+      const proposalTargetsSameMod =
+        proposal?.moduleIndex === undefined ||
+        proposal?.moduleIndex === null ||
+        !Number.isInteger(binding?.moduleIndex) ||
+        proposal.moduleIndex === binding.moduleIndex;
+      if (pinnedModId && proposalTargetsSameMod) {
+        const modHits = [];
+        for (let i = 0; i < modules.length; i++) {
+          if (modules[i] && modules[i].id === pinnedModId) modHits.push(i);
+        }
+        if (modHits.length === 1) {
+          modIdx = modHits[0];
+        } else if (modHits.length > 1) {
+          return {
+            ok: false,
+            code: 'TARGET_CHANGED',
+            error: `동일한 ID를 가진 모듈이 중복되어 미리보기를 중단했습니다. (중복 ${modHits.length}건)`,
+            target: modTarget,
+          };
+        } else {
+          return {
+            ok: false,
+            code: 'TARGET_CHANGED',
+            error: '대상 모듈이 삭제되었거나 변경되어 미리보기를 중단했습니다. 다시 요청해 주세요.',
+            target: modTarget,
+          };
+        }
+      }
+      if (modIdx === null) {
+        const resolvedMod = resolveModuleIndex(modules, modTarget, this._lastMatchedModuleId);
+        modIdx = resolvedMod.index;
+        if (isUncertainModuleMatch(resolvedMod.matchedBy)) {
+          const mod = modIdx !== null ? modules[modIdx] : null;
+          return {
+            ok: false,
+            error: MODULE_UNCERTAIN_ERROR,
+            label: `모듈 로어북 (${mod?.name || '무제'})`,
+            target: { ...modTarget, moduleIndex: modIdx, loreScope: 'module' },
+          };
+        }
+      }
       const mod = modIdx !== null ? modules[modIdx] : null;
       if (!mod) return { ok: false, error: '대상 모듈을 찾을 수 없습니다.' };
-      if (isUncertainModuleMatch(resolvedMod.matchedBy)) {
-        return {
-          ok: false,
-          error: MODULE_UNCERTAIN_ERROR,
-          label: `모듈 로어북 (${mod.name || '무제'})`,
-          target: { ...modTarget, moduleIndex: modIdx, loreScope: 'module' },
-        };
-      }
       const list = Array.isArray(mod.lorebook) ? mod.lorebook : [];
       return {
         ok: true,
@@ -3817,7 +3881,7 @@ class HostAdapter {
         loaded = await this._loadLorebookForPreview(scope, proposal, target, options?.hostBinding || null);
         if (!loaded.ok) return loaded.error;
         const pinnedLore = options?.hostBinding?.deleteLore || null;
-        const resolved = resolvePinnedDeleteIndex(loaded.list, proposal.loreIndex, pinnedLore, matchesLoreFingerprint, loaded.scopeLabel);
+        const resolved = resolvePinnedLoreDeleteIndex(loaded.list, proposal.loreIndex, pinnedLore, loaded.scopeLabel);
         if (!resolved.ok) return resolved.error;
         resolvedIdx = resolved.index;
       }
@@ -3915,6 +3979,8 @@ class HostAdapter {
     let selectedPinnedLore = null;
     let selectedOwnerBinding = requestBinding || null;
     let selectedContentHash = null;
+    let selectedSource = 'focus';
+    let selectedIsFull = true;
 
     if (requestBinding?.pinnedLore && requestBinding.pinnedLoreKind === targetKind) {
       const origIdx = requestBinding.pinnedLore.originalIndex;
@@ -3923,6 +3989,8 @@ class HostAdapter {
         selectedPinnedLore = requestBinding.pinnedLore;
         selectedOwnerBinding = requestBinding;
         selectedContentHash = requestBinding.pinnedLore.fingerprint?.contentHash || null;
+        selectedSource = 'focus';
+        selectedIsFull = true;
       }
     }
 
@@ -3937,6 +4005,8 @@ class HostAdapter {
         selectedPinnedLore = pin.pinnedLore;
         selectedOwnerBinding = pin;
         selectedContentHash = pin.contentHash || pin.pinnedLore.fingerprint?.contentHash || null;
+        selectedSource = 'read_item';
+        selectedIsFull = Boolean(pin.isFull);
         break;
       }
     }
@@ -3955,11 +4025,16 @@ class HostAdapter {
     };
     const loaded = await this._loadLorebookForPreview(scope, scopedProposal, target, selectedOwnerBinding);
     if (!loaded.ok) {
-      return { used: true, ok: false, error: loaded.error };
+      return { used: true, ok: false, code: loaded.code || 'TARGET_CHANGED', error: loaded.error };
     }
     const bindingScope = isModuleOnly ? 'module' : isChatOnly ? 'chat' : 'character';
     if (loaded.hostBinding && !this.doesHostBindingMatch(selectedOwnerBinding, loaded.hostBinding, bindingScope)) {
-      return { used: false };
+      return {
+        used: true,
+        ok: false,
+        code: 'TARGET_CHANGED',
+        error: '요청/조회 대상 소유자(캐릭터·채팅·모듈)가 변경되어 미리보기를 중단했습니다. 다시 요청해 주세요.',
+      };
     }
     const resolved = resolvePinnedLoreIndex(loaded.list, rawLoreIndex, selectedPinnedLore, { actionVerb: '미리보기' });
     if (!resolved.ok) {
@@ -3971,11 +4046,14 @@ class HostAdapter {
       ok: true,
       index: resolved.index,
       originalIndex: Number.isInteger(origIdx) ? origIdx : resolved.index,
+      originalModuleIndex: Number.isInteger(selectedOwnerBinding?.moduleIndex) ? selectedOwnerBinding.moduleIndex : null,
       list: loaded.list,
       entry: loaded.list[resolved.index] || null,
       loaded,
       pinnedLore: selectedPinnedLore,
       contentHash: selectedContentHash,
+      source: selectedSource,
+      isFull: selectedIsFull,
     };
   }
 
@@ -4307,18 +4385,23 @@ class HostAdapter {
       if (!entry) return { ok: false, error: `수정할 로어북 항목(#${loreIndex})을 찾을 수 없습니다.` };
 
       const before = String(entry[fieldKey] ?? '');
-      const buildLoreKeys = (idxVal) => this._candidateItemKeys('lorebook', {
+      const originalModuleIndex = inFlightLore.used && Number.isInteger(inFlightLore.originalModuleIndex)
+        ? inFlightLore.originalModuleIndex
+        : snapTarget.moduleIndex;
+      const buildLoreKeys = (idxVal, modIdxVal = snapTarget.moduleIndex) => this._candidateItemKeys('lorebook', {
         scope,
         loreIndex: idxVal,
-        moduleIndex: snapTarget.moduleIndex,
+        moduleIndex: modIdxVal,
         charIndex: loaded.hostBinding?.charIndex,
         chatIndex: loaded.hostBinding?.chatIndex,
         crossCharacter: Boolean(loaded.hostBinding?.crossCharacter),
         crossChat: Boolean(loaded.hostBinding?.crossChat),
       });
-      const loreKeys = originalLoreIndex !== loreIndex
-        ? [...new Set([...buildLoreKeys(loreIndex), ...buildLoreKeys(originalLoreIndex)])]
-        : buildLoreKeys(loreIndex);
+      const loreKeysSet = new Set(buildLoreKeys(loreIndex, snapTarget.moduleIndex));
+      if (originalLoreIndex !== loreIndex || originalModuleIndex !== snapTarget.moduleIndex) {
+        for (const k of buildLoreKeys(originalLoreIndex, originalModuleIndex)) loreKeysSet.add(k);
+      }
+      const loreKeys = [...loreKeysSet];
       const focusedFieldKey = target.fieldKey || 'content';
       const isDirectFocusFor = (fk) => target.targetKind === targetKind &&
         (target.loreIndex === loreIndex || target.loreIndex === originalLoreIndex) &&
@@ -4345,6 +4428,18 @@ class HostAdapter {
         (!proposal.edits && fieldKey === 'content' && proposal.content !== undefined) ||
         (fieldKey !== 'content' && proposal.content !== undefined) ||
         (nextMode === 'folder' && String(entry.content ?? '').length > 0);
+      if (fullContentWrite && inFlightLore.used && inFlightLore.source === 'read_item' && !inFlightLore.isFull) {
+        const directFocusFull = isDirectFocusFor('content') && !target?.contentTruncated && String(entry.content ?? '').length <= this.maxContentChars;
+        if (!directFocusFull && String(entry.content ?? '').length > 0) {
+          return {
+            ok: false,
+            error: `로어북 본문(${String(entry.content ?? '').length.toLocaleString()}자)은 일부/목차만 조회된 상태라 전체 덮어쓰기를 차단했습니다. 부분 편집(edits)을 쓰거나 read_item으로 전문을 확인한 뒤 제안해 주세요.`,
+            before,
+            label: snapLabel,
+            target: this._propagateTargetGuards(snapTarget, target),
+          };
+        }
+      }
       if (fullContentWrite && inFlightLore.used && inFlightLore.contentHash) {
         if (hashTextExact(entry.content ?? '') !== inFlightLore.contentHash) {
           return {
@@ -4384,7 +4479,10 @@ class HostAdapter {
       const metaChanges = computeLoreMetaChanges(entry, nextEntry, loaded.list, fieldKey);
       const loreBinding = {
         ...(loaded.hostBinding || {}),
-        pinnedLore: buildPinnedLoreIdentity(entry, originalLoreIndex, loaded.list),
+        pinnedLore: {
+          ...buildPinnedLoreIdentity(entry, originalLoreIndex, loaded.list),
+          ...(scope === 'module' && Number.isInteger(originalModuleIndex) ? { originalModuleIndex } : {}),
+        },
         pinnedLoreKind: targetKind,
         beforeFields: collectLoreBeforeFields(proposal, entry, fieldKey),
         ...(folderRes.resolvedFolder !== undefined ? { pinnedFolderKey: folderRes.resolvedFolder } : {}),
@@ -4896,6 +4994,15 @@ class HostAdapter {
       const idx = inFlightLore.used ? inFlightLore.index : proposal.loreIndex;
       const entry = loaded.list[idx];
       if (!entry) return { ok: false, error: `삭제할 ${loaded.scopeLabel} #${idx + 1}을(를) 찾을 수 없습니다.` };
+      if (inFlightLore.used && inFlightLore.contentHash && hashTextExact(entry.content ?? '') !== inFlightLore.contentHash) {
+        return {
+          ok: false,
+          code: 'TARGET_CHANGED',
+          error: '요청/조회 이후 로어북 본문이 직접 변경되어 삭제를 중단했습니다. 변경된 원문을 다시 확인한 뒤 요청해 주세요.',
+          target: { ...loaded.target, loreIndex: idx },
+          hostBinding: loaded.hostBinding || requestBinding,
+        };
+      }
       const entryTitle = entry.comment || `#${idx + 1}`;
       return {
         ok: true,
@@ -6180,15 +6287,29 @@ class HostAdapter {
     const guardLoreIndex = options.hostBinding?.pinnedLore && Number.isInteger(options.hostBinding.pinnedLore.originalIndex)
       ? options.hostBinding.pinnedLore.originalIndex
       : resolvedIndex;
-    const loreKeys = this._candidateItemKeys('lorebook', {
-      scope: opened.scope,
-      loreIndex: guardLoreIndex,
-      moduleIndex: opened.moduleIndex,
-      charIndex: opened.charIndex,
-      chatIndex: opened.chatIndex,
-      crossCharacter: opened.crossCharacter,
-      crossChat: opened.crossChat,
-    });
+    const guardModuleIndex = options.hostBinding?.pinnedLore && Number.isInteger(options.hostBinding.pinnedLore.originalModuleIndex)
+      ? options.hostBinding.pinnedLore.originalModuleIndex
+      : opened.moduleIndex;
+    const loreKeys = [...new Set([
+      ...this._candidateItemKeys('lorebook', {
+        scope: opened.scope,
+        loreIndex: guardLoreIndex,
+        moduleIndex: guardModuleIndex,
+        charIndex: opened.charIndex,
+        chatIndex: opened.chatIndex,
+        crossCharacter: opened.crossCharacter,
+        crossChat: opened.crossChat,
+      }),
+      ...this._candidateItemKeys('lorebook', {
+        scope: opened.scope,
+        loreIndex: resolvedIndex,
+        moduleIndex: opened.moduleIndex,
+        charIndex: opened.charIndex,
+        chatIndex: opened.chatIndex,
+        crossCharacter: opened.crossCharacter,
+        crossChat: opened.crossChat,
+      }),
+    ])];
     const focusedFieldKey = target.fieldKey || 'content';
     const isDirectFocusFor = (fk) => target.targetKind === targetKind &&
       (target.loreIndex === guardLoreIndex || target.loreIndex === resolvedIndex) &&
@@ -6601,11 +6722,10 @@ class HostAdapter {
   async _applyDeleteLorebook(proposal, target, options = {}) {
     const opened = await this._openScope(this._loreScopeOf(proposal, target), proposal, target, options, '로어북 삭제');
     const list = this._scopeList(opened, 'lore');
-    const resolved = resolvePinnedDeleteIndex(
+    const resolved = resolvePinnedLoreDeleteIndex(
       list,
       proposal.loreIndex,
       options?.hostBinding?.deleteLore || null,
-      matchesLoreFingerprint,
       `${opened.name} 로어북`
     );
     if (!resolved.ok) throw new Error(resolved.error);

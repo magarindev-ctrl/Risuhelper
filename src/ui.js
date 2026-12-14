@@ -3186,6 +3186,7 @@ class RisuHelperApp {
     assistantMsg.content = parsed.prose || (parsed.proposals.length > 0 ? '아래 수정·생성 제안을 확인한 뒤 적용해 주세요.' : rawReply);
     assistantMsg.parseErrors = parsed.errors;
     assistantMsg._continuation = loopResult.canContinue ? loopResult.continuation : null;
+    assistantMsg._readLorePins = Array.isArray(loopResult.readLorePins) ? [...loopResult.readLorePins] : [];
     assistantMsg.loopMeta = {
       callsUsed: loopResult.callsUsed,
       maxCalls: loopResult.maxCalls,
@@ -3961,14 +3962,22 @@ class RisuHelperApp {
   async _repreviewSiblingProposals(appliedItem) {
     const ownerMsg = this.messages.find(m => Array.isArray(m.proposals) && m.proposals.includes(appliedItem));
     if (!ownerMsg) return;
+    const readLorePins = Array.isArray(ownerMsg._readLorePins) && ownerMsg._readLorePins.length > 0
+      ? ownerMsg._readLorePins
+      : null;
     for (const sibling of ownerMsg.proposals) {
       if (sibling === appliedItem || sibling.applied || sibling.preview?.ok) continue;
+      // Never resurrect a sibling proposal that was blocked due to target switch or in-flight content/order change.
+      if (sibling.preview?.code === 'TARGET_CHANGED') continue;
       try {
         const expectedBinding = sibling.hostBinding || ownerMsg._requestBinding || null;
         const nextPreview = await this.adapter.previewProposal(
           sibling.proposal,
           sibling.pinnedTarget,
-          expectedBinding ? { requestBinding: expectedBinding } : {}
+          {
+            ...(expectedBinding ? { requestBinding: expectedBinding } : {}),
+            ...(readLorePins ? { readLorePins } : {}),
+          }
         );
         if (nextPreview?.code === 'TARGET_CHANGED' || (expectedBinding && nextPreview?.hostBinding && !this._isSameHostBinding(expectedBinding, nextPreview.hostBinding))) {
           continue;

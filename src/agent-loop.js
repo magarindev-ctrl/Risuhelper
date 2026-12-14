@@ -57,6 +57,77 @@ function mergeUnlockEvidence(base, incoming) {
   return out;
 }
 
+function sameLorePinIdentity(a, b) {
+  if (!a || !b) return false;
+  if (a.targetKind !== b.targetKind) return false;
+  if (a.targetKind === 'module_lorebook') {
+    if (a.moduleId && b.moduleId && a.moduleId !== b.moduleId) return false;
+    if ((!a.moduleId || !b.moduleId) && a.moduleIndex !== b.moduleIndex) return false;
+  } else {
+    if (a.charId && b.charId && a.charId !== b.charId) return false;
+    if ((!a.charId || !b.charId) && a.charIndex !== b.charIndex) return false;
+    if (a.targetKind === 'chat_lorebook') {
+      if (a.chatId && b.chatId && a.chatId !== b.chatId) return false;
+      if ((!a.chatId || !b.chatId) && a.chatIndex !== b.chatIndex) return false;
+    }
+  }
+  const pa = a.pinnedLore;
+  const pb = b.pinnedLore;
+  if (!pa || !pb) return false;
+  if (pa.id || pb.id) {
+    if (pa.id !== pb.id) return false;
+  } else {
+    const fa = pa.fingerprint || {};
+    const fb = pb.fingerprint || {};
+    if (
+      fa.mode !== fb.mode ||
+      fa.comment !== fb.comment ||
+      fa.key !== fb.key ||
+      fa.secondkey !== fb.secondkey ||
+      fa.folder !== fb.folder ||
+      fa.contentHash !== fb.contentHash
+    ) {
+      return false;
+    }
+  }
+  return Boolean(a.contentHash && b.contentHash && a.contentHash === b.contentHash);
+}
+
+function applyLoreReadPins(existingPins, incomingPins, itemsShownFullSet, unlockEvidenceObj) {
+  const nextPins = Array.isArray(existingPins) ? [...existingPins] : [];
+  for (const pin of incomingPins || []) {
+    if (!pin || typeof pin !== 'object') continue;
+    const keys = Array.isArray(pin.unlockKeys) ? pin.unlockKeys : [];
+    const matchingEarlierFull = nextPins.some(prev => prev && prev.isFull && sameLorePinIdentity(prev, pin));
+    if (!pin.isFull) {
+      if (matchingEarlierFull) {
+        nextPins.push({ ...pin, isFull: true });
+      } else {
+        for (const k of keys) {
+          itemsShownFullSet?.delete?.(k);
+          if (unlockEvidenceObj?.items) delete unlockEvidenceObj.items[String(k)];
+        }
+        nextPins.push(pin);
+      }
+    } else {
+      // A fresh full read at this index supersedes any earlier evidence for a different entry/content at the same index.
+      const hadDifferentAtKeys = nextPins.some(prev =>
+        prev &&
+        Array.isArray(prev.unlockKeys) &&
+        keys.some(k => prev.unlockKeys.includes(k)) &&
+        !sameLorePinIdentity(prev, pin)
+      );
+      if (hadDifferentAtKeys && unlockEvidenceObj?.items) {
+        for (const k of keys) {
+          delete unlockEvidenceObj.items[String(k)];
+        }
+      }
+      nextPins.push(pin);
+    }
+  }
+  return nextPins.slice(-32);
+}
+
 function measureMessagesChars(messages) {
   let total = 0;
   for (const m of messages || []) {
@@ -216,6 +287,7 @@ async function runAgentLoop({
   let nextPhase = _resumeMeta?.initialPhase || 'initial';
   const loopToolContext = {
     ...(toolContext || {}),
+    requestBinding: livePinnedCtx?.requestBinding || toolContext?.requestBinding || null,
     _readCache: toolContext?._readCache instanceof Map ? toolContext._readCache : new Map(),
   };
 
@@ -467,14 +539,14 @@ async function runAgentLoop({
         knownSkillIds.add(id);
         loadedSkillIds.add(id);
       }
+      if (Array.isArray(batch.loreReadPins) && batch.loreReadPins.length > 0) {
+        liveReadLorePins = applyLoreReadPins(liveReadLorePins, batch.loreReadPins, itemsShownFull, liveUnlockEvidence);
+      }
       for (const f of batch.fieldsShownFull || []) fieldsShownFull.add(f);
       for (const g of batch.greetingsShownFull || []) greetingsShownFull.add(g);
       for (const k of batch.itemsShownFull || []) itemsShownFull.add(k);
       if (batch.unlockEvidence) {
         liveUnlockEvidence = mergeUnlockEvidence(liveUnlockEvidence, batch.unlockEvidence);
-      }
-      if (Array.isArray(batch.loreReadPins) && batch.loreReadPins.length > 0) {
-        liveReadLorePins = [...liveReadLorePins, ...batch.loreReadPins].slice(-32);
       }
       livePinnedCtx.fieldsShownFull = [...fieldsShownFull];
       livePinnedCtx.greetingsShownFull = [...greetingsShownFull];
@@ -715,6 +787,7 @@ async function runAgentLoop({
       fieldsShownFull: [...fieldsShownFull],
       greetingsShownFull: [...greetingsShownFull],
       itemsShownFull: [...itemsShownFull],
+      readLorePins: [...liveReadLorePins],
       twoTier: buildTwoTierSummary(),
       canContinue,
       continueReason,
@@ -775,6 +848,7 @@ async function continueAgentLoop({
   let initialPhase = 'analyze';
   const contToolContext = {
     ...(toolContext || {}),
+    requestBinding: livePinnedCtx?.requestBinding || toolContext?.requestBinding || null,
     _readCache: toolContext?._readCache instanceof Map ? toolContext._readCache : new Map(),
   };
 
@@ -806,14 +880,14 @@ async function continueAgentLoop({
       knownSkillIds.add(id);
       loadedSkillIds.add(id);
     }
+    if (Array.isArray(batch.loreReadPins) && batch.loreReadPins.length > 0) {
+      contReadLorePins = applyLoreReadPins(contReadLorePins, batch.loreReadPins, itemsShownFull, contUnlockEvidence);
+    }
     for (const f of batch.fieldsShownFull || []) fieldsShownFull.add(f);
     for (const g of batch.greetingsShownFull || []) greetingsShownFull.add(g);
     for (const k of batch.itemsShownFull || []) itemsShownFull.add(k);
     if (batch.unlockEvidence) {
       contUnlockEvidence = mergeUnlockEvidence(contUnlockEvidence, batch.unlockEvidence);
-    }
-    if (Array.isArray(batch.loreReadPins) && batch.loreReadPins.length > 0) {
-      contReadLorePins = [...contReadLorePins, ...batch.loreReadPins].slice(-32);
     }
     livePinnedCtx.fieldsShownFull = [...fieldsShownFull];
     livePinnedCtx.greetingsShownFull = [...greetingsShownFull];

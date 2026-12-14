@@ -683,6 +683,11 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     if (!entry) return { ok: false, error: `${ownerLabel} 로어북 #${loreIndex + 1}을(를) 찾을 수 없습니다. (총 ${list.length}개)` };
     const rawLore = String(entry.content ?? '');
     const win = buildReadWindowPayload(rawLore, args, 'lorebook', maxChars, 'content');
+    const loreUnlockKeys = [buildShownItemKey('lorebook', unlockKeyOpts)];
+    if (isCurrentOwner && scope !== 'module') {
+      const shortKey = buildShownItemKey('lorebook', { scope, loreIndex });
+      if (!loreUnlockKeys.includes(shortKey)) loreUnlockKeys.push(shortKey);
+    }
     if (pendingUnlocks) {
       if (!Array.isArray(pendingUnlocks.lorePins)) pendingUnlocks.lorePins = [];
       pendingUnlocks.lorePins.push({
@@ -691,12 +696,12 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
         pinnedLore: buildPinnedLoreIdentity(entry, loreIndex, list),
         contentHash: hashTextExact(rawLore),
         isFull: Boolean(win.isFull),
+        unlockKeys: loreUnlockKeys,
       });
     }
     if (win.isFull) {
-      addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('lorebook', unlockKeyOpts), rawLore);
-      if (isCurrentOwner && scope !== 'module') {
-        addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('lorebook', { scope, loreIndex }), rawLore);
+      for (const k of loreUnlockKeys) {
+        addPendingUnlock(pendingUnlocks, 'itemsShownFull', k, rawLore);
       }
     }
     return {
@@ -1308,7 +1313,7 @@ async function runReadVars(adapter, args) {
   };
 }
 
-async function runTestRegexCbs(adapter, args) {
+async function runTestRegexCbs(adapter, args, toolContext = {}) {
   let sampleText = typeof args.text === 'string' ? args.text : '';
   let sampleSource = sampleText ? '직접 입력 샘플' : '';
 
@@ -1354,6 +1359,16 @@ async function runTestRegexCbs(adapter, args) {
       ? args.cbs
       : (out.regex?.matched ? out.regex.after : (args.regex?.out || sampleText));
     if (cbsInput) {
+      const reqBinding = toolContext?.requestBinding || null;
+      if (reqBinding && typeof adapter?.validateRequestBinding === 'function') {
+        const cbsScope = (reqBinding.chatId || Number.isInteger(reqBinding.chatIndex)) ? 'chat' : 'character';
+        const check = await adapter.validateRequestBinding(reqBinding, cbsScope, 'CBS 미리보기');
+        if (!check.ok) {
+          const err = new Error(check.error || '요청 처리 중 대상이 변경되어 CBS 미리보기를 중단했습니다.');
+          err.code = check.code || 'TARGET_CHANGED';
+          throw err;
+        }
+      }
       const sim = await adapter.simulateRisuChat(cbsInput, { processRegex: false, role: args.role || 'char' });
       out.cbs = sim.ok
         ? { ok: true, output: clipText(sim.output, 3000).text }
@@ -1388,10 +1403,10 @@ async function runActiveLorebook(adapter) {
 
 async function runAuditWorkspace(adapter, args) {
   const scope = String(args.scope || 'all');
-  const charHint = { targetCharIndex: optionalInt(args.charIndex) };
+  const charHint = { targetCharIndex: resolveCharIndexArg(args) };
   const chatHint = {
-    targetCharIndex: optionalInt(args.charIndex),
-    targetChatIndex: args.chatIndex === 'current' ? undefined : optionalInt(args.chatIndex),
+    targetCharIndex: resolveCharIndexArg(args),
+    targetChatIndex: resolveChatIndexArg(args),
   };
 
   const findings = [];
@@ -2638,7 +2653,7 @@ async function executeReadTool(adapter, call, toolContext = {}, unlocks = null, 
         result = await runReadVars(adapter, args);
         break;
       case 'test_regex_cbs':
-        result = await runTestRegexCbs(adapter, args);
+        result = await runTestRegexCbs(adapter, args, toolContext);
         break;
       case 'active_lorebook':
         result = await runActiveLorebook(adapter);
@@ -2681,6 +2696,7 @@ async function executeReadTool(adapter, call, toolContext = {}, unlocks = null, 
       _pendingUnlocks: pendingUnlocks,
     };
   } catch (err) {
+    if (err?.code === 'TARGET_CHANGED') throw err;
     return {
       tool,
       ok: false,
@@ -2835,7 +2851,13 @@ function inferReadToolBindingScope(toolCalls, requestBinding = null) {
       kind = 'authorNote';
     }
 
-    if (scope === 'module' || scope === 'persona' || scope === 'config') continue;
+    const supportsModuleScope =
+      (name === 'read_item' && (kind === 'lorebook' || kind === 'lua' || kind === 'regex')) ||
+      (name === 'list_items' && (kind === 'lorebook' || kind === 'regex')) ||
+      name === 'audit_workspace' ||
+      name === 'search_workspace';
+    if (supportsModuleScope && (scope === 'module' || scope === 'modules')) continue;
+    if (name === 'search_workspace' && (scope === 'persona' || scope === 'personas' || scope === 'config' || scope === 'characters' || scope === 'character' || scope === 'skills' || scope === 'dusk')) continue;
     if (name === 'list_items' && (kind === 'character' || kind === 'persona' || kind === 'module' || kind === 'config' || kind === 'extensions')) continue;
     if (name === 'read_item' && (
       kind === 'persona' ||

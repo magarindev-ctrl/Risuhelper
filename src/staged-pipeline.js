@@ -708,7 +708,10 @@ async function runStagedPipeline({
           break;
         }
       }
-      const batch = await executeReadToolBatch(adapter, task.readCalls, toolContext);
+      const batch = await executeReadToolBatch(adapter, task.readCalls, {
+        ...(toolContext || {}),
+        requestBinding: livePinnedCtx?.requestBinding || toolContext?.requestBinding || null,
+      });
       for (const f of batch.fieldsShownFull || []) if (!livePinnedCtx.fieldsShownFull.includes(f)) livePinnedCtx.fieldsShownFull.push(f);
       for (const g of batch.greetingsShownFull || []) if (!livePinnedCtx.greetingsShownFull.includes(g)) livePinnedCtx.greetingsShownFull.push(g);
       for (const k of batch.itemsShownFull || []) if (!livePinnedCtx.itemsShownFull.includes(k)) livePinnedCtx.itemsShownFull.push(k);
@@ -942,7 +945,10 @@ async function runStagedPipeline({
             break;
           }
         }
-        const batch = await executeReadToolBatch(adapter, task.readCalls, toolContext);
+        const batch = await executeReadToolBatch(adapter, task.readCalls, {
+        ...(toolContext || {}),
+        requestBinding: livePinnedCtx?.requestBinding || toolContext?.requestBinding || null,
+      });
         for (const f of batch.fieldsShownFull || []) if (!livePinnedCtx.fieldsShownFull.includes(f)) livePinnedCtx.fieldsShownFull.push(f);
         for (const g of batch.greetingsShownFull || []) if (!livePinnedCtx.greetingsShownFull.includes(g)) livePinnedCtx.greetingsShownFull.push(g);
         for (const k of batch.itemsShownFull || []) if (!livePinnedCtx.itemsShownFull.includes(k)) livePinnedCtx.itemsShownFull.push(k);

@@ -1490,4 +1490,181 @@ test('P0 residual hardening: persona/module char identity, read_item aliases, no
     assert.equal(state.chars[0].globalLore[0].content, 'MANUAL_AFTER_FOLDER');
     await app.destroy();
   }
+
+  // 10) Final composite P0 scenarios from Astra review:
+  // 10a) H-03/H-04 ①: applyAllProposals / _repreviewSiblingProposals must NEVER resurrect a TARGET_CHANGED-blocked proposal
+  {
+    const { state, api, app } = makeDualHost();
+    const source = 'SOURCE-' + 'Z'.repeat(500);
+    const manualBody = 'USER_MANUAL_EDIT_' + 'Q'.repeat(1500);
+    state.chars[0].globalLore[0].content = source;
+    app.manualTarget = { targetKind: 'general', freeTalk: true };
+    app._maxCallsOverride = 2;
+    let n = 0;
+    api.runLLMModel = async () => {
+      n++;
+      if (n === 1) return toolBlock('read_item', { kind: 'lorebook', scope: 'character', loreIndex: 0 });
+      state.chars[0].globalLore[0].content = manualBody;
+      return (
+        proposalBlock({ action: 'create_lorebook', scope: 'character', title: 'add lore', comment: 'Added', key: 'knew', content: 'new' }) +
+        '\n' +
+        proposalBlock({ action: 'update_lorebook', scope: 'character', title: 'overwrite L1', loreIndex: 0, content: 'WIPED' })
+      );
+    };
+    await app.sendMessage('create and update lore');
+    const msg = app.messages.at(-1);
+    assert.equal(msg.proposals.length, 2);
+    assert.equal(msg.proposals[0].preview.ok, true);
+    assert.equal(msg.proposals[1].preview.ok, false);
+    assert.equal(msg.proposals[1].preview.code, 'TARGET_CHANGED');
+    await app.applyAllProposals(msg);
+    assert.equal(msg.proposals[0].applied, true);
+    assert.equal(msg.proposals[1].applied, false, 'TARGET_CHANGED sibling must NEVER be resurrected and applied by applyAllProposals');
+    assert.equal(msg.proposals[1].preview.ok, false);
+    assert.equal(state.chars[0].globalLore[0].content, manualBody, 'manual edit on L1 must remain intact');
+    await app.destroy();
+  }
+
+  // 10b) H-03/H-04 ②: repeat read_item at same index (swap / content edit -> outlineOnly revokes full permission; unchanged keeps it)
+  for (const mode of ['repeat-swap', 'repeat-same', 'repeat-positive']) {
+    const { state, api, app, ad } = makeDualHost();
+    const hidden = 'HIDDEN-' + 'Q'.repeat(21500) + '-TAIL';
+    const source = 'SOURCE-' + 'Z'.repeat(900) + '-TAIL';
+    state.chars[0].globalLore[0].content = source;
+    state.chars[0].globalLore.push({ id: 'L2', comment: 'lore2', key: 'k2', content: hidden });
+    app.manualTarget = { targetKind: 'general', freeTalk: true };
+    app._maxCallsOverride = 3;
+    let n = 0;
+    api.runLLMModel = async () => {
+      n++;
+      if (n === 1) return toolBlock('read_item', { kind: 'lorebook', scope: 'character', loreIndex: 0 });
+      if (n === 2) {
+        if (mode === 'repeat-swap') state.chars[0].globalLore.reverse();
+        if (mode === 'repeat-same') state.chars[0].globalLore[0].content = hidden;
+        return toolBlock('read_item', { kind: 'lorebook', scope: 'character', loreIndex: 0, outlineOnly: true });
+      }
+      return proposalBlock({ action: 'update_lorebook', scope: 'character', loreIndex: 0, content: 'NEW_BODY' });
+    };
+    await app.sendMessage('edit lore');
+    const item = app.messages.at(-1).proposals[0];
+    if (mode === 'repeat-positive') {
+      assert.equal(item.preview.ok, true, 'repeat-positive: unchanged entry previously read full stays allowed');
+      await ad.applyProposal(item.proposal, item.pinnedTarget, { hostBinding: item.hostBinding });
+      assert.equal(state.chars[0].globalLore[0].content, 'NEW_BODY');
+    } else {
+      assert.equal(item.preview.ok, false, `${mode}: stale full permission must be revoked after partial re-read of different/changed entry`);
+      const intact = mode === 'repeat-swap' ? state.chars[0].globalLore[0].content : state.chars[0].globalLore[0].content;
+      assert.equal(intact, hidden);
+    }
+    await app.destroy();
+  }
+
+  // 10c) H-03 ③: module reorder [M0, M1] -> [M1, M0] after read_item re-locates M0 by moduleId and never overwrites M1
+  {
+    const { db, api, app, ad } = makeDualHost();
+    const hidden = 'HIDDEN-M1-' + 'Q'.repeat(21500);
+    db.modules = [
+      { id: 'M0', name: 'Mod0', lorebook: [{ id: 'm0a', comment: 'ML0', content: 'ml0-orig' }], trigger: [], regex: [] },
+      { id: 'M1', name: 'Mod1', lorebook: [{ id: 'm1a', comment: 'ML1', content: hidden }], trigger: [], regex: [] },
+    ];
+    app.manualTarget = { targetKind: 'general', freeTalk: true };
+    app._maxCallsOverride = 2;
+    let n = 0;
+    api.runLLMModel = async () => {
+      n++;
+      if (n === 1) return toolBlock('read_item', { kind: 'lorebook', scope: 'module', moduleIndex: 0, loreIndex: 0 });
+      db.modules.reverse();
+      return proposalBlock({ action: 'update_lorebook', scope: 'module', moduleIndex: 0, loreIndex: 0, content: 'NEW_M0' });
+    };
+    await app.sendMessage('edit module lore');
+    const item = app.messages.at(-1).proposals[0];
+    assert.equal(item.preview.ok, true);
+    await ad.applyProposal(item.proposal, item.pinnedTarget, { hostBinding: item.hostBinding });
+    assert.equal(db.modules.find(m => m.id === 'M1').lorebook[0].content, hidden, 'M1 unseen body must stay untouched');
+    assert.equal(db.modules.find(m => m.id === 'M0').lorebook[0].content, 'NEW_M0', 'M0 must be updated at its new index');
+    await app.destroy();
+  }
+
+  // 10d) H-03 ④: delete_lorebook preserves stable id (refuses clone with different id) and blocks in-flight content edits
+  {
+    const { state, api, app, ad } = makeDualHost();
+    const delProp = { action: 'delete_lorebook', scope: 'character', loreIndex: 0 };
+    const prev = await ad.previewProposal(delProp, { targetKind: 'char_lorebook', loreIndex: 0 });
+    assert.equal(prev.ok, true);
+    assert.equal(prev.hostBinding.deleteLore.id, 'L1');
+    // Insert a clone with identical metadata/content but DIFFERENT id at index 0, shifting L1 to index 1
+    state.chars[0].globalLore.unshift({ ...state.chars[0].globalLore[0], id: 'CLONE_DIFF_ID' });
+    await ad.applyProposal(delProp, prev.target, { hostBinding: prev.hostBinding });
+    assert.deepEqual(
+      state.chars[0].globalLore.map(e => e.id),
+      ['CLONE_DIFF_ID'],
+      'delete_lorebook must delete L1 by stable id, NOT the identical clone with a different id at index 0'
+    );
+
+    // In-flight content change between read_item and delete_lorebook preview blocks with TARGET_CHANGED
+    state.chars[0].globalLore = [{ id: 'L1', comment: 'lore1', key: 'ka', content: 'ORIG_DEL' }];
+    app.manualTarget = { targetKind: 'general', freeTalk: true };
+    app._maxCallsOverride = 2;
+    let n = 0;
+    api.runLLMModel = async () => {
+      n++;
+      if (n === 1) return toolBlock('read_item', { kind: 'lorebook', scope: 'character', loreIndex: 0 });
+      state.chars[0].globalLore[0].content = 'USER_EDITED_BEFORE_DELETE';
+      return proposalBlock({ action: 'delete_lorebook', scope: 'character', loreIndex: 0 });
+    };
+    await app.sendMessage('delete lore');
+    const delItem = app.messages.at(-1).proposals[0];
+    assert.equal(delItem.preview.ok, false);
+    assert.equal(delItem.preview.code, 'TARGET_CHANGED');
+    await app.destroy();
+  }
+
+  // 10e) H-01 ⑤: scope-ignoring chat tools, audit_workspace(targetChatIndex), and post-regex synthesized CBS block chat switch leaks
+  {
+    for (const [toolName, args] of [
+      ['read_item', { kind: 'memory', scope: 'module' }],
+      ['read_chat', { scope: 'module' }],
+      ['test_regex_cbs', { text: '{getvar::foo}', regex: { in: '^(.+)$', out: '{$1}' } }],
+    ]) {
+      const { state, api, app } = makeDualHost();
+      api.parseRisuChat = async () => state.chars[state.ci].chats[state.ti].scriptstate.$var;
+      app.manualTarget = { targetKind: 'chat_note', fieldKey: 'note' };
+      let calls = 0;
+      api.runLLMModel = async () => {
+        calls++;
+        if (calls === 1) {
+          state.ti = 1;
+          state.chars[0].chatPage = 1;
+          return toolBlock(toolName, args);
+        }
+        return 'done';
+      };
+      await app.sendMessage('inspect');
+      assert.equal(calls, 1, `${toolName}(${JSON.stringify(args)}): must abort on chat switch with zero leak`);
+      assert.match(app.messages.at(-1).error, /다른 채팅으로 전환|대상이 변경/);
+      await app.destroy();
+    }
+
+    // audit_workspace with explicit targetChatIndex:0 must inspect chat 0 (never chat 1!)
+    const { state, api, app } = makeDualHost();
+    state.chars[0].chats[1].localLore[0].folder = 'missing-folder';
+    state.chars[0].chats[1].localLore[0].content = '{{unclosed';
+    app.manualTarget = { targetKind: 'chat_note', fieldKey: 'note' };
+    let calls = 0;
+    let call2Text = '';
+    api.runLLMModel = async (req) => {
+      calls++;
+      if (calls === 1) {
+        state.ti = 1;
+        state.chars[0].chatPage = 1;
+        return toolBlock('audit_workspace', { scope: 'chat', targetChatIndex: 0 });
+      }
+      call2Text = String(req.messages.at(-1)?.content || '');
+      return 'done';
+    };
+    await app.sendMessage('audit chat 0');
+    assert.equal(calls, 2);
+    assert.equal(/ChatA1|lore1/.test(call2Text), false, 'audit_workspace(targetChatIndex:0) must read chat 0, never chat 1');
+    await app.destroy();
+  }
 });
