@@ -13,6 +13,7 @@ import {
   findOrphanedLorebooks,
   summarizeLoreList,
   buildShownItemKey,
+  buildLoreEntryUnlockKey,
   buildPinnedLoreIdentity,
   hashTextExact,
 } from './host-adapter.js';
@@ -535,6 +536,22 @@ function addPendingUnlock(pending, bucket, value, evidenceText = undefined) {
   }
 }
 
+function resolveCharBound(adapter, hint, toolContext, verb) {
+  const rb = toolContext?.requestBinding || null;
+  const eff = rb && typeof adapter?._effectiveReadBinding === 'function'
+    ? adapter._effectiveReadBinding(hint, rb, { isChat: false })
+    : null;
+  return adapter._resolveTargetCharacter(hint, eff, verb);
+}
+
+function resolveChatBound(adapter, hint, toolContext, verb) {
+  const rb = toolContext?.requestBinding || null;
+  const eff = rb && typeof adapter?._effectiveReadBinding === 'function'
+    ? adapter._effectiveReadBinding(hint, rb, { isChat: true })
+    : null;
+  return adapter._resolveTargetChat(hint, eff, verb);
+}
+
 async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
   const rawKind = String(args.kind || '').trim();
   const kind = READ_ITEM_KIND_ALIASES[rawKind.toLowerCase()] || rawKind;
@@ -553,7 +570,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     if (!ALLOWED_CHAR_FIELDS.includes(field)) {
       return { ok: false, error: `허용되지 않는 캐릭터 필드입니다: ${field}` };
     }
-    const { char, charIndex, crossCharacter } = await adapter._resolveTargetCharacter(charHint, null, '조회');
+    const { char, charIndex, crossCharacter } = await resolveCharBound(adapter, charHint, toolContext, '조회');
     const raw = field === 'depthPrompt' ? String(char.depth_prompt?.prompt ?? '') : String(char[field] ?? '');
     const win = buildReadWindowPayload(raw, args, 'char_field', maxChars, 'content');
     if (win.isFull) {
@@ -574,7 +591,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
   }
 
   if (kind === 'authorNote' || kind === 'chat_note') {
-    const { chat, char, charIndex, chatIndex, crossCharacter, crossChat } = await adapter._resolveTargetChat(chatHint, null, '조회');
+    const { chat, char, charIndex, chatIndex, crossCharacter, crossChat } = await resolveChatBound(adapter, chatHint, toolContext, '조회');
     const rawNote = String(chat.note ?? '');
     const win = buildReadWindowPayload(rawNote, args, 'authorNote', maxChars, 'content');
     if (win.isFull) {
@@ -597,7 +614,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
 
   if (kind === 'greeting') {
     const idx = Number.isInteger(args.greetingIndex) ? args.greetingIndex : -1;
-    const { char, charIndex, crossCharacter } = await adapter._resolveTargetCharacter(charHint, null, '조회');
+    const { char, charIndex, crossCharacter } = await resolveCharBound(adapter, charHint, toolContext, '조회');
     if (char.type === 'group') return { ok: false, error: '그룹 채팅에는 첫 메시지 구조가 없습니다.' };
     let raw;
     if (idx === -1) {
@@ -641,7 +658,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     let isCurrentOwner = true;
     let pinOwnerMeta = {};
     if (scope === 'chat') {
-      const { chat, char, charIndex, chatIndex, crossCharacter, crossChat } = await adapter._resolveTargetChat(chatHint, null, '조회');
+      const { chat, char, charIndex, chatIndex, crossCharacter, crossChat } = await resolveChatBound(adapter, chatHint, toolContext, '조회');
       list = Array.isArray(chat.localLore) ? chat.localLore : [];
       ownerLabel = `채팅 "${chatName(chat, chatIndex)}"`;
       unlockKeyOpts = { scope: 'chat', charIndex, chatIndex, loreIndex };
@@ -669,7 +686,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
         moduleId: mod.id || null,
       };
     } else {
-      const { char, charIndex, crossCharacter } = await adapter._resolveTargetCharacter(charHint, null, '조회');
+      const { char, charIndex, crossCharacter } = await resolveCharBound(adapter, charHint, toolContext, '조회');
       list = Array.isArray(char.globalLore) ? char.globalLore : [];
       ownerLabel = `캐릭터 "${char.name || '무제'}"`;
       unlockKeyOpts = { scope: 'character', charIndex, loreIndex };
@@ -685,7 +702,8 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     if (!entry) return { ok: false, error: `${ownerLabel} 로어북 #${loreIndex + 1}을(를) 찾을 수 없습니다. (총 ${list.length}개)` };
     const rawLore = String(entry.content ?? '');
     const win = buildReadWindowPayload(rawLore, args, 'lorebook', maxChars, 'content');
-    const loreUnlockKeys = [buildShownItemKey('lorebook', unlockKeyOpts)];
+    const entryUnlockKey = buildLoreEntryUnlockKey(scope, pinOwnerMeta, entry, rawLore);
+    const loreUnlockKeys = [buildShownItemKey('lorebook', unlockKeyOpts), entryUnlockKey];
     if (isCurrentOwner && scope !== 'module') {
       const shortKey = buildShownItemKey('lorebook', { scope, loreIndex });
       if (!loreUnlockKeys.includes(shortKey)) loreUnlockKeys.push(shortKey);
@@ -698,6 +716,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
         pinnedLore: buildPinnedLoreIdentity(entry, loreIndex, list),
         contentHash: hashTextExact(rawLore),
         isFull: Boolean(win.isFull),
+        entryUnlockKey,
         unlockKeys: loreUnlockKeys,
       });
     }
@@ -742,7 +761,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
       }
       return { ok: true, kind, scope, moduleIndex: modIdx, name: mod.name, isLua: lua.isLua, hasOtherTriggers: lua.hasOtherTriggers, ...win.fields };
     }
-    const { char, charIndex, crossCharacter } = await adapter._resolveTargetCharacter(charHint, null, '조회');
+    const { char, charIndex, crossCharacter } = await resolveCharBound(adapter, charHint, toolContext, '조회');
     const lua = extractLuaFromTriggers(char.triggerscript);
     const win = buildReadWindowPayload(lua.code, args, 'lua', maxChars, 'code');
     if (win.isFull) {
@@ -774,7 +793,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
       list = Array.isArray(mod.regex) ? mod.regex : [];
       unlockKeyOpts = { scope: 'module', moduleIndex: modIdx, regexIndex };
     } else {
-      const { char, charIndex, crossCharacter } = await adapter._resolveTargetCharacter(charHint, null, '조회');
+      const { char, charIndex, crossCharacter } = await resolveCharBound(adapter, charHint, toolContext, '조회');
       list = Array.isArray(char.customscript) ? char.customscript : [];
       unlockKeyOpts = { scope: 'character', charIndex, regexIndex };
       isCurrentOwner = !crossCharacter;
@@ -858,7 +877,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
   }
 
   if (kind === 'memory') {
-    const { chat, char, charIndex, chatIndex } = await adapter._resolveTargetChat(chatHint, null, '메모리 조회');
+    const { chat, char, charIndex, chatIndex } = await resolveChatBound(adapter, chatHint, toolContext, '메모리 조회');
     return {
       ok: true,
       kind,
@@ -885,7 +904,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
   }
 
   if (kind === 'onboarding') {
-    const { char, charIndex } = await adapter._resolveTargetCharacter(charHint, null, '온보딩 조회');
+    const { char, charIndex } = await resolveCharBound(adapter, charHint, toolContext, '온보딩 조회');
     return {
       ok: true,
       kind,
@@ -896,7 +915,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
   }
 
   if (kind === 'group') {
-    const { char, charIndex } = await adapter._resolveTargetCharacter(charHint, null, '그룹챗 조회');
+    const { char, charIndex } = await resolveCharBound(adapter, charHint, toolContext, '그룹챗 조회');
     return {
       ok: true,
       kind,
@@ -913,7 +932,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
   }
 
   if (kind === 'chat_folders') {
-    const { char, charIndex } = await adapter._resolveTargetCharacter(charHint, null, '채팅 폴더 조회');
+    const { char, charIndex } = await resolveCharBound(adapter, charHint, toolContext, '채팅 폴더 조회');
     return {
       ok: true,
       kind,
@@ -1004,7 +1023,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
   };
 }
 
-async function runListItems(adapter, args) {
+async function runListItems(adapter, args, toolContext = {}) {
   const rawKind = String(args.kind || '').trim();
   const kind = LIST_ITEM_KIND_ALIASES[rawKind.toLowerCase()] || rawKind;
   const offset = Math.max(0, Number.isInteger(args.offset) ? args.offset : (Number(args.offset) || 0));
@@ -1036,7 +1055,7 @@ async function runListItems(adapter, args) {
     let list = [];
     let ownerMeta = {};
     if (scope === 'chat') {
-      const { chat, char, charIndex, chatIndex } = await adapter._resolveTargetChat(chatHint, null, '목록 조회');
+      const { chat, char, charIndex, chatIndex } = await resolveChatBound(adapter, chatHint, toolContext, '목록 조회');
       list = Array.isArray(chat.localLore) ? chat.localLore : [];
       ownerMeta = { charIndex, charName: char?.name || '(무제)', chatIndex };
     } else if (scope === 'module') {
@@ -1048,7 +1067,7 @@ async function runListItems(adapter, args) {
       list = Array.isArray(mod.lorebook) ? mod.lorebook : [];
       ownerMeta = { moduleIndex: modIdx, moduleName: mod.name || '(무제)' };
     } else {
-      const { char, charIndex } = await adapter._resolveTargetCharacter(charHint, null, '목록 조회');
+      const { char, charIndex } = await resolveCharBound(adapter, charHint, toolContext, '목록 조회');
       list = Array.isArray(char.globalLore) ? char.globalLore : [];
       ownerMeta = { charIndex, charName: char?.name || '(무제)' };
     }
@@ -1071,7 +1090,7 @@ async function runListItems(adapter, args) {
       list = Array.isArray(mod.regex) ? mod.regex : [];
       ownerMeta = { moduleIndex: modIdx, moduleName: mod.name || '(무제)' };
     } else {
-      const { char, charIndex } = await adapter._resolveTargetCharacter(charHint, null, '목록 조회');
+      const { char, charIndex } = await resolveCharBound(adapter, charHint, toolContext, '목록 조회');
       list = Array.isArray(char.customscript) ? char.customscript : [];
       ownerMeta = { charIndex, charName: char?.name || '(무제)' };
     }
@@ -1114,7 +1133,7 @@ async function runListItems(adapter, args) {
   }
 
   if (kind === 'chat') {
-    const { char, charIndex, activeChatIndex, crossCharacter } = await adapter._resolveTargetCharacter(charHint, null, '채팅 목록 조회');
+    const { char, charIndex, activeChatIndex, crossCharacter } = await resolveCharBound(adapter, charHint, toolContext, '채팅 목록 조회');
     const curIdx = !crossCharacter && Number.isInteger(activeChatIndex) ? activeChatIndex : (char.chatPage ?? 0);
     // RisuNest fast path: paginated queryConversations (PluginConversationQuery: { characterId, limit, cursor? })
     if (adapter.hasCapability('risunestQuery') && typeof adapter.api?.queryConversations === 'function' && char?.chaId) {
@@ -1175,14 +1194,14 @@ async function runListItems(adapter, args) {
   };
 }
 
-async function runReadChat(adapter, args) {
+async function runReadChat(adapter, args, toolContext = {}) {
   const chatHint = {
     targetCharIndex: resolveCharIndexArg(args),
     targetChatIndex: resolveChatIndexArg(args),
   };
   let resolved;
   try {
-    resolved = await adapter._resolveTargetChat(chatHint, null, '채팅 조회');
+    resolved = await resolveChatBound(adapter, chatHint, toolContext, '채팅 조회');
   } catch (err) {
     const msg = err?.message || String(err);
     if (/콜드 스토리지/.test(msg)) {
@@ -1300,12 +1319,12 @@ async function runReadChat(adapter, args) {
   };
 }
 
-async function runReadVars(adapter, args) {
+async function runReadVars(adapter, args, toolContext = {}) {
   const chatHint = {
     targetCharIndex: resolveCharIndexArg(args),
     targetChatIndex: resolveChatIndexArg(args),
   };
-  const { chat, char, charIndex, chatIndex } = await adapter._resolveTargetChat(chatHint, null, '채팅 변수 조회');
+  const { chat, char, charIndex, chatIndex } = await resolveChatBound(adapter, chatHint, toolContext, '채팅 변수 조회');
   const summary = summarizeChatVariables(chat);
   let variables = summary.variables;
   if (Array.isArray(args.keys) && args.keys.length > 0) {
@@ -1329,7 +1348,7 @@ async function runTestRegexCbs(adapter, args, toolContext = {}) {
 
   if (!sampleText && args.sampleFromChat !== false) {
     try {
-      const { chat } = await adapter.readActiveChat();
+      const { chat } = await resolveChatBound(adapter, {}, toolContext, '채팅 샘플 조회');
       if (chat && !isColdStoredChat(chat) && Array.isArray(chat.message)) {
         const msgs = chat.message.filter(m => typeof m?.data === 'string' && m.data.trim());
         if (args.regex && typeof args.regex === 'object') {
@@ -1347,7 +1366,9 @@ async function runTestRegexCbs(adapter, args, toolContext = {}) {
           sampleSource = '최근 채팅 마지막 메시지';
         }
       }
-    } catch {}
+    } catch (err) {
+      if (err?.code === 'TARGET_CHANGED') throw err;
+    }
   }
 
   const out = { ok: true, sampleSource, samplePreview: sampleText.slice(0, 500) };
@@ -1388,11 +1409,29 @@ async function runTestRegexCbs(adapter, args, toolContext = {}) {
   return out;
 }
 
-async function runActiveLorebook(adapter) {
+async function runActiveLorebook(adapter, toolContext = {}) {
   if (!adapter.hasCapability('getCurrentLorebookEntries') || typeof adapter.api?.getCurrentLorebookEntries !== 'function') {
     return { ok: false, error: '이 호스트는 getCurrentLorebookEntries API를 지원하지 않습니다.' };
   }
+  const reqBinding = toolContext?.requestBinding || null;
+  const checkScope = reqBinding ? (reqBinding.chatId || Number.isInteger(reqBinding.chatIndex) ? 'chat' : 'character') : 'none';
+  if (reqBinding && typeof adapter.validateRequestBinding === 'function') {
+    const pre = await adapter.validateRequestBinding(reqBinding, checkScope, '활성 로어북 조회');
+    if (!pre?.ok) {
+      const err = new Error(pre?.error || '요청 처리 중 대상이 변경되어 활성 로어북 조회를 중단했습니다.');
+      err.code = 'TARGET_CHANGED';
+      throw err;
+    }
+  }
   const raw = await adapter.api.getCurrentLorebookEntries();
+  if (reqBinding && typeof adapter.validateRequestBinding === 'function') {
+    const post = await adapter.validateRequestBinding(reqBinding, checkScope, '활성 로어북 조회');
+    if (!post?.ok) {
+      const err = new Error(post?.error || '요청 처리 중 대상이 변경되어 활성 로어북 조회를 중단했습니다.');
+      err.code = 'TARGET_CHANGED';
+      throw err;
+    }
+  }
   const list = Array.isArray(raw) ? raw : (Array.isArray(raw?.entries) ? raw.entries : []);
   const entries = list.slice(0, 40).map((e, i) => ({
     index: i,
@@ -1411,7 +1450,7 @@ async function runActiveLorebook(adapter) {
   };
 }
 
-async function runAuditWorkspace(adapter, args) {
+async function runAuditWorkspace(adapter, args, toolContext = {}) {
   const scopeRes = normalizeReadToolScope('audit_workspace', '', args.scope);
   if (!scopeRes.ok) return { ok: false, error: scopeRes.error };
   const scope = scopeRes.scope;
@@ -1433,7 +1472,7 @@ async function runAuditWorkspace(adapter, args) {
 
   if (scope === 'all' || scope === 'character') {
     try {
-      const res = await adapter._resolveTargetCharacter(charHint, null, '진단');
+      const res = await resolveCharBound(adapter, charHint, toolContext, '진단');
       char = res.char;
       const gLore = Array.isArray(char.globalLore) ? char.globalLore : [];
       const orphans = findOrphanedLorebooks(gLore);
@@ -1482,13 +1521,14 @@ async function runAuditWorkspace(adapter, args) {
         pushFinding('warn', 'asset', `캐릭터 에셋 참조`, `등록되지 않은 에셋 참조 의심: ${missingAssets.slice(0, 12).join(', ')}`);
       }
     } catch (err) {
+      if (err?.code === 'TARGET_CHANGED') throw err;
       pushFinding('warn', 'character', '캐릭터', `캐릭터 진단 생략: ${err.message}`);
     }
   }
 
   if (scope === 'all' || scope === 'chat') {
     try {
-      const { chat, chatIndex } = await adapter._resolveTargetChat(chatHint, null, '진단');
+      const { chat, chatIndex } = await resolveChatBound(adapter, chatHint, toolContext, '진단');
       const lLore = Array.isArray(chat.localLore) ? chat.localLore : [];
       const orphans = findOrphanedLorebooks(lLore);
       if (orphans.length > 0) {
@@ -1500,9 +1540,11 @@ async function runAuditWorkspace(adapter, args) {
       });
       const noteErr = checkCbsBalance(chat.note);
       if (noteErr) pushFinding('warn', 'cbs', '작가의 노트', noteErr);
-    } catch {}
+    } catch (err) {
+      if (err?.code === 'TARGET_CHANGED') throw err;
+    }
     try {
-      const { char: c } = await adapter._resolveTargetCharacter(charHint, null, '진단');
+      const { char: c } = await resolveCharBound(adapter, charHint, toolContext, '진단');
       if (Array.isArray(c?.chats) && c.chats.some(ch => ch?.folderId)) {
         const folderIds = new Set((Array.isArray(c.chatFolders) ? c.chatFolders : []).map(f => f?.id).filter(Boolean));
         const orphanChats = c.chats.filter(ch => ch?.folderId && !folderIds.has(ch.folderId));
@@ -1510,7 +1552,9 @@ async function runAuditWorkspace(adapter, args) {
           pushFinding('warn', 'chat_folders', '채팅 폴더 참조', `존재하지 않는 폴더 ID를 가리키는 채팅 ${orphanChats.length}개`);
         }
       }
-    } catch {}
+    } catch (err) {
+      if (err?.code === 'TARGET_CHANGED') throw err;
+    }
   }
 
   if (scope === 'module' || (scope === 'all' && Number.isInteger(args.moduleIndex))) {
@@ -1561,7 +1605,7 @@ async function runAuditWorkspace(adapter, args) {
   };
 }
 
-async function runInspectAssets(adapter, args) {
+async function runInspectAssets(adapter, args, toolContext = {}) {
   const scopeRes = normalizeReadToolScope('inspect_assets', '', args.scope);
   if (!scopeRes.ok) return { ok: false, error: scopeRes.error };
   const scope = scopeRes.scope;
@@ -1584,7 +1628,7 @@ async function runInspectAssets(adapter, args) {
       if (name && assetPath) pathByName.set(name.toLowerCase(), assetPath);
     }
   } else {
-    const { char } = await adapter._resolveTargetCharacter(charHint, null, '에셋 조회');
+    const { char } = await resolveCharBound(adapter, charHint, toolContext, '에셋 조회');
     for (const a of Array.isArray(char.additionalAssets) ? char.additionalAssets : []) {
       if (!Array.isArray(a)) continue;
       const name = String(a[0] || '');
@@ -2027,7 +2071,7 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
   // 1. Active / specified character fields, greetings, lorebooks, Lua, regex
   if (want('fields') || want('lorebook') || want('scripts')) {
     try {
-      const { char, charIndex } = await adapter._resolveTargetCharacter(charHint, null, '검색');
+      const { char, charIndex } = await resolveCharBound(adapter, charHint, toolContext, '검색');
       if (char) {
         activeCharIndex = charIndex;
         if (want('fields')) {
@@ -2074,13 +2118,15 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
           }
         }
       }
-    } catch {}
+    } catch (err) {
+      if (err?.code === 'TARGET_CHANGED') throw err;
+    }
   }
 
   // 2. Active / target chat (author note, chat lorebook, messages)
   if (want('chat') || want('lorebook') || want('fields')) {
     try {
-      const { chat, charIndex, chatIndex } = await adapter._resolveTargetChat(chatHint, null, '검색');
+      const { chat, charIndex, chatIndex } = await resolveChatBound(adapter, chatHint, toolContext, '검색');
       if (chat && !isColdStoredChat(chat)) {
         if ((want('fields') || want('chat')) && typeof chat.note === 'string' && chat.note) {
           addTarget(chat.note, { kind: 'authorNote', scope: 'chat', charIndex, chatIndex, title: `작가의 노트 (${chatName(chat, chatIndex)})` });
@@ -2117,7 +2163,9 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
           }
         }
       }
-    } catch {}
+    } catch (err) {
+      if (err?.code === 'TARGET_CHANGED') throw err;
+    }
   }
 
   // 3. Modules (metadata/fields, lorebook, Lua, regex)
@@ -2660,25 +2708,25 @@ async function executeReadTool(adapter, call, toolContext = {}, unlocks = null, 
         result = await runReadItem(adapter, args, pendingUnlocks, toolContext);
         break;
       case 'list_items':
-        result = await runListItems(adapter, args);
+        result = await runListItems(adapter, args, toolContext);
         break;
       case 'read_chat':
-        result = await runReadChat(adapter, args);
+        result = await runReadChat(adapter, args, toolContext);
         break;
       case 'read_vars':
-        result = await runReadVars(adapter, args);
+        result = await runReadVars(adapter, args, toolContext);
         break;
       case 'test_regex_cbs':
         result = await runTestRegexCbs(adapter, args, toolContext);
         break;
       case 'active_lorebook':
-        result = await runActiveLorebook(adapter);
+        result = await runActiveLorebook(adapter, toolContext);
         break;
       case 'audit_workspace':
-        result = await runAuditWorkspace(adapter, args);
+        result = await runAuditWorkspace(adapter, args, toolContext);
         break;
       case 'inspect_assets':
-        result = await runInspectAssets(adapter, args);
+        result = await runInspectAssets(adapter, args, toolContext);
         break;
       case 'read_fetch_log':
         result = await runReadFetchLog(adapter, args, toolContext);
@@ -3130,10 +3178,12 @@ function inferReadToolBindingScope(toolCalls, requestBinding = null) {
 
     const explicitCharIdx = resolveCharIndexArg(args);
     const explicitChar = explicitCharIdx !== undefined;
-    const explicitChat = resolveChatIndexArg(args) !== undefined;
+    const explicitChatIdx = resolveChatIndexArg(args);
+    const explicitChat = explicitChatIdx !== undefined;
     const targetsDifferentChar = explicitChar &&
-      Number.isInteger(requestBinding.charIndex) &&
-      explicitCharIdx !== requestBinding.charIndex;
+      (!Number.isInteger(requestBinding.charIndex) || explicitCharIdx !== requestBinding.charIndex);
+    const targetsDifferentChat = explicitChat &&
+      (!Number.isInteger(requestBinding.chatIndex) || explicitChatIdx !== requestBinding.chatIndex);
 
     const rawKind = String(args.kind || '').trim();
     let kind = name === 'read_item'

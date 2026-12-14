@@ -496,6 +496,43 @@ function extractPlanBlocks(rawText) {
   return { textWithoutPlan: keptLines.join('\n'), blocks };
 }
 
+function normalizePlanTarget(rawTarget) {
+  if (rawTarget === undefined || rawTarget === null) {
+    return { ok: true, target: { kind: 'current' } };
+  }
+  if (typeof rawTarget !== 'object' || Array.isArray(rawTarget)) {
+    return { ok: false, error: '계획 target은 객체여야 합니다.' };
+  }
+  if (hasBadKeysDeep(rawTarget)) {
+    return { ok: false, error: '계획 target에 허용되지 않는 키가 포함되어 있습니다.' };
+  }
+  const kind = String(rawTarget.kind || 'current').trim();
+  if (!VALID_PLAN_TARGET_KINDS.has(kind)) {
+    return { ok: false, error: `지원하지 않는 계획 target.kind입니다: ${kind}` };
+  }
+  const out = { ...rawTarget, kind };
+  if (kind === 'lorebook') {
+    const rawScope = rawTarget.scope === undefined || rawTarget.scope === null
+      ? 'character'
+      : String(rawTarget.scope).trim().toLowerCase();
+    const scope = rawScope || 'character';
+    if (scope !== 'character' && scope !== 'chat' && scope !== 'module') {
+      return { ok: false, error: `계획 target(lorebook)에서 지원하지 않는 scope입니다: "${rawTarget.scope}" (허용: character, chat, module)` };
+    }
+    out.scope = scope;
+  } else if (kind === 'lua') {
+    const rawScope = rawTarget.scope === undefined || rawTarget.scope === null
+      ? 'character'
+      : String(rawTarget.scope).trim().toLowerCase();
+    const scope = rawScope || 'character';
+    if (scope !== 'character' && scope !== 'module') {
+      return { ok: false, error: `계획 target(lua)에서 지원하지 않는 scope입니다: "${rawTarget.scope}" (허용: character, module)` };
+    }
+    out.scope = scope;
+  }
+  return { ok: true, target: out };
+}
+
 function normalizePlanPayload(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { ok: false, error: '계획(risuhelper-plan)은 JSON 객체여야 합니다.' };
@@ -512,12 +549,10 @@ function normalizePlanPayload(raw) {
     return { ok: false, error: '계획 블록에 비어 있지 않은 goal 설명이 필요합니다.' };
   }
   let target = null;
-  if (raw.target && typeof raw.target === 'object' && !Array.isArray(raw.target)) {
-    const kind = String(raw.target.kind || 'current').trim();
-    if (!VALID_PLAN_TARGET_KINDS.has(kind)) {
-      return { ok: false, error: `지원하지 않는 계획 target.kind입니다: ${kind}` };
-    }
-    target = { ...raw.target, kind };
+  if (raw.target !== undefined && raw.target !== null) {
+    const normTarget = normalizePlanTarget(raw.target);
+    if (!normTarget.ok) return { ok: false, error: normTarget.error };
+    target = normTarget.target;
   }
   const normalizeTasks = (list) => {
     if (!Array.isArray(list)) return [];
@@ -1634,7 +1669,9 @@ function reconcileTrackingStateForMessages(tracking, pinnedCtx, outgoingMessages
     if (!pin || typeof pin !== 'object') return pin;
     if (!pin.isFull) return { ...pin, isFull: false };
     const keys = Array.isArray(pin.unlockKeys) ? pin.unlockKeys : [];
-    const survived = keys.length > 0 && keys.some(k => survivingItems.has(k));
+    const survived = pin.entryUnlockKey
+      ? survivingItems.has(pin.entryUnlockKey)
+      : (keys.length > 0 && keys.some(k => survivingItems.has(k)));
     return survived ? { ...pin, isFull: true } : { ...pin, isFull: false };
   });
 
@@ -2102,6 +2139,7 @@ export {
   extractPlanBlocks,
   parseToolCalls,
   parsePlanBlocks,
+  normalizePlanTarget,
   parseProposalPayload,
   parseAssistantReply,
   validateProposal,

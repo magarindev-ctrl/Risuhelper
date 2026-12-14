@@ -30,7 +30,7 @@ import {
   clampQuickWidgetRect,
   MIN_DOCK_VIEWPORT_PX,
 } from './focus-detector.js';
-import { HostAdapter, resolveModuleIndex, summarizeLoreList, buildShownItemKey } from './host-adapter.js';
+import { HostAdapter, resolveModuleIndex, summarizeLoreList, buildShownItemKey, buildLoreEntryUnlockKey } from './host-adapter.js';
 import { callRisuModel, buildConversationMessages, reconcileFullTextUnlocks, parseAssistantReply, findUnknownProposalKeys, DELETE_ACTIONS, requiresConfirmation } from './llm.js';
 import {
   DEFAULT_AGENT_CALLS,
@@ -2318,14 +2318,23 @@ class RisuHelperApp {
         } else if (st?.targetKind === 'char_lorebook' && Number.isInteger(st.loreIndex)) {
           if (!st.fieldKey || st.fieldKey === 'content') {
             addActiveItem(buildShownItemKey('lorebook', { scope: 'character', loreIndex: st.loreIndex }));
+            if (snap.entry) {
+              addActiveItem(buildLoreEntryUnlockKey('character', snap.hostBinding, snap.entry, snapText));
+            }
           }
         } else if (st?.targetKind === 'chat_lorebook' && Number.isInteger(st.loreIndex)) {
           if (!st.fieldKey || st.fieldKey === 'content') {
             addActiveItem(buildShownItemKey('lorebook', { scope: 'chat', loreIndex: st.loreIndex }));
+            if (snap.entry) {
+              addActiveItem(buildLoreEntryUnlockKey('chat', snap.hostBinding, snap.entry, snapText));
+            }
           }
         } else if (st?.targetKind === 'module_lorebook' && Number.isInteger(st.loreIndex)) {
           if (!st.fieldKey || st.fieldKey === 'content') {
             addActiveItem(buildShownItemKey('lorebook', { scope: 'module', moduleIndex: st.moduleIndex, loreIndex: st.loreIndex }));
+            if (snap.entry) {
+              addActiveItem(buildLoreEntryUnlockKey('module', snap.hostBinding, snap.entry, snapText));
+            }
           }
         } else if (st?.targetKind === 'char_lua') {
           addActiveItem(buildShownItemKey('lua', { scope: 'character' }));
@@ -4014,6 +4023,13 @@ class RisuHelperApp {
           }
         );
         if (nextPreview?.code === 'TARGET_CHANGED' || (expectedBinding && nextPreview?.hostBinding && !this._isSameHostBinding(expectedBinding, nextPreview.hostBinding))) {
+          sibling.preview = {
+            ...(nextPreview || {}),
+            ok: false,
+            code: 'TARGET_CHANGED',
+            repreviewable: false,
+            error: nextPreview?.error || '대상 항목이 변경되어 미리보기를 중단했습니다. 다시 요청해 주세요.',
+          };
           continue;
         }
         sibling.preview = nextPreview;

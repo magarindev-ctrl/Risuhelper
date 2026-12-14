@@ -9201,6 +9201,43 @@ function snapshotFieldToken(value) {
   return `s:${hashTextExact(String(value))}`;
 }
 
+function targetChangedError(message) {
+  const err = new Error(message);
+  err.code = 'TARGET_CHANGED';
+  return err;
+}
+
+function buildLoreEntryUnlockKey(scope, ownerBinding, entry, contentText = null) {
+  const sc = String(scope || 'character');
+  const ownerTag = sc === 'module'
+    ? `mod:${ownerBinding?.moduleId || ownerBinding?.moduleIndex || '0'}`
+    : sc === 'chat'
+      ? `chat:${ownerBinding?.charId || ownerBinding?.charIndex || '0'}:${ownerBinding?.chatId || ownerBinding?.chatIndex || '0'}`
+      : `char:${ownerBinding?.charId || ownerBinding?.charIndex || '0'}`;
+  const text = contentText !== null && contentText !== undefined
+    ? String(contentText)
+    : String(entry?.content ?? '');
+  const entryTag = entry?.id
+    ? `id:${String(entry.id)}`
+    : `fp:${hashTextExact(`${String(entry?.mode || 'normal')}\0${String(entry?.comment ?? '')}\0${String(entry?.key ?? '')}\0${String(entry?.secondkey ?? '')}\0${entry?.folder ? String(entry.folder) : ''}`)}`;
+  return `lorebook-entry:${sc}:${ownerTag}:${entryTag}:${hashTextExact(text)}`;
+}
+
+function sameLorePinEntry(a, b) {
+  if (!a || !b) return false;
+  if (a.id || b.id) return Boolean(a.id && b.id && a.id === b.id);
+  const fa = a.fingerprint || {};
+  const fb = b.fingerprint || {};
+  return (
+    fa.mode === fb.mode &&
+    fa.comment === fb.comment &&
+    fa.key === fb.key &&
+    fa.secondkey === fb.secondkey &&
+    fa.folder === fb.folder &&
+    fa.contentHash === fb.contentHash
+  );
+}
+
 function buildPinnedLoreIdentity(entry, originalIndex, list = null) {
   if (!entry || typeof entry !== 'object') return null;
   const fingerprint = {
@@ -9211,20 +9248,27 @@ function buildPinnedLoreIdentity(entry, originalIndex, list = null) {
     folder: entry.folder ? String(entry.folder) : '',
     contentHash: hashTextExact(entry.content ?? ''),
   };
+  let exactUniqueAtCapture = true;
   let relaxedUniqueAtPreview = true;
   if (!entry.id && Array.isArray(list)) {
+    let exactCount = 0;
     let relaxedCount = 0;
     for (let i = 0; i < list.length; i++) {
+      if (matchesLoreEditIdentity(list[i], fingerprint, { includeContent: true })) {
+        exactCount++;
+      }
       if (matchesLoreEditIdentity(list[i], fingerprint, { includeContent: false })) {
         relaxedCount++;
-        if (relaxedCount > 1) break;
       }
+      if (exactCount > 1 && relaxedCount > 1) break;
     }
+    exactUniqueAtCapture = exactCount === 1;
     relaxedUniqueAtPreview = relaxedCount === 1;
   }
   return {
     id: entry.id ? String(entry.id) : null,
     originalIndex: Number.isInteger(originalIndex) ? originalIndex : null,
+    exactUniqueAtCapture,
     relaxedUniqueAtPreview,
     fingerprint,
   };
@@ -9232,6 +9276,8 @@ function buildPinnedLoreIdentity(entry, originalIndex, list = null) {
 
 function matchesLoreEditIdentity(entry, fp, { includeContent = true, ignoreFields = null } = {}) {
   if (!entry || typeof entry !== 'object' || !fp) return false;
+  // Fingerprint identity only represents ID-less entries; never match an entry that has an ID.
+  if (entry.id) return false;
   const skip = ignoreFields instanceof Set ? ignoreFields : new Set();
   if (!skip.has('mode') && String(entry.mode || 'normal') !== fp.mode) return false;
   if (!skip.has('comment') && String(entry.comment ?? '') !== fp.comment) return false;
@@ -9280,6 +9326,12 @@ function resolvePinnedLoreIndex(list, rawIndex, pinnedLore, { actionVerb = '수�
       return { ok: false, error: `수정할 로어북 항목(#${Number(rawIndex) + 1})을 찾을 수 없습니다.` };
     }
     return { ok: true, index: rawIndex };
+  }
+  if (pinnedLore.exactUniqueAtCapture === false) {
+    return {
+      ok: false,
+      error: `요청/미리보기 시점부터 동일한 ID 없는 로어북 항목이 여러 개 존재해 안전하게 특정할 수 없어 ${actionVerb}을(를) 중단했습니다. 항목을 구분한 뒤 다시 요청해 주세요.`,
+    };
   }
 
   const exactHits = [];
@@ -11083,15 +11135,19 @@ class HostAdapter {
     }
   }
 
-  getProposalBindingScope(proposal, target, requestBinding = null) {
+  getProposalBindingScope(proposal, target, requestBinding = null, { forActiveCheck = false } = {}) {
     const action = String(proposal?.action || '');
     const kind = String(target?.targetKind || '');
     const isDirectTextAction = action === 'patch_text' || action === 'replace_text';
-    const hasExplicitChar =
-      (Number.isInteger(proposal?.targetCharIndex) && proposal.targetCharIndex >= 0) ||
-      (Number.isInteger(target?.targetCharIndex) && target.targetCharIndex >= 0) ||
-      Boolean(requestBinding?.crossCharacter);
-    if (hasExplicitChar) return 'none';
+    const explicitCharIdx = Number.isInteger(proposal?.targetCharIndex) && proposal.targetCharIndex >= 0
+      ? proposal.targetCharIndex
+      : (Number.isInteger(target?.targetCharIndex) && target.targetCharIndex >= 0 ? target.targetCharIndex : null);
+    const skipCharForActive = forActiveCheck && explicitCharIdx !== null;
+    const targetsDifferentChar =
+      Boolean(requestBinding?.crossCharacter) ||
+      skipCharForActive ||
+      (explicitCharIdx !== null && (!Number.isInteger(requestBinding?.charIndex) || explicitCharIdx !== requestBinding.charIndex));
+    if (targetsDifferentChar) return 'none';
 
     const globalActions = new Set([
       'update_config',
@@ -11109,10 +11165,14 @@ class HostAdapter {
     ]);
     if (globalActions.has(action)) return 'none';
 
+    const explicitChatIdx = Number.isInteger(proposal?.targetChatIndex) && proposal.targetChatIndex >= 0
+      ? proposal.targetChatIndex
+      : (Number.isInteger(target?.targetChatIndex) && target.targetChatIndex >= 0 ? target.targetChatIndex : null);
+    const skipChatForActive = forActiveCheck && explicitChatIdx !== null;
     const hasExplicitChat =
-      (Number.isInteger(proposal?.targetChatIndex) && proposal.targetChatIndex >= 0) ||
-      (Number.isInteger(target?.targetChatIndex) && target.targetChatIndex >= 0) ||
-      Boolean(requestBinding?.crossChat);
+      Boolean(requestBinding?.crossChat) ||
+      skipChatForActive ||
+      (explicitChatIdx !== null && (!Number.isInteger(requestBinding?.chatIndex) || explicitChatIdx !== requestBinding.chatIndex));
 
     // Lorebook actions resolve effective scope via _loreScopeOf (so omitted scope on chat_lorebook => 'chat')
     if (
@@ -11274,11 +11334,37 @@ class HostAdapter {
     return { ok: true };
   }
 
+  _effectiveReadBinding(hintOrProposal, requestBinding, { isChat = false } = {}) {
+    if (!requestBinding || typeof requestBinding !== 'object') return null;
+    const expChar = Number.isInteger(hintOrProposal?.targetCharIndex) && hintOrProposal.targetCharIndex >= 0
+      ? hintOrProposal.targetCharIndex
+      : null;
+    const expChat = Number.isInteger(hintOrProposal?.targetChatIndex) && hintOrProposal.targetChatIndex >= 0
+      ? hintOrProposal.targetChatIndex
+      : null;
+    const differentChar = expChar !== null && (!Number.isInteger(requestBinding.charIndex) || expChar !== requestBinding.charIndex);
+    if (differentChar) return null;
+    const charPart = {
+      ...(Number.isInteger(requestBinding.charIndex) ? { charIndex: requestBinding.charIndex } : {}),
+      ...(requestBinding.charId ? { charId: requestBinding.charId } : {}),
+      ...(requestBinding.charName != null ? { charName: requestBinding.charName } : {}),
+    };
+    if (!isChat) return hasCharacterIdentity(charPart) ? charPart : null;
+    const differentChat = expChat !== null && (!Number.isInteger(requestBinding.chatIndex) || expChat !== requestBinding.chatIndex);
+    if (differentChat) return hasCharacterIdentity(charPart) ? charPart : null;
+    const out = {
+      ...charPart,
+      ...(Number.isInteger(requestBinding.chatIndex) ? { chatIndex: requestBinding.chatIndex } : {}),
+      ...(requestBinding.chatId ? { chatId: requestBinding.chatId } : {}),
+    };
+    return (hasCharacterIdentity(out) || out.chatId || Number.isInteger(out.chatIndex)) ? out : null;
+  }
+
   async _requireSameActiveCharacter(binding, actionVerb = '적용') {
     const { char, charIndex, chatIndex } = await this.readActiveCharacter();
     if (!char) throw new Error('선택된 캐릭터가 없습니다.');
     if (binding && !isSameCharacter(char, charIndex, binding)) {
-      throw new Error(`다른 캐릭터로 전환되어 ${actionVerb}을(를) 중단했습니다. 원래 캐릭터로 돌아온 뒤 다시 시도해 주세요.`);
+      throw targetChangedError(`다른 캐릭터로 전환되어 ${actionVerb}을(를) 중단했습니다. 원래 캐릭터로 돌아온 뒤 다시 시도해 주세요.`);
     }
     return { char, charIndex, chatIndex };
   }
@@ -11291,10 +11377,10 @@ class HostAdapter {
         if (list[i] && list[i].id === pinnedChatId) matches.push(i);
       }
       if (matches.length === 0) {
-        throw new Error(`대상 채팅을 찾을 수 없어 ${actionVerb}을(를) 중단했습니다. (삭제되었거나 채팅 목록이 바뀌었습니다)`);
+        throw targetChangedError(`대상 채팅을 찾을 수 없어 ${actionVerb}을(를) 중단했습니다. (삭제되었거나 채팅 목록이 바뀌었습니다)`);
       }
       if (matches.length > 1) {
-        throw new Error(`동일한 ID를 가진 채팅이 중복되어 ${actionVerb}을(를) 중단했습니다. (중복 ${matches.length}건)`);
+        throw targetChangedError(`동일한 ID를 가진 채팅이 중복되어 ${actionVerb}을(를) 중단했습니다. (중복 ${matches.length}건)`);
       }
       return matches[0];
     }
@@ -11309,10 +11395,10 @@ class HostAdapter {
     if (!chat) throw new Error('활성 채팅을 찾을 수 없습니다.');
     if (binding) {
       if (!isSameCharacter(char, charIndex, binding)) {
-        throw new Error(`다른 캐릭터로 전환되어 ${actionVerb}을(를) 중단했습니다. 원래 캐릭터로 돌아온 뒤 다시 시도해 주세요.`);
+        throw targetChangedError(`다른 캐릭터로 전환되어 ${actionVerb}을(를) 중단했습니다. 원래 캐릭터로 돌아온 뒤 다시 시도해 주세요.`);
       }
       if (Number.isInteger(binding.chatIndex) && binding.chatIndex !== chatIndex) {
-        throw new Error(`다른 채팅으로 전환되어 ${actionVerb}을(를) 중단했습니다. 원래 채팅으로 돌아온 뒤 다시 시도해 주세요.`);
+        throw targetChangedError(`다른 채팅으로 전환되어 ${actionVerb}을(를) 중단했습니다. 원래 채팅으로 돌아온 뒤 다시 시도해 주세요.`);
       }
       if (binding.chatId) {
         const isLegacyMessageIdPin =
@@ -11322,12 +11408,12 @@ class HostAdapter {
           chat.message?.[binding.messageIndex]?.chatId === binding.chatId;
         if (!isLegacyMessageIdPin) {
           if (chat.id !== binding.chatId) {
-            throw new Error(`채팅 순서가 변경되었거나 다른 채팅으로 전환되어 ${actionVerb}을(를) 중단했습니다. 원래 채팅을 확인한 뒤 다시 시도해 주세요.`);
+            throw targetChangedError(`채팅 순서가 변경되었거나 다른 채팅으로 전환되어 ${actionVerb}을(를) 중단했습니다. 원래 채팅을 확인한 뒤 다시 시도해 주세요.`);
           }
           if (Array.isArray(char?.chats) && char.chats.length > 0) {
             const pinnedIdx = this._resolvePinnedChatIndex(char.chats, chatIndex, binding.chatId, actionVerb);
             if (pinnedIdx !== chatIndex) {
-              throw new Error(`채팅 순서가 변경되었거나 다른 채팅으로 전환되어 ${actionVerb}을(를) 중단했습니다. 원래 채팅을 확인한 뒤 다시 시도해 주세요.`);
+              throw targetChangedError(`채팅 순서가 변경되었거나 다른 채팅으로 전환되어 ${actionVerb}을(를) 중단했습니다. 원래 채팅을 확인한 뒤 다시 시도해 주세요.`);
             }
           }
         }
@@ -11380,7 +11466,7 @@ class HostAdapter {
       throw new Error(`대상 캐릭터 #${targetIdx + 1}을(를) 찾을 수 없습니다.`);
     }
     if (binding && !isSameCharacter(char, targetIdx, binding)) {
-      throw new Error(`대상 캐릭터(#${targetIdx + 1})가 변경되어 ${actionVerb}을(를) 중단했습니다. 다시 요청해 주세요.`);
+      throw targetChangedError(`대상 캐릭터(#${targetIdx + 1})가 변경되어 ${actionVerb}을(를) 중단했습니다. 다시 요청해 주세요.`);
     }
     return {
       char,
@@ -11428,7 +11514,7 @@ class HostAdapter {
     const chat = await this._readChatAt(charIndex, chatIndex, char);
     if (!chat) throw new Error(`대상 채팅 #${chatIndex + 1}을(를) 읽지 못했습니다.`);
     if (binding?.chatId && chat.id !== binding.chatId) {
-      throw new Error(`대상 채팅 ID가 일치하지 않아 ${actionVerb}을(를) 중단했습니다. (채팅 목록이 변경되었습니다)`);
+      throw targetChangedError(`대상 채팅 ID가 일치하지 않아 ${actionVerb}을(를) 중단했습니다. (채팅 목록이 변경되었습니다)`);
     }
     if (isColdStoredChat(chat)) {
       throw new Error(
@@ -11799,27 +11885,30 @@ class HostAdapter {
   /**
    * Resolves the current source content, host identity binding, and rich metadata for any target descriptor.
    */
-  async readTargetSnapshot(target) {
+  async readTargetSnapshot(target, options = {}) {
     const t = target || { targetKind: 'general' };
+    const reqBinding = options?.requestBinding || t?.requestBinding || null;
 
     const resolveCharSnap = async () => {
       try {
-        return { ok: true, ...(await this._resolveTargetCharacter(t)) };
+        const effBinding = this._effectiveReadBinding(t, reqBinding, { isChat: false });
+        return { ok: true, ...(await this._resolveTargetCharacter(t, effBinding, '조회')) };
       } catch (err) {
-        return { ok: false, reason: err.message };
+        return { ok: false, ...(err?.code ? { code: err.code } : {}), reason: err.message };
       }
     };
     const resolveChatSnap = async () => {
       try {
-        return { ok: true, ...(await this._resolveTargetChat(t)) };
+        const effBinding = this._effectiveReadBinding(t, reqBinding, { isChat: true });
+        return { ok: true, ...(await this._resolveTargetChat(t, effBinding, '조회')) };
       } catch (err) {
-        return { ok: false, reason: err.message };
+        return { ok: false, ...(err?.code ? { code: err.code } : {}), reason: err.message };
       }
     };
 
     if (t.targetKind === 'char_field') {
       const resolved = await resolveCharSnap();
-      if (!resolved.ok) return { ok: false, reason: resolved.reason, content: '' };
+      if (!resolved.ok) return { ok: false, ...(resolved.code ? { code: resolved.code } : {}), reason: resolved.reason, content: '' };
       const { char, charIndex, crossCharacter } = resolved;
       const fieldKey = t.fieldKey || 'desc';
       const fieldErr = validateAllowedFieldKey('char_field', fieldKey);
@@ -11847,7 +11936,7 @@ class HostAdapter {
 
     if (t.targetKind === 'char_alt_greeting') {
       const resolved = await resolveCharSnap();
-      if (!resolved.ok) return { ok: false, reason: resolved.reason, content: '' };
+      if (!resolved.ok) return { ok: false, ...(resolved.code ? { code: resolved.code } : {}), reason: resolved.reason, content: '' };
       const { char, charIndex, crossCharacter } = resolved;
       const list = Array.isArray(char.alternateGreetings) ? char.alternateGreetings : [];
       // No guessing: without a valid index nothing is selected. Falling back to the first
@@ -11876,7 +11965,7 @@ class HostAdapter {
 
     if (t.targetKind === 'chat_note') {
       const resolved = await resolveChatSnap();
-      if (!resolved.ok) return { ok: false, reason: resolved.reason, content: '' };
+      if (!resolved.ok) return { ok: false, ...(resolved.code ? { code: resolved.code } : {}), reason: resolved.reason, content: '' };
       const { chat, char, charIndex, chatIndex, crossCharacter, crossChat } = resolved;
       const fieldKey = t.fieldKey || 'note';
       const fieldErr = validateAllowedFieldKey('chat_note', fieldKey);
@@ -13029,7 +13118,7 @@ class HostAdapter {
       if (!options?.hostBinding?.deleteLore && (reqBinding?.pinnedLore || options?.readLorePins?.length || reqBinding?.readLorePins?.length)) {
         const inFlight = await this._resolveInFlightPinnedLore(targetKind, proposal.loreIndex, proposal, target, reqBinding, options?.readLorePins || null);
         if (inFlight.used) {
-          if (!inFlight.ok) return inFlight.error;
+          if (!inFlight.ok) return { code: inFlight.code || 'TARGET_CHANGED', error: inFlight.error };
           loaded = inFlight.loaded;
           resolvedIdx = inFlight.index;
         }
@@ -13165,32 +13254,60 @@ class HostAdapter {
       }
     }
 
-    if (!selectedPinnedLore && requestBinding?.pinnedLore && requestBinding.pinnedLoreKind === targetKind) {
-      const origIdx = requestBinding.pinnedLore.originalIndex;
-      const idxMatches = !Number.isInteger(rawLoreIndex) || !Number.isInteger(origIdx) || rawLoreIndex === origIdx;
-      if (idxMatches && matchesOwnerHints(requestBinding)) {
-        selectedPinnedLore = requestBinding.pinnedLore;
-        selectedOwnerBinding = requestBinding;
-        selectedContentHash = requestBinding.pinnedLore.fingerprint?.contentHash || null;
-        selectedSource = 'focus';
-        selectedIsFull = true;
+    if (!selectedPinnedLore) {
+      let focusMatch = null;
+      if (requestBinding?.pinnedLore && requestBinding.pinnedLoreKind === targetKind) {
+        const origIdx = requestBinding.pinnedLore.originalIndex;
+        const idxMatches = !Number.isInteger(rawLoreIndex) || !Number.isInteger(origIdx) || rawLoreIndex === origIdx;
+        if (idxMatches && matchesOwnerHints(requestBinding)) {
+          focusMatch = {
+            pinnedLore: requestBinding.pinnedLore,
+            ownerBinding: requestBinding,
+            contentHash: requestBinding.pinnedLore.fingerprint?.contentHash || null,
+            source: 'focus',
+            isFull: true,
+          };
+        }
       }
-    }
 
-    if (!selectedPinnedLore && readLorePins && readLorePins.length > 0) {
-      for (let i = readLorePins.length - 1; i >= 0; i--) {
-        const pin = readLorePins[i];
-        if (!pin || pin.targetKind !== targetKind || !pin.pinnedLore) continue;
-        const origIdx = pin.pinnedLore.originalIndex;
-        const idxMatches = Number.isInteger(rawLoreIndex) && Number.isInteger(origIdx) && rawLoreIndex === origIdx;
-        if (!idxMatches) continue;
-        if (!matchesOwnerHints(pin)) continue;
-        selectedPinnedLore = pin.pinnedLore;
-        selectedOwnerBinding = pin;
-        selectedContentHash = pin.contentHash || pin.pinnedLore.fingerprint?.contentHash || null;
-        selectedSource = 'read_item';
-        selectedIsFull = Boolean(pin.isFull);
-        break;
+      let readMatch = null;
+      if (readLorePins && readLorePins.length > 0) {
+        for (let i = readLorePins.length - 1; i >= 0; i--) {
+          const pin = readLorePins[i];
+          if (!pin || pin.targetKind !== targetKind || !pin.pinnedLore) continue;
+          const origIdx = pin.pinnedLore.originalIndex;
+          const idxMatches = Number.isInteger(rawLoreIndex) && Number.isInteger(origIdx) && rawLoreIndex === origIdx;
+          if (!idxMatches) continue;
+          if (!matchesOwnerHints(pin)) continue;
+          readMatch = {
+            pinnedLore: pin.pinnedLore,
+            ownerBinding: pin,
+            contentHash: pin.contentHash || pin.pinnedLore.fingerprint?.contentHash || null,
+            source: 'read_item',
+            isFull: Boolean(pin.isFull),
+          };
+          break;
+        }
+      }
+
+      // If focus pin and read_item pin both match the same index but point to DIFFERENT entries
+      // (e.g., list reordered between initial focus and read_item), fail closed instead of mixing permissions!
+      if (focusMatch && readMatch && !sameLorePinEntry(focusMatch.pinnedLore, readMatch.pinnedLore)) {
+        return {
+          used: true,
+          ok: false,
+          code: 'TARGET_CHANGED',
+          error: '요청 시점의 포커스 로어북과 이후 조회한 로어북이 목록 재정렬로 인해 같은 인덱스에서 서로 다른 항목을 가리켜 미리보기를 중단했습니다. 목록 상태를 다시 확인한 뒤 요청해 주세요.',
+        };
+      }
+
+      const chosen = focusMatch || readMatch;
+      if (chosen) {
+        selectedPinnedLore = chosen.pinnedLore;
+        selectedOwnerBinding = chosen.ownerBinding;
+        selectedContentHash = chosen.contentHash;
+        selectedSource = chosen.source;
+        selectedIsFull = chosen.isFull;
       }
     }
 
@@ -13262,7 +13379,7 @@ class HostAdapter {
     }
     const requestBinding = options?.requestBinding || activeTarget?.requestBinding || null;
     if (requestBinding) {
-      const bindingScope = this.getProposalBindingScope(proposal, target, requestBinding);
+      const bindingScope = this.getProposalBindingScope(proposal, target, requestBinding, { forActiveCheck: true });
       if (bindingScope !== 'none') {
         const bindingCheck = await this.validateRequestBinding(requestBinding, bindingScope, '미리보기');
         if (!bindingCheck.ok) {
@@ -13277,7 +13394,11 @@ class HostAdapter {
       }
     }
     const referenceError = await this._findReferenceError(proposal, target, options);
-    if (referenceError) return { ok: false, error: referenceError };
+    if (referenceError) {
+      return typeof referenceError === 'object'
+        ? { ok: false, ...(referenceError.code ? { code: referenceError.code } : {}), error: referenceError.error }
+        : { ok: false, error: referenceError };
+    }
 
     if (proposal.action === 'patch_text' || proposal.action === 'replace_text') {
       let inFlightLore = { used: false };
@@ -13491,18 +13612,28 @@ class HostAdapter {
         moduleIndex: proposal.moduleIndex ?? target.moduleIndex,
         moduleDomHints: proposal.moduleIndex === undefined ? target.moduleDomHints : undefined,
         ...(proposal.targetCharIndex !== undefined ? { targetCharIndex: proposal.targetCharIndex } : {}),
-      });
+      }, requestBinding ? { requestBinding } : {});
       if (!snap.ok) {
-        const isDep = scope === 'module_lua' && !snap.permissionDenied;
+        const isDep = scope === 'module_lua' && !snap.permissionDenied && snap.code !== 'TARGET_CHANGED';
         return {
           ok: false,
-          ...(isDep ? { code: 'DEPENDENCY_MISSING', repreviewable: true } : {}),
+          ...(snap.code ? { code: snap.code } : (isDep ? { code: 'DEPENDENCY_MISSING', repreviewable: true } : {})),
           error: snap.reason,
           target: this._propagateTargetGuards(target, target),
         };
       }
       if (snap.moduleUncertain) return { ok: false, error: MODULE_UNCERTAIN_ERROR, label: snap.label, target: this._propagateTargetGuards(snap.target, target) };
       const before = snap.content;
+      if (options?.expectedChunkSource?.sourceHash && hashTextExact(before) !== options.expectedChunkSource.sourceHash) {
+        return {
+          ok: false,
+          code: 'TARGET_CHANGED',
+          error: '분할 개편 진행 중 Lua 원문이 직접 변경되어 덮어쓰기를 중단했습니다. 변경된 원문을 다시 확인한 뒤 요청해 주세요.',
+          before,
+          label: snap.label,
+          target: this._propagateTargetGuards(snap.target, target),
+        };
+      }
       if (!proposal.edits) {
         const luaScope = scope === 'module_lua' ? 'module' : 'character';
         const luaKeys = this._candidateItemKeys('lua', {
@@ -13620,8 +13751,22 @@ class HostAdapter {
         crossChat: Boolean(loaded.hostBinding?.crossChat),
       });
       // Use ONLY the read/focus-time index (originalLoreIndex / originalModuleIndex) for full-text unlock keys
-      // so a DIFFERENT entry reordered into another entry's old index can never borrow its itemsShownFull permission!
-      const loreKeys = buildLoreKeys(originalLoreIndex, originalModuleIndex);
+      // AND bind full-text permissions to (owner, entry identity, contentHash) whenever entry-bound keys exist
+      // so a different entry at the same index can NEVER borrow full-text permission!
+      const rawIndexLoreKeys = buildLoreKeys(originalLoreIndex, originalModuleIndex);
+      const liveEntryUnlockKey = buildLoreEntryUnlockKey(scope, loaded.hostBinding, entry, String(entry.content ?? ''));
+      const shownList = Array.isArray(target?.itemsShownFull) ? target.itemsShownFull : [];
+      const hasAnyEntryBoundKey = shownList.some(k => typeof k === 'string' && k.startsWith('lorebook-entry:'));
+      const hasConflictingReadPin = Array.isArray(options?.readLorePins) && options.readLorePins.some(p =>
+        p &&
+        p.targetKind === targetKind &&
+        Array.isArray(p.unlockKeys) &&
+        p.unlockKeys.some(k => rawIndexLoreKeys.includes(k)) &&
+        (!matchesPinnedLoreEntry(entry, p.pinnedLore) || (p.contentHash && p.contentHash !== hashTextExact(entry.content ?? '')))
+      );
+      const loreKeys = (hasAnyEntryBoundKey || hasConflictingReadPin)
+        ? [liveEntryUnlockKey]
+        : [...rawIndexLoreKeys, liveEntryUnlockKey];
       const focus = target?.directFocus || target;
       const focusedFieldKey = focus.fieldKey || 'content';
       const focusPinnedLore =
@@ -13644,6 +13789,25 @@ class HostAdapter {
           ? matchesPinnedLoreEntry(entry, focusPinnedLore)
           : (focus.loreIndex === originalLoreIndex && (!inFlightLore.used || inFlightLore.source !== 'read_item' || originalLoreIndex === focus.loreIndex)));
       const isDirectFocusFor = (fk) => isDirectFocusEntry && focusedFieldKey === fk;
+      const nextMode = proposal.mode && ['normal', 'constant', 'multiple', 'child', 'folder'].includes(proposal.mode)
+        ? proposal.mode
+        : String(entry.mode || 'normal');
+      const fullContentWrite =
+        (!proposal.edits && fieldKey === 'content' && proposal.content !== undefined) ||
+        (fieldKey !== 'content' && proposal.content !== undefined) ||
+        (nextMode === 'folder' && String(entry.content ?? '').length > 0);
+      if (fullContentWrite && inFlightLore.used && inFlightLore.contentHash) {
+        if (hashTextExact(entry.content ?? '') !== inFlightLore.contentHash) {
+          return {
+            ok: false,
+            code: 'TARGET_CHANGED',
+            error: '요청/조회 이후 로어북 본문이 직접 변경되어 전체 덮어쓰기를 중단했습니다. 변경된 원문을 다시 확인한 뒤 요청해 주세요.',
+            before,
+            label: snapLabel,
+            target: this._propagateTargetGuards(snapTarget, target),
+          };
+        }
+      }
       if (!proposal.edits && (proposal[fieldKey] !== undefined || (fieldKey === 'content' && proposal.content !== undefined))) {
         const truncErr = this._itemOverwriteError(loreKeys, before, target, '로어북 본문 전체 덮어쓰기', {
           isDirectFocus: isDirectFocusFor(fieldKey),
@@ -13656,13 +13820,6 @@ class HostAdapter {
         });
         if (truncErr) return { ok: false, code: 'TRUNCATED_OVERWRITE', error: truncErr, before, label: snapLabel, target: this._propagateTargetGuards(snapTarget, target) };
       }
-      const nextMode = proposal.mode && ['normal', 'constant', 'multiple', 'child', 'folder'].includes(proposal.mode)
-        ? proposal.mode
-        : String(entry.mode || 'normal');
-      const fullContentWrite =
-        (!proposal.edits && fieldKey === 'content' && proposal.content !== undefined) ||
-        (fieldKey !== 'content' && proposal.content !== undefined) ||
-        (nextMode === 'folder' && String(entry.content ?? '').length > 0);
       if (fullContentWrite && inFlightLore.used && inFlightLore.source === 'read_item' && !inFlightLore.isFull) {
         const directFocusFull = isDirectFocusFor('content') && !target?.contentTruncated && String(entry.content ?? '').length <= this.maxContentChars;
         if (!directFocusFull && String(entry.content ?? '').length > 0) {
@@ -13670,18 +13827,6 @@ class HostAdapter {
             ok: false,
             code: 'TRUNCATED_OVERWRITE',
             error: `로어북 본문(${String(entry.content ?? '').length.toLocaleString()}자)은 일부/목차만 조회된 상태라 전체 덮어쓰기를 차단했습니다. 부분 편집(edits)을 쓰거나 read_item으로 전문을 확인한 뒤 제안해 주세요.`,
-            before,
-            label: snapLabel,
-            target: this._propagateTargetGuards(snapTarget, target),
-          };
-        }
-      }
-      if (fullContentWrite && inFlightLore.used && inFlightLore.contentHash) {
-        if (hashTextExact(entry.content ?? '') !== inFlightLore.contentHash) {
-          return {
-            ok: false,
-            code: 'TARGET_CHANGED',
-            error: '요청/조회 이후 로어북 본문이 직접 변경되어 전체 덮어쓰기를 중단했습니다. 변경된 원문을 다시 확인한 뒤 요청해 주세요.',
             before,
             label: snapLabel,
             target: this._propagateTargetGuards(snapTarget, target),
@@ -13823,6 +13968,30 @@ class HostAdapter {
       }
 
       const before = String(snap.entry[fieldKey] ?? '');
+      if (options?.expectedChunkSource) {
+        const exp = options.expectedChunkSource;
+        const livePid = snap.entry?.id ? String(snap.entry.id) : null;
+        if (exp.personaId && livePid !== exp.personaId) {
+          return {
+            ok: false,
+            code: 'TARGET_CHANGED',
+            error: '분할 개편 진행 중 페르소나 목록이 변경되어 덮어쓰기를 중단했습니다. 변경된 목록을 확인한 뒤 다시 요청해 주세요.',
+            before,
+            label: snap.label,
+            target: this._propagateTargetGuards(snap.target, target),
+          };
+        }
+        if (exp.sourceHash && hashTextExact(before) !== exp.sourceHash) {
+          return {
+            ok: false,
+            code: 'TARGET_CHANGED',
+            error: '분할 개편 진행 중 페르소나 원문이 직접 변경되어 덮어쓰기를 중단했습니다. 변경된 원문을 다시 확인한 뒤 요청해 주세요.',
+            before,
+            label: snap.label,
+            target: this._propagateTargetGuards(snap.target, target),
+          };
+        }
+      }
       if (!proposal.edits && !proposal.fieldEdits && proposal[fieldKey] !== undefined) {
         const pIdx = snap.target?.personaIndex;
         const personaKeys = this._candidateItemKeys('persona', { personaIndex: pIdx });
@@ -14075,6 +14244,16 @@ class HostAdapter {
       const snap = await this.readTargetSnapshot(fTarget);
       if (!snap.ok) return { ok: false, error: snap.reason };
       const before = String(snap.content ?? '');
+      if (options?.expectedChunkSource?.sourceHash && hashTextExact(before) !== options.expectedChunkSource.sourceHash) {
+        return {
+          ok: false,
+          code: 'TARGET_CHANGED',
+          error: '분할 개편 진행 중 원문이 직접 변경되어 덮어쓰기를 중단했습니다. 변경된 원문을 다시 확인한 뒤 요청해 주세요.',
+          before,
+          label: snap.label,
+          target: this._propagateTargetGuards(snap.target, target),
+        };
+      }
       const guardError = this._fieldOverwriteError(proposal, target, before, snap.hostBinding);
       if (guardError) return { ok: false, code: 'TRUNCATED_OVERWRITE', error: guardError, before, label: snap.label, target: this._propagateTargetGuards(snap.target, target) };
       try {
@@ -14114,19 +14293,35 @@ class HostAdapter {
         };
       }
       const before = String(snap.content ?? '');
+      if (options?.expectedChunkSource?.sourceHash && hashTextExact(before) !== options.expectedChunkSource.sourceHash) {
+        return {
+          ok: false,
+          code: 'TARGET_CHANGED',
+          error: '분할 개편 진행 중 첫 메시지 원문이 직접 변경되어 덮어쓰기를 중단했습니다. 변경된 원문을 다시 확인한 뒤 요청해 주세요.',
+          before,
+          label: snap.label,
+          target: this._propagateTargetGuards(snap.target, target),
+        };
+      }
       const guardError = this._greetingOverwriteError(proposal, target, before, snap.hostBinding);
       if (guardError) return { ok: false, code: 'TRUNCATED_OVERWRITE', error: guardError, before, label: snap.label, target: this._propagateTargetGuards(snap.target, target) };
       try {
         const after = Array.isArray(proposal.edits) && proposal.edits.length > 0
           ? applyTextEdits(before, proposal.edits, snap.label)
           : String(proposal.content ?? '');
+        const isFullOverwrite = !(Array.isArray(proposal.edits) && proposal.edits.length > 0);
+        const greetingBinding = snap.hostBinding ? { ...snap.hostBinding } : {};
+        if (isFullOverwrite) {
+          const fk = proposal.greetingIndex === -1 ? 'firstMessage' : 'alternateGreetings';
+          greetingBinding.beforeFields = { [fk]: snapshotFieldToken(before) };
+        }
         return {
           ok: true,
           before,
           after,
           label: snap.label,
           target: this._propagateTargetGuards(snap.target, target),
-          hostBinding: snap.hostBinding,
+          hostBinding: Object.keys(greetingBinding).length > 0 ? greetingBinding : null,
           warning: !snap.hostBinding?.crossCharacter ? await this._greetingScopeNotice(proposal.greetingIndex) : null,
         };
       } catch (err) {
@@ -14655,7 +14850,9 @@ class HostAdapter {
   async applyProposal(proposal, activeTarget, options = {}) {
     const target = this._resolveSafeTarget(proposal, activeTarget);
     const referenceError = await this._findReferenceError(proposal, target, options);
-    if (referenceError) throw new Error(referenceError);
+    if (referenceError) {
+      throw new Error(typeof referenceError === 'object' ? referenceError.error : referenceError);
+    }
 
     const needsDbWrite = proposalRequiresDbWrite(proposal);
     if (needsDbWrite) await this.ensureDbWritePermission();
@@ -15626,7 +15823,7 @@ class HostAdapter {
     const guardModuleIndex = options.hostBinding?.pinnedLore && Number.isInteger(options.hostBinding.pinnedLore.originalModuleIndex)
       ? options.hostBinding.pinnedLore.originalModuleIndex
       : opened.moduleIndex;
-    const loreKeys = this._candidateItemKeys('lorebook', {
+    const rawIndexLoreKeys = this._candidateItemKeys('lorebook', {
       scope: opened.scope,
       loreIndex: guardLoreIndex,
       moduleIndex: guardModuleIndex,
@@ -15635,6 +15832,20 @@ class HostAdapter {
       crossCharacter: opened.crossCharacter,
       crossChat: opened.crossChat,
     });
+    const applyOwnerBinding = {
+      charIndex: opened.charIndex,
+      charId: opened.char?.chaId ?? opened.char?.id ?? opened.root?.chaId ?? opened.root?.id ?? null,
+      chatIndex: opened.chatIndex,
+      chatId: opened.chat?.id ?? null,
+      moduleIndex: opened.moduleIndex,
+      moduleId: opened.scope === 'module' ? (opened.root?.id ?? null) : null,
+    };
+    const liveEntryUnlockKey = buildLoreEntryUnlockKey(opened.scope, applyOwnerBinding, existing, String(existing.content ?? ''));
+    const shownList = Array.isArray(target?.itemsShownFull) ? target.itemsShownFull : [];
+    const hasAnyEntryBoundKey = shownList.some(k => typeof k === 'string' && k.startsWith('lorebook-entry:'));
+    const loreKeys = hasAnyEntryBoundKey
+      ? [liveEntryUnlockKey]
+      : [...rawIndexLoreKeys, liveEntryUnlockKey];
     const focus = target?.directFocus || target;
     const focusedFieldKey = focus.fieldKey || 'content';
     const focusPinnedLore = focus.pinnedLore && focus.pinnedLoreKind === targetKind ? focus.pinnedLore : null;
@@ -16363,6 +16574,7 @@ class HostAdapter {
   __exports.normalizeRegexEntry = normalizeRegexEntry;
   __exports.resolveModuleIndex = resolveModuleIndex;
   __exports.buildShownItemKey = buildShownItemKey;
+  __exports.buildLoreEntryUnlockKey = buildLoreEntryUnlockKey;
   __exports.buildPinnedLoreIdentity = buildPinnedLoreIdentity;
   __exports.hashTextExact = hashTextExact;
   __exports.HostAdapter = HostAdapter;
@@ -16379,7 +16591,7 @@ const { AUTHOR_NOTE_FIELD } = __require("src/fields.js");
 const { listChats, chatName, isColdStoredChat } = __require("src/chat-transfer.js");
 const { loadSkillPack, findMatchingSkills } = __require("src/skills.js");
 const { validateDuskStorageKey, inspectRawStorageKey } = __require("src/dusk-interop.js");
-const { extractLuaFromTriggers, findOrphanedLorebooks, summarizeLoreList, buildShownItemKey, buildPinnedLoreIdentity, hashTextExact } = __require("src/host-adapter.js");
+const { extractLuaFromTriggers, findOrphanedLorebooks, summarizeLoreList, buildShownItemKey, buildLoreEntryUnlockKey, buildPinnedLoreIdentity, hashTextExact } = __require("src/host-adapter.js");
 const { computeLineStarts, offsetToLineNumber, buildTextOutline, sliceTextByLines, sliceTextByChars, sliceTextAroundAnchor } = __require("src/text-edits.js");
 const { summarizeChatVariables, previewRegexApplication, hasCbsSyntax } = __require("src/runtime-tools.js");
 const { getBardWikiApi } = __require("src/m3-actions.js");
@@ -16888,6 +17100,22 @@ function addPendingUnlock(pending, bucket, value, evidenceText = undefined) {
   }
 }
 
+function resolveCharBound(adapter, hint, toolContext, verb) {
+  const rb = toolContext?.requestBinding || null;
+  const eff = rb && typeof adapter?._effectiveReadBinding === 'function'
+    ? adapter._effectiveReadBinding(hint, rb, { isChat: false })
+    : null;
+  return adapter._resolveTargetCharacter(hint, eff, verb);
+}
+
+function resolveChatBound(adapter, hint, toolContext, verb) {
+  const rb = toolContext?.requestBinding || null;
+  const eff = rb && typeof adapter?._effectiveReadBinding === 'function'
+    ? adapter._effectiveReadBinding(hint, rb, { isChat: true })
+    : null;
+  return adapter._resolveTargetChat(hint, eff, verb);
+}
+
 async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
   const rawKind = String(args.kind || '').trim();
   const kind = READ_ITEM_KIND_ALIASES[rawKind.toLowerCase()] || rawKind;
@@ -16906,7 +17134,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     if (!ALLOWED_CHAR_FIELDS.includes(field)) {
       return { ok: false, error: `허용되지 않는 캐릭터 필드입니다: ${field}` };
     }
-    const { char, charIndex, crossCharacter } = await adapter._resolveTargetCharacter(charHint, null, '조회');
+    const { char, charIndex, crossCharacter } = await resolveCharBound(adapter, charHint, toolContext, '조회');
     const raw = field === 'depthPrompt' ? String(char.depth_prompt?.prompt ?? '') : String(char[field] ?? '');
     const win = buildReadWindowPayload(raw, args, 'char_field', maxChars, 'content');
     if (win.isFull) {
@@ -16927,7 +17155,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
   }
 
   if (kind === 'authorNote' || kind === 'chat_note') {
-    const { chat, char, charIndex, chatIndex, crossCharacter, crossChat } = await adapter._resolveTargetChat(chatHint, null, '조회');
+    const { chat, char, charIndex, chatIndex, crossCharacter, crossChat } = await resolveChatBound(adapter, chatHint, toolContext, '조회');
     const rawNote = String(chat.note ?? '');
     const win = buildReadWindowPayload(rawNote, args, 'authorNote', maxChars, 'content');
     if (win.isFull) {
@@ -16950,7 +17178,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
 
   if (kind === 'greeting') {
     const idx = Number.isInteger(args.greetingIndex) ? args.greetingIndex : -1;
-    const { char, charIndex, crossCharacter } = await adapter._resolveTargetCharacter(charHint, null, '조회');
+    const { char, charIndex, crossCharacter } = await resolveCharBound(adapter, charHint, toolContext, '조회');
     if (char.type === 'group') return { ok: false, error: '그룹 채팅에는 첫 메시지 구조가 없습니다.' };
     let raw;
     if (idx === -1) {
@@ -16994,7 +17222,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     let isCurrentOwner = true;
     let pinOwnerMeta = {};
     if (scope === 'chat') {
-      const { chat, char, charIndex, chatIndex, crossCharacter, crossChat } = await adapter._resolveTargetChat(chatHint, null, '조회');
+      const { chat, char, charIndex, chatIndex, crossCharacter, crossChat } = await resolveChatBound(adapter, chatHint, toolContext, '조회');
       list = Array.isArray(chat.localLore) ? chat.localLore : [];
       ownerLabel = `채팅 "${chatName(chat, chatIndex)}"`;
       unlockKeyOpts = { scope: 'chat', charIndex, chatIndex, loreIndex };
@@ -17022,7 +17250,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
         moduleId: mod.id || null,
       };
     } else {
-      const { char, charIndex, crossCharacter } = await adapter._resolveTargetCharacter(charHint, null, '조회');
+      const { char, charIndex, crossCharacter } = await resolveCharBound(adapter, charHint, toolContext, '조회');
       list = Array.isArray(char.globalLore) ? char.globalLore : [];
       ownerLabel = `캐릭터 "${char.name || '무제'}"`;
       unlockKeyOpts = { scope: 'character', charIndex, loreIndex };
@@ -17038,7 +17266,8 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     if (!entry) return { ok: false, error: `${ownerLabel} 로어북 #${loreIndex + 1}을(를) 찾을 수 없습니다. (총 ${list.length}개)` };
     const rawLore = String(entry.content ?? '');
     const win = buildReadWindowPayload(rawLore, args, 'lorebook', maxChars, 'content');
-    const loreUnlockKeys = [buildShownItemKey('lorebook', unlockKeyOpts)];
+    const entryUnlockKey = buildLoreEntryUnlockKey(scope, pinOwnerMeta, entry, rawLore);
+    const loreUnlockKeys = [buildShownItemKey('lorebook', unlockKeyOpts), entryUnlockKey];
     if (isCurrentOwner && scope !== 'module') {
       const shortKey = buildShownItemKey('lorebook', { scope, loreIndex });
       if (!loreUnlockKeys.includes(shortKey)) loreUnlockKeys.push(shortKey);
@@ -17051,6 +17280,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
         pinnedLore: buildPinnedLoreIdentity(entry, loreIndex, list),
         contentHash: hashTextExact(rawLore),
         isFull: Boolean(win.isFull),
+        entryUnlockKey,
         unlockKeys: loreUnlockKeys,
       });
     }
@@ -17095,7 +17325,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
       }
       return { ok: true, kind, scope, moduleIndex: modIdx, name: mod.name, isLua: lua.isLua, hasOtherTriggers: lua.hasOtherTriggers, ...win.fields };
     }
-    const { char, charIndex, crossCharacter } = await adapter._resolveTargetCharacter(charHint, null, '조회');
+    const { char, charIndex, crossCharacter } = await resolveCharBound(adapter, charHint, toolContext, '조회');
     const lua = extractLuaFromTriggers(char.triggerscript);
     const win = buildReadWindowPayload(lua.code, args, 'lua', maxChars, 'code');
     if (win.isFull) {
@@ -17127,7 +17357,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
       list = Array.isArray(mod.regex) ? mod.regex : [];
       unlockKeyOpts = { scope: 'module', moduleIndex: modIdx, regexIndex };
     } else {
-      const { char, charIndex, crossCharacter } = await adapter._resolveTargetCharacter(charHint, null, '조회');
+      const { char, charIndex, crossCharacter } = await resolveCharBound(adapter, charHint, toolContext, '조회');
       list = Array.isArray(char.customscript) ? char.customscript : [];
       unlockKeyOpts = { scope: 'character', charIndex, regexIndex };
       isCurrentOwner = !crossCharacter;
@@ -17211,7 +17441,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
   }
 
   if (kind === 'memory') {
-    const { chat, char, charIndex, chatIndex } = await adapter._resolveTargetChat(chatHint, null, '메모리 조회');
+    const { chat, char, charIndex, chatIndex } = await resolveChatBound(adapter, chatHint, toolContext, '메모리 조회');
     return {
       ok: true,
       kind,
@@ -17238,7 +17468,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
   }
 
   if (kind === 'onboarding') {
-    const { char, charIndex } = await adapter._resolveTargetCharacter(charHint, null, '온보딩 조회');
+    const { char, charIndex } = await resolveCharBound(adapter, charHint, toolContext, '온보딩 조회');
     return {
       ok: true,
       kind,
@@ -17249,7 +17479,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
   }
 
   if (kind === 'group') {
-    const { char, charIndex } = await adapter._resolveTargetCharacter(charHint, null, '그룹챗 조회');
+    const { char, charIndex } = await resolveCharBound(adapter, charHint, toolContext, '그룹챗 조회');
     return {
       ok: true,
       kind,
@@ -17266,7 +17496,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
   }
 
   if (kind === 'chat_folders') {
-    const { char, charIndex } = await adapter._resolveTargetCharacter(charHint, null, '채팅 폴더 조회');
+    const { char, charIndex } = await resolveCharBound(adapter, charHint, toolContext, '채팅 폴더 조회');
     return {
       ok: true,
       kind,
@@ -17357,7 +17587,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
   };
 }
 
-async function runListItems(adapter, args) {
+async function runListItems(adapter, args, toolContext = {}) {
   const rawKind = String(args.kind || '').trim();
   const kind = LIST_ITEM_KIND_ALIASES[rawKind.toLowerCase()] || rawKind;
   const offset = Math.max(0, Number.isInteger(args.offset) ? args.offset : (Number(args.offset) || 0));
@@ -17389,7 +17619,7 @@ async function runListItems(adapter, args) {
     let list = [];
     let ownerMeta = {};
     if (scope === 'chat') {
-      const { chat, char, charIndex, chatIndex } = await adapter._resolveTargetChat(chatHint, null, '목록 조회');
+      const { chat, char, charIndex, chatIndex } = await resolveChatBound(adapter, chatHint, toolContext, '목록 조회');
       list = Array.isArray(chat.localLore) ? chat.localLore : [];
       ownerMeta = { charIndex, charName: char?.name || '(무제)', chatIndex };
     } else if (scope === 'module') {
@@ -17401,7 +17631,7 @@ async function runListItems(adapter, args) {
       list = Array.isArray(mod.lorebook) ? mod.lorebook : [];
       ownerMeta = { moduleIndex: modIdx, moduleName: mod.name || '(무제)' };
     } else {
-      const { char, charIndex } = await adapter._resolveTargetCharacter(charHint, null, '목록 조회');
+      const { char, charIndex } = await resolveCharBound(adapter, charHint, toolContext, '목록 조회');
       list = Array.isArray(char.globalLore) ? char.globalLore : [];
       ownerMeta = { charIndex, charName: char?.name || '(무제)' };
     }
@@ -17424,7 +17654,7 @@ async function runListItems(adapter, args) {
       list = Array.isArray(mod.regex) ? mod.regex : [];
       ownerMeta = { moduleIndex: modIdx, moduleName: mod.name || '(무제)' };
     } else {
-      const { char, charIndex } = await adapter._resolveTargetCharacter(charHint, null, '목록 조회');
+      const { char, charIndex } = await resolveCharBound(adapter, charHint, toolContext, '목록 조회');
       list = Array.isArray(char.customscript) ? char.customscript : [];
       ownerMeta = { charIndex, charName: char?.name || '(무제)' };
     }
@@ -17467,7 +17697,7 @@ async function runListItems(adapter, args) {
   }
 
   if (kind === 'chat') {
-    const { char, charIndex, activeChatIndex, crossCharacter } = await adapter._resolveTargetCharacter(charHint, null, '채팅 목록 조회');
+    const { char, charIndex, activeChatIndex, crossCharacter } = await resolveCharBound(adapter, charHint, toolContext, '채팅 목록 조회');
     const curIdx = !crossCharacter && Number.isInteger(activeChatIndex) ? activeChatIndex : (char.chatPage ?? 0);
     // RisuNest fast path: paginated queryConversations (PluginConversationQuery: { characterId, limit, cursor? })
     if (adapter.hasCapability('risunestQuery') && typeof adapter.api?.queryConversations === 'function' && char?.chaId) {
@@ -17528,14 +17758,14 @@ async function runListItems(adapter, args) {
   };
 }
 
-async function runReadChat(adapter, args) {
+async function runReadChat(adapter, args, toolContext = {}) {
   const chatHint = {
     targetCharIndex: resolveCharIndexArg(args),
     targetChatIndex: resolveChatIndexArg(args),
   };
   let resolved;
   try {
-    resolved = await adapter._resolveTargetChat(chatHint, null, '채팅 조회');
+    resolved = await resolveChatBound(adapter, chatHint, toolContext, '채팅 조회');
   } catch (err) {
     const msg = err?.message || String(err);
     if (/콜드 스토리지/.test(msg)) {
@@ -17653,12 +17883,12 @@ async function runReadChat(adapter, args) {
   };
 }
 
-async function runReadVars(adapter, args) {
+async function runReadVars(adapter, args, toolContext = {}) {
   const chatHint = {
     targetCharIndex: resolveCharIndexArg(args),
     targetChatIndex: resolveChatIndexArg(args),
   };
-  const { chat, char, charIndex, chatIndex } = await adapter._resolveTargetChat(chatHint, null, '채팅 변수 조회');
+  const { chat, char, charIndex, chatIndex } = await resolveChatBound(adapter, chatHint, toolContext, '채팅 변수 조회');
   const summary = summarizeChatVariables(chat);
   let variables = summary.variables;
   if (Array.isArray(args.keys) && args.keys.length > 0) {
@@ -17682,7 +17912,7 @@ async function runTestRegexCbs(adapter, args, toolContext = {}) {
 
   if (!sampleText && args.sampleFromChat !== false) {
     try {
-      const { chat } = await adapter.readActiveChat();
+      const { chat } = await resolveChatBound(adapter, {}, toolContext, '채팅 샘플 조회');
       if (chat && !isColdStoredChat(chat) && Array.isArray(chat.message)) {
         const msgs = chat.message.filter(m => typeof m?.data === 'string' && m.data.trim());
         if (args.regex && typeof args.regex === 'object') {
@@ -17700,7 +17930,9 @@ async function runTestRegexCbs(adapter, args, toolContext = {}) {
           sampleSource = '최근 채팅 마지막 메시지';
         }
       }
-    } catch {}
+    } catch (err) {
+      if (err?.code === 'TARGET_CHANGED') throw err;
+    }
   }
 
   const out = { ok: true, sampleSource, samplePreview: sampleText.slice(0, 500) };
@@ -17741,11 +17973,29 @@ async function runTestRegexCbs(adapter, args, toolContext = {}) {
   return out;
 }
 
-async function runActiveLorebook(adapter) {
+async function runActiveLorebook(adapter, toolContext = {}) {
   if (!adapter.hasCapability('getCurrentLorebookEntries') || typeof adapter.api?.getCurrentLorebookEntries !== 'function') {
     return { ok: false, error: '이 호스트는 getCurrentLorebookEntries API를 지원하지 않습니다.' };
   }
+  const reqBinding = toolContext?.requestBinding || null;
+  const checkScope = reqBinding ? (reqBinding.chatId || Number.isInteger(reqBinding.chatIndex) ? 'chat' : 'character') : 'none';
+  if (reqBinding && typeof adapter.validateRequestBinding === 'function') {
+    const pre = await adapter.validateRequestBinding(reqBinding, checkScope, '활성 로어북 조회');
+    if (!pre?.ok) {
+      const err = new Error(pre?.error || '요청 처리 중 대상이 변경되어 활성 로어북 조회를 중단했습니다.');
+      err.code = 'TARGET_CHANGED';
+      throw err;
+    }
+  }
   const raw = await adapter.api.getCurrentLorebookEntries();
+  if (reqBinding && typeof adapter.validateRequestBinding === 'function') {
+    const post = await adapter.validateRequestBinding(reqBinding, checkScope, '활성 로어북 조회');
+    if (!post?.ok) {
+      const err = new Error(post?.error || '요청 처리 중 대상이 변경되어 활성 로어북 조회를 중단했습니다.');
+      err.code = 'TARGET_CHANGED';
+      throw err;
+    }
+  }
   const list = Array.isArray(raw) ? raw : (Array.isArray(raw?.entries) ? raw.entries : []);
   const entries = list.slice(0, 40).map((e, i) => ({
     index: i,
@@ -17764,7 +18014,7 @@ async function runActiveLorebook(adapter) {
   };
 }
 
-async function runAuditWorkspace(adapter, args) {
+async function runAuditWorkspace(adapter, args, toolContext = {}) {
   const scopeRes = normalizeReadToolScope('audit_workspace', '', args.scope);
   if (!scopeRes.ok) return { ok: false, error: scopeRes.error };
   const scope = scopeRes.scope;
@@ -17786,7 +18036,7 @@ async function runAuditWorkspace(adapter, args) {
 
   if (scope === 'all' || scope === 'character') {
     try {
-      const res = await adapter._resolveTargetCharacter(charHint, null, '진단');
+      const res = await resolveCharBound(adapter, charHint, toolContext, '진단');
       char = res.char;
       const gLore = Array.isArray(char.globalLore) ? char.globalLore : [];
       const orphans = findOrphanedLorebooks(gLore);
@@ -17835,13 +18085,14 @@ async function runAuditWorkspace(adapter, args) {
         pushFinding('warn', 'asset', `캐릭터 에셋 참조`, `등록되지 않은 에셋 참조 의심: ${missingAssets.slice(0, 12).join(', ')}`);
       }
     } catch (err) {
+      if (err?.code === 'TARGET_CHANGED') throw err;
       pushFinding('warn', 'character', '캐릭터', `캐릭터 진단 생략: ${err.message}`);
     }
   }
 
   if (scope === 'all' || scope === 'chat') {
     try {
-      const { chat, chatIndex } = await adapter._resolveTargetChat(chatHint, null, '진단');
+      const { chat, chatIndex } = await resolveChatBound(adapter, chatHint, toolContext, '진단');
       const lLore = Array.isArray(chat.localLore) ? chat.localLore : [];
       const orphans = findOrphanedLorebooks(lLore);
       if (orphans.length > 0) {
@@ -17853,9 +18104,11 @@ async function runAuditWorkspace(adapter, args) {
       });
       const noteErr = checkCbsBalance(chat.note);
       if (noteErr) pushFinding('warn', 'cbs', '작가의 노트', noteErr);
-    } catch {}
+    } catch (err) {
+      if (err?.code === 'TARGET_CHANGED') throw err;
+    }
     try {
-      const { char: c } = await adapter._resolveTargetCharacter(charHint, null, '진단');
+      const { char: c } = await resolveCharBound(adapter, charHint, toolContext, '진단');
       if (Array.isArray(c?.chats) && c.chats.some(ch => ch?.folderId)) {
         const folderIds = new Set((Array.isArray(c.chatFolders) ? c.chatFolders : []).map(f => f?.id).filter(Boolean));
         const orphanChats = c.chats.filter(ch => ch?.folderId && !folderIds.has(ch.folderId));
@@ -17863,7 +18116,9 @@ async function runAuditWorkspace(adapter, args) {
           pushFinding('warn', 'chat_folders', '채팅 폴더 참조', `존재하지 않는 폴더 ID를 가리키는 채팅 ${orphanChats.length}개`);
         }
       }
-    } catch {}
+    } catch (err) {
+      if (err?.code === 'TARGET_CHANGED') throw err;
+    }
   }
 
   if (scope === 'module' || (scope === 'all' && Number.isInteger(args.moduleIndex))) {
@@ -17914,7 +18169,7 @@ async function runAuditWorkspace(adapter, args) {
   };
 }
 
-async function runInspectAssets(adapter, args) {
+async function runInspectAssets(adapter, args, toolContext = {}) {
   const scopeRes = normalizeReadToolScope('inspect_assets', '', args.scope);
   if (!scopeRes.ok) return { ok: false, error: scopeRes.error };
   const scope = scopeRes.scope;
@@ -17937,7 +18192,7 @@ async function runInspectAssets(adapter, args) {
       if (name && assetPath) pathByName.set(name.toLowerCase(), assetPath);
     }
   } else {
-    const { char } = await adapter._resolveTargetCharacter(charHint, null, '에셋 조회');
+    const { char } = await resolveCharBound(adapter, charHint, toolContext, '에셋 조회');
     for (const a of Array.isArray(char.additionalAssets) ? char.additionalAssets : []) {
       if (!Array.isArray(a)) continue;
       const name = String(a[0] || '');
@@ -18380,7 +18635,7 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
   // 1. Active / specified character fields, greetings, lorebooks, Lua, regex
   if (want('fields') || want('lorebook') || want('scripts')) {
     try {
-      const { char, charIndex } = await adapter._resolveTargetCharacter(charHint, null, '검색');
+      const { char, charIndex } = await resolveCharBound(adapter, charHint, toolContext, '검색');
       if (char) {
         activeCharIndex = charIndex;
         if (want('fields')) {
@@ -18427,13 +18682,15 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
           }
         }
       }
-    } catch {}
+    } catch (err) {
+      if (err?.code === 'TARGET_CHANGED') throw err;
+    }
   }
 
   // 2. Active / target chat (author note, chat lorebook, messages)
   if (want('chat') || want('lorebook') || want('fields')) {
     try {
-      const { chat, charIndex, chatIndex } = await adapter._resolveTargetChat(chatHint, null, '검색');
+      const { chat, charIndex, chatIndex } = await resolveChatBound(adapter, chatHint, toolContext, '검색');
       if (chat && !isColdStoredChat(chat)) {
         if ((want('fields') || want('chat')) && typeof chat.note === 'string' && chat.note) {
           addTarget(chat.note, { kind: 'authorNote', scope: 'chat', charIndex, chatIndex, title: `작가의 노트 (${chatName(chat, chatIndex)})` });
@@ -18470,7 +18727,9 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
           }
         }
       }
-    } catch {}
+    } catch (err) {
+      if (err?.code === 'TARGET_CHANGED') throw err;
+    }
   }
 
   // 3. Modules (metadata/fields, lorebook, Lua, regex)
@@ -19013,25 +19272,25 @@ async function executeReadTool(adapter, call, toolContext = {}, unlocks = null, 
         result = await runReadItem(adapter, args, pendingUnlocks, toolContext);
         break;
       case 'list_items':
-        result = await runListItems(adapter, args);
+        result = await runListItems(adapter, args, toolContext);
         break;
       case 'read_chat':
-        result = await runReadChat(adapter, args);
+        result = await runReadChat(adapter, args, toolContext);
         break;
       case 'read_vars':
-        result = await runReadVars(adapter, args);
+        result = await runReadVars(adapter, args, toolContext);
         break;
       case 'test_regex_cbs':
         result = await runTestRegexCbs(adapter, args, toolContext);
         break;
       case 'active_lorebook':
-        result = await runActiveLorebook(adapter);
+        result = await runActiveLorebook(adapter, toolContext);
         break;
       case 'audit_workspace':
-        result = await runAuditWorkspace(adapter, args);
+        result = await runAuditWorkspace(adapter, args, toolContext);
         break;
       case 'inspect_assets':
-        result = await runInspectAssets(adapter, args);
+        result = await runInspectAssets(adapter, args, toolContext);
         break;
       case 'read_fetch_log':
         result = await runReadFetchLog(adapter, args, toolContext);
@@ -19483,10 +19742,12 @@ function inferReadToolBindingScope(toolCalls, requestBinding = null) {
 
     const explicitCharIdx = resolveCharIndexArg(args);
     const explicitChar = explicitCharIdx !== undefined;
-    const explicitChat = resolveChatIndexArg(args) !== undefined;
+    const explicitChatIdx = resolveChatIndexArg(args);
+    const explicitChat = explicitChatIdx !== undefined;
     const targetsDifferentChar = explicitChar &&
-      Number.isInteger(requestBinding.charIndex) &&
-      explicitCharIdx !== requestBinding.charIndex;
+      (!Number.isInteger(requestBinding.charIndex) || explicitCharIdx !== requestBinding.charIndex);
+    const targetsDifferentChat = explicitChat &&
+      (!Number.isInteger(requestBinding.chatIndex) || explicitChatIdx !== requestBinding.chatIndex);
 
     const rawKind = String(args.kind || '').trim();
     let kind = name === 'read_item'
@@ -21012,6 +21273,43 @@ function extractPlanBlocks(rawText) {
   return { textWithoutPlan: keptLines.join('\n'), blocks };
 }
 
+function normalizePlanTarget(rawTarget) {
+  if (rawTarget === undefined || rawTarget === null) {
+    return { ok: true, target: { kind: 'current' } };
+  }
+  if (typeof rawTarget !== 'object' || Array.isArray(rawTarget)) {
+    return { ok: false, error: '계획 target은 객체여야 합니다.' };
+  }
+  if (hasBadKeysDeep(rawTarget)) {
+    return { ok: false, error: '계획 target에 허용되지 않는 키가 포함되어 있습니다.' };
+  }
+  const kind = String(rawTarget.kind || 'current').trim();
+  if (!VALID_PLAN_TARGET_KINDS.has(kind)) {
+    return { ok: false, error: `지원하지 않는 계획 target.kind입니다: ${kind}` };
+  }
+  const out = { ...rawTarget, kind };
+  if (kind === 'lorebook') {
+    const rawScope = rawTarget.scope === undefined || rawTarget.scope === null
+      ? 'character'
+      : String(rawTarget.scope).trim().toLowerCase();
+    const scope = rawScope || 'character';
+    if (scope !== 'character' && scope !== 'chat' && scope !== 'module') {
+      return { ok: false, error: `계획 target(lorebook)에서 지원하지 않는 scope입니다: "${rawTarget.scope}" (허용: character, chat, module)` };
+    }
+    out.scope = scope;
+  } else if (kind === 'lua') {
+    const rawScope = rawTarget.scope === undefined || rawTarget.scope === null
+      ? 'character'
+      : String(rawTarget.scope).trim().toLowerCase();
+    const scope = rawScope || 'character';
+    if (scope !== 'character' && scope !== 'module') {
+      return { ok: false, error: `계획 target(lua)에서 지원하지 않는 scope입니다: "${rawTarget.scope}" (허용: character, module)` };
+    }
+    out.scope = scope;
+  }
+  return { ok: true, target: out };
+}
+
 function normalizePlanPayload(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { ok: false, error: '계획(risuhelper-plan)은 JSON 객체여야 합니다.' };
@@ -21028,12 +21326,10 @@ function normalizePlanPayload(raw) {
     return { ok: false, error: '계획 블록에 비어 있지 않은 goal 설명이 필요합니다.' };
   }
   let target = null;
-  if (raw.target && typeof raw.target === 'object' && !Array.isArray(raw.target)) {
-    const kind = String(raw.target.kind || 'current').trim();
-    if (!VALID_PLAN_TARGET_KINDS.has(kind)) {
-      return { ok: false, error: `지원하지 않는 계획 target.kind입니다: ${kind}` };
-    }
-    target = { ...raw.target, kind };
+  if (raw.target !== undefined && raw.target !== null) {
+    const normTarget = normalizePlanTarget(raw.target);
+    if (!normTarget.ok) return { ok: false, error: normTarget.error };
+    target = normTarget.target;
   }
   const normalizeTasks = (list) => {
     if (!Array.isArray(list)) return [];
@@ -22150,7 +22446,9 @@ function reconcileTrackingStateForMessages(tracking, pinnedCtx, outgoingMessages
     if (!pin || typeof pin !== 'object') return pin;
     if (!pin.isFull) return { ...pin, isFull: false };
     const keys = Array.isArray(pin.unlockKeys) ? pin.unlockKeys : [];
-    const survived = keys.length > 0 && keys.some(k => survivingItems.has(k));
+    const survived = pin.entryUnlockKey
+      ? survivingItems.has(pin.entryUnlockKey)
+      : (keys.length > 0 && keys.some(k => survivingItems.has(k)));
     return survived ? { ...pin, isFull: true } : { ...pin, isFull: false };
   });
 
@@ -22617,6 +22915,7 @@ function buildAutoRepairFollowUpMessage({
   __exports.extractPlanBlocks = extractPlanBlocks;
   __exports.parseToolCalls = parseToolCalls;
   __exports.parsePlanBlocks = parsePlanBlocks;
+  __exports.normalizePlanTarget = normalizePlanTarget;
   __exports.parseProposalPayload = parseProposalPayload;
   __exports.parseAssistantReply = parseAssistantReply;
   __exports.validateProposal = validateProposal;
@@ -28332,10 +28631,10 @@ async function syncModuleEditorDom(rootDoc, { targetKind, fieldKey, loreIndex, r
 
 const { DEFAULT_PIPELINE_LIMITS, DEFAULT_MAX_REQUEST_CHARS } = __require("src/version.js");
 const { splitTextIntoChunks } = __require("src/text-edits.js");
-const { hashTextExact, buildPinnedLoreIdentity } = __require("src/host-adapter.js");
+const { hashTextExact, buildPinnedLoreIdentity, buildLoreEntryUnlockKey } = __require("src/host-adapter.js");
 const { executeReadToolBatch, inferReadToolBindingScope, createReadTrackingState, applyReadBatchToTrackingState } = __require("src/read-tools.js");
 const { loadSkillPack } = __require("src/skills.js");
-const { callRisuModel, parseAssistantReply, parseJsonTolerant, enforceRequestCharBudget, reconcileTrackingStateForMessages } = __require("src/llm.js");
+const { callRisuModel, parseAssistantReply, parseJsonTolerant, normalizePlanTarget, enforceRequestCharBudget, reconcileTrackingStateForMessages } = __require("src/llm.js");
 
 const MAX_ROLLING_SUMMARY_CHARS = 3000;
 const CHUNK_BOUNDARY_TAIL_LINES = 8;
@@ -28531,34 +28830,42 @@ function inferPlanBindingScope(plan, pinnedCtx = {}) {
   const binding = pinnedCtx?.requestBinding || null;
   if (!binding || !plan || typeof plan !== 'object') return 'none';
   if (plan.mode !== 'chunked_rewrite') return 'none';
-  const t = plan.target && typeof plan.target === 'object' ? plan.target : { kind: 'current' };
-  const kind = String(t.kind || 'current');
+  const norm = normalizePlanTarget(plan.target);
   const hasChatPin = Boolean(binding.chatId || Number.isInteger(binding.chatIndex));
+  if (!norm.ok) {
+    // Fail closed on invalid target/scope so switched hosts cannot bypass validation
+    return hasChatPin ? 'chat' : 'character';
+  }
+  const t = norm.target;
+  const kind = t.kind;
   const explicitChar = Number.isInteger(t.charIndex) && t.charIndex >= 0;
   const explicitChat = Number.isInteger(t.chatIndex) && t.chatIndex >= 0;
   const targetsDifferentChar = explicitChar &&
-    Number.isInteger(binding.charIndex) &&
-    t.charIndex !== binding.charIndex;
+    (!Number.isInteger(binding.charIndex) || t.charIndex !== binding.charIndex);
+  const targetsDifferentChat = explicitChat &&
+    (!Number.isInteger(binding.chatIndex) || t.chatIndex !== binding.chatIndex);
 
   if (kind === 'current') {
-    if (binding.crossCharacter || (Number.isInteger(pinnedCtx?.targetCharIndex) && pinnedCtx.targetCharIndex >= 0)) {
+    if (binding.crossCharacter || (Number.isInteger(pinnedCtx?.targetCharIndex) && pinnedCtx.targetCharIndex >= 0 && pinnedCtx.targetCharIndex !== binding.charIndex)) {
       return 'none';
     }
     const pk = String(pinnedCtx?.targetKind || '');
     if (pk === 'config' || pk === 'persona' || pk === 'general' || !pk) return 'none';
     if (pk.startsWith('module_')) return binding.moduleId ? 'module' : 'none';
     if (pk === 'chat_note' || pk === 'chat_input' || pk === 'chat_message' || pk === 'chat_lorebook') {
-      return (binding.crossChat || (Number.isInteger(pinnedCtx?.targetChatIndex) && pinnedCtx.targetChatIndex >= 0))
+      const diffPinnedChat = binding.crossChat ||
+        (Number.isInteger(pinnedCtx?.targetChatIndex) && pinnedCtx.targetChatIndex >= 0 && pinnedCtx.targetChatIndex !== binding.chatIndex);
+      return diffPinnedChat
         ? 'character'
         : (hasChatPin ? 'chat' : 'character');
     }
     return 'character';
   }
   if (kind === 'persona') return 'none';
-  if ((kind === 'lorebook' || kind === 'lua') && String(t.scope || '').toLowerCase() === 'module') {
+  if ((kind === 'lorebook' || kind === 'lua') && t.scope === 'module') {
     return binding.moduleId ? 'module' : 'none';
   }
-  if (kind === 'authorNote' || kind === 'chat_note' || (kind === 'lorebook' && String(t.scope || '').toLowerCase() === 'chat')) {
+  if (kind === 'authorNote' || kind === 'chat_note' || (kind === 'lorebook' && t.scope === 'chat')) {
     if (targetsDifferentChar) return 'none';
     if (explicitChat) return explicitChar ? 'none' : 'character';
     return hasChatPin ? 'chat' : 'character';
@@ -28574,8 +28881,11 @@ function inferPlanBindingScope(plan, pinnedCtx = {}) {
  *   - `buildProposal(nextText, { partialEdits?, titleSuffix? })`: constructs the atomic proposal
  */
 async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, goal = '', readLorePins = []) {
-  const t = planTarget && typeof planTarget === 'object' ? planTarget : { kind: 'current' };
-  const kind = t.kind || 'current';
+  const norm = normalizePlanTarget(planTarget);
+  if (!norm.ok) return { ok: false, error: norm.error };
+  const t = norm.target;
+  const kind = t.kind;
+  const reqBinding = pinnedCtx?.requestBinding || null;
 
   const makeDesc = async (snapTarget, kindType, meta) => {
     let snap;
@@ -28597,7 +28907,7 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
         meta.loreIndex,
         loreHintProposal,
         pinnedCtx,
-        pinnedCtx?.requestBinding || null,
+        reqBinding,
         readLorePins
       );
       if (inFlight.used && !inFlight.ok) {
@@ -28633,10 +28943,10 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
     }
 
     if (!snap) {
-      snap = await adapter.readTargetSnapshot(snapTarget);
+      snap = await adapter.readTargetSnapshot(snapTarget, reqBinding ? { requestBinding: reqBinding } : {});
     }
     if (!snap.ok) {
-      return { ok: false, error: snap.reason || '대상 원문을 읽을 수 없습니다.' };
+      return { ok: false, ...(snap.code ? { code: snap.code } : {}), error: snap.reason || '대상 원문을 읽을 수 없습니다.' };
     }
     const beforeText = String(snap.content ?? '');
     if (!beforeText) {
@@ -28648,6 +28958,15 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
     const charIndex = snap.hostBinding?.charIndex ?? resolvedMeta.charIndex;
     const chatIndex = snap.hostBinding?.chatIndex ?? resolvedMeta.chatIndex;
 
+    // If a same-index chat/char target was re-located by chatId (e.g., [A1,A0] reorder while A0 stayed active),
+    // align resolvedMeta so proposals emit the true resolved index instead of the stale pre-reorder index!
+    if (Number.isInteger(snap.hostBinding?.chatIndex)) {
+      resolvedMeta.chatIndex = crossChat ? snap.hostBinding.chatIndex : undefined;
+    }
+    if (Number.isInteger(snap.hostBinding?.charIndex)) {
+      resolvedMeta.charIndex = crossChar ? snap.hostBinding.charIndex : undefined;
+    }
+
     const itemKeys = adapter._candidateItemKeys(kindType, {
       ...resolvedMeta,
       charIndex,
@@ -28655,8 +28974,12 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
       crossCharacter: crossChar,
       crossChat,
     });
+    if (kindType === 'lorebook' && snap.entry) {
+      const entryKey = buildLoreEntryUnlockKey(resolvedMeta.scope || 'character', snap.hostBinding, snap.entry, beforeText);
+      if (!itemKeys.includes(entryKey)) itemKeys.push(entryKey);
+    }
 
-    const buildProposal = (nextText, { partialEdits = null, titleSuffix = '' } = {}) => {
+    const buildProposal = (nextText, { partialEdits = null, titleSuffix = '', personaIndexOverride = undefined } = {}) => {
       const title = `${goal || snap.label}${titleSuffix}`;
       if (kindType === 'lorebook') {
         const base = {
@@ -28700,10 +29023,13 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
         return partialEdits ? { ...base, edits: partialEdits } : { ...base, content: nextText };
       }
       if (kindType === 'persona') {
+        const pIdx = Number.isInteger(personaIndexOverride)
+          ? personaIndexOverride
+          : (snap.target?.personaIndex ?? resolvedMeta.personaIndex);
         const base = {
           action: 'update_persona',
           title,
-          personaIndex: snap.target?.personaIndex ?? resolvedMeta.personaIndex,
+          personaIndex: pIdx,
         };
         return partialEdits ? { ...base, edits: partialEdits } : { ...base, personaPrompt: nextText };
       }
@@ -28712,6 +29038,7 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
         : { action: 'replace_text', title, content: nextText };
     };
 
+    const sourceHash = hashTextExact(beforeText);
     const lorePin = (kindType === 'lorebook' && snap.hostBinding?.pinnedLore)
       ? {
           targetKind: snap.target?.targetKind || (resolvedMeta.scope === 'chat' ? 'chat_lorebook' : resolvedMeta.scope === 'module' ? 'module_lorebook' : 'char_lorebook'),
@@ -28724,7 +29051,7 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
           moduleIndex: snap.hostBinding.moduleIndex,
           moduleId: snap.hostBinding.moduleId ?? null,
           pinnedLore: snap.hostBinding.pinnedLore,
-          contentHash: hashTextExact(beforeText),
+          contentHash: sourceHash,
           isFull: true,
           priority: true,
           source: 'chunked_rewrite',
@@ -28734,9 +29061,14 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
 
     return {
       ok: true,
+      kindType,
       beforeText,
+      sourceHash,
       label: snap.label,
       snapTarget: snap.target,
+      sourceHostBinding: snap.hostBinding || null,
+      personaId: kindType === 'persona' && snap.entry?.id ? String(snap.entry.id) : null,
+      personaIndex: kindType === 'persona' ? (snap.target?.personaIndex ?? resolvedMeta.personaIndex ?? null) : null,
       itemKeys,
       lorePin,
       buildProposal,
@@ -29339,11 +29671,81 @@ async function runStagedPipeline({
     const chunkLorePins = targetInfo?.lorePin
       ? [...tracking.readLorePins, targetInfo.lorePin]
       : [...tracking.readLorePins];
+
+    // Verify source identity & contentHash for ALL non-lorebook chunked_rewrite targets BEFORE granting verifiedRewriteKeys!
+    let verifiedChunkSourceOk = true;
+    let verifiedPersonaIndex;
+    if (completedOutputs.length > 0 && targetInfo && targetInfo.kindType !== 'lorebook') {
+      const reqB = livePinnedCtx?.requestBinding || null;
+      if (targetInfo.kindType === 'persona') {
+        const { personas, permissionDenied } = await adapter.readPersonas();
+        if (permissionDenied) {
+          verifiedChunkSourceOk = false;
+          abortedError = '분할 개편 완료 시점에 페르소나 DB 읽기 권한이 없어 적용 제안을 중단했습니다.';
+          partial = true;
+        } else if (targetInfo.personaId) {
+          const hits = [];
+          for (let pi = 0; pi < personas.length; pi++) {
+            if (personas[pi] && String(personas[pi].id || '') === targetInfo.personaId) hits.push(pi);
+          }
+          if (hits.length !== 1) {
+            verifiedChunkSourceOk = false;
+            abortedError = '분할 개편 진행 중 대상 페르소나가 삭제되었거나 중복되어 적용 제안을 중단했습니다.';
+            partial = true;
+          } else {
+            const liveP = personas[hits[0]];
+            if (hashTextExact(liveP.personaPrompt ?? '') !== targetInfo.sourceHash) {
+              verifiedChunkSourceOk = false;
+              abortedError = '분할 개편 진행 중 페르소나 원문이 직접 변경되어 덮어쓰기를 중단했습니다. 변경된 원문을 다시 확인한 뒤 요청해 주세요.';
+              partial = true;
+            } else {
+              verifiedPersonaIndex = hits[0];
+              const liveKey = adapter._candidateItemKeys('persona', { personaIndex: hits[0] });
+              for (const k of liveKey) {
+                if (!targetInfo.itemKeys.includes(k)) targetInfo.itemKeys.push(k);
+              }
+            }
+          }
+        } else {
+          const pIdx = targetInfo.personaIndex;
+          const liveP = Number.isInteger(pIdx) ? personas[pIdx] : null;
+          if (!liveP || liveP.id || hashTextExact(liveP.personaPrompt ?? '') !== targetInfo.sourceHash) {
+            verifiedChunkSourceOk = false;
+            abortedError = '분할 개편 진행 중 페르소나 목록이나 원문이 변경되어 덮어쓰기를 중단했습니다. 변경된 원문을 다시 확인한 뒤 요청해 주세요.';
+            partial = true;
+          }
+        }
+      } else if (targetInfo.snapTarget) {
+        const liveSnap = await adapter.readTargetSnapshot(
+          targetInfo.snapTarget,
+          reqB ? { requestBinding: reqB } : {}
+        );
+        if (!liveSnap.ok) {
+          verifiedChunkSourceOk = false;
+          abortedError = liveSnap.reason || '분할 개편 진행 중 대상이 변경되어 적용 제안을 중단했습니다.';
+          partial = true;
+        } else if (hashTextExact(liveSnap.content ?? '') !== targetInfo.sourceHash) {
+          verifiedChunkSourceOk = false;
+          abortedError = '분할 개편 진행 중 원문이 직접 변경되거나 항목 순서가 바뀌어 덮어쓰기를 중단했습니다. 변경된 원문을 다시 확인한 뒤 요청해 주세요.';
+          partial = true;
+        }
+      }
+    }
+
     const chunkPreviewOpts = {
       ...(livePinnedCtx?.requestBinding ? { requestBinding: livePinnedCtx.requestBinding } : {}),
       ...(chunkLorePins.length > 0 ? { readLorePins: chunkLorePins } : {}),
+      ...(targetInfo && targetInfo.kindType !== 'lorebook'
+        ? {
+            expectedChunkSource: {
+              kindType: targetInfo.kindType,
+              sourceHash: targetInfo.sourceHash,
+              personaId: targetInfo.personaId || null,
+            },
+          }
+        : {}),
     };
-    if (completedOutputs.length === chunks.length && chunks.length > 0) {
+    if (verifiedChunkSourceOk && completedOutputs.length === chunks.length && chunks.length > 0) {
       // Full 100% coverage verified -> register internal verifiedRewriteKeys and emit 1 atomic full proposal!
       const stitched = stitchChunks(chunks, completedOutputs);
       for (const k of targetInfo.itemKeys || []) {
@@ -29351,14 +29753,14 @@ async function runStagedPipeline({
           livePinnedCtx.verifiedRewriteKeys.push(k);
         }
       }
-      const proposal = targetInfo.buildProposal(stitched);
+      const proposal = targetInfo.buildProposal(stitched, { personaIndexOverride: verifiedPersonaIndex });
       const preview = await adapter.previewProposal(
         proposal,
         livePinnedCtx,
         chunkPreviewOpts
       );
       previewedProposals.push({ proposal, preview, readLorePins: chunkLorePins });
-    } else if (completedOutputs.length > 0) {
+    } else if (verifiedChunkSourceOk && completedOutputs.length > 0) {
       // Partial checkpoint preservation: emit a safe lineRange-scoped partial edit for ONLY completed chunks 1..k!
       partial = true;
       const doneChunks = chunks.slice(0, completedOutputs.length);
@@ -29372,6 +29774,7 @@ async function runStagedPipeline({
           lineRange: [1, lastDone.endLine],
         }],
         titleSuffix: ` (부분 완료 ${completedOutputs.length}/${chunks.length}구간)`,
+        personaIndexOverride: verifiedPersonaIndex,
       });
       const preview = await adapter.previewProposal(
         partialProp,
@@ -35284,7 +35687,7 @@ class CompletionNotifier {
 const { VERSION, STORAGE_KEY, PRESET_STORAGE_KEY, UNDO_STORAGE_KEY, CONVERSATIONS_STORAGE_KEY, DEFAULT_MAX_CONTENT_CHARS, MAX_CONTENT_CHAR_OPTIONS, LARGE_TARGET_OUTLINE_THRESHOLD, DEFAULT_MAX_REQUEST_CHARS, MAX_REQUEST_CHAR_OPTIONS, MAX_USER_INPUT_CHARS, MAX_ASSISTANT_RESPONSE_CHARS, DEFAULT_PIPELINE_LIMITS, DEFAULT_AUTO_COMPACT, DEFAULT_COMPACT_THRESHOLD_CHARS, COMPACT_THRESHOLD_CHAR_OPTIONS, DEFAULT_COMPACT_THRESHOLD_MESSAGES, DEFAULT_COMPACT_KEEP_RECENT, CHAR_FIELD_META, MODULE_FIELD_META, CONFIG_FIELD_META, SCREEN_LABELS } = __require("src/version.js");
 const { STYLES } = __require("src/style.js");
 const { FocusTracker, normalizeChipPos, normalizeQuickWidgetPos, clampQuickWidgetRect, MIN_DOCK_VIEWPORT_PX } = __require("src/focus-detector.js");
-const { HostAdapter, resolveModuleIndex, summarizeLoreList, buildShownItemKey } = __require("src/host-adapter.js");
+const { HostAdapter, resolveModuleIndex, summarizeLoreList, buildShownItemKey, buildLoreEntryUnlockKey } = __require("src/host-adapter.js");
 const { callRisuModel, buildConversationMessages, reconcileFullTextUnlocks, parseAssistantReply, findUnknownProposalKeys, DELETE_ACTIONS, requiresConfirmation } = __require("src/llm.js");
 const { DEFAULT_AGENT_CALLS, runAgentLoop, continueAgentLoop, normalizeMaxCalls } = __require("src/agent-loop.js");
 const { executeReadTool } = __require("src/read-tools.js");
@@ -37528,14 +37931,23 @@ class RisuHelperApp {
         } else if (st?.targetKind === 'char_lorebook' && Number.isInteger(st.loreIndex)) {
           if (!st.fieldKey || st.fieldKey === 'content') {
             addActiveItem(buildShownItemKey('lorebook', { scope: 'character', loreIndex: st.loreIndex }));
+            if (snap.entry) {
+              addActiveItem(buildLoreEntryUnlockKey('character', snap.hostBinding, snap.entry, snapText));
+            }
           }
         } else if (st?.targetKind === 'chat_lorebook' && Number.isInteger(st.loreIndex)) {
           if (!st.fieldKey || st.fieldKey === 'content') {
             addActiveItem(buildShownItemKey('lorebook', { scope: 'chat', loreIndex: st.loreIndex }));
+            if (snap.entry) {
+              addActiveItem(buildLoreEntryUnlockKey('chat', snap.hostBinding, snap.entry, snapText));
+            }
           }
         } else if (st?.targetKind === 'module_lorebook' && Number.isInteger(st.loreIndex)) {
           if (!st.fieldKey || st.fieldKey === 'content') {
             addActiveItem(buildShownItemKey('lorebook', { scope: 'module', moduleIndex: st.moduleIndex, loreIndex: st.loreIndex }));
+            if (snap.entry) {
+              addActiveItem(buildLoreEntryUnlockKey('module', snap.hostBinding, snap.entry, snapText));
+            }
           }
         } else if (st?.targetKind === 'char_lua') {
           addActiveItem(buildShownItemKey('lua', { scope: 'character' }));
@@ -39224,6 +39636,13 @@ class RisuHelperApp {
           }
         );
         if (nextPreview?.code === 'TARGET_CHANGED' || (expectedBinding && nextPreview?.hostBinding && !this._isSameHostBinding(expectedBinding, nextPreview.hostBinding))) {
+          sibling.preview = {
+            ...(nextPreview || {}),
+            ok: false,
+            code: 'TARGET_CHANGED',
+            repreviewable: false,
+            error: nextPreview?.error || '대상 항목이 변경되어 미리보기를 중단했습니다. 다시 요청해 주세요.',
+          };
           continue;
         }
         sibling.preview = nextPreview;
