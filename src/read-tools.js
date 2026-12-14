@@ -18,6 +18,7 @@ import {
   buildPinnedLoreIdentity,
   buildPinnedPersonaIdentity,
   buildPinnedRegexIdentity,
+  sameItemPinEntry,
   hashTextExact,
 } from './host-adapter.js';
 import {
@@ -893,6 +894,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
           kind: 'persona',
           originalIndex: idx,
           personaId: p.id || null,
+          selectedAtCapture: idx === selectedPersona,
           pinnedPersona,
           contentHash: hashTextExact(rawPrompt),
           isFull: win.isFull,
@@ -2962,7 +2964,7 @@ async function executeReadToolBatch(adapter, calls = [], toolContext = {}) {
     itemsShownFull: [...unlocks.itemsShownFull],
     unlockEvidence: unlocks.evidence,
     loreReadPins: unlocks.lorePins,
-    itemReadPins: unlocks.itemPins.slice(-48),
+    itemReadPins: mergeReadItemPins([], unlocks.itemPins, { maxPins: 256 }),
     droppedCount: Math.max(0, (Array.isArray(calls) ? calls.length : 0) - limited.length),
   };
 }
@@ -3131,6 +3133,133 @@ function applyLoreReadPins(existingPins, incomingPins, itemsShownFullSet, unlock
   return nextPins.slice(-32);
 }
 
+const MAX_READ_ITEM_PINS = 256;
+
+function sameItemPinSlot(a, b) {
+  if (!a || !b || a.truncatedOverflow || b.truncatedOverflow) return false;
+  if (a.kind !== b.kind) return false;
+  if (a.originalIndex !== b.originalIndex) return false;
+  if (a.kind === 'regex') {
+    if (a.targetKind !== b.targetKind) return false;
+    if (a.scope === 'module' || b.scope === 'module') {
+      if (Number.isInteger(a.moduleIndex) && Number.isInteger(b.moduleIndex) && a.moduleIndex !== b.moduleIndex) return false;
+    } else if (Number.isInteger(a.charIndex) && Number.isInteger(b.charIndex) && a.charIndex !== b.charIndex) {
+      return false;
+    }
+  }
+  if (a.kind === 'greeting') {
+    if (Number.isInteger(a.charIndex) && Number.isInteger(b.charIndex) && a.charIndex !== b.charIndex) return false;
+  }
+  return true;
+}
+
+function focusPinForSlot(requestBinding, samplePin) {
+  if (!requestBinding || typeof requestBinding !== 'object' || !samplePin) return null;
+  if (samplePin.kind === 'persona' && (requestBinding.personaId || requestBinding.pinnedPersona)) {
+    if (requestBinding.personaIndex === samplePin.originalIndex) {
+      return {
+        kind: 'persona',
+        originalIndex: requestBinding.personaIndex,
+        personaId: requestBinding.personaId || null,
+        pinnedPersona: requestBinding.pinnedPersona || null,
+        contentHash: requestBinding.personaPromptHash || null,
+      };
+    }
+  }
+  if (samplePin.kind === 'greeting' && requestBinding.greetingContentHash && requestBinding.greetingIndex === samplePin.originalIndex) {
+    if (!Number.isInteger(samplePin.charIndex) || !Number.isInteger(requestBinding.charIndex) || samplePin.charIndex === requestBinding.charIndex) {
+      return {
+        kind: 'greeting',
+        originalIndex: requestBinding.greetingIndex,
+        charIndex: requestBinding.charIndex,
+        charId: requestBinding.charId || null,
+        contentHash: requestBinding.greetingContentHash,
+      };
+    }
+  }
+  if (samplePin.kind === 'regex' && requestBinding.pinnedRegex && requestBinding.pinnedRegexKind === samplePin.targetKind) {
+    if (requestBinding.pinnedRegex.originalIndex === samplePin.originalIndex) {
+      return {
+        kind: 'regex',
+        targetKind: samplePin.targetKind,
+        scope: samplePin.scope,
+        originalIndex: samplePin.originalIndex,
+        moduleId: requestBinding.moduleId || null,
+        charId: requestBinding.charId || null,
+        pinnedRegex: requestBinding.pinnedRegex,
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Merges incoming item pins (`persona`, `greeting`, `regex`) into existing pins while:
+ *  - deduplicating identical slot pins (zero bloat),
+ *  - flagging `conflictWithPrior: true` whenever the same slot changes identity vs an earlier
+ *    pin OR the request focus pin (failing closed with TARGET_CHANGED), and
+ *  - recording `{ kind, truncatedOverflow: true }` if the cap is ever exceeded so evicted slots
+ *    NEVER silently fall back to unpinned raw index edits!
+ */
+function mergeReadItemPins(existingPins, incomingPins, { maxPins = MAX_READ_ITEM_PINS, requestBinding = null } = {}) {
+  const out = [];
+  const overflowKinds = new Set();
+  const priorOverflowKinds = new Set();
+
+  const ingest = (rawPin, isIncoming) => {
+    if (!rawPin || typeof rawPin !== 'object') return;
+    if (rawPin.truncatedOverflow) {
+      if (rawPin.kind) {
+        overflowKinds.add(rawPin.kind);
+        if (!isIncoming) priorOverflowKinds.add(rawPin.kind);
+      }
+      return;
+    }
+    const np = { ...rawPin };
+    const focusMatch = focusPinForSlot(requestBinding, np);
+    if (focusMatch && !sameItemPinEntry(focusMatch, np)) {
+      np.conflictWithPrior = true;
+    }
+    const sameSlotPrev = out.filter(ep => sameItemPinSlot(ep, np));
+    if (isIncoming && sameSlotPrev.length === 0 && priorOverflowKinds.has(np.kind)) {
+      // Earlier turn overflowed this kind: this slot may have been evicted, so never allow
+      // a fresh incoming pin to silently overwrite an unknown prior identity!
+      np.conflictWithPrior = true;
+      np.truncatedOverflow = true;
+    }
+    if (sameSlotPrev.length > 0) {
+      const exactIdx = out.findIndex(ep => sameItemPinSlot(ep, np) && !ep.conflictWithPrior && sameItemPinEntry(ep, np));
+      const hasConflictPrev = sameSlotPrev.some(ep => ep.conflictWithPrior || !sameItemPinEntry(ep, np));
+      if (exactIdx !== -1 && !hasConflictPrev && !np.conflictWithPrior) {
+        if (np.isFull && !out[exactIdx].isFull) out[exactIdx] = { ...out[exactIdx], isFull: true };
+        if (np.selectedAtCapture && !out[exactIdx].selectedAtCapture) out[exactIdx] = { ...out[exactIdx], selectedAtCapture: true };
+        return;
+      }
+      if (hasConflictPrev) {
+        np.conflictWithPrior = true;
+      }
+    }
+    out.push(np);
+  };
+
+  for (const ep of Array.isArray(existingPins) ? existingPins : []) ingest(ep, false);
+  for (const np of Array.isArray(incomingPins) ? incomingPins : []) ingest(np, true);
+
+  let normal = out.filter(p => !p.conflictWithPrior);
+  const conflicts = out.filter(p => p.conflictWithPrior);
+  const normalBudget = Math.max(0, maxPins - conflicts.length);
+  if (normal.length > normalBudget) {
+    const dropped = normal.slice(0, normal.length - normalBudget);
+    for (const d of dropped) {
+      if (d?.kind) overflowKinds.add(d.kind);
+    }
+    normal = normal.slice(normal.length - normalBudget);
+  }
+
+  const sentinels = [...overflowKinds].map(kind => ({ kind, truncatedOverflow: true }));
+  return [...sentinels, ...normal, ...conflicts];
+}
+
 /**
  * Shared read-permission & lore-pin state used by BOTH `runAgentLoop` and `runStagedPipeline`
  * so full-text unlocks, post-clipping revocations, and in-flight lore pins behave identically everywhere.
@@ -3143,7 +3272,10 @@ function createReadTrackingState({
   loadedSkillIds = null,
 } = {}) {
   const pins = Array.isArray(readLorePins) ? readLorePins.map(p => ({ ...p })) : [];
-  const itemPins = Array.isArray(readItemPins) ? readItemPins.map(p => ({ ...p })) : [];
+  const itemPins = mergeReadItemPins([], readItemPins, {
+    maxPins: MAX_READ_ITEM_PINS,
+    requestBinding: pinnedCtx?.requestBinding || null,
+  });
   const toolAcquiredItems = new Set();
   for (const p of pins) {
     for (const k of p?.unlockKeys || []) toolAcquiredItems.add(String(k));
@@ -3216,13 +3348,10 @@ function applyReadBatchToTrackingState(tracking, batch, pinnedCtx = null) {
   }
   const incomingItemPins = Array.isArray(batch.itemReadPins) ? batch.itemReadPins : [];
   if (incomingItemPins.length > 0) {
-    if (!Array.isArray(tracking.readItemPins)) tracking.readItemPins = [];
-    for (const ip of incomingItemPins) {
-      if (ip && typeof ip === 'object') tracking.readItemPins.push({ ...ip });
-    }
-    if (tracking.readItemPins.length > 48) {
-      tracking.readItemPins = tracking.readItemPins.slice(-48);
-    }
+    tracking.readItemPins = mergeReadItemPins(tracking.readItemPins, incomingItemPins, {
+      maxPins: MAX_READ_ITEM_PINS,
+      requestBinding: pinnedCtx?.requestBinding || null,
+    });
   }
   if (pinnedCtx && typeof pinnedCtx === 'object') {
     pinnedCtx.fieldsShownFull = [...tracking.fieldsShownFull];
@@ -3379,6 +3508,7 @@ export {
   mergeUnlockEvidence,
   sameLorePinIdentity,
   applyLoreReadPins,
+  mergeReadItemPins,
   createReadTrackingState,
   applyReadBatchToTrackingState,
 };

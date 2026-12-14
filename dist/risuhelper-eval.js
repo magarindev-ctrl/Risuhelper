@@ -9261,13 +9261,44 @@ function buildContentBoundUnlockKey(kind, opts = {}, contentText = '') {
       : `idx:${Number.isInteger(opts?.regexIndex) ? opts.regexIndex : 0}`;
     return `bound:regex:${sc}:${ownerTag}:${fpTag}:${hash}`;
   }
+  if (kind === 'chat_message') {
+    const chatTag = opts?.chatId || (opts?.chatIndex ?? '0');
+    const msgTag = opts?.messageId ? `id:${String(opts.messageId)}` : `idx:${Number.isInteger(opts?.messageIndex) ? opts.messageIndex : 0}`;
+    return `bound:chat_message:${charTag}:${chatTag}:${msgTag}:${hash}`;
+  }
   return '';
+}
+
+function buildChatFingerprint(chat, index = 0) {
+  if (!chat || typeof chat !== 'object') return null;
+  const msgs = Array.isArray(chat.message) ? chat.message : [];
+  const firstData = msgs.length > 0 ? String(msgs[0]?.data ?? '') : '';
+  const lastData = msgs.length > 0 ? String(msgs[msgs.length - 1]?.data ?? '') : '';
+  return {
+    name: String(chat.name ?? '').trim() || `채팅 ${index + 1}`,
+    messageCount: msgs.length,
+    noteHash: hashTextExact(String(chat.note ?? '')),
+    firstMsgHash: msgs.length > 0 ? hashTextExact(firstData) : '',
+    lastMsgHash: msgs.length > 0 ? hashTextExact(lastData) : '',
+  };
+}
+
+function matchesChatFingerprint(chat, fp, index = 0) {
+  if (!chat || !fp) return false;
+  const cur = buildChatFingerprint(chat, index);
+  return (
+    cur.name === fp.name &&
+    cur.messageCount === fp.messageCount &&
+    cur.noteHash === fp.noteHash &&
+    cur.firstMsgHash === fp.firstMsgHash &&
+    cur.lastMsgHash === fp.lastMsgHash
+  );
 }
 
 function personaEditFingerprint(entry) {
   return {
     name: String(entry?.name ?? ''),
-    note: String(entry?.note ?? ''),
+    noteHash: hashTextExact(String(entry?.note ?? '')),
     largePortrait: Boolean(entry?.largePortrait),
     promptHash: hashTextExact(String(entry?.personaPrompt ?? '')),
   };
@@ -9276,9 +9307,12 @@ function personaEditFingerprint(entry) {
 function matchesPersonaEditIdentity(entry, fp) {
   if (!entry || typeof entry !== 'object' || !fp) return false;
   if (entry.id) return false;
+  const noteOk = fp.noteHash !== undefined
+    ? hashTextExact(String(entry.note ?? '')) === fp.noteHash
+    : String(entry.note ?? '') === String(fp.note ?? '');
   return (
     String(entry.name ?? '') === fp.name &&
-    String(entry.note ?? '') === fp.note &&
+    noteOk &&
     Boolean(entry.largePortrait) === fp.largePortrait &&
     hashTextExact(String(entry.personaPrompt ?? '')) === fp.promptHash
   );
@@ -9327,9 +9361,11 @@ function sameItemPinEntry(a, b) {
     if (idA || idB) return Boolean(idA && idB && idA === idB);
     const fa = a.pinnedPersona?.fingerprint || {};
     const fb = b.pinnedPersona?.fingerprint || {};
+    const noteA = fa.noteHash !== undefined ? fa.noteHash : hashTextExact(String(fa.note ?? ''));
+    const noteB = fb.noteHash !== undefined ? fb.noteHash : hashTextExact(String(fb.note ?? ''));
     return (
       fa.name === fb.name &&
-      fa.note === fb.note &&
+      noteA === noteB &&
       fa.largePortrait === fb.largePortrait &&
       fa.promptHash === fb.promptHash
     );
@@ -9344,13 +9380,17 @@ function sameItemPinEntry(a, b) {
     if ((a.charId || b.charId) && a.charId !== b.charId) return false;
     const fa = a.pinnedRegex?.fingerprint || {};
     const fb = b.pinnedRegex?.fingerprint || {};
+    const inA = fa.inHash !== undefined ? fa.inHash : hashTextExact(String(fa.in ?? ''));
+    const inB = fb.inHash !== undefined ? fb.inHash : hashTextExact(String(fb.in ?? ''));
+    const outA = fa.outHash !== undefined ? fa.outHash : hashTextExact(String(fa.out ?? ''));
+    const outB = fb.outHash !== undefined ? fb.outHash : hashTextExact(String(fb.out ?? ''));
     return (
       fa.comment === fb.comment &&
       fa.type === fb.type &&
-      fa.in === fb.in &&
+      inA === inB &&
       fa.flag === fb.flag &&
       fa.ableFlag === fb.ableFlag &&
-      fa.outHash === fb.outHash
+      outA === outB
     );
   }
   return false;
@@ -9691,24 +9731,39 @@ function resolvePinnedLoreDeleteIndex(list, rawIndex, deleteLore, itemLabel) {
   return resolvePinnedDeleteIndex(arr, rawIndex, deleteLore, matchesLoreFingerprint, itemLabel);
 }
 
-function regexDeleteFingerprint(entry) {
+function regexDeleteFingerprint(entry, list = null) {
   if (!entry || typeof entry !== 'object') return null;
-  return {
+  const fp = {
     comment: String(entry.comment ?? ''),
-    in: String(entry.in ?? ''),
-    out: String(entry.out ?? ''),
+    inHash: hashTextExact(String(entry.in ?? '')),
+    outHash: hashTextExact(String(entry.out ?? '')),
     type: String(entry.type || 'editdisplay'),
     flag: String(entry.flag ?? ''),
     ableFlag: Boolean(entry.ableFlag),
   };
+  if (Array.isArray(list)) {
+    let count = 0;
+    for (let i = 0; i < list.length; i++) {
+      if (matchesRegexFingerprint(list[i], fp)) count++;
+      if (count > 1) break;
+    }
+    fp.exactUniqueAtCapture = count === 1;
+  }
+  return fp;
 }
 
 function matchesRegexFingerprint(entry, fp) {
   if (!entry || typeof entry !== 'object' || !fp) return false;
+  const inOk = fp.inHash !== undefined
+    ? hashTextExact(String(entry.in ?? '')) === fp.inHash
+    : String(entry.in ?? '') === String(fp.in ?? '');
+  const outOk = fp.outHash !== undefined
+    ? hashTextExact(String(entry.out ?? '')) === fp.outHash
+    : String(entry.out ?? '') === String(fp.out ?? '');
   return (
     String(entry.comment ?? '') === fp.comment &&
-    String(entry.in ?? '') === fp.in &&
-    String(entry.out ?? '') === fp.out &&
+    inOk &&
+    outOk &&
     String(entry.type || 'editdisplay') === fp.type &&
     String(entry.flag ?? '') === fp.flag &&
     Boolean(entry.ableFlag) === fp.ableFlag
@@ -9765,28 +9820,52 @@ function resolvePinnedRegexIndex(list, rawIndex, pinnedRegex, { actionVerb = '�
   };
 }
 
-function personaDeleteFingerprint(entry) {
+function personaDeleteFingerprint(entry, list = null) {
   if (!entry || typeof entry !== 'object') return null;
-  return {
+  const fp = {
+    hasId: Boolean(entry.id),
+    id: entry.id ? String(entry.id) : null,
     name: String(entry.name ?? ''),
-    note: String(entry.note ?? ''),
-    personaPrompt: String(entry.personaPrompt ?? ''),
+    noteHash: hashTextExact(String(entry.note ?? '')),
+    promptHash: hashTextExact(String(entry.personaPrompt ?? '')),
+    largePortrait: Boolean(entry.largePortrait),
   };
+  if (Array.isArray(list)) {
+    let count = 0;
+    for (let i = 0; i < list.length; i++) {
+      if (matchesPersonaFingerprint(list[i], fp)) count++;
+      if (count > 1) break;
+    }
+    fp.exactUniqueAtCapture = count === 1;
+  }
+  return fp;
 }
 
 function matchesPersonaFingerprint(entry, fp) {
   if (!entry || typeof entry !== 'object' || !fp) return false;
+  if (fp.hasId === false && entry.id) return false;
+  if (fp.hasId === true && String(entry.id || '') !== String(fp.id || '')) return false;
+  const noteOk = fp.noteHash !== undefined
+    ? hashTextExact(String(entry.note ?? '')) === fp.noteHash
+    : String(entry.note ?? '') === String(fp.note ?? '');
+  const promptOk = fp.promptHash !== undefined
+    ? hashTextExact(String(entry.personaPrompt ?? '')) === fp.promptHash
+    : String(entry.personaPrompt ?? '') === String(fp.personaPrompt ?? '');
+  const portraitOk = fp.largePortrait !== undefined
+    ? Boolean(entry.largePortrait) === Boolean(fp.largePortrait)
+    : true;
   return (
     String(entry.name ?? '') === fp.name &&
-    String(entry.note ?? '') === fp.note &&
-    String(entry.personaPrompt ?? '') === fp.personaPrompt
+    noteOk &&
+    promptOk &&
+    portraitOk
   );
 }
 
 /**
  * Resolves the live index of an item pinned at preview time before deleting it.
- * If earlier deletions shifted indices, re-locates the exact pinned item rather than
- * deleting whatever shifted into `rawIndex`. Refuses loudly if the item vanished or is ambiguous.
+ * Scans the entire list for uniqueness so duplicates or reordered lookalikes can NEVER
+ * delete the wrong item. Refuses loudly if the item vanished or is ambiguous.
  */
 function resolvePinnedDeleteIndex(list, rawIndex, pinned, matchesFn, itemLabel) {
   const arr = Array.isArray(list) ? list : [];
@@ -9801,8 +9880,11 @@ function resolvePinnedDeleteIndex(list, rawIndex, pinned, matchesFn, itemLabel) 
     return { ok: true, index: rawIndex };
   }
 
-  if (idxValid && matchesFn(arr[rawIndex], pinned)) {
-    return { ok: true, index: rawIndex };
+  if (typeof pinned === 'object' && pinned.exactUniqueAtCapture === false) {
+    return {
+      ok: false,
+      error: `미리보기 시점부터 동일한 ${itemLabel} 항목이 여러 개 존재해 안전하게 특정할 수 없어 삭제를 중단했습니다. 항목을 구분한 뒤 다시 요청해 주세요.`,
+    };
   }
 
   const hits = [];
@@ -9815,7 +9897,7 @@ function resolvePinnedDeleteIndex(list, rawIndex, pinned, matchesFn, itemLabel) 
   if (hits.length > 1) {
     return {
       ok: false,
-      error: `삭제 대상과 동일한 ${itemLabel} 항목이 여러 개 남아 있고 목록 순서가 바뀌어 안전하게 특정할 수 없습니다. 다시 요청해 주세요.`,
+      error: `삭제 대상과 동일한 ${itemLabel} 항목이 여러 개(${hits.length}건) 존재해 안전하게 특정할 수 없어 삭제를 중단했습니다. 다시 요청해 주세요.`,
     };
   }
   return {
@@ -11150,7 +11232,7 @@ class HostAdapter {
    * Reads another chat of the active character as reference material for the model: its note,
    * variables, lorebook names and as much of the transcript as fits `budget`. Read-only.
    */
-  async readReferenceChat(index, { budget, requestBinding = null, expectedChatId = null, expectedChatName = null } = {}) {
+  async readReferenceChat(index, { budget, requestBinding = null, expectedChatId = null, expectedChatName = null, expectedChatFingerprint = null } = {}) {
     let char, charIndex, chatIndex;
     if (requestBinding) {
       const bound = await this._requireSameActiveCharacter(requestBinding, '참조 채팅 조회');
@@ -11169,13 +11251,24 @@ class HostAdapter {
     let resolvedIndex = index;
     if (expectedChatId) {
       resolvedIndex = this._resolvePinnedChatIndex(char.chats, index, expectedChatId, '참조 채팅 조회');
-    } else if (expectedChatName && chats[index]?.name !== expectedChatName) {
-      throw targetChangedError('참조 채팅 목록이 변경되어 참조 채팅 조회를 중단했습니다.');
+    } else if (expectedChatName) {
+      const rawChat = char.chats?.[index];
+      const nameMatches = chats.filter(c => c.name === expectedChatName && !c.id);
+      if (nameMatches.length > 1) {
+        throw targetChangedError('동일한 이름의 ID 없는 참조 채팅이 여러 개 존재해 안전하게 특정할 수 없어 참조 채팅 조회를 중단했습니다.');
+      }
+      if (!chats[index] || chats[index].id || chats[index].name !== expectedChatName) {
+        if (nameMatches.length === 1 && !rawChat?.id) {
+          resolvedIndex = nameMatches[0].index;
+        } else {
+          throw targetChangedError('참조 채팅 목록이 변경되어 참조 채팅 조회를 중단했습니다.');
+        }
+      }
     }
     const entry = Number.isInteger(resolvedIndex) ? chats[resolvedIndex] : null;
     if (!entry) return { ok: false, reason: `${Number(resolvedIndex) + 1}번 채팅이 없습니다. (이 캐릭터의 채팅 ${chats.length}개)` };
     if (resolvedIndex === activeIndex) {
-      if (expectedChatId) {
+      if (expectedChatId || expectedChatName) {
         throw targetChangedError('참조 채팅이 현재 활성 채팅과 같아져 참조 채팅 조회를 중단했습니다.');
       }
       return { ok: false, reason: '현재 채팅은 참조 채팅으로 고를 수 없습니다.' };
@@ -11183,11 +11276,38 @@ class HostAdapter {
     try {
       const chat = await this._readChatAt(charIndex, resolvedIndex, char);
       if (!chat) return { ok: false, reason: `${resolvedIndex + 1}번 채팅을 읽지 못했습니다.` };
-      if (expectedChatId && chat.id !== expectedChatId) {
-        throw targetChangedError('참조 채팅 ID가 일치하지 않아 조회를 중단했습니다. (채팅 목록이 변경되었습니다)');
+      if (expectedChatId) {
+        if (chat.id !== expectedChatId) {
+          throw targetChangedError('참조 채팅 ID가 일치하지 않아 조회를 중단했습니다. (채팅 목록이 변경되었습니다)');
+        }
+      } else if (expectedChatName || expectedChatFingerprint) {
+        if (chat.id) {
+          throw targetChangedError('참조 채팅 식별 정보가 변경되어 조회를 중단했습니다.');
+        }
+        const liveName = String(chat.name ?? '').trim() || `채팅 ${resolvedIndex + 1}`;
+        if (expectedChatName && liveName !== expectedChatName) {
+          throw targetChangedError('참조 채팅 조회 중 대상 채팅이 변경되어 중단했습니다.');
+        }
+        if (expectedChatFingerprint && !matchesChatFingerprint(chat, expectedChatFingerprint, resolvedIndex)) {
+          throw targetChangedError('ID 없는 참조 채팅의 내용이 조회 시점과 달라져 중단했습니다.');
+        }
       }
       if (requestBinding) {
-        await this._requireSameActiveCharacter(requestBinding, '참조 채팅 조회');
+        const afterBound = await this._requireSameActiveCharacter(requestBinding, '참조 채팅 조회');
+        if (!expectedChatId && expectedChatName && afterBound?.char) {
+          const afterChats = listChats(afterBound.char, Number.isInteger(afterBound.chatIndex) ? afterBound.chatIndex : (afterBound.char.chatPage ?? 0));
+          const afterMatches = afterChats.filter(c => c.name === expectedChatName && !c.id);
+          if (afterMatches.length !== 1 || afterMatches[0].index !== resolvedIndex) {
+            throw targetChangedError('참조 채팅 조회 중 채팅 목록이 변경되어 중단했습니다.');
+          }
+          const rawAfter = afterBound.char.chats?.[resolvedIndex];
+          if (rawAfter && !rawAfter._placeholder && !isColdStoredChat(rawAfter)) {
+            const fpNow = buildChatFingerprint(chat, resolvedIndex);
+            if (!matchesChatFingerprint(rawAfter, fpNow, resolvedIndex)) {
+              throw targetChangedError('참조 채팅 조회 중 대상 채팅 본문이 변경되어 중단했습니다.');
+            }
+          }
+        }
       }
       if (isColdStoredChat(chat)) {
         return {
@@ -11661,7 +11781,12 @@ class HostAdapter {
    * (or a cross-character `binding`) is explicitly specified.
    */
   async _resolveTargetCharacter(proposalOrTarget = {}, binding = null, actionVerb = '적용') {
-    const rawIdx = proposalOrTarget?.targetCharIndex ?? binding?.targetCharIndex;
+    const boundCrossIdx = binding?.crossCharacter && Number.isInteger(binding?.targetCharIndex) && binding.targetCharIndex >= 0
+      ? binding.targetCharIndex
+      : null;
+    const rawIdx = boundCrossIdx !== null
+      ? boundCrossIdx
+      : (proposalOrTarget?.targetCharIndex ?? binding?.targetCharIndex);
     const isExplicit = Number.isInteger(rawIdx) && rawIdx >= 0;
 
     if (!isExplicit && !binding?.crossCharacter) {
@@ -12318,7 +12443,15 @@ class HostAdapter {
       return {
         ok: true,
         target: { ...t, fieldKey: 'data', messageIndex: idx },
-        hostBinding: { charIndex, chatIndex, chatId: chat.id || null, messageIndex: idx, messageId: msg?.chatId || null, ...getCharIdentity(char) },
+        hostBinding: {
+          charIndex,
+          chatIndex,
+          chatId: chat.id || null,
+          messageIndex: idx,
+          messageId: msg?.chatId || null,
+          ...(msg ? { messageContentHash: hashTextExact(String(msg.data ?? '')) } : {}),
+          ...getCharIdentity(char),
+        },
         label: msg ? `채팅 메시지 #${idx + 1} (${roleLabel})` : '채팅 메시지 (없음)',
         content: msg ? String(msg.data ?? '') : '',
         messageCount: list.length,
@@ -13293,7 +13426,13 @@ class HostAdapter {
     if (proposal.moduleIndex !== undefined && proposal.moduleIndex !== null) {
       const { modules, permissionDenied } = await loadModules();
       if (permissionDenied) return DB_PERMISSION_ERROR;
-      if (!Number.isInteger(proposal.moduleIndex) || !modules[proposal.moduleIndex]) {
+      const pinnedModId = options?.hostBinding?.moduleId || null;
+      if (pinnedModId) {
+        const modHits = modules.filter(m => m && m.id === pinnedModId);
+        if (modHits.length !== 1) {
+          return { code: 'TARGET_CHANGED', error: '대상 모듈이 삭제되었거나 중복되어 작업을 중단했습니다. 다시 요청해 주세요.' };
+        }
+      } else if (!Number.isInteger(proposal.moduleIndex) || !modules[proposal.moduleIndex]) {
         return `제안이 가리키는 모듈(${formatBadIndex(proposal.moduleIndex)})이 없습니다. (설치된 모듈 ${modules.length}개)`;
       }
     }
@@ -13366,8 +13505,9 @@ class HostAdapter {
         return '그룹 채팅에는 첫 메시지 구조가 없어 삭제할 수 없습니다.';
       }
       const list = Array.isArray(char.alternateGreetings) ? char.alternateGreetings : [];
+      const pinnedHash = options?.hostBinding?.deleteGreetingHash || null;
       const pinnedText = options?.hostBinding?.deleteGreetingText;
-      const inFlightGreetingPin = pinnedText === undefined || pinnedText === null
+      const inFlightGreetingPin = !pinnedHash && (pinnedText === undefined || pinnedText === null)
         ? this._findInFlightItemPin(
             'greeting',
             proposal.greetingIndex,
@@ -13376,7 +13516,11 @@ class HostAdapter {
             options?.readItemPins || null
           )
         : null;
-      if (pinnedText !== undefined && pinnedText !== null) {
+      if (pinnedHash) {
+        const pinObj = { hash: pinnedHash, exactUniqueAtCapture: options.hostBinding.deleteGreetingExactUniqueAtCapture };
+        const res = resolvePinnedDeleteIndex(list, proposal.greetingIndex, pinObj, (el, fp) => hashTextExact(String(el ?? '')) === fp.hash, '추가 첫 메시지');
+        if (!res.ok) return res.error;
+      } else if (pinnedText !== undefined && pinnedText !== null) {
         const res = resolvePinnedDeleteIndex(list, proposal.greetingIndex, pinnedText, (el, fp) => String(el ?? '') === fp, '추가 첫 메시지');
         if (!res.ok) return res.error;
       } else if (!inFlightGreetingPin && (!Number.isInteger(proposal.greetingIndex) || proposal.greetingIndex < 0 || proposal.greetingIndex >= list.length)) {
@@ -13414,50 +13558,63 @@ class HostAdapter {
 
     if ((proposal.action === 'upsert_regex' && proposal.regexIndex !== undefined && proposal.regexIndex !== null) || proposal.action === 'delete_regex') {
       const scope = proposal.scope || (target?.targetKind === 'module_regex' ? 'module' : 'character');
+      const targetKind = scope === 'module' ? 'module_regex' : 'char_regex';
       let list = [];
-      let regexOwnerOpts = { targetKind: scope === 'module' ? 'module_regex' : 'char_regex', scope };
-      if (scope === 'module') {
-        const { modules, permissionDenied } = await loadModules();
-        if (permissionDenied) return DB_PERMISSION_ERROR;
-        let modIdx = null;
-        if (Number.isInteger(proposal.moduleIndex) && modules[proposal.moduleIndex]) {
-          modIdx = proposal.moduleIndex;
-        } else if (options?.hostBinding?.moduleId) {
-          const byId = modules.findIndex(m => m && m.id === options.hostBinding.moduleId);
-          if (byId !== -1) modIdx = byId;
-        }
-        if (modIdx === null) {
-          const resolved = resolveModuleIndex(modules, target, this._lastMatchedModuleId);
-          if (isUncertainModuleMatch(resolved.matchedBy)) return MODULE_UNCERTAIN_ERROR;
-          modIdx = resolved.index;
-        }
-        regexOwnerOpts.moduleIndex = modIdx;
-        list = Array.isArray(modules[modIdx]?.regex) ? modules[modIdx].regex : [];
-      } else {
-        const resolved = await loadTargetChar();
-        if (!resolved.ok) return resolved.error;
-        regexOwnerOpts.charIndex = resolved.charIndex;
-        list = Array.isArray(resolved.char?.customscript) ? resolved.char.customscript : [];
-      }
-      const inFlightRegexPin = !options?.hostBinding?.deleteRegex && !options?.hostBinding?.pinnedRegex
+      let regexOwnerOpts = { targetKind, scope };
+      const prePin = !options?.hostBinding?.deleteRegex && !options?.hostBinding?.pinnedRegex
         ? this._findInFlightItemPin(
             'regex',
             proposal.regexIndex,
-            regexOwnerOpts,
+            {
+              targetKind,
+              scope,
+              ...(scope === 'module'
+                ? { moduleIndex: proposal.moduleIndex ?? target?.moduleIndex }
+                : { charIndex: proposal.targetCharIndex ?? target?.targetCharIndex ?? options?.requestBinding?.charIndex }),
+            },
             options?.requestBinding || target?.requestBinding || null,
             options?.readItemPins || null
           )
         : null;
-      if (proposal.action === 'delete_regex' && options?.hostBinding?.deleteRegex) {
-        const res = resolvePinnedDeleteIndex(list, proposal.regexIndex, options.hostBinding.deleteRegex, matchesRegexFingerprint, '정규식 스크립트');
-        if (!res.ok) return res.error;
-      } else if (proposal.action === 'upsert_regex' && options?.hostBinding?.pinnedRegex) {
-        const res = resolvePinnedRegexIndex(list, proposal.regexIndex, options.hostBinding.pinnedRegex, { actionVerb: '적용' });
-        if (!res.ok) return { code: 'TARGET_CHANGED', error: res.error };
-      } else if (!inFlightRegexPin && (!Number.isInteger(proposal.regexIndex) || !list[proposal.regexIndex])) {
-        const verb = proposal.action === 'delete_regex' ? '삭제할' : '수정할';
-        const suffix = proposal.action === 'delete_regex' ? '' : ' 새로 만들려면 regexIndex를 빼 주세요.';
-        return `${verb} 정규식 스크립트 ${formatBadIndex(proposal.regexIndex)}을(를) 찾을 수 없습니다. (현재 ${list.length}개)${suffix}`;
+      if (!prePin) {
+        if (scope === 'module') {
+          const { modules, permissionDenied } = await loadModules();
+          if (permissionDenied) return DB_PERMISSION_ERROR;
+          let modIdx = null;
+          if (options?.hostBinding?.moduleId) {
+            const hits = [];
+            for (let mi = 0; mi < modules.length; mi++) {
+              if (modules[mi] && modules[mi].id === options.hostBinding.moduleId) hits.push(mi);
+            }
+            if (hits.length === 1) modIdx = hits[0];
+            else return { code: 'TARGET_CHANGED', error: '대상 모듈이 삭제되었거나 중복되어 작업을 중단했습니다. 다시 요청해 주세요.' };
+          } else if (Number.isInteger(proposal.moduleIndex) && modules[proposal.moduleIndex]) {
+            modIdx = proposal.moduleIndex;
+          }
+          if (modIdx === null) {
+            const resolved = resolveModuleIndex(modules, target, this._lastMatchedModuleId);
+            if (isUncertainModuleMatch(resolved.matchedBy)) return MODULE_UNCERTAIN_ERROR;
+            modIdx = resolved.index;
+          }
+          regexOwnerOpts.moduleIndex = modIdx;
+          list = Array.isArray(modules[modIdx]?.regex) ? modules[modIdx].regex : [];
+        } else {
+          const resolved = await loadTargetChar();
+          if (!resolved.ok) return resolved.error;
+          regexOwnerOpts.charIndex = resolved.charIndex;
+          list = Array.isArray(resolved.char?.customscript) ? resolved.char.customscript : [];
+        }
+        if (proposal.action === 'delete_regex' && options?.hostBinding?.deleteRegex) {
+          const res = resolvePinnedDeleteIndex(list, proposal.regexIndex, options.hostBinding.deleteRegex, matchesRegexFingerprint, '정규식 스크립트');
+          if (!res.ok) return res.error;
+        } else if (proposal.action === 'upsert_regex' && options?.hostBinding?.pinnedRegex) {
+          const res = resolvePinnedRegexIndex(list, proposal.regexIndex, options.hostBinding.pinnedRegex, { actionVerb: '적용' });
+          if (!res.ok) return { code: 'TARGET_CHANGED', error: res.error };
+        } else if (!Number.isInteger(proposal.regexIndex) || !list[proposal.regexIndex]) {
+          const verb = proposal.action === 'delete_regex' ? '삭제할' : '수정할';
+          const suffix = proposal.action === 'delete_regex' ? '' : ' 새로 만들려면 regexIndex를 빼 주세요.';
+          return `${verb} 정규식 스크립트 ${formatBadIndex(proposal.regexIndex)}을(를) 찾을 수 없습니다. (현재 ${list.length}개)${suffix}`;
+        }
       }
     }
 
@@ -13547,38 +13704,23 @@ class HostAdapter {
     const pins = Array.isArray(extraReadItemPins) && extraReadItemPins.length > 0
       ? extraReadItemPins
       : (Array.isArray(requestBinding?.readItemPins) ? requestBinding.readItemPins : null);
-    if (pins && pins.length > 0) {
-      for (let i = pins.length - 1; i >= 0; i--) {
-        const p = pins[i];
-        if (!p || p.kind !== kind) continue;
-        if (Number.isInteger(rawIndex) && p.originalIndex !== rawIndex) continue;
-        if (kind === 'regex') {
-          if (matchOpts.targetKind && p.targetKind !== matchOpts.targetKind) continue;
-          if (matchOpts.scope === 'module') {
-            if (Number.isInteger(matchOpts.moduleIndex) && Number.isInteger(p.moduleIndex) && p.moduleIndex !== matchOpts.moduleIndex) continue;
-          } else if (Number.isInteger(matchOpts.charIndex) && Number.isInteger(p.charIndex) && p.charIndex !== matchOpts.charIndex) {
-            continue;
-          }
-        }
-        if (kind === 'greeting') {
-          if (Number.isInteger(matchOpts.charIndex) && Number.isInteger(p.charIndex) && p.charIndex !== matchOpts.charIndex) continue;
-        }
-        return p;
-      }
-    }
+
+    let focusPin = null;
     if (requestBinding && typeof requestBinding === 'object') {
-      if (kind === 'persona' && (requestBinding.personaId || requestBinding.pinnedPersona) && (!Number.isInteger(rawIndex) || requestBinding.personaIndex === rawIndex)) {
-        return {
-          kind: 'persona',
-          originalIndex: requestBinding.personaIndex,
-          personaId: requestBinding.personaId || null,
-          pinnedPersona: requestBinding.pinnedPersona || null,
-          source: 'focus',
-        };
-      }
-      if (kind === 'greeting' && requestBinding.greetingContentHash && Number.isInteger(requestBinding.greetingIndex) && requestBinding.greetingIndex === rawIndex) {
+      if (kind === 'persona' && (requestBinding.personaId || requestBinding.pinnedPersona)) {
+        if (!Number.isInteger(rawIndex) || requestBinding.personaIndex === rawIndex) {
+          focusPin = {
+            kind: 'persona',
+            originalIndex: requestBinding.personaIndex,
+            personaId: requestBinding.personaId || null,
+            pinnedPersona: requestBinding.pinnedPersona || null,
+            contentHash: requestBinding.personaPromptHash || null,
+            source: 'focus',
+          };
+        }
+      } else if (kind === 'greeting' && requestBinding.greetingContentHash && Number.isInteger(requestBinding.greetingIndex) && Number.isInteger(rawIndex) && requestBinding.greetingIndex === rawIndex) {
         if (!Number.isInteger(matchOpts.charIndex) || !Number.isInteger(requestBinding.charIndex) || matchOpts.charIndex === requestBinding.charIndex) {
-          return {
+          focusPin = {
             kind: 'greeting',
             originalIndex: requestBinding.greetingIndex,
             charIndex: requestBinding.charIndex,
@@ -13588,24 +13730,138 @@ class HostAdapter {
             source: 'focus',
           };
         }
-      }
-      if (kind === 'regex' && requestBinding.pinnedRegex && requestBinding.pinnedRegexKind === matchOpts.targetKind) {
-        if (requestBinding.pinnedRegex.originalIndex === rawIndex) {
-          return {
-            kind: 'regex',
-            targetKind: matchOpts.targetKind,
-            originalIndex: rawIndex,
-            pinnedRegex: requestBinding.pinnedRegex,
-            source: 'focus',
-          };
+      } else if (kind === 'regex' && requestBinding.pinnedRegex && requestBinding.pinnedRegexKind === matchOpts.targetKind) {
+        if (Number.isInteger(rawIndex) && requestBinding.pinnedRegex.originalIndex === rawIndex) {
+          const modMatch = matchOpts.scope !== 'module' || !Number.isInteger(matchOpts.moduleIndex) || !Number.isInteger(requestBinding.moduleIndex) || requestBinding.moduleIndex === matchOpts.moduleIndex;
+          const charMatch = matchOpts.scope === 'module' || !Number.isInteger(matchOpts.charIndex) || !Number.isInteger(requestBinding.charIndex) || requestBinding.charIndex === matchOpts.charIndex;
+          if (modMatch && charMatch) {
+            focusPin = {
+              kind: 'regex',
+              targetKind: matchOpts.targetKind,
+              scope: matchOpts.scope || (matchOpts.targetKind === 'module_regex' ? 'module' : 'character'),
+              originalIndex: rawIndex,
+              moduleId: requestBinding.moduleId || null,
+              charId: requestBinding.charId || null,
+              charIndex: requestBinding.charIndex,
+              pinnedRegex: requestBinding.pinnedRegex,
+              source: 'focus',
+            };
+          }
         }
       }
+    }
+
+    let matchedPin = null;
+    let hasOverflowForKind = false;
+    if (pins && pins.length > 0) {
+      for (let i = pins.length - 1; i >= 0; i--) {
+        const p = pins[i];
+        if (!p || p.kind !== kind) continue;
+        if (p.truncatedOverflow) {
+          hasOverflowForKind = true;
+          continue;
+        }
+        if (kind === 'persona' && !Number.isInteger(rawIndex)) {
+          // Never guess an arbitrary persona when personaIndex is omitted: only match the pin
+          // that was explicitly selected at capture time!
+          if (!p.selectedAtCapture) continue;
+        } else {
+          if (!Number.isInteger(rawIndex) || p.originalIndex !== rawIndex) continue;
+        }
+        if (kind === 'regex') {
+          if (matchOpts.targetKind && p.targetKind !== matchOpts.targetKind) continue;
+          if (matchOpts.scope === 'module') {
+            if (matchOpts.moduleId && p.moduleId && p.moduleId !== matchOpts.moduleId) continue;
+            if (Number.isInteger(matchOpts.moduleIndex) && Number.isInteger(p.moduleIndex) && p.moduleIndex !== matchOpts.moduleIndex) continue;
+          } else {
+            if (matchOpts.charId && p.charId && p.charId !== matchOpts.charId) continue;
+            if (Number.isInteger(matchOpts.charIndex) && Number.isInteger(p.charIndex) && p.charIndex !== matchOpts.charIndex) continue;
+          }
+        }
+        if (kind === 'greeting') {
+          if (matchOpts.charId && p.charId && p.charId !== matchOpts.charId) continue;
+          if (Number.isInteger(matchOpts.charIndex) && Number.isInteger(p.charIndex) && p.charIndex !== matchOpts.charIndex) continue;
+        }
+        matchedPin = p;
+        break;
+      }
+    }
+
+    if (matchedPin?.conflictWithPrior) return matchedPin;
+    if (focusPin && matchedPin && !sameItemPinEntry(focusPin, matchedPin)) {
+      return { ...matchedPin, conflictWithPrior: true };
+    }
+    if (matchedPin) return matchedPin;
+    if (focusPin) return focusPin;
+    if (hasOverflowForKind && Number.isInteger(rawIndex)) {
+      return { kind, originalIndex: rawIndex, conflictWithPrior: true, truncatedOverflow: true };
     }
     return null;
   }
 
-  _personaFieldsOverwriteError(proposal, entry, idx, target, { requestBinding = null, guardIdx = idx } = {}) {
+  /**
+   * Single shared validator & field mutation planner for `update_persona`, ensuring overwrite
+   * guards, preview diffs, and final writes agree on every single changed field.
+   */
+  _planPersonaUpdate(proposal, entry) {
     const fieldKey = proposal.fieldKey || 'personaPrompt';
+    const fieldErr = validateAllowedFieldKey('persona', fieldKey);
+    if (fieldErr) return { ok: false, error: fieldErr };
+    if (proposal.edits && proposal.personaPrompt !== undefined) {
+      return { ok: false, error: '페르소나 "personaPrompt" 필드에 전체 값과 부분 편집(edits)을 동시에 지정할 수 없습니다.' };
+    }
+    if (proposal.fieldEdits && !proposal.fieldKey) {
+      return { ok: false, error: '페르소나 부분 편집(fieldEdits)에는 fieldKey 지정이 필요합니다.' };
+    }
+    if (proposal.fieldEdits && proposal.fieldKey && proposal[proposal.fieldKey] !== undefined) {
+      return { ok: false, error: `페르소나 "${proposal.fieldKey}" 필드에 전체 값과 부분 편집(fieldEdits)을 동시에 지정할 수 없습니다.` };
+    }
+    if (proposal.edits && proposal.fieldEdits && proposal.fieldKey === 'personaPrompt') {
+      return { ok: false, error: '페르소나 "personaPrompt" 필드에 edits와 fieldEdits를 동시에 지정할 수 없습니다.' };
+    }
+
+    const patchedFields = new Set();
+    const wholeReplacedFields = new Set();
+    if (proposal.edits) patchedFields.add('personaPrompt');
+    if (proposal.fieldEdits && proposal.fieldKey) patchedFields.add(proposal.fieldKey);
+    if (proposal.personaPrompt !== undefined && !patchedFields.has('personaPrompt')) wholeReplacedFields.add('personaPrompt');
+    if (proposal.name !== undefined && !patchedFields.has('name')) wholeReplacedFields.add('name');
+    if (proposal.note !== undefined && !patchedFields.has('note')) wholeReplacedFields.add('note');
+    if (proposal.largePortrait !== undefined) wholeReplacedFields.add('largePortrait');
+
+    const nextEntry = clone(entry);
+    if (wholeReplacedFields.has('name')) nextEntry.name = String(proposal.name);
+    if (wholeReplacedFields.has('note')) nextEntry.note = String(proposal.note);
+    if (wholeReplacedFields.has('largePortrait')) nextEntry.largePortrait = Boolean(proposal.largePortrait);
+    if (wholeReplacedFields.has('personaPrompt')) nextEntry.personaPrompt = String(proposal.personaPrompt);
+    if (proposal.edits) {
+      try {
+        nextEntry.personaPrompt = applyTextEdits(String(entry.personaPrompt ?? ''), proposal.edits, '페르소나 프롬프트');
+      } catch (err) {
+        return { ok: false, error: err.message };
+      }
+    }
+    if (proposal.fieldEdits && proposal.fieldKey) {
+      try {
+        nextEntry[proposal.fieldKey] = applyTextEdits(String(entry[proposal.fieldKey] ?? ''), proposal.fieldEdits, `페르소나 ${proposal.fieldKey}`);
+      } catch (err) {
+        return { ok: false, error: err.message };
+      }
+    }
+
+    const promptModified = wholeReplacedFields.has('personaPrompt') || patchedFields.has('personaPrompt');
+    const displayFieldKey = promptModified ? 'personaPrompt' : fieldKey;
+    return {
+      ok: true,
+      fieldKey,
+      displayFieldKey,
+      patchedFields,
+      wholeReplacedFields,
+      nextEntry,
+    };
+  }
+
+  _personaFieldsOverwriteError(proposal, entry, idx, target, { requestBinding = null, guardIdx = idx, plan = null } = {}) {
     const shownItems = Array.isArray(target?.itemsShownFull) ? target.itemsShownFull : [];
     const strictBound = Boolean(
       target?.strictEntryBoundLore ||
@@ -13630,30 +13886,241 @@ class HostAdapter {
       largePortrait: entry?.largePortrait,
     };
 
-    const willOverwritePrompt =
-      proposal.personaPrompt !== undefined &&
-      !proposal.edits &&
-      !(proposal.fieldEdits && proposal.fieldKey === 'personaPrompt');
-    if (willOverwritePrompt) {
-      const beforePrompt = String(entry?.personaPrompt ?? '');
-      const liveBoundPromptKey = buildContentBoundUnlockKey('persona', entryMeta, beforePrompt);
-      const keys = strictBound ? [liveBoundPromptKey] : [...rawPersonaKeys, liveBoundPromptKey];
-      const err = this._itemOverwriteError(keys, beforePrompt, target, '페르소나 프롬프트 전체 덮어쓰기', {
-        isDirectFocus: isDirectFocusBase && (!focus.fieldKey || focus.fieldKey === 'personaPrompt'),
-      });
-      if (err) return err;
-    }
+    const wholeFields = plan?.wholeReplacedFields || new Set([
+      ...(proposal.personaPrompt !== undefined && !proposal.edits && !(proposal.fieldEdits && proposal.fieldKey === 'personaPrompt') ? ['personaPrompt'] : []),
+      ...(proposal.name !== undefined && !(proposal.fieldEdits && proposal.fieldKey === 'name') ? ['name'] : []),
+      ...(proposal.note !== undefined && !(proposal.fieldEdits && proposal.fieldKey === 'note') ? ['note'] : []),
+    ]);
 
-    if (fieldKey !== 'personaPrompt' && !proposal.fieldEdits && proposal[fieldKey] !== undefined) {
-      const beforeField = String(entry?.[fieldKey] ?? '');
-      const liveBoundFieldKey = buildContentBoundUnlockKey('persona', { ...entryMeta, fieldKey }, beforeField);
-      const keys = strictBound ? [liveBoundFieldKey] : [...rawPersonaKeys, liveBoundFieldKey];
-      const err = this._itemOverwriteError(keys, beforeField, target, `페르소나 ${fieldKey} 전체 덮어쓰기`, {
-        isDirectFocus: isDirectFocusBase && focus.fieldKey === fieldKey,
-      });
+    for (const fk of ['personaPrompt', 'note', 'name']) {
+      if (!wholeFields.has(fk)) continue;
+      const beforeVal = String(entry?.[fk] ?? '');
+      if (beforeVal.length === 0) continue;
+      const liveBoundKey = buildContentBoundUnlockKey(
+        'persona',
+        fk === 'personaPrompt' ? entryMeta : { ...entryMeta, fieldKey: fk },
+        beforeVal
+      );
+      const keys = strictBound ? [liveBoundKey] : [...rawPersonaKeys, liveBoundKey];
+      const label = fk === 'personaPrompt'
+        ? '페르소나 프롬프트 전체 덮어쓰기'
+        : `페르소나 ${fk} 전체 덮어쓰기`;
+      const isDirectFocus = fk === 'personaPrompt'
+        ? isDirectFocusBase && (!focus.fieldKey || focus.fieldKey === 'personaPrompt')
+        : isDirectFocusBase && focus.fieldKey === fk;
+      const err = this._itemOverwriteError(keys, beforeVal, target, label, { isDirectFocus });
       if (err) return err;
     }
     return null;
+  }
+
+  /**
+   * Owner-first single-snapshot loader for `upsert_regex` and `delete_regex`.
+   * Resolves any in-flight regex pin's owner (`moduleId` or `charId`) BEFORE resolving `regexIndex`
+   * inside that single snapshot, preventing cross-module / cross-character mis-deletes on reorder,
+   * and always regenerates the preview label from the resolved entry.
+   */
+  async _loadPinnedRegexTarget({
+    scope,
+    targetKind,
+    rawIdx,
+    proposal,
+    target,
+    requestBinding = null,
+    readItemPins = null,
+    actionVerb = '미리보기',
+  }) {
+    const rawModIdx = proposal.moduleIndex ?? target?.moduleIndex;
+    const rawCharIdx = proposal.targetCharIndex ?? target?.targetCharIndex ?? requestBinding?.charIndex;
+    const inFlightRegexPin = rawIdx !== null && Number.isInteger(rawIdx)
+      ? this._findInFlightItemPin(
+          'regex',
+          rawIdx,
+          {
+            targetKind,
+            scope,
+            ...(scope === 'module' ? { moduleIndex: rawModIdx } : { charIndex: rawCharIdx }),
+          },
+          requestBinding,
+          readItemPins
+        )
+      : null;
+
+    if (inFlightRegexPin?.conflictWithPrior) {
+      return {
+        ok: false,
+        code: 'TARGET_CHANGED',
+        error: inFlightRegexPin.truncatedOverflow
+          ? `정규식 핀 이력이 용량 제한으로 일부 생략되어 안전하게 특정할 수 없어 ${actionVerb}을(를) 중단했습니다.`
+          : `요청과 이어서 출력/조회 사이에 정규식 목록이나 원문이 변경되어 ${actionVerb}을(를) 중단했습니다.`,
+      };
+    }
+
+    let snap;
+    let fullList = [];
+    let prefix = '';
+    let ownerBaseLabel = '';
+
+    if (scope === 'module') {
+      const { modules, permissionDenied } = await this.readModules();
+      if (permissionDenied) return { ok: false, permissionDenied: true, error: DB_PERMISSION_ERROR };
+      let modIdx = null;
+      const pinnedModId = inFlightRegexPin?.moduleId
+        || (requestBinding?.moduleId && proposal.moduleIndex === undefined && target?.targetKind === 'module_regex' ? requestBinding.moduleId : null);
+      if (pinnedModId) {
+        const modHits = [];
+        for (let mi = 0; mi < modules.length; mi++) {
+          if (modules[mi] && modules[mi].id === pinnedModId) modHits.push(mi);
+        }
+        if (modHits.length !== 1) {
+          return {
+            ok: false,
+            code: 'TARGET_CHANGED',
+            error: `요청/조회 이후 대상 모듈이 삭제되었거나 중복되어 ${actionVerb}을(를) 중단했습니다.`,
+          };
+        }
+        modIdx = modHits[0];
+      } else {
+        const resolvedMod = resolveModuleIndex(
+          modules,
+          {
+            moduleIndex: rawModIdx,
+            moduleDomHints: proposal.moduleIndex === undefined ? target?.moduleDomHints : undefined,
+          },
+          this._lastMatchedModuleId
+        );
+        if (isUncertainModuleMatch(resolvedMod.matchedBy)) {
+          return { ok: false, moduleUncertain: true, error: MODULE_UNCERTAIN_ERROR };
+        }
+        modIdx = resolvedMod.index;
+      }
+      const mod = Number.isInteger(modIdx) ? modules[modIdx] : null;
+      if (!mod) return { ok: false, error: '설치된 대상 모듈을 찾을 수 없습니다.' };
+      if (mod.id) this._lastMatchedModuleId = mod.id;
+      fullList = Array.isArray(mod.regex) ? mod.regex : [];
+      ownerBaseLabel = `모듈 "${mod.name || '무제'}" 정규식`;
+      snap = {
+        ok: true,
+        target: { targetKind: 'module_regex', moduleIndex: modIdx, regexIndex: rawIdx },
+        hostBinding: { moduleId: mod.id || null, moduleIndex: modIdx },
+        module: mod,
+        fullRegexList: fullList,
+      };
+    } else {
+      const hasExplicitCrossChar = Number.isInteger(proposal.targetCharIndex) && proposal.targetCharIndex >= 0;
+      let charResolved;
+      if (hasExplicitCrossChar && inFlightRegexPin?.charId) {
+        // Re-locate pinned cross-character by charId if character order shifted!
+        const activeRes = await this.readActiveCharacter();
+        let direct = null;
+        try {
+          if (typeof this.api.getCharacterFromIndex === 'function') {
+            direct = await this.api.getCharacterFromIndex(proposal.targetCharIndex);
+          }
+        } catch {}
+        const directId = direct ? (direct.chaId ?? direct.id ?? null) : null;
+        if (direct && directId === inFlightRegexPin.charId) {
+          charResolved = {
+            char: direct,
+            charIndex: proposal.targetCharIndex,
+            activeCharIndex: activeRes.charIndex,
+            activeChatIndex: activeRes.chatIndex,
+            crossCharacter: proposal.targetCharIndex !== activeRes.charIndex,
+          };
+        } else {
+          // Scan character catalog / indices for unique charId match (fail closed on 0 or >1)
+          const matches = [];
+          const cat = await this.readCharacterCatalog().catch(() => ({ catalog: [] }));
+          const total = Array.isArray(cat?.catalog) && cat.catalog.length > 0 ? cat.catalog.length : 0;
+          if (typeof this.api.getCharacterFromIndex === 'function') {
+            const limit = total > 0 ? total : 64;
+            for (let ci = 0; ci < limit; ci++) {
+              try {
+                const c = await this.api.getCharacterFromIndex(ci);
+                if (!c) {
+                  if (total === 0) break;
+                  continue;
+                }
+                if ((c.chaId ?? c.id ?? null) === inFlightRegexPin.charId) {
+                  matches.push({ char: c, charIndex: ci });
+                }
+              } catch {
+                if (total === 0) break;
+              }
+            }
+          }
+          if (matches.length !== 1) {
+            return {
+              ok: false,
+              code: 'TARGET_CHANGED',
+              error: `요청/조회 이후 대상 캐릭터 목록이 변경되어 ${actionVerb}을(를) 중단했습니다. 대상 캐릭터를 다시 확인해 주세요.`,
+            };
+          }
+          charResolved = {
+            char: matches[0].char,
+            charIndex: matches[0].charIndex,
+            activeCharIndex: activeRes.charIndex,
+            activeChatIndex: activeRes.chatIndex,
+            crossCharacter: matches[0].charIndex !== activeRes.charIndex,
+          };
+        }
+      } else {
+        try {
+          charResolved = await this._resolveTargetCharacter(
+            proposal,
+            this._effectiveReadBinding(proposal, requestBinding, { isChat: false }),
+            actionVerb
+          );
+        } catch (err) {
+          return { ok: false, ...(err?.code ? { code: err.code } : {}), error: err.message };
+        }
+        const liveCharId = charResolved.char?.chaId ?? charResolved.char?.id ?? null;
+        if (inFlightRegexPin?.charId && liveCharId !== inFlightRegexPin.charId) {
+          return {
+            ok: false,
+            code: 'TARGET_CHANGED',
+            error: `요청/조회 이후 대상 캐릭터가 변경되어 ${actionVerb}을(를) 중단했습니다.`,
+          };
+        }
+      }
+      const { char, charIndex, crossCharacter } = charResolved;
+      fullList = Array.isArray(char.customscript) ? char.customscript : [];
+      prefix = this._formatCrossPrefix({ char, charIndex, crossCharacter });
+      ownerBaseLabel = `${prefix}캐릭터 정규식`;
+      snap = {
+        ok: true,
+        target: {
+          targetKind: 'char_regex',
+          regexIndex: rawIdx,
+          ...(crossCharacter ? { targetCharIndex: charIndex } : {}),
+        },
+        hostBinding: {
+          charIndex,
+          ...getCharIdentity(char),
+          ...(crossCharacter ? { targetCharIndex: charIndex, crossCharacter: true } : {}),
+        },
+        fullRegexList: fullList,
+      };
+    }
+
+    let idx = rawIdx;
+    let existing = rawIdx !== null && fullList[rawIdx] ? fullList[rawIdx] : null;
+    if (inFlightRegexPin?.pinnedRegex) {
+      const resPin = resolvePinnedRegexIndex(fullList, rawIdx, inFlightRegexPin.pinnedRegex, { actionVerb });
+      if (!resPin.ok) {
+        return { ok: false, code: 'TARGET_CHANGED', error: resPin.error, label: ownerBaseLabel, target: snap.target };
+      }
+      idx = resPin.index;
+      existing = fullList[idx] || null;
+    }
+
+    const baseLabel = existing
+      ? `${ownerBaseLabel} #${idx + 1} (${existing.comment || '무제'})`
+      : `${ownerBaseLabel} (${fullList.length}개)`;
+    snap.target.regexIndex = idx;
+    snap.entry = existing;
+    snap.label = baseLabel;
+    return { ok: true, snap, fullList, idx, existing, baseLabel };
   }
 
   async _resolveInFlightPinnedLore(targetKind, rawLoreIndex, proposal, target, requestBinding, extraReadLorePins = null) {
@@ -13958,6 +14425,9 @@ class HostAdapter {
         proposal.action === 'replace_text'
       ) {
         // Nothing exists to overwrite, so "fill this empty field" can only mean: add the first one.
+        const emptyGreetBinding = snap.hostBinding ? { ...snap.hostBinding } : {};
+        const chatBind = requestBinding || await this.captureActiveRequestBinding();
+        if (chatBind) emptyGreetBinding.chatBinding = JSON.parse(JSON.stringify(chatBind));
         return {
           ok: true,
           createsGreeting: true,
@@ -13965,7 +14435,7 @@ class HostAdapter {
           after: String(proposal.content ?? ''),
           label: `캐릭터 · 추가 첫 메시지 #1 (새로 추가 · ${snap.charName || '무제'})`,
           target: snap.target,
-          hostBinding: snap.hostBinding,
+          hostBinding: Object.keys(emptyGreetBinding).length > 0 ? emptyGreetBinding : null,
           warning: '추가 첫 메시지가 아직 없어 새 항목으로 추가합니다. 기존 첫 메시지와 기존 채팅은 바뀌지 않습니다.',
         };
       }
@@ -14084,6 +14554,28 @@ class HostAdapter {
               note: snap.entry.note,
               largePortrait: snap.entry.largePortrait,
               fieldKey: snap.target?.fieldKey || 'personaPrompt',
+            }, before);
+          } else if (kind === 'chat_message' && Number.isInteger(snap.target?.messageIndex)) {
+            if (
+              requestBinding?.messageContentHash &&
+              hashTextExact(before) !== requestBinding.messageContentHash
+            ) {
+              return {
+                ok: false,
+                code: 'TARGET_CHANGED',
+                error: '요청 이후 대상 채팅 메시지 원문이 직접 변경되어 전체 덮어쓰기(replace_text)를 중단했습니다. 변경된 원문을 다시 확인한 뒤 요청해 주세요.',
+                before,
+                label: snap.label,
+                target: this._propagateTargetGuards(snap.target, target),
+              };
+            }
+            replaceBoundKey = buildContentBoundUnlockKey('chat_message', {
+              charId: snap.hostBinding?.charId,
+              charIndex: snap.hostBinding?.charIndex,
+              chatId: snap.hostBinding?.chatId,
+              chatIndex: snap.hostBinding?.chatIndex,
+              messageIndex: snap.target.messageIndex,
+              messageId: snap.hostBinding?.messageId || null,
             }, before);
           }
           if (replaceBoundKey) {
@@ -14498,29 +14990,31 @@ class HostAdapter {
       const fieldKey = proposal.fieldKey || 'personaPrompt';
       const fieldErr = validateAllowedFieldKey('persona', fieldKey);
       if (fieldErr) return { ok: false, error: fieldErr };
-      if (proposal.edits && proposal.personaPrompt !== undefined) {
-        return { ok: false, error: '페르소나 "personaPrompt" 필드에 전체 값과 부분 편집(edits)을 동시에 지정할 수 없습니다.' };
-      }
-      if (proposal.fieldEdits && proposal.fieldKey && proposal[proposal.fieldKey] !== undefined) {
-        return { ok: false, error: `페르소나 "${proposal.fieldKey}" 필드에 전체 값과 부분 편집(fieldEdits)을 동시에 지정할 수 없습니다.` };
-      }
-      const rawPersonaIdx = proposal.personaIndex ?? target.personaIndex;
+      // Read personas ONCE and perform pin resolution, overwrite checks, and preview on this EXACT snapshot!
+      const { personas, selectedPersona, permissionDenied } = await this.readPersonas();
+      if (permissionDenied) return { ok: false, error: DB_PERMISSION_ERROR };
+
+      const explicitIdx = Number.isInteger(proposal.personaIndex)
+        ? proposal.personaIndex
+        : (Number.isInteger(target.personaIndex) ? target.personaIndex : null);
       const inFlightPersonaPin = !options?.expectedChunkSource
-        ? this._findInFlightItemPin('persona', rawPersonaIdx, {}, requestBinding, options?.readItemPins || null)
+        ? this._findInFlightItemPin('persona', explicitIdx, {}, requestBinding, options?.readItemPins || null)
         : null;
-      let resolvedPersonaIdx = rawPersonaIdx;
+      let resolvedPersonaIdx = explicitIdx !== null ? explicitIdx : selectedPersona;
       if (inFlightPersonaPin) {
         if (inFlightPersonaPin.conflictWithPrior) {
           return {
             ok: false,
             code: 'TARGET_CHANGED',
-            error: '요청과 이어서 출력 사이에 페르소나 목록이나 원문이 변경되어 미리보기를 중단했습니다.',
+            error: inFlightPersonaPin.truncatedOverflow
+              ? '페르소나 핀 이력이 용량 제한으로 일부 생략되어 안전하게 대상을 특정할 수 없어 미리보기를 중단했습니다. 대상 페르소나를 다시 조회해 주세요.'
+              : '요청과 이어서 출력/조회 사이에 페르소나 목록이나 원문이 변경되어 미리보기를 중단했습니다.',
             target: this._propagateTargetGuards(target, target),
           };
         }
-        const { personas, selectedPersona, permissionDenied } = await this.readPersonas();
-        if (permissionDenied) return { ok: false, error: DB_PERMISSION_ERROR };
-        const baseIdx = Number.isInteger(rawPersonaIdx) ? rawPersonaIdx : selectedPersona;
+        const baseIdx = explicitIdx !== null
+          ? explicitIdx
+          : (Number.isInteger(inFlightPersonaPin.originalIndex) ? inFlightPersonaPin.originalIndex : selectedPersona);
         try {
           resolvedPersonaIdx = this._resolvePinnedPersonaIndex(personas, baseIdx, inFlightPersonaPin, '미리보기');
         } catch (err) {
@@ -14532,37 +15026,51 @@ class HostAdapter {
           };
         }
       }
-      const snap = await this.readTargetSnapshot({
-        targetKind: 'persona',
-        personaIndex: resolvedPersonaIdx,
-        fieldKey,
-      }, requestBinding && !inFlightPersonaPin ? { requestBinding } : {});
-      if (!snap.ok) return { ok: false, ...(snap.code ? { code: snap.code } : {}), error: snap.reason };
-      if (snap.moduleUncertain) return { ok: false, error: MODULE_UNCERTAIN_ERROR, label: snap.label, target: snap.target };
-      if (!snap.entry) {
+      const entry = Number.isInteger(resolvedPersonaIdx) ? (personas[resolvedPersonaIdx] ?? null) : null;
+      if (!entry) {
         return {
           ok: false,
           code: 'DEPENDENCY_MISSING',
           repreviewable: true,
           error: '수정할 페르소나를 찾을 수 없습니다.',
-          target: this._propagateTargetGuards(snap.target || target, target),
+          target: this._propagateTargetGuards({ targetKind: 'persona', personaIndex: resolvedPersonaIdx, fieldKey }, target),
+        };
+      }
+      const snap = {
+        ok: true,
+        target: { targetKind: 'persona', personaIndex: resolvedPersonaIdx, fieldKey },
+        hostBinding: {
+          personaIndex: resolvedPersonaIdx,
+          personaId: entry.id || null,
+          personaPromptHash: hashTextExact(String(entry.personaPrompt ?? '')),
+          pinnedPersona: buildPinnedPersonaIdentity(entry, resolvedPersonaIdx, personas),
+        },
+        label: `페르소나 #${resolvedPersonaIdx + 1} (${entry.name || '무제'})`,
+        content: String(entry[fieldKey] ?? ''),
+        entry,
+        selectedPersona,
+      };
+
+      const plan = this._planPersonaUpdate(proposal, entry);
+      if (!plan.ok) {
+        return {
+          ok: false,
+          error: plan.error,
+          before: String(entry[fieldKey] ?? ''),
+          label: snap.label,
+          target: this._propagateTargetGuards(snap.target, target),
         };
       }
 
-      const displayFieldKey =
-        fieldKey !== 'personaPrompt' &&
-        proposal[fieldKey] === undefined &&
-        !proposal.fieldEdits &&
-        proposal.personaPrompt !== undefined
-          ? 'personaPrompt'
-          : fieldKey;
-      const before = String(snap.entry[displayFieldKey] ?? '');
+      const displayFieldKey = plan.displayFieldKey;
+      const before = String(entry[displayFieldKey] ?? '');
       const chunkErr = this._checkExpectedChunkSource(options?.expectedChunkSource, snap, target, '페르소나');
       if (chunkErr) return chunkErr;
-      const pIdx = snap.target?.personaIndex;
-      const personaGuardErr = this._personaFieldsOverwriteError(proposal, snap.entry, pIdx, target, {
+      const pIdx = resolvedPersonaIdx;
+      const personaGuardErr = this._personaFieldsOverwriteError(proposal, entry, pIdx, target, {
         requestBinding,
         guardIdx: inFlightPersonaPin && Number.isInteger(inFlightPersonaPin.originalIndex) ? inFlightPersonaPin.originalIndex : pIdx,
+        plan,
       });
       if (personaGuardErr) {
         return {
@@ -14575,49 +15083,20 @@ class HostAdapter {
         };
       }
 
-      const nextEntry = clone(snap.entry);
-      if (proposal.name !== undefined) nextEntry.name = String(proposal.name);
-      if (proposal.note !== undefined) nextEntry.note = String(proposal.note);
-      if (proposal.largePortrait !== undefined) nextEntry.largePortrait = Boolean(proposal.largePortrait);
-      if (proposal.edits) {
-        try {
-          nextEntry.personaPrompt = applyTextEdits(String(snap.entry.personaPrompt ?? ''), proposal.edits, '페르소나 프롬프트');
-        } catch (err) {
-          return { ok: false, error: err.message, before, label: snap.label, target: snap.target };
-        }
-      } else if (proposal.fieldEdits && proposal.fieldKey) {
-        try {
-          nextEntry[proposal.fieldKey] = applyTextEdits(String(snap.entry[proposal.fieldKey] ?? ''), proposal.fieldEdits, `페르소나 ${proposal.fieldKey}`);
-        } catch (err) {
-          return { ok: false, error: err.message, before, label: snap.label, target: snap.target };
-        }
-      } else if (proposal.personaPrompt !== undefined) {
-        nextEntry.personaPrompt = String(proposal.personaPrompt);
-      }
-
+      const nextEntry = plan.nextEntry;
       const after = String(nextEntry[displayFieldKey] ?? '');
-      const metaChanges = computeMetaChanges(snap.entry, nextEntry, PERSONA_META_SPECS, displayFieldKey);
+      const metaChanges = computeMetaChanges(entry, nextEntry, PERSONA_META_SPECS, displayFieldKey);
       const flavor = this.detectHostFlavor();
-      const isSelected = snap.target.personaIndex === snap.selectedPersona;
+      const isSelected = pIdx === selectedPersona;
       const warning = isSelected && !flavor.activePersonaAutoSyncs && !proposal.bindToCurrentChat
         ? '원본 RisuAI/PocketRisu/RisuBard에서는 현재 선택된 전역 페르소나 UI가 즉시 갱신되지 않을 수 있습니다. "현재 채팅에 바인딩"을 체크하면 즉시 반영됩니다.'
         : null;
-      const personaBinding = snap.hostBinding ? { ...snap.hostBinding } : {};
+      const personaBinding = { ...snap.hostBinding };
       const chatBind = requestBinding || await this.captureActiveRequestBinding();
       if (chatBind) personaBinding.chatBinding = JSON.parse(JSON.stringify(chatBind));
       const personaBefore = {};
-      const patchedKey = proposal.edits ? 'personaPrompt' : (proposal.fieldEdits ? proposal.fieldKey : null);
-      if (proposal.name !== undefined && patchedKey !== 'name') {
-        personaBefore.name = snapshotFieldToken(String(snap.entry.name ?? ''));
-      }
-      if (proposal.note !== undefined && patchedKey !== 'note') {
-        personaBefore.note = snapshotFieldToken(String(snap.entry.note ?? ''));
-      }
-      if (proposal.largePortrait !== undefined) {
-        personaBefore.largePortrait = snapshotFieldToken(Boolean(snap.entry.largePortrait));
-      }
-      if (proposal.personaPrompt !== undefined && patchedKey !== 'personaPrompt') {
-        personaBefore.personaPrompt = snapshotFieldToken(String(snap.entry.personaPrompt ?? ''));
+      for (const fk of plan.wholeReplacedFields) {
+        personaBefore[fk] = snapshotFieldToken(fk === 'largePortrait' ? Boolean(entry.largePortrait) : String(entry[fk] ?? ''));
       }
       if (Object.keys(personaBefore).length > 0) {
         personaBinding.beforeFields = personaBefore;
@@ -14629,7 +15108,7 @@ class HostAdapter {
         metaChanges,
         label: snap.label,
         target: this._propagateTargetGuards(snap.target, target),
-        hostBinding: Object.keys(personaBinding).length > 0 ? personaBinding : null,
+        hostBinding: personaBinding,
         warning,
       };
     }
@@ -14638,63 +15117,27 @@ class HostAdapter {
       const scope = proposal.scope || (target.targetKind === 'module_regex' ? 'module' : 'character');
       const targetKind = scope === 'module' ? 'module_regex' : 'char_regex';
       const rawIdx = Number.isInteger(proposal.regexIndex) ? proposal.regexIndex : null;
-      const snap = await this.readTargetSnapshot({
+      const loadedRegex = await this._loadPinnedRegexTarget({
+        scope,
         targetKind,
-        regexIndex: rawIdx,
-        moduleIndex: proposal.moduleIndex ?? target.moduleIndex,
-        moduleDomHints: proposal.moduleIndex === undefined ? target.moduleDomHints : undefined,
-        ...(proposal.targetCharIndex !== undefined ? { targetCharIndex: proposal.targetCharIndex } : {}),
-      }, requestBinding ? { requestBinding } : {});
-      if (!snap.ok) {
-        const isDep = scope === 'module' && !snap.permissionDenied && snap.code !== 'TARGET_CHANGED';
+        rawIdx,
+        proposal,
+        target,
+        requestBinding,
+        readItemPins: options?.readItemPins || null,
+        actionVerb: '미리보기',
+      });
+      if (!loadedRegex.ok) {
+        const isDep = scope === 'module' && !loadedRegex.permissionDenied && !loadedRegex.moduleUncertain && loadedRegex.code !== 'TARGET_CHANGED';
         return {
           ok: false,
-          ...(snap.code ? { code: snap.code } : (isDep ? { code: 'DEPENDENCY_MISSING', repreviewable: true } : {})),
-          error: snap.reason,
-          target: this._propagateTargetGuards(target, target),
+          ...(loadedRegex.code ? { code: loadedRegex.code } : (isDep ? { code: 'DEPENDENCY_MISSING', repreviewable: true } : {})),
+          error: loadedRegex.error,
+          ...(loadedRegex.label ? { label: loadedRegex.label } : {}),
+          target: this._propagateTargetGuards(loadedRegex.target || target, target),
         };
       }
-      if (snap.moduleUncertain) return { ok: false, error: MODULE_UNCERTAIN_ERROR, label: snap.label, target: this._propagateTargetGuards(snap.target, target) };
-      const fullList = Array.isArray(snap.fullRegexList) ? snap.fullRegexList : (Array.isArray(snap.regexList) ? snap.regexList : []);
-      let idx = rawIdx;
-      let existing = rawIdx !== null ? snap.entry : null;
-      const inFlightRegexPin = rawIdx !== null
-        ? this._findInFlightItemPin(
-            'regex',
-            rawIdx,
-            {
-              targetKind,
-              scope,
-              moduleIndex: snap.target?.moduleIndex,
-              charIndex: snap.hostBinding?.charIndex,
-            },
-            requestBinding,
-            options?.readItemPins || null
-          )
-        : null;
-      if (inFlightRegexPin?.conflictWithPrior) {
-        return {
-          ok: false,
-          code: 'TARGET_CHANGED',
-          error: '요청과 이어서 출력 사이에 정규식 목록이나 원문이 변경되어 미리보기를 중단했습니다.',
-          label: snap.label,
-          target: this._propagateTargetGuards(snap.target, target),
-        };
-      }
-      if (inFlightRegexPin?.pinnedRegex) {
-        const resPin = resolvePinnedRegexIndex(fullList, rawIdx, inFlightRegexPin.pinnedRegex, { actionVerb: '미리보기' });
-        if (!resPin.ok) {
-          return {
-            ok: false,
-            code: 'TARGET_CHANGED',
-            error: resPin.error,
-            label: snap.label,
-            target: this._propagateTargetGuards(snap.target, target),
-          };
-        }
-        idx = resPin.index;
-        existing = fullList[idx] || null;
-      }
+      const { snap, fullList, idx, existing, baseLabel } = loadedRegex;
       const nextEntry = normalizeRegexEntry(proposal, existing);
 
       if (existing) {
@@ -14737,7 +15180,7 @@ class HostAdapter {
             (scope !== 'module' || focus.moduleIndex === snap.target?.moduleIndex);
           const truncErr = this._itemOverwriteError(regexKeys, beforeOut, target, '정규식 출력(out) 전체 덮어쓰기', { isDirectFocus });
           if (truncErr) {
-            return { ok: false, code: 'TRUNCATED_OVERWRITE', error: truncErr, before: beforeOut, label: snap.label, target: this._propagateTargetGuards(snap.target, target) };
+            return { ok: false, code: 'TRUNCATED_OVERWRITE', error: truncErr, before: beforeOut, label: baseLabel, target: this._propagateTargetGuards(snap.target, target) };
           }
         }
       }
@@ -14814,7 +15257,7 @@ class HostAdapter {
         after: String(nextEntry.out ?? ''),
         metaChanges,
         regexPreview,
-        label: existing ? `${snap.label} 수정` : `${snap.label} · 새 정규식 (${nextEntry.comment})`,
+        label: existing ? `${baseLabel} 수정` : `${baseLabel} · 새 정규식 (${nextEntry.comment})`,
         target: this._propagateTargetGuards({ ...(snap.target || {}), regexIndex: idx }, target),
         hostBinding: Object.keys(regexBinding).length > 0 ? regexBinding : null,
       };
@@ -14928,7 +15371,8 @@ class HostAdapter {
     if (proposal.action === 'update_greeting') {
       let effGreetingIdx = proposal.greetingIndex;
       let inFlightGreetingPin = null;
-      if (proposal.greetingIndex >= 0 && !options?.expectedChunkSource) {
+      let snap = null;
+      if (proposal.greetingIndex >= 0) {
         const effCharB = this._effectiveReadBinding(proposal, requestBinding, { isChat: false });
         let charResolved;
         try {
@@ -14942,26 +15386,28 @@ class HostAdapter {
             target: this._propagateTargetGuards(this._greetingTarget(proposal), target),
           };
         }
-        inFlightGreetingPin = this._findInFlightItemPin(
-          'greeting',
-          proposal.greetingIndex,
-          { charIndex: charResolved.charIndex },
-          requestBinding,
-          options?.readItemPins || null
-        );
-        if (inFlightGreetingPin?.conflictWithPrior) {
-          return {
-            ok: false,
-            code: 'TARGET_CHANGED',
-            repreviewable: false,
-            error: '요청과 이어서 출력 사이에 추가 첫 메시지 목록이나 원문이 변경되어 미리보기를 중단했습니다.',
-            target: this._propagateTargetGuards(this._greetingTarget(proposal), target),
-          };
-        }
-        if (inFlightGreetingPin?.contentHash) {
-          const altList = Array.isArray(charResolved.char?.alternateGreetings) ? charResolved.char.alternateGreetings : [];
-          const atIdx = altList[proposal.greetingIndex];
-          if (atIdx === undefined || hashTextExact(String(atIdx ?? '')) !== inFlightGreetingPin.contentHash) {
+        const { char, charIndex, crossCharacter } = charResolved;
+        const altList = Array.isArray(char?.alternateGreetings) ? char.alternateGreetings : [];
+        if (!options?.expectedChunkSource) {
+          inFlightGreetingPin = this._findInFlightItemPin(
+            'greeting',
+            proposal.greetingIndex,
+            { charIndex, charId: char?.chaId ?? char?.id ?? null },
+            requestBinding,
+            options?.readItemPins || null
+          );
+          if (inFlightGreetingPin?.conflictWithPrior) {
+            return {
+              ok: false,
+              code: 'TARGET_CHANGED',
+              repreviewable: false,
+              error: inFlightGreetingPin.truncatedOverflow
+                ? '추가 첫 메시지 핀 이력이 용량 제한으로 일부 생략되어 안전하게 특정할 수 없어 미리보기를 중단했습니다. 다시 조회해 주세요.'
+                : '요청과 이어서 출력/조회 사이에 추가 첫 메시지 목록이나 원문이 변경되어 미리보기를 중단했습니다.',
+              target: this._propagateTargetGuards(this._greetingTarget(proposal), target),
+            };
+          }
+          if (inFlightGreetingPin?.contentHash) {
             if (inFlightGreetingPin.exactUniqueAtCapture === false) {
               return {
                 ok: false,
@@ -14988,17 +15434,51 @@ class HostAdapter {
             }
           }
         }
-      }
-      const gTarget = this._greetingTarget({ ...proposal, greetingIndex: effGreetingIdx });
-      const snap = await this.readTargetSnapshot(gTarget, requestBinding && !inFlightGreetingPin ? { requestBinding } : {});
-      if (!snap.ok) {
-        return {
-          ok: false,
-          code: snap.code || 'DEPENDENCY_MISSING',
-          repreviewable: snap.code !== 'TARGET_CHANGED',
-          error: snap.reason,
-          target: this._propagateTargetGuards(gTarget, target),
+        if (effGreetingIdx < 0 || effGreetingIdx >= altList.length) {
+          return {
+            ok: false,
+            code: 'DEPENDENCY_MISSING',
+            repreviewable: true,
+            error: `수정할 추가 첫 메시지 #${effGreetingIdx + 1}을(를) 찾을 수 없습니다. (현재 ${altList.length}개)`,
+            target: this._propagateTargetGuards(this._greetingTarget({ ...proposal, greetingIndex: effGreetingIdx }), target),
+          };
+        }
+        // Build snapshot directly from the EXACT single `charResolved.char` snapshot (zero second getCharacter TOCTOU!).
+        const liveContent = String(altList[effGreetingIdx] ?? '');
+        const liveHash = hashTextExact(liveContent);
+        const exactUnique = altList.filter(g => hashTextExact(String(g ?? '')) === liveHash).length === 1;
+        const prefix = this._formatCrossPrefix({ char, charIndex, crossCharacter });
+        snap = {
+          ok: true,
+          target: {
+            targetKind: 'char_alt_greeting',
+            fieldKey: 'alternateGreetings',
+            greetingIndex: effGreetingIdx,
+            ...(crossCharacter ? { targetCharIndex: charIndex } : {}),
+          },
+          hostBinding: {
+            charIndex,
+            greetingIndex: effGreetingIdx,
+            greetingContentHash: liveHash,
+            greetingExactUniqueAtCapture: exactUnique,
+            ...getCharIdentity(char),
+            ...(crossCharacter ? { targetCharIndex: charIndex, crossCharacter: true } : {}),
+          },
+          label: `${prefix}캐릭터 · 추가 첫 메시지 #${effGreetingIdx + 1} (${char.name || '무제'})`,
+          content: liveContent,
         };
+      } else {
+        const gTarget = this._greetingTarget({ ...proposal, greetingIndex: effGreetingIdx });
+        snap = await this.readTargetSnapshot(gTarget, requestBinding ? { requestBinding } : {});
+        if (!snap.ok) {
+          return {
+            ok: false,
+            code: snap.code || 'DEPENDENCY_MISSING',
+            repreviewable: snap.code !== 'TARGET_CHANGED',
+            error: snap.reason,
+            target: this._propagateTargetGuards(gTarget, target),
+          };
+        }
       }
       const before = String(snap.content ?? '');
       const chunkErr = this._checkExpectedChunkSource(options?.expectedChunkSource, snap, target, '첫 메시지');
@@ -15254,47 +15734,26 @@ class HostAdapter {
       const scope = proposal.scope || (target.targetKind === 'module_regex' ? 'module' : 'character');
       const targetKind = scope === 'module' ? 'module_regex' : 'char_regex';
       const rawIdx = proposal.regexIndex;
-      const snap = await this.readTargetSnapshot({
+      const loadedRegex = await this._loadPinnedRegexTarget({
+        scope,
         targetKind,
-        regexIndex: rawIdx,
-        moduleIndex: proposal.moduleIndex ?? target.moduleIndex,
-        moduleDomHints: proposal.moduleIndex === undefined ? target.moduleDomHints : undefined,
-        ...(proposal.targetCharIndex !== undefined ? { targetCharIndex: proposal.targetCharIndex } : {}),
-      }, requestBinding ? { requestBinding } : {});
-      if (!snap.ok) return { ok: false, ...(snap.code ? { code: snap.code } : {}), error: snap.reason };
-      if (snap.moduleUncertain) return { ok: false, error: MODULE_UNCERTAIN_ERROR, label: snap.label, target: snap.target };
-      const fullList = Array.isArray(snap.fullRegexList) ? snap.fullRegexList : (Array.isArray(snap.regexList) ? snap.regexList : []);
-      let idx = rawIdx;
-      let existing = snap.entry;
-      const inFlightRegexPin = this._findInFlightItemPin(
-        'regex',
         rawIdx,
-        {
-          targetKind,
-          scope,
-          moduleIndex: snap.target?.moduleIndex,
-          charIndex: snap.hostBinding?.charIndex,
-        },
+        proposal,
+        target,
         requestBinding,
-        options?.readItemPins || null
-      );
-      if (inFlightRegexPin?.conflictWithPrior) {
+        readItemPins: options?.readItemPins || null,
+        actionVerb: '삭제 미리보기',
+      });
+      if (!loadedRegex.ok) {
         return {
           ok: false,
-          code: 'TARGET_CHANGED',
-          error: '요청과 이어서 출력 사이에 정규식 목록이나 원문이 변경되어 삭제 미리보기를 중단했습니다.',
-          label: snap.label,
-          target: snap.target,
+          ...(loadedRegex.code ? { code: loadedRegex.code } : {}),
+          error: loadedRegex.error,
+          ...(loadedRegex.label ? { label: loadedRegex.label } : {}),
+          target: loadedRegex.target || target,
         };
       }
-      if (inFlightRegexPin?.pinnedRegex) {
-        const resPin = resolvePinnedRegexIndex(fullList, rawIdx, inFlightRegexPin.pinnedRegex, { actionVerb: '삭제 미리보기' });
-        if (!resPin.ok) {
-          return { ok: false, code: 'TARGET_CHANGED', error: resPin.error, label: snap.label, target: snap.target };
-        }
-        idx = resPin.index;
-        existing = fullList[idx] || null;
-      }
+      const { snap, fullList, idx, existing, baseLabel } = loadedRegex;
       if (!existing) return { ok: false, error: `삭제할 정규식 #${idx + 1}을(를) 찾을 수 없습니다.` };
       const name = existing.comment || `#${idx + 1}`;
       return {
@@ -15307,9 +15766,9 @@ class HostAdapter {
           { key: 'type', label: '실행 시점', before: String(existing.type || 'editdisplay'), after: '(삭제됨)' },
           { key: 'in', label: 'IN 패턴', before: String(existing.in || ''), after: '(삭제됨)' },
         ],
-        label: `${snap.label} 삭제 (${name})`,
+        label: `${baseLabel} 삭제 (${name})`,
         target: { ...(snap.target || {}), regexIndex: idx },
-        hostBinding: { ...(snap.hostBinding || {}), deleteRegex: regexDeleteFingerprint(existing) },
+        hostBinding: { ...(snap.hostBinding || {}), deleteRegex: regexDeleteFingerprint(existing, fullList) },
         warning: `이 작업은 정규식 스크립트 "${name}"을(를) 삭제합니다. 적용 시 확인 창이 뜨며, 적용 후에도 되돌리기로 복구할 수 있습니다.`,
       };
     }
@@ -15324,7 +15783,9 @@ class HostAdapter {
           return {
             ok: false,
             code: 'TARGET_CHANGED',
-            error: '요청과 이어서 출력 사이에 페르소나 목록이나 원문이 변경되어 삭제 미리보기를 중단했습니다.',
+            error: inFlightPersonaPin.truncatedOverflow
+              ? '페르소나 핀 이력이 용량 제한으로 일부 생략되어 안전하게 대상을 특정할 수 없어 삭제 미리보기를 중단했습니다.'
+              : '요청과 이어서 출력/조회 사이에 페르소나 목록이나 원문이 변경되어 삭제 미리보기를 중단했습니다.',
           };
         }
         try {
@@ -15351,7 +15812,7 @@ class HostAdapter {
         ],
         label: `페르소나 삭제 (#${idx + 1} · ${name})`,
         target: { targetKind: 'persona', personaIndex: idx },
-        hostBinding: { personaId: existing.id || null, deletePersona: personaDeleteFingerprint(existing) },
+        hostBinding: { personaId: existing.id || null, deletePersona: personaDeleteFingerprint(existing, personas) },
         warning: notes.join(' '),
       };
     }
@@ -15366,34 +15827,36 @@ class HostAdapter {
       const { char, charIndex, activeChatIndex, crossCharacter } = resolved;
       let idx = proposal.greetingIndex;
       const list = Array.isArray(char.alternateGreetings) ? char.alternateGreetings : [];
-      const inFlightGreetingPin = this._findInFlightItemPin('greeting', idx, { charIndex }, requestBinding, options?.readItemPins || null);
+      const inFlightGreetingPin = this._findInFlightItemPin('greeting', idx, { charIndex, charId: char?.chaId ?? char?.id ?? null }, requestBinding, options?.readItemPins || null);
       if (inFlightGreetingPin?.conflictWithPrior) {
         return {
           ok: false,
           code: 'TARGET_CHANGED',
-          error: '요청과 이어서 출력 사이에 추가 첫 메시지 목록이나 원문이 변경되어 삭제 미리보기를 중단했습니다.',
+          error: inFlightGreetingPin.truncatedOverflow
+            ? '추가 첫 메시지 핀 이력이 용량 제한으로 일부 생략되어 안전하게 특정할 수 없어 삭제 미리보기를 중단했습니다.'
+            : '요청과 이어서 출력/조회 사이에 추가 첫 메시지 목록이나 원문이 변경되어 삭제 미리보기를 중단했습니다.',
         };
       }
       if (inFlightGreetingPin?.contentHash) {
-        const atIdx = list[idx];
-        if (atIdx === undefined || hashTextExact(String(atIdx ?? '')) !== inFlightGreetingPin.contentHash) {
-          if (inFlightGreetingPin.exactUniqueAtCapture === false) {
-            return { ok: false, code: 'TARGET_CHANGED', error: '요청/조회 시점부터 동일한 추가 첫 메시지가 여러 개 존재해 안전하게 특정할 수 없어 삭제 미리보기를 중단했습니다.' };
-          }
-          const gHits = [];
-          for (let gi = 0; gi < list.length; gi++) {
-            if (hashTextExact(String(list[gi] ?? '')) === inFlightGreetingPin.contentHash) gHits.push(gi);
-          }
-          if (gHits.length === 1) {
-            idx = gHits[0];
-          } else {
-            return { ok: false, code: 'TARGET_CHANGED', error: '요청/조회 이후 추가 첫 메시지 목록이나 원문이 변경되어 삭제 미리보기를 중단했습니다.' };
-          }
+        if (inFlightGreetingPin.exactUniqueAtCapture === false) {
+          return { ok: false, code: 'TARGET_CHANGED', error: '요청/조회 시점부터 동일한 추가 첫 메시지가 여러 개 존재해 안전하게 특정할 수 없어 삭제 미리보기를 중단했습니다.' };
+        }
+        const gHits = [];
+        for (let gi = 0; gi < list.length; gi++) {
+          if (hashTextExact(String(list[gi] ?? '')) === inFlightGreetingPin.contentHash) gHits.push(gi);
+        }
+        if (gHits.length === 1) {
+          idx = gHits[0];
+        } else {
+          return { ok: false, code: 'TARGET_CHANGED', error: '요청/조회 이후 추가 첫 메시지 목록이나 원문이 변경되어 삭제 미리보기를 중단했습니다.' };
         }
       }
       if (idx < 0 || idx >= list.length) {
         return { ok: false, error: `삭제할 추가 첫 메시지 #${idx + 1}을(를) 찾을 수 없습니다.` };
       }
+      const rawGreetText = String(list[idx] ?? '');
+      const greetHash = hashTextExact(rawGreetText);
+      const greetUnique = list.filter(g => hashTextExact(String(g ?? '')) === greetHash).length === 1;
       const affectedChats = (Array.isArray(char.chats) ? char.chats : []).filter(c => c?.fmIndex === idx).length;
       const notes = [`추가 첫 메시지 #${idx + 1}을(를) 삭제합니다. 적용 시 확인 창이 뜨며, 적용 후에도 되돌리기로 복구할 수 있습니다.`];
       if (affectedChats > 0) {
@@ -15403,7 +15866,7 @@ class HostAdapter {
       return {
         ok: true,
         isDelete: true,
-        before: String(list[idx] ?? ''),
+        before: rawGreetText,
         after: '',
         metaChanges: [
           { key: 'greetingIndex', label: '삭제 대상', before: `추가 첫 메시지 #${idx + 1}`, after: '(삭제됨)' },
@@ -15415,7 +15878,8 @@ class HostAdapter {
           chatIndex: activeChatIndex,
           ...getCharIdentity(char),
           ...(crossCharacter ? { targetCharIndex: charIndex, crossCharacter: true } : {}),
-          deleteGreetingText: String(list[idx] ?? ''),
+          deleteGreetingHash: greetHash,
+          deleteGreetingExactUniqueAtCapture: greetUnique,
         },
         warning: notes.join(' '),
       };
@@ -15852,16 +16316,32 @@ class HostAdapter {
     }
 
     if (kind === 'char_alt_greeting' && !Number.isInteger(target.greetingIndex) && proposal.action === 'replace_text') {
-      const { char } = await this.readActiveCharacter();
-      if (char && (!Array.isArray(char.alternateGreetings) || char.alternateGreetings.length === 0)) {
+      const resolved = await this._resolveTargetCharacter(proposal, options.hostBinding || null, '추가 첫 메시지 생성');
+      if (resolved?.char && (!Array.isArray(resolved.char.alternateGreetings) || resolved.char.alternateGreetings.length === 0)) {
         return await this._applyCreateGreeting({ content: proposal.content }, target, options);
       }
     }
 
     if (kind === 'char_alt_greeting') {
       return await writeSlot('character', (root) => {
-        const idx = target.greetingIndex;
-        if (!Array.isArray(root.alternateGreetings) || !Number.isInteger(idx) || idx < 0 || idx >= root.alternateGreetings.length) {
+        const list = Array.isArray(root.alternateGreetings) ? root.alternateGreetings : [];
+        let idx = target.greetingIndex;
+        const pinnedHash = options?.hostBinding?.greetingContentHash || null;
+        if (pinnedHash) {
+          if (options.hostBinding.greetingExactUniqueAtCapture === false) {
+            throw targetChangedError('미리보기 시점부터 동일한 추가 첫 메시지가 여러 개 존재해 안전하게 특정할 수 없어 적용을 중단했습니다.');
+          }
+          const gHits = [];
+          for (let gi = 0; gi < list.length; gi++) {
+            if (hashTextExact(String(list[gi] ?? '')) === pinnedHash) gHits.push(gi);
+          }
+          if (gHits.length === 1) {
+            idx = gHits[0];
+          } else {
+            throw targetChangedError('미리보기 이후 추가 첫 메시지 목록이나 원문이 변경되어 적용을 중단했습니다. 변경된 원문을 다시 확인한 뒤 요청해 주세요.');
+          }
+        }
+        if (!Number.isInteger(idx) || idx < 0 || idx >= list.length) {
           throw new Error('수정할 추가 첫 메시지 인덱스가 올바르지 않습니다.');
         }
         return {
@@ -16088,12 +16568,61 @@ class HostAdapter {
       ? options.hostBinding.greetingIndex
       : (Number.isInteger(target?.greetingIndex) ? target.greetingIndex : proposal.greetingIndex);
     const gTarget = this._propagateTargetGuards(this._greetingTarget({ ...proposal, greetingIndex: effIdx }), target);
+    const hasEdits = Array.isArray(proposal.edits) && proposal.edits.length > 0;
+    if (effIdx >= 0) {
+      // Single-snapshot atomic check + edit inside _openScope('character') so no list reorder
+      // can slip between hash verification and final write!
+      const opened = await this._openScope('character', proposal, gTarget, options, '추가 첫 메시지 수정');
+      const list = Array.isArray(opened.root.alternateGreetings) ? opened.root.alternateGreetings : [];
+      let idx = effIdx;
+      const pinnedHash = options?.hostBinding?.greetingContentHash || null;
+      if (pinnedHash) {
+        if (options.hostBinding.greetingExactUniqueAtCapture === false) {
+          throw targetChangedError('미리보기 시점부터 동일한 추가 첫 메시지가 여러 개 존재해 안전하게 특정할 수 없어 적용을 중단했습니다.');
+        }
+        const gHits = [];
+        for (let gi = 0; gi < list.length; gi++) {
+          if (hashTextExact(String(list[gi] ?? '')) === pinnedHash) gHits.push(gi);
+        }
+        if (gHits.length === 1) {
+          idx = gHits[0];
+        } else {
+          throw targetChangedError('미리보기 이후 추가 첫 메시지 목록이나 원문이 변경되어 적용을 중단했습니다. 변경된 원문을 다시 확인한 뒤 요청해 주세요.');
+        }
+      }
+      if (!Number.isInteger(idx) || idx < 0 || idx >= list.length) {
+        throw new Error(`수정할 추가 첫 메시지 #${Number(idx) + 1}을(를) 찾을 수 없습니다.`);
+      }
+      const liveStr = String(list[idx] ?? '');
+      const liveBinding = {
+        charIndex: opened.charIndex,
+        greetingIndex: idx,
+        ...getCharIdentity(opened.root),
+        ...(opened.crossCharacter ? { targetCharIndex: opened.charIndex, crossCharacter: true } : {}),
+      };
+      const guardError = this._greetingOverwriteError(
+        { ...proposal, greetingIndex: proposal.greetingIndex },
+        target,
+        liveStr,
+        liveBinding
+      );
+      if (guardError) throw new Error(guardError);
+      if (!hasEdits && options?.hostBinding?.beforeFields) {
+        const expectedTok = options.hostBinding.beforeFields.alternateGreetings ?? options.hostBinding.beforeFields[String(idx)];
+        if (expectedTok !== undefined && snapshotFieldToken(liveStr) !== expectedTok) {
+          throw new Error('미리보기 이후 사용자가 추가 첫 메시지 내용을 직접 수정해 덮어쓰기를 중단했습니다. 변경된 원문을 기준으로 다시 요청해 주세요.');
+        }
+      }
+      const nextStr = hasEdits
+        ? applyTextEdits(liveStr, proposal.edits, `추가 첫 메시지 #${idx + 1}`)
+        : String(proposal.content ?? '');
+      opened.root.alternateGreetings[idx] = nextStr;
+      const undoId = await opened.commit(`추가 첫 메시지 #${idx + 1} 수정`);
+      return { ok: true, undoId, summary: `캐릭터 추가 첫 메시지 #${idx + 1}에 적용했습니다.` };
+    }
     const snap = await this.readTargetSnapshot(gTarget);
     if (!snap.ok) throw new Error(snap.reason);
     const liveStr = String(snap.content ?? '');
-    if (effIdx >= 0 && options?.hostBinding?.greetingContentHash && hashTextExact(liveStr) !== options.hostBinding.greetingContentHash) {
-      throw targetChangedError('미리보기 이후 추가 첫 메시지 목록이나 원문이 변경되어 적용을 중단했습니다. 변경된 원문을 다시 확인한 뒤 요청해 주세요.');
-    }
     const guardError = this._greetingOverwriteError(
       { ...proposal, greetingIndex: proposal.greetingIndex },
       target,
@@ -16101,7 +16630,6 @@ class HostAdapter {
       snap.hostBinding
     );
     if (guardError) throw new Error(guardError);
-    const hasEdits = Array.isArray(proposal.edits) && proposal.edits.length > 0;
     return await this._applyTextTarget(
       hasEdits ? { action: 'patch_text', edits: proposal.edits } : { action: 'replace_text', content: proposal.content },
       gTarget,
@@ -16143,6 +16671,7 @@ class HostAdapter {
     // Optionally make the chat on screen use the new greeting (active character only); recorded in the same undo entry.
     let switched = false;
     let chatBindSkipped = false;
+    let chatBindError = '';
     if (shouldSwitchChat) {
       try {
         const { chat, charIndex, chatIndex } = chatBind
@@ -16156,6 +16685,7 @@ class HostAdapter {
         }
       } catch (err) {
         if (err?.code === 'TARGET_CHANGED') chatBindSkipped = true;
+        else chatBindError = err?.message || String(err);
       }
     }
     return {
@@ -16164,11 +16694,14 @@ class HostAdapter {
       greetingIndex: number - 1,
       switchedCurrentChat: switched,
       ...(chatBindSkipped ? { chatBindSkipped: true } : {}),
+      ...(chatBindError ? { chatBindFailed: true, chatBindError } : {}),
       summary: switched
         ? `추가 첫 메시지 #${number}을(를) 새로 만들고 현재 채팅의 첫 메시지로 전환했습니다.`
         : chatBindSkipped
           ? `추가 첫 메시지 #${number}은(는) 생성했지만, 적용 중 다른 채팅으로 전환되어 현재 채팅 자동 전환은 건너뛰었습니다.`
-          : `${opened.name}에 추가 첫 메시지 #${number}을(를) 새로 만들었습니다. 채팅 화면의 첫 메시지 좌우 화살표로 전환할 수 있습니다.`,
+          : chatBindError
+            ? `추가 첫 메시지 #${number}은(는) 생성했지만, 현재 채팅 첫 메시지 전환 저장에 실패했습니다 (${chatBindError}).`
+            : `${opened.name}에 추가 첫 메시지 #${number}을(를) 새로 만들었습니다. 채팅 화면의 첫 메시지 좌우 화살표로 전환할 수 있습니다.`,
     };
   }
 
@@ -17127,14 +17660,14 @@ class HostAdapter {
       const { chat, charIndex, chatIndex } = chatBinding
         ? await this._requireSameActiveChat(chatBinding, '페르소나 채팅 바인딩')
         : await this.readActiveChat();
-      if (!chat) return { ok: false, skipped: false };
+      if (!chat) return { ok: false, skipped: false, bindError: '' };
       const nextChat = clone(chat);
       nextChat.bindedPersona = personaId;
       await this._commitChat(chat, charIndex, chatIndex, nextChat, '', { appendTo });
-      return { ok: true, skipped: false };
+      return { ok: true, skipped: false, bindError: '' };
     } catch (err) {
-      if (err?.code === 'TARGET_CHANGED') return { ok: false, skipped: true };
-      throw err;
+      if (err?.code === 'TARGET_CHANGED') return { ok: false, skipped: true, bindError: '' };
+      return { ok: false, skipped: false, bindError: err?.message || String(err) };
     }
   }
 
@@ -17157,7 +17690,7 @@ class HostAdapter {
     nextPersonas.push(newPersona);
     const undoId = await this._commitDb({ personas }, { personas: nextPersonas }, `새 페르소나 생성 (${newPersona.name})`);
 
-    let bindRes = { ok: false, skipped: false };
+    let bindRes = { ok: false, skipped: false, bindError: '' };
     if (shouldBind) {
       bindRes = await this._bindPersonaToActiveChat(newPersona.id, undoId, chatBind);
     }
@@ -17167,11 +17700,14 @@ class HostAdapter {
       undoId,
       personaId: newPersona.id,
       ...(bindRes.skipped ? { chatBindSkipped: true } : {}),
+      ...(bindRes.bindError ? { chatBindFailed: true, chatBindError: bindRes.bindError } : {}),
       summary: shouldBind && bindRes.ok
         ? `새 페르소나 "${newPersona.name}"을(를) 만들고 현재 채팅에 바인딩했습니다.`
         : bindRes.skipped
           ? `새 페르소나 "${newPersona.name}"은(는) 생성했지만, 적용 중 다른 채팅으로 전환되어 채팅 바인딩은 건너뛰었습니다.`
-          : `새 페르소나 "${newPersona.name}"을(를) 생성했습니다. 페르소나 설정에서 선택해 사용할 수 있습니다.`,
+          : bindRes.bindError
+            ? `새 페르소나 "${newPersona.name}"은(는) 생성했지만, 채팅 바인딩 저장에 실패했습니다 (${bindRes.bindError}).`
+            : `새 페르소나 "${newPersona.name}"을(를) 생성했습니다. 페르소나 설정에서 선택해 사용할 수 있습니다.`,
     };
   }
 
@@ -17184,28 +17720,18 @@ class HostAdapter {
     const idx = this._resolvePinnedPersonaIndex(personas, rawIdx, options?.hostBinding || null, '적용');
     if (!personas[idx]) throw new Error(`페르소나 #${idx + 1}을(를) 찾을 수 없습니다.`);
 
-    if (proposal.fieldKey !== undefined) {
-      assertAllowedFieldKey('persona', proposal.fieldKey);
-    }
-    if (proposal.edits && proposal.personaPrompt !== undefined) {
-      throw new Error('페르소나 "personaPrompt" 필드에 전체 값과 부분 편집(edits)을 동시에 지정할 수 없습니다.');
-    }
-    if (proposal.fieldEdits && proposal.fieldKey && proposal[proposal.fieldKey] !== undefined) {
-      throw new Error(`페르소나 "${proposal.fieldKey}" 필드에 전체 값과 부분 편집(fieldEdits)을 동시에 지정할 수 없습니다.`);
-    }
-
-    const nextPersonas = clone(personas);
-    const cur = nextPersonas[idx];
+    const curOrig = personas[idx];
+    const plan = this._planPersonaUpdate(proposal, curOrig);
+    if (!plan.ok) throw new Error(plan.error);
 
     if (options.hostBinding?.beforeFields) {
-      const patchedKey = proposal.edits ? 'personaPrompt' : (proposal.fieldEdits ? proposal.fieldKey : null);
-      const filteredBefore = patchedKey
-        ? Object.fromEntries(Object.entries(options.hostBinding.beforeFields).filter(([k]) => k !== patchedKey))
-        : options.hostBinding.beforeFields;
+      const filteredBefore = Object.fromEntries(
+        Object.entries(options.hostBinding.beforeFields).filter(([k]) => !plan.patchedFields.has(k))
+      );
       assertBeforeFieldsUnchanged(
-        cur,
+        curOrig,
         filteredBefore,
-        `페르소나 "${cur.name || `#${idx + 1}`}"`,
+        `페르소나 "${curOrig.name || `#${idx + 1}`}"`,
         {
           canonicalizer: (holder, k) => (
             k === 'largePortrait' ? Boolean(holder?.[k]) : String(holder?.[k] ?? '')
@@ -17215,7 +17741,7 @@ class HostAdapter {
     }
 
     const guardIdx = Number.isInteger(options?.hostBinding?.personaIndex) ? options.hostBinding.personaIndex : idx;
-    const personaGuardErr = this._personaFieldsOverwriteError(proposal, cur, idx, target, { guardIdx });
+    const personaGuardErr = this._personaFieldsOverwriteError(proposal, curOrig, idx, target, { guardIdx, plan });
     if (personaGuardErr) throw new Error(personaGuardErr);
 
     const shouldBind = Boolean(options?.bindToCurrentChat ?? proposal.bindToCurrentChat);
@@ -17223,22 +17749,14 @@ class HostAdapter {
       ? (options?.hostBinding?.chatBinding || await this.captureActiveRequestBinding())
       : null;
 
+    const nextPersonas = clone(personas);
+    const cur = clone(plan.nextEntry);
     if (!cur.id) cur.id = makeUuid();
-
-    if (proposal.name !== undefined) cur.name = String(proposal.name);
-    if (proposal.note !== undefined) cur.note = String(proposal.note);
-    if (proposal.largePortrait !== undefined) cur.largePortrait = Boolean(proposal.largePortrait);
-    if (proposal.edits) {
-      cur.personaPrompt = applyTextEdits(String(cur.personaPrompt ?? ''), proposal.edits, '페르소나 프롬프트');
-    } else if (proposal.fieldEdits && proposal.fieldKey) {
-      cur[proposal.fieldKey] = applyTextEdits(String(cur[proposal.fieldKey] ?? ''), proposal.fieldEdits, `페르소나 ${proposal.fieldKey}`);
-    } else if (proposal.personaPrompt !== undefined) {
-      cur.personaPrompt = String(proposal.personaPrompt);
-    }
+    nextPersonas[idx] = cur;
 
     const undoId = await this._commitDb({ personas }, { personas: nextPersonas }, `페르소나 수정 (${cur.name})`);
 
-    let bindRes = { ok: false, skipped: false };
+    let bindRes = { ok: false, skipped: false, bindError: '' };
     if (shouldBind) {
       bindRes = await this._bindPersonaToActiveChat(cur.id, undoId, chatBind);
     }
@@ -17247,11 +17765,14 @@ class HostAdapter {
       ok: true,
       undoId,
       ...(bindRes.skipped ? { chatBindSkipped: true } : {}),
+      ...(bindRes.bindError ? { chatBindFailed: true, chatBindError: bindRes.bindError } : {}),
       summary: shouldBind && bindRes.ok
         ? `페르소나 "${cur.name}"을(를) 수정하고 현재 채팅에 바인딩했습니다.`
         : bindRes.skipped
           ? `페르소나 "${cur.name}"은(는) 수정했지만, 적용 중 다른 채팅으로 전환되어 채팅 바인딩은 건너뛰었습니다.`
-          : `페르소나 "${cur.name}"을(를) 수정했습니다.`,
+          : bindRes.bindError
+            ? `페르소나 "${cur.name}"은(는) 수정했지만, 채팅 바인딩 저장에 실패했습니다 (${bindRes.bindError}).`
+            : `페르소나 "${cur.name}"을(를) 수정했습니다.`,
     };
   }
 
@@ -17410,14 +17931,23 @@ class HostAdapter {
     );
     if (char.type === 'group') throw new Error('그룹 채팅에는 첫 메시지 구조가 없습니다.');
     const list = Array.isArray(char.alternateGreetings) ? char.alternateGreetings : [];
+    const pinnedHash = options?.hostBinding?.deleteGreetingHash || null;
     const pinnedText = options?.hostBinding?.deleteGreetingText;
-    const resolved = resolvePinnedDeleteIndex(
-      list,
-      proposal.greetingIndex,
-      pinnedText !== undefined && pinnedText !== null ? pinnedText : null,
-      (el, fp) => String(el ?? '') === fp,
-      '추가 첫 메시지'
-    );
+    const resolved = pinnedHash
+      ? resolvePinnedDeleteIndex(
+          list,
+          proposal.greetingIndex,
+          { hash: pinnedHash, exactUniqueAtCapture: options.hostBinding.deleteGreetingExactUniqueAtCapture },
+          (el, fp) => hashTextExact(String(el ?? '')) === fp.hash,
+          '추가 첫 메시지'
+        )
+      : resolvePinnedDeleteIndex(
+          list,
+          proposal.greetingIndex,
+          pinnedText !== undefined && pinnedText !== null ? pinnedText : null,
+          (el, fp) => String(el ?? '') === fp,
+          '추가 첫 메시지'
+        );
     if (!resolved.ok) throw new Error(resolved.error);
     const idx = resolved.index;
 
@@ -17490,6 +18020,7 @@ class HostAdapter {
         }
       } catch (err) {
         if (err?.code === 'TARGET_CHANGED') skippedActivations.push('현재 채팅(다른 채팅으로 전환됨)');
+        else skippedActivations.push(`현재 채팅(저장 실패: ${err?.message || String(err)})`);
       }
     }
 
@@ -17509,6 +18040,7 @@ class HostAdapter {
         }
       } catch (err) {
         if (err?.code === 'TARGET_CHANGED') skippedActivations.push('현재 캐릭터(다른 캐릭터로 전환됨)');
+        else skippedActivations.push(`현재 캐릭터(저장 실패: ${err?.message || String(err)})`);
       }
     }
 
@@ -17653,6 +18185,7 @@ class HostAdapter {
   __exports.buildPinnedLoreIdentity = buildPinnedLoreIdentity;
   __exports.buildPinnedPersonaIdentity = buildPinnedPersonaIdentity;
   __exports.buildPinnedRegexIdentity = buildPinnedRegexIdentity;
+  __exports.buildChatFingerprint = buildChatFingerprint;
   __exports.matchesPersonaEditIdentity = matchesPersonaEditIdentity;
   __exports.sameLorePinEntry = sameLorePinEntry;
   __exports.sameItemPinEntry = sameItemPinEntry;
@@ -17671,7 +18204,7 @@ const { AUTHOR_NOTE_FIELD } = __require("src/fields.js");
 const { listChats, chatName, isColdStoredChat } = __require("src/chat-transfer.js");
 const { loadSkillPack, findMatchingSkills } = __require("src/skills.js");
 const { validateDuskStorageKey, inspectRawStorageKey } = __require("src/dusk-interop.js");
-const { extractLuaFromTriggers, findOrphanedLorebooks, summarizeLoreList, buildShownItemKey, buildLoreEntryUnlockKey, buildContentBoundUnlockKey, buildPinnedLoreIdentity, buildPinnedPersonaIdentity, buildPinnedRegexIdentity, hashTextExact } = __require("src/host-adapter.js");
+const { extractLuaFromTriggers, findOrphanedLorebooks, summarizeLoreList, buildShownItemKey, buildLoreEntryUnlockKey, buildContentBoundUnlockKey, buildPinnedLoreIdentity, buildPinnedPersonaIdentity, buildPinnedRegexIdentity, sameItemPinEntry, hashTextExact } = __require("src/host-adapter.js");
 const { computeLineStarts, offsetToLineNumber, buildTextOutline, sliceTextByLines, sliceTextByChars, sliceTextAroundAnchor } = __require("src/text-edits.js");
 const { summarizeChatVariables, previewRegexApplication, hasCbsSyntax } = __require("src/runtime-tools.js");
 const { getBardWikiApi } = __require("src/m3-actions.js");
@@ -18534,6 +19067,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
           kind: 'persona',
           originalIndex: idx,
           personaId: p.id || null,
+          selectedAtCapture: idx === selectedPersona,
           pinnedPersona,
           contentHash: hashTextExact(rawPrompt),
           isFull: win.isFull,
@@ -20603,7 +21137,7 @@ async function executeReadToolBatch(adapter, calls = [], toolContext = {}) {
     itemsShownFull: [...unlocks.itemsShownFull],
     unlockEvidence: unlocks.evidence,
     loreReadPins: unlocks.lorePins,
-    itemReadPins: unlocks.itemPins.slice(-48),
+    itemReadPins: mergeReadItemPins([], unlocks.itemPins, { maxPins: 256 }),
     droppedCount: Math.max(0, (Array.isArray(calls) ? calls.length : 0) - limited.length),
   };
 }
@@ -20772,6 +21306,133 @@ function applyLoreReadPins(existingPins, incomingPins, itemsShownFullSet, unlock
   return nextPins.slice(-32);
 }
 
+const MAX_READ_ITEM_PINS = 256;
+
+function sameItemPinSlot(a, b) {
+  if (!a || !b || a.truncatedOverflow || b.truncatedOverflow) return false;
+  if (a.kind !== b.kind) return false;
+  if (a.originalIndex !== b.originalIndex) return false;
+  if (a.kind === 'regex') {
+    if (a.targetKind !== b.targetKind) return false;
+    if (a.scope === 'module' || b.scope === 'module') {
+      if (Number.isInteger(a.moduleIndex) && Number.isInteger(b.moduleIndex) && a.moduleIndex !== b.moduleIndex) return false;
+    } else if (Number.isInteger(a.charIndex) && Number.isInteger(b.charIndex) && a.charIndex !== b.charIndex) {
+      return false;
+    }
+  }
+  if (a.kind === 'greeting') {
+    if (Number.isInteger(a.charIndex) && Number.isInteger(b.charIndex) && a.charIndex !== b.charIndex) return false;
+  }
+  return true;
+}
+
+function focusPinForSlot(requestBinding, samplePin) {
+  if (!requestBinding || typeof requestBinding !== 'object' || !samplePin) return null;
+  if (samplePin.kind === 'persona' && (requestBinding.personaId || requestBinding.pinnedPersona)) {
+    if (requestBinding.personaIndex === samplePin.originalIndex) {
+      return {
+        kind: 'persona',
+        originalIndex: requestBinding.personaIndex,
+        personaId: requestBinding.personaId || null,
+        pinnedPersona: requestBinding.pinnedPersona || null,
+        contentHash: requestBinding.personaPromptHash || null,
+      };
+    }
+  }
+  if (samplePin.kind === 'greeting' && requestBinding.greetingContentHash && requestBinding.greetingIndex === samplePin.originalIndex) {
+    if (!Number.isInteger(samplePin.charIndex) || !Number.isInteger(requestBinding.charIndex) || samplePin.charIndex === requestBinding.charIndex) {
+      return {
+        kind: 'greeting',
+        originalIndex: requestBinding.greetingIndex,
+        charIndex: requestBinding.charIndex,
+        charId: requestBinding.charId || null,
+        contentHash: requestBinding.greetingContentHash,
+      };
+    }
+  }
+  if (samplePin.kind === 'regex' && requestBinding.pinnedRegex && requestBinding.pinnedRegexKind === samplePin.targetKind) {
+    if (requestBinding.pinnedRegex.originalIndex === samplePin.originalIndex) {
+      return {
+        kind: 'regex',
+        targetKind: samplePin.targetKind,
+        scope: samplePin.scope,
+        originalIndex: samplePin.originalIndex,
+        moduleId: requestBinding.moduleId || null,
+        charId: requestBinding.charId || null,
+        pinnedRegex: requestBinding.pinnedRegex,
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Merges incoming item pins (`persona`, `greeting`, `regex`) into existing pins while:
+ *  - deduplicating identical slot pins (zero bloat),
+ *  - flagging `conflictWithPrior: true` whenever the same slot changes identity vs an earlier
+ *    pin OR the request focus pin (failing closed with TARGET_CHANGED), and
+ *  - recording `{ kind, truncatedOverflow: true }` if the cap is ever exceeded so evicted slots
+ *    NEVER silently fall back to unpinned raw index edits!
+ */
+function mergeReadItemPins(existingPins, incomingPins, { maxPins = MAX_READ_ITEM_PINS, requestBinding = null } = {}) {
+  const out = [];
+  const overflowKinds = new Set();
+  const priorOverflowKinds = new Set();
+
+  const ingest = (rawPin, isIncoming) => {
+    if (!rawPin || typeof rawPin !== 'object') return;
+    if (rawPin.truncatedOverflow) {
+      if (rawPin.kind) {
+        overflowKinds.add(rawPin.kind);
+        if (!isIncoming) priorOverflowKinds.add(rawPin.kind);
+      }
+      return;
+    }
+    const np = { ...rawPin };
+    const focusMatch = focusPinForSlot(requestBinding, np);
+    if (focusMatch && !sameItemPinEntry(focusMatch, np)) {
+      np.conflictWithPrior = true;
+    }
+    const sameSlotPrev = out.filter(ep => sameItemPinSlot(ep, np));
+    if (isIncoming && sameSlotPrev.length === 0 && priorOverflowKinds.has(np.kind)) {
+      // Earlier turn overflowed this kind: this slot may have been evicted, so never allow
+      // a fresh incoming pin to silently overwrite an unknown prior identity!
+      np.conflictWithPrior = true;
+      np.truncatedOverflow = true;
+    }
+    if (sameSlotPrev.length > 0) {
+      const exactIdx = out.findIndex(ep => sameItemPinSlot(ep, np) && !ep.conflictWithPrior && sameItemPinEntry(ep, np));
+      const hasConflictPrev = sameSlotPrev.some(ep => ep.conflictWithPrior || !sameItemPinEntry(ep, np));
+      if (exactIdx !== -1 && !hasConflictPrev && !np.conflictWithPrior) {
+        if (np.isFull && !out[exactIdx].isFull) out[exactIdx] = { ...out[exactIdx], isFull: true };
+        if (np.selectedAtCapture && !out[exactIdx].selectedAtCapture) out[exactIdx] = { ...out[exactIdx], selectedAtCapture: true };
+        return;
+      }
+      if (hasConflictPrev) {
+        np.conflictWithPrior = true;
+      }
+    }
+    out.push(np);
+  };
+
+  for (const ep of Array.isArray(existingPins) ? existingPins : []) ingest(ep, false);
+  for (const np of Array.isArray(incomingPins) ? incomingPins : []) ingest(np, true);
+
+  let normal = out.filter(p => !p.conflictWithPrior);
+  const conflicts = out.filter(p => p.conflictWithPrior);
+  const normalBudget = Math.max(0, maxPins - conflicts.length);
+  if (normal.length > normalBudget) {
+    const dropped = normal.slice(0, normal.length - normalBudget);
+    for (const d of dropped) {
+      if (d?.kind) overflowKinds.add(d.kind);
+    }
+    normal = normal.slice(normal.length - normalBudget);
+  }
+
+  const sentinels = [...overflowKinds].map(kind => ({ kind, truncatedOverflow: true }));
+  return [...sentinels, ...normal, ...conflicts];
+}
+
 /**
  * Shared read-permission & lore-pin state used by BOTH `runAgentLoop` and `runStagedPipeline`
  * so full-text unlocks, post-clipping revocations, and in-flight lore pins behave identically everywhere.
@@ -20784,7 +21445,10 @@ function createReadTrackingState({
   loadedSkillIds = null,
 } = {}) {
   const pins = Array.isArray(readLorePins) ? readLorePins.map(p => ({ ...p })) : [];
-  const itemPins = Array.isArray(readItemPins) ? readItemPins.map(p => ({ ...p })) : [];
+  const itemPins = mergeReadItemPins([], readItemPins, {
+    maxPins: MAX_READ_ITEM_PINS,
+    requestBinding: pinnedCtx?.requestBinding || null,
+  });
   const toolAcquiredItems = new Set();
   for (const p of pins) {
     for (const k of p?.unlockKeys || []) toolAcquiredItems.add(String(k));
@@ -20857,13 +21521,10 @@ function applyReadBatchToTrackingState(tracking, batch, pinnedCtx = null) {
   }
   const incomingItemPins = Array.isArray(batch.itemReadPins) ? batch.itemReadPins : [];
   if (incomingItemPins.length > 0) {
-    if (!Array.isArray(tracking.readItemPins)) tracking.readItemPins = [];
-    for (const ip of incomingItemPins) {
-      if (ip && typeof ip === 'object') tracking.readItemPins.push({ ...ip });
-    }
-    if (tracking.readItemPins.length > 48) {
-      tracking.readItemPins = tracking.readItemPins.slice(-48);
-    }
+    tracking.readItemPins = mergeReadItemPins(tracking.readItemPins, incomingItemPins, {
+      maxPins: MAX_READ_ITEM_PINS,
+      requestBinding: pinnedCtx?.requestBinding || null,
+    });
   }
   if (pinnedCtx && typeof pinnedCtx === 'object') {
     pinnedCtx.fieldsShownFull = [...tracking.fieldsShownFull];
@@ -21019,6 +21680,7 @@ function inferReadToolBindingScope(toolCalls, requestBinding = null) {
   __exports.mergeUnlockEvidence = mergeUnlockEvidence;
   __exports.sameLorePinIdentity = sameLorePinIdentity;
   __exports.applyLoreReadPins = applyLoreReadPins;
+  __exports.mergeReadItemPins = mergeReadItemPins;
   __exports.createReadTrackingState = createReadTrackingState;
   __exports.applyReadBatchToTrackingState = applyReadBatchToTrackingState;
 
@@ -29818,7 +30480,7 @@ async function syncModuleEditorDom(rootDoc, { targetKind, fieldKey, loreIndex, r
 
 const { DEFAULT_PIPELINE_LIMITS, DEFAULT_MAX_REQUEST_CHARS } = __require("src/version.js");
 const { splitTextIntoChunks } = __require("src/text-edits.js");
-const { hashTextExact, buildPinnedLoreIdentity, buildLoreEntryUnlockKey, buildContentBoundUnlockKey, matchesPersonaEditIdentity } = __require("src/host-adapter.js");
+const { hashTextExact, buildPinnedLoreIdentity, buildPinnedPersonaIdentity, buildLoreEntryUnlockKey, buildContentBoundUnlockKey, matchesPersonaEditIdentity } = __require("src/host-adapter.js");
 const { executeReadToolBatch, inferReadToolBindingScope, createReadTrackingState, applyReadBatchToTrackingState } = __require("src/read-tools.js");
 const { loadSkillPack } = __require("src/skills.js");
 const { callRisuModel, parseAssistantReply, parseJsonTolerant, normalizePlanTarget, enforceRequestCharBudget, reconcileTrackingStateForMessages } = __require("src/llm.js");
@@ -30067,7 +30729,7 @@ function inferPlanBindingScope(plan, pinnedCtx = {}) {
  *   - `itemKeys`: canonical ShownFull/verifiedRewrite keys
  *   - `buildProposal(nextText, { partialEdits?, titleSuffix? })`: constructs the atomic proposal
  */
-async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, goal = '', readLorePins = []) {
+async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, goal = '', readLorePins = [], readItemPins = []) {
   const norm = normalizePlanTarget(planTarget);
   if (!norm.ok) return { ok: false, error: norm.error };
   const t = norm.target;
@@ -30126,6 +30788,148 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
           },
           entry: inFlight.entry,
         };
+      }
+    }
+
+    // For persona & alternate greeting targets, resolve any in-flight item pin BEFORE reading
+    // `beforeText` on a SINGLE host snapshot so an in-flight reorder cannot read P1/ALT1 and overwrite it!
+    if (!snap && kindType === 'persona' && typeof adapter._findInFlightItemPin === 'function') {
+      const explicitIdx = Number.isInteger(meta.personaIndex) ? meta.personaIndex : null;
+      const inFlightPersonaPin = adapter._findInFlightItemPin('persona', explicitIdx, {}, reqBinding, readItemPins);
+      if (inFlightPersonaPin) {
+        if (inFlightPersonaPin.conflictWithPrior) {
+          return {
+            ok: false,
+            code: 'TARGET_CHANGED',
+            error: '요청/조회 사이에 페르소나 목록이나 원문이 변경되어 분할 개편을 중단했습니다.',
+          };
+        }
+        const { personas, selectedPersona, permissionDenied } = await adapter.readPersonas();
+        if (permissionDenied) return { ok: false, error: 'DB 읽기 권한이 없습니다.' };
+        const baseIdx = explicitIdx !== null
+          ? explicitIdx
+          : (Number.isInteger(inFlightPersonaPin.originalIndex) ? inFlightPersonaPin.originalIndex : selectedPersona);
+        let resolvedIdx;
+        try {
+          resolvedIdx = adapter._resolvePinnedPersonaIndex(personas, baseIdx, inFlightPersonaPin, '분할 개편');
+        } catch (err) {
+          return { ok: false, code: err?.code || 'TARGET_CHANGED', error: err.message };
+        }
+        if (kind === 'current' && resolvedIdx !== baseIdx) {
+          return {
+            ok: false,
+            code: 'TARGET_CHANGED',
+            error: '요청 처리 중 포커스된 페르소나의 순서가 변경되어 분할 개편을 중단했습니다. 대상 페르소나를 다시 확인한 뒤 요청해 주세요.',
+          };
+        }
+        const entry = personas[resolvedIdx];
+        if (!entry) return { ok: false, error: '분할 개편할 페르소나를 찾을 수 없습니다.' };
+        const livePrompt = String(entry.personaPrompt ?? '');
+        if (inFlightPersonaPin.contentHash && hashTextExact(livePrompt) !== inFlightPersonaPin.contentHash) {
+          return {
+            ok: false,
+            code: 'TARGET_CHANGED',
+            error: '요청/조회 이후 페르소나 프롬프트 원문이 변경되어 분할 개편을 중단했습니다.',
+          };
+        }
+        resolvedMeta = { ...meta, personaIndex: resolvedIdx };
+        snap = {
+          ok: true,
+          content: livePrompt,
+          label: `페르소나 #${resolvedIdx + 1} (${entry.name || '무제'})`,
+          target: { targetKind: 'persona', personaIndex: resolvedIdx, fieldKey: 'personaPrompt' },
+          hostBinding: {
+            personaIndex: resolvedIdx,
+            personaId: entry.id || null,
+            personaPromptHash: hashTextExact(livePrompt),
+            pinnedPersona: buildPinnedPersonaIdentity(entry, resolvedIdx, personas),
+          },
+          entry,
+        };
+      }
+    }
+
+    if (!snap && kindType === 'greeting' && Number.isInteger(meta.greetingIndex) && meta.greetingIndex >= 0 && typeof adapter._findInFlightItemPin === 'function') {
+      const charHint = Number.isInteger(meta.charIndex) ? { targetCharIndex: meta.charIndex } : {};
+      let charResolved;
+      try {
+        charResolved = await adapter._resolveTargetCharacter(
+          charHint,
+          adapter._effectiveReadBinding(charHint, reqBinding, { isChat: false }),
+          '분할 개편'
+        );
+      } catch (err) {
+        return { ok: false, code: err?.code || 'TARGET_CHANGED', error: err.message };
+      }
+      const { char, charIndex, crossCharacter } = charResolved;
+      const inFlightGreetingPin = adapter._findInFlightItemPin(
+        'greeting',
+        meta.greetingIndex,
+        { charIndex, charId: char?.chaId ?? char?.id ?? null },
+        reqBinding,
+        readItemPins
+      );
+      if (inFlightGreetingPin) {
+        if (inFlightGreetingPin.conflictWithPrior) {
+          return {
+            ok: false,
+            code: 'TARGET_CHANGED',
+            error: '요청/조회 사이에 추가 첫 메시지 목록이나 원문이 변경되어 분할 개편을 중단했습니다.',
+          };
+        }
+        if (inFlightGreetingPin.contentHash) {
+          if (inFlightGreetingPin.exactUniqueAtCapture === false) {
+            return {
+              ok: false,
+              code: 'TARGET_CHANGED',
+              error: '요청/조회 시점부터 동일한 추가 첫 메시지가 여러 개 존재해 분할 개편을 중단했습니다.',
+            };
+          }
+          const altList = Array.isArray(char?.alternateGreetings) ? char.alternateGreetings : [];
+          const gHits = [];
+          for (let gi = 0; gi < altList.length; gi++) {
+            if (hashTextExact(String(altList[gi] ?? '')) === inFlightGreetingPin.contentHash) gHits.push(gi);
+          }
+          if (gHits.length !== 1) {
+            return {
+              ok: false,
+              code: 'TARGET_CHANGED',
+              error: '요청/조회 이후 추가 첫 메시지 목록이나 원문이 변경되어 분할 개편을 중단했습니다.',
+            };
+          }
+          const effIdx = gHits[0];
+          if (kind === 'current' && effIdx !== meta.greetingIndex) {
+            return {
+              ok: false,
+              code: 'TARGET_CHANGED',
+              error: '요청 처리 중 포커스된 추가 첫 메시지의 순서가 변경되어 분할 개편을 중단했습니다. 대상 첫 메시지를 다시 확인한 뒤 요청해 주세요.',
+            };
+          }
+          const liveContent = String(altList[effIdx] ?? '');
+          const liveHash = hashTextExact(liveContent);
+          const prefix = adapter._formatCrossPrefix({ char, charIndex, crossCharacter });
+          resolvedMeta = { ...meta, greetingIndex: effIdx, ...(crossCharacter ? { charIndex } : {}) };
+          snap = {
+            ok: true,
+            content: liveContent,
+            label: `${prefix}캐릭터 · 추가 첫 메시지 #${effIdx + 1} (${char.name || '무제'})`,
+            target: {
+              targetKind: 'char_alt_greeting',
+              fieldKey: 'alternateGreetings',
+              greetingIndex: effIdx,
+              ...(crossCharacter ? { targetCharIndex: charIndex } : {}),
+            },
+            hostBinding: {
+              charIndex,
+              greetingIndex: effIdx,
+              greetingContentHash: liveHash,
+              greetingExactUniqueAtCapture: true,
+              charId: char?.chaId ?? char?.id ?? null,
+              charName: char?.name ?? null,
+              ...(crossCharacter ? { targetCharIndex: charIndex, crossCharacter: true } : {}),
+            },
+          };
+        }
       }
     }
 
@@ -30636,7 +31440,14 @@ async function runStagedPipeline({
         return makeCancelResult(check?.error || '요청 처리 중 대상이 변경되어 분할 개편을 중단했습니다.');
       }
     }
-    targetInfo = await resolveChunkedRewriteTarget(adapter, plan.target, livePinnedCtx, plan.goal, tracking.readLorePins);
+    targetInfo = await resolveChunkedRewriteTarget(
+      adapter,
+      plan.target,
+      livePinnedCtx,
+      plan.goal,
+      tracking.readLorePins,
+      tracking.readItemPins
+    );
     if (!targetInfo.ok) {
       return makeCancelResult(
         targetInfo.code === 'TARGET_CHANGED'
@@ -36141,6 +36952,32 @@ function serializeAttachmentForStorage(att) {
   return null;
 }
 
+function clampItemPinsForStorage(pins, maxPins = 256) {
+  if (!Array.isArray(pins) || pins.length === 0) return [];
+  const overflowKinds = new Set();
+  const normal = [];
+  const conflicts = [];
+  for (const p of pins) {
+    if (!p || typeof p !== 'object') continue;
+    if (p.truncatedOverflow) {
+      if (p.kind) overflowKinds.add(p.kind);
+      continue;
+    }
+    if (p.conflictWithPrior) conflicts.push(JSON.parse(JSON.stringify(p)));
+    else normal.push(JSON.parse(JSON.stringify(p)));
+  }
+  const normalBudget = Math.max(0, maxPins - conflicts.length);
+  let kept = normal;
+  if (normal.length > normalBudget) {
+    for (const d of normal.slice(0, normal.length - normalBudget)) {
+      if (d?.kind) overflowKinds.add(d.kind);
+    }
+    kept = normal.slice(normal.length - normalBudget);
+  }
+  const sentinels = [...overflowKinds].map(kind => ({ kind, truncatedOverflow: true }));
+  return [...sentinels, ...kept, ...conflicts];
+}
+
 function serializeProposalForStorage(item) {
   if (!item || typeof item !== 'object') return null;
   const prev = item.preview && typeof item.preview === 'object' ? item.preview : null;
@@ -36179,12 +37016,6 @@ function serializeProposalForStorage(item) {
     preview: storedPreview,
     pinnedTarget: item.pinnedTarget ? JSON.parse(JSON.stringify(item.pinnedTarget)) : null,
     hostBinding: item.hostBinding ? JSON.parse(JSON.stringify(item.hostBinding)) : null,
-    ...(Array.isArray(item.readLorePins) && item.readLorePins.length > 0
-      ? { readLorePins: JSON.parse(JSON.stringify(item.readLorePins.slice(-32))) }
-      : {}),
-    ...(Array.isArray(item.readItemPins) && item.readItemPins.length > 0
-      ? { readItemPins: JSON.parse(JSON.stringify(item.readItemPins.slice(-48))) }
-      : {}),
     applied: Boolean(item.applied),
     sent: Boolean(item.sent),
     undoId: item.undoId || null,
@@ -36209,7 +37040,7 @@ function deserializeProposalFromStorage(raw, nextCardKey) {
       ? { readLorePins: JSON.parse(JSON.stringify(raw.readLorePins.slice(-32))) }
       : {}),
     ...(Array.isArray(raw.readItemPins) && raw.readItemPins.length > 0
-      ? { readItemPins: JSON.parse(JSON.stringify(raw.readItemPins.slice(-48))) }
+      ? { readItemPins: clampItemPinsForStorage(raw.readItemPins, 256) }
       : {}),
     applied: Boolean(raw.applied),
     sent: Boolean(raw.sent),
@@ -36275,7 +37106,7 @@ function serializeMessageForStorage(msg) {
     ? msg._readItemPins
     : (Array.isArray(msg.readItemPins) ? msg.readItemPins : null);
   if (role === 'assistant' && readItemPins && readItemPins.length > 0) {
-    out.readItemPins = JSON.parse(JSON.stringify(readItemPins.slice(-48)));
+    out.readItemPins = clampItemPinsForStorage(readItemPins, 256);
   }
   const reqCtx = msg._requestCtx || msg.requestCtx;
   if (role === 'assistant' && reqCtx && typeof reqCtx === 'object') {
@@ -36324,7 +37155,7 @@ function deserializeMessageFromStorage(raw, nextCardKey) {
     msg._readLorePins = JSON.parse(JSON.stringify(raw.readLorePins.slice(-32)));
   }
   if (role === 'assistant' && Array.isArray(raw.readItemPins) && raw.readItemPins.length > 0) {
-    msg._readItemPins = JSON.parse(JSON.stringify(raw.readItemPins.slice(-48)));
+    msg._readItemPins = clampItemPinsForStorage(raw.readItemPins, 256);
   }
   if (role === 'assistant' && raw.requestCtx && typeof raw.requestCtx === 'object') {
     msg._requestCtx = JSON.parse(JSON.stringify(raw.requestCtx));
@@ -36469,8 +37300,7 @@ function deleteConversation(store, id) {
  */
 function pruneConversationStore(store, maxCount = MAX_SAVED_CONVERSATIONS, maxBytes = MAX_CONVERSATION_STORAGE_BYTES) {
   const next = normalizeConversationStore(store);
-  const pickEvictIndex = () => {
-    // 1. Oldest unpinned & non-active
+  const pickUnpinnedEvictIndex = () => {
     let candidate = -1;
     let oldestTs = Infinity;
     for (let i = 0; i < next.conversations.length; i++) {
@@ -36481,8 +37311,13 @@ function pruneConversationStore(store, maxCount = MAX_SAVED_CONVERSATIONS, maxBy
         candidate = i;
       }
     }
-    if (candidate !== -1) return candidate;
-    // 2. Oldest non-active even if pinned
+    return candidate;
+  };
+  const pickEvictIndex = () => {
+    const unpinned = pickUnpinnedEvictIndex();
+    if (unpinned !== -1) return unpinned;
+    let candidate = -1;
+    let oldestTs = Infinity;
     for (let i = 0; i < next.conversations.length; i++) {
       const c = next.conversations[i];
       if (c.id === next.activeId) continue;
@@ -36494,6 +37329,30 @@ function pruneConversationStore(store, maxCount = MAX_SAVED_CONVERSATIONS, maxBy
     return candidate;
   };
 
+  const stripEphemeralMetadata = (conv) => {
+    let changed = false;
+    for (const m of Array.isArray(conv?.messages) ? conv.messages : []) {
+      if (!m || typeof m !== 'object') continue;
+      if (m.loopMeta) {
+        if (Array.isArray(m.loopMeta.toolRuns) && m.loopMeta.toolRuns.length > 0) {
+          m.loopMeta.toolRuns = [];
+          changed = true;
+        }
+        if (Array.isArray(m.loopMeta.repairHistory) && m.loopMeta.repairHistory.length > 0) {
+          m.loopMeta.repairHistory = [];
+          changed = true;
+        }
+      }
+      if (Array.isArray(m.proposals)) {
+        for (const p of m.proposals) {
+          if (p && p.readLorePins) { delete p.readLorePins; changed = true; }
+          if (p && p.readItemPins) { delete p.readItemPins; changed = true; }
+        }
+      }
+    }
+    return changed;
+  };
+
   while (next.conversations.length > maxCount) {
     const idx = pickEvictIndex();
     if (idx === -1) break;
@@ -36501,6 +37360,26 @@ function pruneConversationStore(store, maxCount = MAX_SAVED_CONVERSATIONS, maxBy
   }
 
   let serialized = JSON.stringify(next);
+  if (byteLength(serialized) > maxBytes) {
+    let strippedAny = false;
+    for (const c of next.conversations) {
+      if (c.id === next.activeId) continue;
+      if (stripEphemeralMetadata(c)) strippedAny = true;
+    }
+    if (strippedAny) serialized = JSON.stringify(next);
+  }
+  while (byteLength(serialized) > maxBytes && next.conversations.length > 1) {
+    const idx = pickUnpinnedEvictIndex();
+    if (idx === -1) break;
+    next.conversations.splice(idx, 1);
+    serialized = JSON.stringify(next);
+  }
+  if (byteLength(serialized) > maxBytes) {
+    const activeConv = next.conversations.find(c => c.id === next.activeId);
+    if (activeConv && stripEphemeralMetadata(activeConv)) {
+      serialized = JSON.stringify(next);
+    }
+  }
   while (byteLength(serialized) > maxBytes && next.conversations.length > 1) {
     const idx = pickEvictIndex();
     if (idx === -1) break;
@@ -37105,10 +37984,10 @@ class CompletionNotifier {
 const { VERSION, STORAGE_KEY, PRESET_STORAGE_KEY, UNDO_STORAGE_KEY, CONVERSATIONS_STORAGE_KEY, DEFAULT_MAX_CONTENT_CHARS, MAX_CONTENT_CHAR_OPTIONS, LARGE_TARGET_OUTLINE_THRESHOLD, DEFAULT_MAX_REQUEST_CHARS, MAX_REQUEST_CHAR_OPTIONS, MAX_USER_INPUT_CHARS, MAX_ASSISTANT_RESPONSE_CHARS, DEFAULT_PIPELINE_LIMITS, DEFAULT_AUTO_COMPACT, DEFAULT_COMPACT_THRESHOLD_CHARS, COMPACT_THRESHOLD_CHAR_OPTIONS, DEFAULT_COMPACT_THRESHOLD_MESSAGES, DEFAULT_COMPACT_KEEP_RECENT, CHAR_FIELD_META, MODULE_FIELD_META, CONFIG_FIELD_META, SCREEN_LABELS } = __require("src/version.js");
 const { STYLES } = __require("src/style.js");
 const { FocusTracker, normalizeChipPos, normalizeQuickWidgetPos, clampQuickWidgetRect, MIN_DOCK_VIEWPORT_PX } = __require("src/focus-detector.js");
-const { HostAdapter, resolveModuleIndex, summarizeLoreList, buildShownItemKey, buildLoreEntryUnlockKey, buildContentBoundUnlockKey, buildPinnedLoreIdentity, buildPinnedPersonaIdentity, buildPinnedRegexIdentity, sameLorePinEntry, sameItemPinEntry, hashTextExact } = __require("src/host-adapter.js");
+const { HostAdapter, resolveModuleIndex, summarizeLoreList, buildShownItemKey, buildLoreEntryUnlockKey, buildContentBoundUnlockKey, buildPinnedLoreIdentity, buildPinnedPersonaIdentity, buildPinnedRegexIdentity, buildChatFingerprint, sameLorePinEntry, sameItemPinEntry, hashTextExact } = __require("src/host-adapter.js");
 const { callRisuModel, buildConversationMessages, reconcileFullTextUnlocks, reconcileTrackingStateForMessages, parseAssistantReply, findUnknownProposalKeys, DELETE_ACTIONS, requiresConfirmation } = __require("src/llm.js");
 const { DEFAULT_AGENT_CALLS, runAgentLoop, continueAgentLoop, normalizeMaxCalls } = __require("src/agent-loop.js");
-const { executeReadTool, createReadTrackingState } = __require("src/read-tools.js");
+const { executeReadTool, createReadTrackingState, mergeReadItemPins } = __require("src/read-tools.js");
 const { dryRunExtensionRule } = __require("src/extensions-runtime.js");
 const { buildDiffPreview } = __require("src/text-edits.js");
 const { getQuickPromptsForContext } = __require("src/knowledge.js");
@@ -38853,7 +39732,14 @@ class RisuHelperApp {
     this._chatListAt = now;
     try {
       const listed = await this.adapter.listActiveChats();
-      this.chatList = listed.chats;
+      const rawChats = Array.isArray(listed.char?.chats) ? listed.char.chats : [];
+      this.chatList = listed.chats.map(c => {
+        const raw = rawChats[c.index];
+        const fp = !c.id && raw && !raw._placeholder && !isColdStoredChat(raw)
+          ? buildChatFingerprint(raw, c.index)
+          : null;
+        return fp ? { ...c, fingerprint: fp } : c;
+      });
       this._chatListCharKey = listed.char ? `${listed.charIndex}:${listed.char.chaId || listed.char.name || ''}` : null;
     } catch {
       this.chatList = [];
@@ -38869,7 +39755,7 @@ class RisuHelperApp {
       this.referenceChat = null;
       this.referenceInfo = null;
     } else if (entry.index !== ref.index) {
-      this.referenceChat = { ...ref, index: entry.index, name: entry.name };
+      this.referenceChat = { ...ref, index: entry.index, name: entry.name, ...(entry.fingerprint ? { fingerprint: entry.fingerprint } : {}) };
       this.referenceInfo = null;
     }
   }
@@ -38879,7 +39765,13 @@ class RisuHelperApp {
     const entry = Number.isInteger(index) ? this.chatList[index] : null;
     this.referenceInfo = null;
     this.referenceChat = entry && !entry.current
-      ? { index: entry.index, id: entry.id, name: entry.name, charKey: this._chatListCharKey }
+      ? {
+          index: entry.index,
+          id: entry.id,
+          name: entry.name,
+          charKey: this._chatListCharKey,
+          ...(entry.fingerprint ? { fingerprint: entry.fingerprint } : {}),
+        }
       : null;
   }
 
@@ -39187,6 +40079,7 @@ class RisuHelperApp {
             requestBinding,
             expectedChatId: this.referenceChat.id || null,
             expectedChatName: this.referenceChat.name || null,
+            expectedChatFingerprint: this.referenceChat.fingerprint || null,
           });
           if (ref.ok) {
             extra.referenceChat = ref.chat;
@@ -39496,6 +40389,17 @@ class RisuHelperApp {
               }, snapText)
             );
           }
+        } else if (st?.targetKind === 'chat_message' && Number.isInteger(st.messageIndex)) {
+          addActiveItem(
+            buildContentBoundUnlockKey('chat_message', {
+              charId: snapHb.charId,
+              charIndex: snapHb.charIndex,
+              chatId: snapHb.chatId,
+              chatIndex: snapHb.chatIndex,
+              messageIndex: st.messageIndex,
+              messageId: snapHb.messageId || null,
+            }, snapText)
+          );
         }
       }
     }
@@ -39712,6 +40616,7 @@ class RisuHelperApp {
                 kind: 'persona',
                 originalIndex: i,
                 personaId: item.id || null,
+                selectedAtCapture: i === p.selectedPersona,
                 pinnedPersona,
                 contentHash: hashTextExact(promptText),
                 isFull: fitInline,
@@ -40495,7 +41400,7 @@ class RisuHelperApp {
         }
         continue;
       }
-      const { proposal: prop, preview, readLorePins: itemReadLorePins, readItemPins: itemReadItemPins } = entry;
+      const { proposal: prop, preview } = entry;
       if (preserveApplied) {
         const sig = this._proposalDedupSignature(prop);
         if (sig && appliedSigs.has(sig)) continue;
@@ -40532,12 +41437,6 @@ class RisuHelperApp {
         preview,
         pinnedTarget: resolvedPinnedTarget,
         hostBinding: preview.hostBinding ? JSON.parse(JSON.stringify(preview.hostBinding)) : null,
-        ...(Array.isArray(itemReadLorePins) && itemReadLorePins.length > 0
-          ? { readLorePins: JSON.parse(JSON.stringify(itemReadLorePins)) }
-          : {}),
-        ...(Array.isArray(itemReadItemPins) && itemReadItemPins.length > 0
-          ? { readItemPins: JSON.parse(JSON.stringify(itemReadItemPins)) }
-          : {}),
         applied: false,
         undoId: null,
         bindToCurrentChat: Boolean(prop.bindToCurrentChat),
@@ -40950,22 +41849,13 @@ class RisuHelperApp {
         mergedContPins.push(conflictsPrior ? { ...np, conflictWithPrior: true } : np);
       }
 
-      // Merge Turn-1 item pins with continuation item pins, flagging same-slot divergence
-      // so previewProposal fails closed with TARGET_CHANGED on any newly emitted proposal.
-      const mergedContItemPins = [...prevSnapshot.readItemPins];
-      for (const nip of assembled.initialReadItemPins || []) {
-        if (!nip || typeof nip !== 'object') continue;
-        const sameSlotPrev = mergedContItemPins.filter(ep =>
-          ep &&
-          ep.kind === nip.kind &&
-          ep.originalIndex === nip.originalIndex &&
-          (nip.kind !== 'regex' || ep.targetKind === nip.targetKind)
-        );
-        const alreadySame = sameSlotPrev.some(ep => sameItemPinEntry(ep, nip));
-        if (alreadySame) continue;
-        const conflictsPrior = sameSlotPrev.some(ep => !sameItemPinEntry(ep, nip));
-        mergedContItemPins.push(conflictsPrior ? { ...nip, conflictWithPrior: true } : nip);
-      }
+      // Merge Turn-1 item pins with continuation item pins via shared mergeReadItemPins
+      // (preserving overflow sentinels and flagging same-slot divergence as conflictWithPrior).
+      const mergedContItemPins = mergeReadItemPins(
+        prevSnapshot.readItemPins,
+        assembled.initialReadItemPins || [],
+        { requestBinding: effectiveBinding }
+      );
 
       // Preserve ALL existing Turn-1 proposals (regular, chunked_rewrite, batch_proposals — applied
       // or unapplied) along with their original hostBinding / pins, and only preview genuinely new

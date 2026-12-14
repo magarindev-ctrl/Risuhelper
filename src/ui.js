@@ -40,6 +40,7 @@ import {
   buildPinnedLoreIdentity,
   buildPinnedPersonaIdentity,
   buildPinnedRegexIdentity,
+  buildChatFingerprint,
   sameLorePinEntry,
   sameItemPinEntry,
   hashTextExact,
@@ -51,7 +52,7 @@ import {
   continueAgentLoop,
   normalizeMaxCalls,
 } from './agent-loop.js';
-import { executeReadTool, createReadTrackingState } from './read-tools.js';
+import { executeReadTool, createReadTrackingState, mergeReadItemPins } from './read-tools.js';
 import { dryRunExtensionRule } from './extensions-runtime.js';
 import { buildDiffPreview } from './text-edits.js';
 import { getQuickPromptsForContext } from './knowledge.js';
@@ -1835,7 +1836,14 @@ class RisuHelperApp {
     this._chatListAt = now;
     try {
       const listed = await this.adapter.listActiveChats();
-      this.chatList = listed.chats;
+      const rawChats = Array.isArray(listed.char?.chats) ? listed.char.chats : [];
+      this.chatList = listed.chats.map(c => {
+        const raw = rawChats[c.index];
+        const fp = !c.id && raw && !raw._placeholder && !isColdStoredChat(raw)
+          ? buildChatFingerprint(raw, c.index)
+          : null;
+        return fp ? { ...c, fingerprint: fp } : c;
+      });
       this._chatListCharKey = listed.char ? `${listed.charIndex}:${listed.char.chaId || listed.char.name || ''}` : null;
     } catch {
       this.chatList = [];
@@ -1851,7 +1859,7 @@ class RisuHelperApp {
       this.referenceChat = null;
       this.referenceInfo = null;
     } else if (entry.index !== ref.index) {
-      this.referenceChat = { ...ref, index: entry.index, name: entry.name };
+      this.referenceChat = { ...ref, index: entry.index, name: entry.name, ...(entry.fingerprint ? { fingerprint: entry.fingerprint } : {}) };
       this.referenceInfo = null;
     }
   }
@@ -1861,7 +1869,13 @@ class RisuHelperApp {
     const entry = Number.isInteger(index) ? this.chatList[index] : null;
     this.referenceInfo = null;
     this.referenceChat = entry && !entry.current
-      ? { index: entry.index, id: entry.id, name: entry.name, charKey: this._chatListCharKey }
+      ? {
+          index: entry.index,
+          id: entry.id,
+          name: entry.name,
+          charKey: this._chatListCharKey,
+          ...(entry.fingerprint ? { fingerprint: entry.fingerprint } : {}),
+        }
       : null;
   }
 
@@ -2169,6 +2183,7 @@ class RisuHelperApp {
             requestBinding,
             expectedChatId: this.referenceChat.id || null,
             expectedChatName: this.referenceChat.name || null,
+            expectedChatFingerprint: this.referenceChat.fingerprint || null,
           });
           if (ref.ok) {
             extra.referenceChat = ref.chat;
@@ -2478,6 +2493,17 @@ class RisuHelperApp {
               }, snapText)
             );
           }
+        } else if (st?.targetKind === 'chat_message' && Number.isInteger(st.messageIndex)) {
+          addActiveItem(
+            buildContentBoundUnlockKey('chat_message', {
+              charId: snapHb.charId,
+              charIndex: snapHb.charIndex,
+              chatId: snapHb.chatId,
+              chatIndex: snapHb.chatIndex,
+              messageIndex: st.messageIndex,
+              messageId: snapHb.messageId || null,
+            }, snapText)
+          );
         }
       }
     }
@@ -2694,6 +2720,7 @@ class RisuHelperApp {
                 kind: 'persona',
                 originalIndex: i,
                 personaId: item.id || null,
+                selectedAtCapture: i === p.selectedPersona,
                 pinnedPersona,
                 contentHash: hashTextExact(promptText),
                 isFull: fitInline,
@@ -3477,7 +3504,7 @@ class RisuHelperApp {
         }
         continue;
       }
-      const { proposal: prop, preview, readLorePins: itemReadLorePins, readItemPins: itemReadItemPins } = entry;
+      const { proposal: prop, preview } = entry;
       if (preserveApplied) {
         const sig = this._proposalDedupSignature(prop);
         if (sig && appliedSigs.has(sig)) continue;
@@ -3514,12 +3541,6 @@ class RisuHelperApp {
         preview,
         pinnedTarget: resolvedPinnedTarget,
         hostBinding: preview.hostBinding ? JSON.parse(JSON.stringify(preview.hostBinding)) : null,
-        ...(Array.isArray(itemReadLorePins) && itemReadLorePins.length > 0
-          ? { readLorePins: JSON.parse(JSON.stringify(itemReadLorePins)) }
-          : {}),
-        ...(Array.isArray(itemReadItemPins) && itemReadItemPins.length > 0
-          ? { readItemPins: JSON.parse(JSON.stringify(itemReadItemPins)) }
-          : {}),
         applied: false,
         undoId: null,
         bindToCurrentChat: Boolean(prop.bindToCurrentChat),
@@ -3932,22 +3953,13 @@ class RisuHelperApp {
         mergedContPins.push(conflictsPrior ? { ...np, conflictWithPrior: true } : np);
       }
 
-      // Merge Turn-1 item pins with continuation item pins, flagging same-slot divergence
-      // so previewProposal fails closed with TARGET_CHANGED on any newly emitted proposal.
-      const mergedContItemPins = [...prevSnapshot.readItemPins];
-      for (const nip of assembled.initialReadItemPins || []) {
-        if (!nip || typeof nip !== 'object') continue;
-        const sameSlotPrev = mergedContItemPins.filter(ep =>
-          ep &&
-          ep.kind === nip.kind &&
-          ep.originalIndex === nip.originalIndex &&
-          (nip.kind !== 'regex' || ep.targetKind === nip.targetKind)
-        );
-        const alreadySame = sameSlotPrev.some(ep => sameItemPinEntry(ep, nip));
-        if (alreadySame) continue;
-        const conflictsPrior = sameSlotPrev.some(ep => !sameItemPinEntry(ep, nip));
-        mergedContItemPins.push(conflictsPrior ? { ...nip, conflictWithPrior: true } : nip);
-      }
+      // Merge Turn-1 item pins with continuation item pins via shared mergeReadItemPins
+      // (preserving overflow sentinels and flagging same-slot divergence as conflictWithPrior).
+      const mergedContItemPins = mergeReadItemPins(
+        prevSnapshot.readItemPins,
+        assembled.initialReadItemPins || [],
+        { requestBinding: effectiveBinding }
+      );
 
       // Preserve ALL existing Turn-1 proposals (regular, chunked_rewrite, batch_proposals — applied
       // or unapplied) along with their original hostBinding / pins, and only preview genuinely new

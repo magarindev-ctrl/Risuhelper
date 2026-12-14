@@ -16,6 +16,7 @@ import { splitTextIntoChunks } from './text-edits.js';
 import {
   hashTextExact,
   buildPinnedLoreIdentity,
+  buildPinnedPersonaIdentity,
   buildLoreEntryUnlockKey,
   buildContentBoundUnlockKey,
   matchesPersonaEditIdentity,
@@ -280,7 +281,7 @@ function inferPlanBindingScope(plan, pinnedCtx = {}) {
  *   - `itemKeys`: canonical ShownFull/verifiedRewrite keys
  *   - `buildProposal(nextText, { partialEdits?, titleSuffix? })`: constructs the atomic proposal
  */
-async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, goal = '', readLorePins = []) {
+async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, goal = '', readLorePins = [], readItemPins = []) {
   const norm = normalizePlanTarget(planTarget);
   if (!norm.ok) return { ok: false, error: norm.error };
   const t = norm.target;
@@ -339,6 +340,148 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
           },
           entry: inFlight.entry,
         };
+      }
+    }
+
+    // For persona & alternate greeting targets, resolve any in-flight item pin BEFORE reading
+    // `beforeText` on a SINGLE host snapshot so an in-flight reorder cannot read P1/ALT1 and overwrite it!
+    if (!snap && kindType === 'persona' && typeof adapter._findInFlightItemPin === 'function') {
+      const explicitIdx = Number.isInteger(meta.personaIndex) ? meta.personaIndex : null;
+      const inFlightPersonaPin = adapter._findInFlightItemPin('persona', explicitIdx, {}, reqBinding, readItemPins);
+      if (inFlightPersonaPin) {
+        if (inFlightPersonaPin.conflictWithPrior) {
+          return {
+            ok: false,
+            code: 'TARGET_CHANGED',
+            error: '요청/조회 사이에 페르소나 목록이나 원문이 변경되어 분할 개편을 중단했습니다.',
+          };
+        }
+        const { personas, selectedPersona, permissionDenied } = await adapter.readPersonas();
+        if (permissionDenied) return { ok: false, error: 'DB 읽기 권한이 없습니다.' };
+        const baseIdx = explicitIdx !== null
+          ? explicitIdx
+          : (Number.isInteger(inFlightPersonaPin.originalIndex) ? inFlightPersonaPin.originalIndex : selectedPersona);
+        let resolvedIdx;
+        try {
+          resolvedIdx = adapter._resolvePinnedPersonaIndex(personas, baseIdx, inFlightPersonaPin, '분할 개편');
+        } catch (err) {
+          return { ok: false, code: err?.code || 'TARGET_CHANGED', error: err.message };
+        }
+        if (kind === 'current' && resolvedIdx !== baseIdx) {
+          return {
+            ok: false,
+            code: 'TARGET_CHANGED',
+            error: '요청 처리 중 포커스된 페르소나의 순서가 변경되어 분할 개편을 중단했습니다. 대상 페르소나를 다시 확인한 뒤 요청해 주세요.',
+          };
+        }
+        const entry = personas[resolvedIdx];
+        if (!entry) return { ok: false, error: '분할 개편할 페르소나를 찾을 수 없습니다.' };
+        const livePrompt = String(entry.personaPrompt ?? '');
+        if (inFlightPersonaPin.contentHash && hashTextExact(livePrompt) !== inFlightPersonaPin.contentHash) {
+          return {
+            ok: false,
+            code: 'TARGET_CHANGED',
+            error: '요청/조회 이후 페르소나 프롬프트 원문이 변경되어 분할 개편을 중단했습니다.',
+          };
+        }
+        resolvedMeta = { ...meta, personaIndex: resolvedIdx };
+        snap = {
+          ok: true,
+          content: livePrompt,
+          label: `페르소나 #${resolvedIdx + 1} (${entry.name || '무제'})`,
+          target: { targetKind: 'persona', personaIndex: resolvedIdx, fieldKey: 'personaPrompt' },
+          hostBinding: {
+            personaIndex: resolvedIdx,
+            personaId: entry.id || null,
+            personaPromptHash: hashTextExact(livePrompt),
+            pinnedPersona: buildPinnedPersonaIdentity(entry, resolvedIdx, personas),
+          },
+          entry,
+        };
+      }
+    }
+
+    if (!snap && kindType === 'greeting' && Number.isInteger(meta.greetingIndex) && meta.greetingIndex >= 0 && typeof adapter._findInFlightItemPin === 'function') {
+      const charHint = Number.isInteger(meta.charIndex) ? { targetCharIndex: meta.charIndex } : {};
+      let charResolved;
+      try {
+        charResolved = await adapter._resolveTargetCharacter(
+          charHint,
+          adapter._effectiveReadBinding(charHint, reqBinding, { isChat: false }),
+          '분할 개편'
+        );
+      } catch (err) {
+        return { ok: false, code: err?.code || 'TARGET_CHANGED', error: err.message };
+      }
+      const { char, charIndex, crossCharacter } = charResolved;
+      const inFlightGreetingPin = adapter._findInFlightItemPin(
+        'greeting',
+        meta.greetingIndex,
+        { charIndex, charId: char?.chaId ?? char?.id ?? null },
+        reqBinding,
+        readItemPins
+      );
+      if (inFlightGreetingPin) {
+        if (inFlightGreetingPin.conflictWithPrior) {
+          return {
+            ok: false,
+            code: 'TARGET_CHANGED',
+            error: '요청/조회 사이에 추가 첫 메시지 목록이나 원문이 변경되어 분할 개편을 중단했습니다.',
+          };
+        }
+        if (inFlightGreetingPin.contentHash) {
+          if (inFlightGreetingPin.exactUniqueAtCapture === false) {
+            return {
+              ok: false,
+              code: 'TARGET_CHANGED',
+              error: '요청/조회 시점부터 동일한 추가 첫 메시지가 여러 개 존재해 분할 개편을 중단했습니다.',
+            };
+          }
+          const altList = Array.isArray(char?.alternateGreetings) ? char.alternateGreetings : [];
+          const gHits = [];
+          for (let gi = 0; gi < altList.length; gi++) {
+            if (hashTextExact(String(altList[gi] ?? '')) === inFlightGreetingPin.contentHash) gHits.push(gi);
+          }
+          if (gHits.length !== 1) {
+            return {
+              ok: false,
+              code: 'TARGET_CHANGED',
+              error: '요청/조회 이후 추가 첫 메시지 목록이나 원문이 변경되어 분할 개편을 중단했습니다.',
+            };
+          }
+          const effIdx = gHits[0];
+          if (kind === 'current' && effIdx !== meta.greetingIndex) {
+            return {
+              ok: false,
+              code: 'TARGET_CHANGED',
+              error: '요청 처리 중 포커스된 추가 첫 메시지의 순서가 변경되어 분할 개편을 중단했습니다. 대상 첫 메시지를 다시 확인한 뒤 요청해 주세요.',
+            };
+          }
+          const liveContent = String(altList[effIdx] ?? '');
+          const liveHash = hashTextExact(liveContent);
+          const prefix = adapter._formatCrossPrefix({ char, charIndex, crossCharacter });
+          resolvedMeta = { ...meta, greetingIndex: effIdx, ...(crossCharacter ? { charIndex } : {}) };
+          snap = {
+            ok: true,
+            content: liveContent,
+            label: `${prefix}캐릭터 · 추가 첫 메시지 #${effIdx + 1} (${char.name || '무제'})`,
+            target: {
+              targetKind: 'char_alt_greeting',
+              fieldKey: 'alternateGreetings',
+              greetingIndex: effIdx,
+              ...(crossCharacter ? { targetCharIndex: charIndex } : {}),
+            },
+            hostBinding: {
+              charIndex,
+              greetingIndex: effIdx,
+              greetingContentHash: liveHash,
+              greetingExactUniqueAtCapture: true,
+              charId: char?.chaId ?? char?.id ?? null,
+              charName: char?.name ?? null,
+              ...(crossCharacter ? { targetCharIndex: charIndex, crossCharacter: true } : {}),
+            },
+          };
+        }
       }
     }
 
@@ -849,7 +992,14 @@ async function runStagedPipeline({
         return makeCancelResult(check?.error || '요청 처리 중 대상이 변경되어 분할 개편을 중단했습니다.');
       }
     }
-    targetInfo = await resolveChunkedRewriteTarget(adapter, plan.target, livePinnedCtx, plan.goal, tracking.readLorePins);
+    targetInfo = await resolveChunkedRewriteTarget(
+      adapter,
+      plan.target,
+      livePinnedCtx,
+      plan.goal,
+      tracking.readLorePins,
+      tracking.readItemPins
+    );
     if (!targetInfo.ok) {
       return makeCancelResult(
         targetInfo.code === 'TARGET_CHANGED'

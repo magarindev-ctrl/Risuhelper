@@ -117,6 +117,32 @@ function serializeAttachmentForStorage(att) {
   return null;
 }
 
+function clampItemPinsForStorage(pins, maxPins = 256) {
+  if (!Array.isArray(pins) || pins.length === 0) return [];
+  const overflowKinds = new Set();
+  const normal = [];
+  const conflicts = [];
+  for (const p of pins) {
+    if (!p || typeof p !== 'object') continue;
+    if (p.truncatedOverflow) {
+      if (p.kind) overflowKinds.add(p.kind);
+      continue;
+    }
+    if (p.conflictWithPrior) conflicts.push(JSON.parse(JSON.stringify(p)));
+    else normal.push(JSON.parse(JSON.stringify(p)));
+  }
+  const normalBudget = Math.max(0, maxPins - conflicts.length);
+  let kept = normal;
+  if (normal.length > normalBudget) {
+    for (const d of normal.slice(0, normal.length - normalBudget)) {
+      if (d?.kind) overflowKinds.add(d.kind);
+    }
+    kept = normal.slice(normal.length - normalBudget);
+  }
+  const sentinels = [...overflowKinds].map(kind => ({ kind, truncatedOverflow: true }));
+  return [...sentinels, ...kept, ...conflicts];
+}
+
 function serializeProposalForStorage(item) {
   if (!item || typeof item !== 'object') return null;
   const prev = item.preview && typeof item.preview === 'object' ? item.preview : null;
@@ -155,12 +181,6 @@ function serializeProposalForStorage(item) {
     preview: storedPreview,
     pinnedTarget: item.pinnedTarget ? JSON.parse(JSON.stringify(item.pinnedTarget)) : null,
     hostBinding: item.hostBinding ? JSON.parse(JSON.stringify(item.hostBinding)) : null,
-    ...(Array.isArray(item.readLorePins) && item.readLorePins.length > 0
-      ? { readLorePins: JSON.parse(JSON.stringify(item.readLorePins.slice(-32))) }
-      : {}),
-    ...(Array.isArray(item.readItemPins) && item.readItemPins.length > 0
-      ? { readItemPins: JSON.parse(JSON.stringify(item.readItemPins.slice(-48))) }
-      : {}),
     applied: Boolean(item.applied),
     sent: Boolean(item.sent),
     undoId: item.undoId || null,
@@ -185,7 +205,7 @@ function deserializeProposalFromStorage(raw, nextCardKey) {
       ? { readLorePins: JSON.parse(JSON.stringify(raw.readLorePins.slice(-32))) }
       : {}),
     ...(Array.isArray(raw.readItemPins) && raw.readItemPins.length > 0
-      ? { readItemPins: JSON.parse(JSON.stringify(raw.readItemPins.slice(-48))) }
+      ? { readItemPins: clampItemPinsForStorage(raw.readItemPins, 256) }
       : {}),
     applied: Boolean(raw.applied),
     sent: Boolean(raw.sent),
@@ -251,7 +271,7 @@ function serializeMessageForStorage(msg) {
     ? msg._readItemPins
     : (Array.isArray(msg.readItemPins) ? msg.readItemPins : null);
   if (role === 'assistant' && readItemPins && readItemPins.length > 0) {
-    out.readItemPins = JSON.parse(JSON.stringify(readItemPins.slice(-48)));
+    out.readItemPins = clampItemPinsForStorage(readItemPins, 256);
   }
   const reqCtx = msg._requestCtx || msg.requestCtx;
   if (role === 'assistant' && reqCtx && typeof reqCtx === 'object') {
@@ -300,7 +320,7 @@ function deserializeMessageFromStorage(raw, nextCardKey) {
     msg._readLorePins = JSON.parse(JSON.stringify(raw.readLorePins.slice(-32)));
   }
   if (role === 'assistant' && Array.isArray(raw.readItemPins) && raw.readItemPins.length > 0) {
-    msg._readItemPins = JSON.parse(JSON.stringify(raw.readItemPins.slice(-48)));
+    msg._readItemPins = clampItemPinsForStorage(raw.readItemPins, 256);
   }
   if (role === 'assistant' && raw.requestCtx && typeof raw.requestCtx === 'object') {
     msg._requestCtx = JSON.parse(JSON.stringify(raw.requestCtx));
@@ -445,8 +465,7 @@ function deleteConversation(store, id) {
  */
 function pruneConversationStore(store, maxCount = MAX_SAVED_CONVERSATIONS, maxBytes = MAX_CONVERSATION_STORAGE_BYTES) {
   const next = normalizeConversationStore(store);
-  const pickEvictIndex = () => {
-    // 1. Oldest unpinned & non-active
+  const pickUnpinnedEvictIndex = () => {
     let candidate = -1;
     let oldestTs = Infinity;
     for (let i = 0; i < next.conversations.length; i++) {
@@ -457,8 +476,13 @@ function pruneConversationStore(store, maxCount = MAX_SAVED_CONVERSATIONS, maxBy
         candidate = i;
       }
     }
-    if (candidate !== -1) return candidate;
-    // 2. Oldest non-active even if pinned
+    return candidate;
+  };
+  const pickEvictIndex = () => {
+    const unpinned = pickUnpinnedEvictIndex();
+    if (unpinned !== -1) return unpinned;
+    let candidate = -1;
+    let oldestTs = Infinity;
     for (let i = 0; i < next.conversations.length; i++) {
       const c = next.conversations[i];
       if (c.id === next.activeId) continue;
@@ -470,6 +494,30 @@ function pruneConversationStore(store, maxCount = MAX_SAVED_CONVERSATIONS, maxBy
     return candidate;
   };
 
+  const stripEphemeralMetadata = (conv) => {
+    let changed = false;
+    for (const m of Array.isArray(conv?.messages) ? conv.messages : []) {
+      if (!m || typeof m !== 'object') continue;
+      if (m.loopMeta) {
+        if (Array.isArray(m.loopMeta.toolRuns) && m.loopMeta.toolRuns.length > 0) {
+          m.loopMeta.toolRuns = [];
+          changed = true;
+        }
+        if (Array.isArray(m.loopMeta.repairHistory) && m.loopMeta.repairHistory.length > 0) {
+          m.loopMeta.repairHistory = [];
+          changed = true;
+        }
+      }
+      if (Array.isArray(m.proposals)) {
+        for (const p of m.proposals) {
+          if (p && p.readLorePins) { delete p.readLorePins; changed = true; }
+          if (p && p.readItemPins) { delete p.readItemPins; changed = true; }
+        }
+      }
+    }
+    return changed;
+  };
+
   while (next.conversations.length > maxCount) {
     const idx = pickEvictIndex();
     if (idx === -1) break;
@@ -477,6 +525,26 @@ function pruneConversationStore(store, maxCount = MAX_SAVED_CONVERSATIONS, maxBy
   }
 
   let serialized = JSON.stringify(next);
+  if (byteLength(serialized) > maxBytes) {
+    let strippedAny = false;
+    for (const c of next.conversations) {
+      if (c.id === next.activeId) continue;
+      if (stripEphemeralMetadata(c)) strippedAny = true;
+    }
+    if (strippedAny) serialized = JSON.stringify(next);
+  }
+  while (byteLength(serialized) > maxBytes && next.conversations.length > 1) {
+    const idx = pickUnpinnedEvictIndex();
+    if (idx === -1) break;
+    next.conversations.splice(idx, 1);
+    serialized = JSON.stringify(next);
+  }
+  if (byteLength(serialized) > maxBytes) {
+    const activeConv = next.conversations.find(c => c.id === next.activeId);
+    if (activeConv && stripEphemeralMetadata(activeConv)) {
+      serialized = JSON.stringify(next);
+    }
+  }
   while (byteLength(serialized) > maxBytes && next.conversations.length > 1) {
     const idx = pickEvictIndex();
     if (idx === -1) break;
