@@ -1949,7 +1949,14 @@ class RisuHelperApp {
    * compared with what the editor shows.
    */
   async _readModuleHintSnapshot(ctx) {
-    const hints = ctx?.freeTalk ? ctx.moduleDomHints : null;
+    const useDetectedHints = Boolean(
+      (ctx?.freeTalk || this.manualTarget) &&
+      this.detectedContext?.screen === 'module' &&
+      this.detectedContext.moduleDomHints
+    );
+    const hints = (ctx?.freeTalk && ctx.moduleDomHints)
+      ? ctx.moduleDomHints
+      : (useDetectedHints ? this.detectedContext.moduleDomHints : null);
     if (!hints) return null;
     const openIdx = Number.isInteger(hints.openIdx) ? hints.openIdx : null;
     let hintTarget = null;
@@ -2034,10 +2041,24 @@ class RisuHelperApp {
       this._openModuleEditorBinding = null;
       return;
     }
+    const liveTab = this.detectedContext.moduleDomHints?.tab || null;
+    const liveKindFromDom = liveTab === 'lorebook'
+      ? 'module_lorebook'
+      : liveTab === 'regex'
+        ? 'module_regex'
+        : liveTab === 'trigger'
+          ? 'module_lua'
+          : (this.detectedContext.targetKind?.startsWith('module_') ? this.detectedContext.targetKind : null);
     const snap = this._moduleSyncSnapshot();
     const kind = snap?.target?.targetKind || '';
     if (!snap || (kind !== 'module_lorebook' && kind !== 'module_regex')) {
-      if (this._openModuleEditorBinding && this._openModuleEditorBinding.targetKind !== kind) {
+      // Preserve open-editor binding & invalidation across manual target switches (`general:`, `char_field:desc`, etc.)
+      // while the RisuAI module editor remains open; only clear if the live module DOM genuinely switched tabs.
+      if (
+        this._openModuleEditorBinding &&
+        liveKindFromDom &&
+        this._openModuleEditorBinding.targetKind !== liveKindFromDom
+      ) {
         this._openModuleEditorBinding = null;
       }
       return;

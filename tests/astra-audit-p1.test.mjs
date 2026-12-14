@@ -1198,4 +1198,53 @@ test('P1-11 (Review #4 regressions): shared syncOpenModuleEditor boundary blocks
     assert.ok(hydratedItem.moduleSyncNotice, `M2 (${action}): Undo must record moduleSyncNotice after reload`);
     await cleanup();
   }
+
+  // Review #5 H1: Manual target picker (`onSelectTarget('general:')` / `'char_field:desc'`) before OR after deletion
+  // must preserve open-editor invalidation and block both autofill and manual refill on fresh index-0 updates.
+  for (const timing of ['before_delete', 'after_delete']) {
+    for (const pickerTarget of ['general:', 'char_field:desc']) {
+      for (const action of ['delete_lorebook', 'delete_regex']) {
+        for (const auto of [false, true]) {
+          const isRegex = action === 'delete_regex';
+          const { app, ad, db, item, editor, listKey, findCardRefillBtn, cleanup } = await makeFixture(action, {
+            auto,
+            free: false,
+            withIds: true,
+          });
+          if (timing === 'before_delete') {
+            await app.onSelectTarget(pickerTarget);
+          }
+          await app.applyProposalItem(item);
+          assert.equal(db.modules[0][listKey].length, 1);
+          assert.equal(app._openModuleEditorBinding?.invalidated, true, `H1 (${timing}/${pickerTarget}/${action}/auto=${auto}): deletion must invalidate binding`);
+          if (timing === 'after_delete') {
+            await app.onSelectTarget(pickerTarget);
+            assert.equal(app._openModuleEditorBinding?.invalidated, true, `H1 (${timing}/${pickerTarget}/${action}/auto=${auto}): picker switch must preserve invalidation`);
+          }
+          const pB = {
+            scope: 'module',
+            moduleIndex: 0,
+            ...(isRegex ? { action: 'upsert_regex', regexIndex: 0, out: 'Edited B' } : { action: 'update_lorebook', loreIndex: 0, content: 'Edited B' }),
+          };
+          const preB = await ad.previewProposal(pB, app.getEffectiveContext());
+          assert.equal(preB.ok, true, preB.error);
+          const nextItem = { proposal: pB, preview: preB, pinnedTarget: preB.target, hostBinding: preB.hostBinding };
+          app.messages.push({ role: 'user', content: 'Edit B' }, { role: 'assistant', content: 'done', proposals: [nextItem] });
+          await app.applyProposalItem(nextItem);
+          assert.equal(nextItem.applied, true);
+          assert.equal(db.modules[0][listKey][0][isRegex ? 'out' : 'content'], 'Edited B');
+          assert.equal(nextItem.moduleDomSynced, false, `H1 (${timing}/${pickerTarget}/${action}/auto=${auto}): autofill must be blocked`);
+          assert.equal(editor._text, 'Text A', `H1 (${timing}/${pickerTarget}/${action}/auto=${auto}): A editor must stay Text A after apply`);
+          if (!auto) {
+            const refillBtn = findCardRefillBtn(nextItem);
+            if (refillBtn) {
+              await refillBtn.listeners.get('click')[0]();
+            }
+            assert.equal(editor._text, 'Text A', `H1 (${timing}/${pickerTarget}/${action}/auto=${auto}): manual refill must also keep A editor untouched`);
+          }
+          await cleanup();
+        }
+      }
+    }
+  }
 });
