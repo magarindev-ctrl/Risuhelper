@@ -1603,7 +1603,6 @@ async function runStagedPipeline({
           ? targetInfo.sourceHostBinding
           : reqB;
         const verifyTarget =
-          !hasBoundReqModule &&
           targetInfo.hasPinnedLuaModuleIndex &&
           targetInfo.snapTarget?.targetKind === 'module_lua' &&
           Number.isInteger(targetInfo.canonicalModuleIndex) &&

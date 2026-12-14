@@ -11322,6 +11322,8 @@ async function planThemeUpdate(adapter, proposal) {
     cleanTextTheme,
     mergedColorScheme,
     mergedTextTheme,
+    currentColorMeta,
+    currentTextMeta,
     currentColorScheme,
     currentTextTheme,
     currentDb,
@@ -13674,9 +13676,9 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
         customTextTheme: false,
       };
       const undoBefore = {
-        colorSchemeName: plan.currentDb.colorSchemeName ?? null,
+        colorSchemeName: plan.currentDb.colorSchemeName ?? plan.currentColorMeta?.name ?? null,
         colorScheme: plan.currentColorScheme,
-        textThemeName: plan.currentDb.textTheme ?? null,
+        textThemeName: plan.currentDb.textTheme ?? plan.currentTextMeta?.name ?? null,
         customTextTheme: plan.currentTextTheme,
       };
       const undoAfter = {
@@ -13700,52 +13702,98 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
           textThemeName: null,
           customTextTheme: null,
         };
+        let textPresetRestored = false;
         if (applied.customTextTheme) {
-          try {
-            if (undoBefore.customTextTheme && typeof api?.setCustomTextTheme === 'function') {
-              await api.setCustomTextTheme(undoBefore.customTextTheme);
-            }
-          } catch (rbErr) {
-            failedRollbacks.push(`customTextTheme(${rbErr?.message || rbErr})`);
+          if (!undoBefore.customTextTheme || typeof api?.setCustomTextTheme !== 'function') {
+            failedRollbacks.push('customTextTheme(이전 텍스트 테마 미확보)');
             remainingBefore.customTextTheme = undoBefore.customTextTheme;
             remainingAfter.customTextTheme = undoAfter.customTextTheme;
+          } else {
+            try {
+              await api.setCustomTextTheme(unwrapTextTheme(undoBefore.customTextTheme));
+              if (undoBefore.textThemeName && ALLOWED_TEXT_THEME_PRESETS.has(undoBefore.textThemeName)) {
+                if (typeof api?.changeTextTheme === 'function') {
+                  await api.changeTextTheme(undoBefore.textThemeName);
+                  textPresetRestored = true;
+                } else {
+                  failedRollbacks.push('textThemeName(복구 API 없음)');
+                  remainingBefore.textThemeName = undoBefore.textThemeName;
+                  remainingAfter.textThemeName = 'custom';
+                }
+              } else if (undoBefore.textThemeName !== 'custom') {
+                failedRollbacks.push('textThemeName(이전 프리셋 미확보)');
+                remainingBefore.textThemeName = undoBefore.textThemeName;
+                remainingAfter.textThemeName = 'custom';
+              }
+            } catch (rbErr) {
+              failedRollbacks.push(`customTextTheme(${rbErr?.message || rbErr})`);
+              remainingBefore.customTextTheme = undoBefore.customTextTheme;
+              remainingAfter.customTextTheme = undoAfter.customTextTheme;
+              remainingBefore.textThemeName = undoBefore.textThemeName;
+              remainingAfter.textThemeName = undoAfter.textThemeName ?? 'custom';
+            }
           }
         }
-        if (applied.textThemeName) {
-          try {
-            if (undoBefore.textThemeName && typeof api?.changeTextTheme === 'function') {
-              await api.changeTextTheme(undoBefore.textThemeName);
-            } else if (undoBefore.customTextTheme && typeof api?.setCustomTextTheme === 'function') {
-              await api.setCustomTextTheme(undoBefore.customTextTheme);
-            }
-          } catch (rbErr) {
-            failedRollbacks.push(`textThemeName(${rbErr?.message || rbErr})`);
+        if (applied.textThemeName && !textPresetRestored) {
+          if (!undoBefore.textThemeName || !ALLOWED_TEXT_THEME_PRESETS.has(undoBefore.textThemeName) || typeof api?.changeTextTheme !== 'function') {
+            failedRollbacks.push('textThemeName(이전 텍스트 프리셋 미확보)');
             remainingBefore.textThemeName = undoBefore.textThemeName;
             remainingAfter.textThemeName = undoAfter.textThemeName;
+          } else {
+            try {
+              await api.changeTextTheme(undoBefore.textThemeName);
+            } catch (rbErr) {
+              failedRollbacks.push(`textThemeName(${rbErr?.message || rbErr})`);
+              remainingBefore.textThemeName = undoBefore.textThemeName;
+              remainingAfter.textThemeName = undoAfter.textThemeName;
+            }
           }
         }
+        let colorPresetRestored = false;
         if (applied.colorScheme) {
-          try {
-            if (undoBefore.colorScheme && typeof api?.setColorScheme === 'function') {
-              await api.setColorScheme(undoBefore.colorScheme);
-            }
-          } catch (rbErr) {
-            failedRollbacks.push(`colorScheme(${rbErr?.message || rbErr})`);
+          if (!undoBefore.colorScheme || typeof api?.setColorScheme !== 'function') {
+            failedRollbacks.push('colorScheme(이전 색상 상태 미확보)');
             remainingBefore.colorScheme = undoBefore.colorScheme;
             remainingAfter.colorScheme = undoAfter.colorScheme;
+          } else {
+            try {
+              await api.setColorScheme(unwrapColorScheme(undoBefore.colorScheme));
+              if (undoBefore.colorSchemeName && ALLOWED_COLOR_SCHEME_PRESETS.has(undoBefore.colorSchemeName)) {
+                if (typeof api?.changeColorScheme === 'function') {
+                  await api.changeColorScheme(undoBefore.colorSchemeName);
+                  colorPresetRestored = true;
+                } else {
+                  failedRollbacks.push('colorSchemeName(복구 API 없음)');
+                  remainingBefore.colorSchemeName = undoBefore.colorSchemeName;
+                  remainingAfter.colorSchemeName = 'custom';
+                }
+              } else if (undoBefore.colorSchemeName !== 'custom') {
+                failedRollbacks.push('colorSchemeName(이전 프리셋 미확보)');
+                remainingBefore.colorSchemeName = undoBefore.colorSchemeName;
+                remainingAfter.colorSchemeName = 'custom';
+              }
+            } catch (rbErr) {
+              failedRollbacks.push(`colorScheme(${rbErr?.message || rbErr})`);
+              remainingBefore.colorScheme = undoBefore.colorScheme;
+              remainingAfter.colorScheme = undoAfter.colorScheme;
+              remainingBefore.colorSchemeName = undoBefore.colorSchemeName;
+              remainingAfter.colorSchemeName = undoAfter.colorSchemeName ?? 'custom';
+            }
           }
         }
-        if (applied.colorSchemeName) {
-          try {
-            if (undoBefore.colorSchemeName && typeof api?.changeColorScheme === 'function') {
-              await api.changeColorScheme(undoBefore.colorSchemeName);
-            } else if (undoBefore.colorScheme && typeof api?.setColorScheme === 'function') {
-              await api.setColorScheme(undoBefore.colorScheme);
-            }
-          } catch (rbErr) {
-            failedRollbacks.push(`colorSchemeName(${rbErr?.message || rbErr})`);
+        if (applied.colorSchemeName && !colorPresetRestored) {
+          if (!undoBefore.colorSchemeName || !ALLOWED_COLOR_SCHEME_PRESETS.has(undoBefore.colorSchemeName) || typeof api?.changeColorScheme !== 'function') {
+            failedRollbacks.push('colorSchemeName(이전 색상 프리셋 미확보)');
             remainingBefore.colorSchemeName = undoBefore.colorSchemeName;
             remainingAfter.colorSchemeName = undoAfter.colorSchemeName;
+          } else {
+            try {
+              await api.changeColorScheme(undoBefore.colorSchemeName);
+            } catch (rbErr) {
+              failedRollbacks.push(`colorSchemeName(${rbErr?.message || rbErr})`);
+              remainingBefore.colorSchemeName = undoBefore.colorSchemeName;
+              remainingAfter.colorSchemeName = undoAfter.colorSchemeName;
+            }
           }
         }
         return { failedRollbacks, remainingBefore, remainingAfter };
@@ -13821,10 +13869,18 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
               adapter.clearUndoHistory({ undoId });
               throw new Error(`테마 DB 스타일 저장에 실패해 앞선 테마 변경을 모두 원복했습니다: ${dbErr?.message || dbErr}`);
             }
-            const wrapped = new Error(
-              `테마 DB 스타일 저장에 실패했고 앞선 테마 일부 자동 복구에 실패했습니다: ${dbErr?.message || dbErr}`
+            if (undoId) {
+              adapter.clearUndoHistory({ undoId });
+            }
+            const partialUndoId = adapter._recordChange(
+              { type: 'host_api', kind: 'theme' },
+              [{ op: 'host_api', before: rb.remainingBefore, after: rb.remainingAfter }],
+              `${label} (부분 적용)`
             );
-            if (undoId) wrapped.undoId = undoId;
+            const wrapped = new Error(
+              `테마 DB 스타일 저장에 실패했고 앞선 테마 일부 자동 복구에 실패했습니다(${rb.failedRollbacks.join(', ')}): ${dbErr?.message || dbErr}`
+            );
+            wrapped.undoId = partialUndoId;
             wrapped.partialApplied = true;
             throw wrapped;
           }
@@ -20865,20 +20921,23 @@ class HostAdapter {
         const res = revertOps(scoped, ops);
         if (res.reverted > 0) {
           const partial = {};
-          const removedKeys = [];
+          const clearedKeys = [];
           for (const k of entity.keys) {
             if (Object.hasOwn(res.value, k)) {
               partial[k] = res.value[k];
+              if (res.value[k] === undefined && Object.hasOwn(scoped, k) && scoped[k] !== undefined) {
+                clearedKeys.push(k);
+              }
             } else if (Object.hasOwn(scoped, k)) {
               partial[k] = undefined;
-              removedKeys.push(k);
+              clearedKeys.push(k);
             }
           }
           if (Object.keys(partial).length > 0) {
             await this.writeDbSubset(partial);
-            if (removedKeys.length > 0) {
-              const afterCheck = (await this.readDbSubset(removedKeys)) || {};
-              for (const rk of removedKeys) {
+            if (clearedKeys.length > 0) {
+              const afterCheck = (await this.readDbSubset(clearedKeys)) || {};
+              for (const rk of clearedKeys) {
                 if (Object.hasOwn(afterCheck, rk) && afterCheck[rk] !== undefined) {
                   res.reverted = Math.max(0, res.reverted - 1);
                   res.conflicts.push({
@@ -36565,13 +36624,29 @@ function enforceRequestCharBudget(messages, maxRequestChars = DEFAULT_MAX_REQUES
         const idx = userText.indexOf(mk);
         if (idx !== -1 && (attachIdx === -1 || idx < attachIdx)) attachIdx = idx;
       }
-      if (attachIdx > 0 && attachIdx < userBudget - 160) {
+      if (attachIdx > 0) {
         const promptPart = userText.slice(0, attachIdx);
         const attachPart = userText.slice(attachIdx);
-        const attachBudget = Math.max(0, userBudget - promptPart.length);
-        const cut = truncateWithNotice(attachPart, attachBudget, `요청 한도 ${limit.toLocaleString()}자 초과로 첨부 파일`);
-        list[protectedUserIdx].content = promptPart + cut.text;
-        notes.push(`첨부 파일 ${cut.omitted.toLocaleString()}자 자동 축약`);
+        if (promptPart.length <= userBudget) {
+          const attachBudget = Math.max(0, userBudget - promptPart.length);
+          const dropNote = '\n\n[요청 한도 초과로 첨부 파일 생략]';
+          if (attachBudget >= 240) {
+            const cut = truncateWithNotice(attachPart, attachBudget, `요청 한도 ${limit.toLocaleString()}자 초과로 첨부 파일`);
+            list[protectedUserIdx].content = promptPart + cut.text;
+            notes.push(`첨부 파일 ${cut.omitted.toLocaleString()}자 자동 축약`);
+          } else if (attachBudget >= dropNote.length) {
+            list[protectedUserIdx].content = promptPart + dropNote;
+            notes.push(`첨부 파일 ${attachPart.length.toLocaleString()}자 생략`);
+          } else {
+            list[protectedUserIdx].content = promptPart;
+            notes.push(`첨부 파일 ${attachPart.length.toLocaleString()}자 생략`);
+          }
+        } else {
+          const cut = truncateWithNotice(promptPart, userBudget, `요청 한도 ${limit.toLocaleString()}자 초과로 사용자 입력`);
+          list[protectedUserIdx].content = cut.text;
+          notes.push(`첨부 파일 ${attachPart.length.toLocaleString()}자 생략`);
+          notes.push(`사용자 입력 ${cut.omitted.toLocaleString()}자 자동 축약`);
+        }
       } else {
         const cut = truncateWithNotice(userText, userBudget, `요청 한도 ${limit.toLocaleString()}자 초과로 사용자 입력`);
         list[protectedUserIdx].content = cut.text;
@@ -38789,7 +38864,6 @@ async function runStagedPipeline({
           ? targetInfo.sourceHostBinding
           : reqB;
         const verifyTarget =
-          !hasBoundReqModule &&
           targetInfo.hasPinnedLuaModuleIndex &&
           targetInfo.snapTarget?.targetKind === 'module_lua' &&
           Number.isInteger(targetInfo.canonicalModuleIndex) &&
@@ -44638,12 +44712,14 @@ function pruneConversationStore(store, maxCount = MAX_SAVED_CONVERSATIONS, maxBy
             if (p?.preview) {
               if (p.preview.diff) p.preview.diff = '';
               if (typeof p.preview.before === 'string' && p.preview.before.length > 600) {
+                p.preview.beforeLen = p.preview.beforeLen ?? p.preview.before.length;
                 p.preview.before = `${p.preview.before.slice(0, 600)}…`;
-                p.previewDeferred = true;
+                p.preview.previewDeferred = true;
               }
               if (typeof p.preview.after === 'string' && p.preview.after.length > 600) {
+                p.preview.afterLen = p.preview.afterLen ?? p.preview.after.length;
                 p.preview.after = `${p.preview.after.slice(0, 600)}…`;
-                p.previewDeferred = true;
+                p.preview.previewDeferred = true;
               }
             }
           }
@@ -44658,16 +44734,13 @@ function pruneConversationStore(store, maxCount = MAX_SAVED_CONVERSATIONS, maxBy
         sole.compactedCount = Math.max(0, (sole.compactedCount || 0) - actualDrop);
         serialized = JSON.stringify(next);
       }
-      // Pass 3: If the single remaining message itself exceeds maxBytes, shrink its text fields cleanly.
+      // Pass 3: If the single remaining message itself exceeds maxBytes, shrink ONLY non-executable
+      // text fields (`attachments`, `summary`, `rawText`, `content`), preserving executable proposal payloads.
       if (byteLength(serialized) > maxBytes && sole.messages.length === 1) {
         const lastMsg = sole.messages[0];
         if (lastMsg.attachments) delete lastMsg.attachments;
-        if (lastMsg.proposals && byteLength(JSON.stringify(next)) > maxBytes) {
-          for (const p of lastMsg.proposals) {
-            if (p?.proposal && typeof p.proposal.content === 'string' && p.proposal.content.length > 2000) {
-              p.proposal.content = `${p.proposal.content.slice(0, 2000)}…`;
-            }
-          }
+        if (lastMsg.rawText && byteLength(JSON.stringify(next)) > maxBytes) {
+          delete lastMsg.rawText;
         }
         if (sole.summary && byteLength(JSON.stringify(next)) > maxBytes) {
           sole.summary = sole.summary.slice(0, 1000);
@@ -44678,9 +44751,6 @@ function pruneConversationStore(store, maxCount = MAX_SAVED_CONVERSATIONS, maxBy
           if (curLen <= 128) break;
           const nextLen = Math.max(128, Math.floor(curLen * 0.5));
           lastMsg.content = `${String(lastMsg.content).slice(0, nextLen)}…`;
-          if (lastMsg.rawText && lastMsg.rawText.length > nextLen) {
-            lastMsg.rawText = lastMsg.content;
-          }
         }
       }
     }
@@ -44947,12 +45017,7 @@ function buildCompactionPromptMessages(opts = {}) {
  * Deterministic 0-LLM fallback summary used if the model call fails during compaction.
  */
 function buildLocalFallbackSummary({ existingSummary = '', messagesToCompact = [] } = {}) {
-  const lines = [];
-  if (existingSummary) {
-    lines.push(existingSummary.trim());
-    lines.push('');
-  }
-  lines.push('## 추가 요약 (로컬 자동 정리)');
+  const newLines = ['## 추가 요약 (로컬 자동 정리)'];
   for (const m of messagesToCompact || []) {
     if (!m || m.streaming || m.error) continue;
     const role = m.role === 'assistant' ? 'RisuHelper' : '사용자';
@@ -44961,9 +45026,28 @@ function buildLocalFallbackSummary({ existingSummary = '', messagesToCompact = [
     const clipped = oneLine.length > 140 ? `${oneLine.slice(0, 139)}…` : oneLine;
     const applied = (m.proposals || []).filter(p => p.applied).map(p => p.proposal?.title || p.proposal?.action);
     const suffix = applied.length > 0 ? ` [적용: ${applied.join(', ')}]` : '';
-    lines.push(`- ${role}: ${clipped}${suffix}`);
+    newLines.push(`- ${role}: ${clipped}${suffix}`);
   }
-  return clampSummaryText(lines.join('\n'));
+  const newSection = newLines.join('\n');
+  const prev = String(existingSummary || '').trim();
+  if (!prev) return clampSummaryText(newSection);
+
+  const combined = `${prev}\n\n${newSection}`;
+  if (combined.length <= MAX_CONV_SUMMARY_CHARS) return combined;
+
+  // Preserve newly compacted fallback entries even when existingSummary is already near MAX_CONV_SUMMARY_CHARS.
+  const reservedForNew = Math.min(newSection.length, Math.floor(MAX_CONV_SUMMARY_CHARS * 0.6));
+  const clippedNew = newSection.length > reservedForNew
+    ? `${newSection.slice(0, Math.max(80, reservedForNew - 24))}\n… (일부 생략)`
+    : newSection;
+  const prevBudget = Math.max(0, MAX_CONV_SUMMARY_CHARS - clippedNew.length - 4);
+  if (prevBudget < 120) {
+    return clampSummaryText(clippedNew);
+  }
+  const trimmedPrev = prev.length > prevBudget
+    ? `… (이전 요약 앞부분 축약)\n${prev.slice(prev.length - Math.max(60, prevBudget - 24))}`
+    : prev;
+  return clampSummaryText(`${trimmedPrev}\n\n${clippedNew}`);
 }
 
 /**
@@ -45319,7 +45403,7 @@ const { VERSION, STORAGE_KEY, PRESET_STORAGE_KEY, UNDO_STORAGE_KEY, CONVERSATION
 const { STYLES } = __require("src/style.js");
 const { FocusTracker, normalizeChipPos, normalizeQuickWidgetPos, clampQuickWidgetRect, MIN_DOCK_VIEWPORT_PX } = __require("src/focus-detector.js");
 const { HostAdapter, resolveModuleIndex, summarizeLoreList, buildShownItemKey, buildLoreEntryUnlockKey, buildContentBoundUnlockKey, buildPinnedLoreIdentity, buildPinnedPersonaIdentity, buildPinnedRegexIdentity, buildChatFingerprint, sameLorePinEntry, sameItemPinEntry, hashTextExact } = __require("src/host-adapter.js");
-const { callRisuModel, buildConversationMessages, reconcileFullTextUnlocks, reconcileTrackingStateForMessages, parseAssistantReply, findUnknownProposalKeys, DELETE_ACTIONS, requiresConfirmation } = __require("src/llm.js");
+const { callRisuModel, buildConversationMessages, enforceRequestCharBudget, reconcileFullTextUnlocks, reconcileTrackingStateForMessages, parseAssistantReply, findUnknownProposalKeys, DELETE_ACTIONS, requiresConfirmation } = __require("src/llm.js");
 const { DEFAULT_AGENT_CALLS, runAgentLoop, continueAgentLoop, normalizeMaxCalls } = __require("src/agent-loop.js");
 const { executeReadTool, createReadTrackingState, mergeReadItemPins } = __require("src/read-tools.js");
 const { dryRunExtensionRule } = __require("src/extensions-runtime.js");
@@ -49201,7 +49285,7 @@ class RisuHelperApp {
         throw new Error('프리셋 요청 점검에서 중단되었습니다:\n- ' + assembled.issues.join('\n- '));
       }
 
-      const contMessages = [
+      let contMessages = [
         ...assembled.messages,
         { role: 'assistant', content: assistantTail },
         { role: 'user', content: contInstruction },
@@ -49213,6 +49297,37 @@ class RisuHelperApp {
         if (dropAt >= contMessages.length - 3) break;
         contMessages.splice(dropAt, 1);
         contTrimmed = true;
+      }
+      // M3: Enforce the exact `maxRequestChars` ceiling across the complete continuation payload
+      // while strictly keeping the trailing continuation instruction intact.
+      if (measureMsgs(contMessages) > budget) {
+        const tailMsg = contMessages[contMessages.length - 2];
+        const instrMsg = contMessages[contMessages.length - 1];
+        const baseMsgs = contMessages.slice(0, -2);
+        const reservedTail = String(tailMsg?.content || '').length + String(instrMsg?.content || '').length;
+        const baseBudget = Math.max(8000, budget - reservedTail);
+        const budgetedBase = enforceRequestCharBudget(baseMsgs, baseBudget);
+        contMessages = [...budgetedBase.messages, tailMsg, instrMsg];
+        if (budgetedBase.trimmed) contTrimmed = true;
+        if (measureMsgs(contMessages) > budget) {
+          const excess = measureMsgs(contMessages) - budget;
+          const tailStr = String(tailMsg?.content || '');
+          const nextTailLen = Math.max(1200, tailStr.length - excess);
+          if (nextTailLen < tailStr.length) {
+            const prefix = '[직전 응답 앞부분 생략 — 아래 마지막 내용에 이어서 출력하세요]\n';
+            const keepSlice = Math.max(200, nextTailLen - prefix.length);
+            contMessages[contMessages.length - 2] = {
+              ...tailMsg,
+              content: `${prefix}${tailStr.slice(-keepSlice)}`.slice(0, nextTailLen),
+            };
+            contTrimmed = true;
+          }
+        }
+        if (measureMsgs(contMessages) > budget) {
+          const finalBudgeted = enforceRequestCharBudget(contMessages, budget);
+          contMessages = finalBudgeted.messages;
+          if (finalBudgeted.trimmed) contTrimmed = true;
+        }
       }
 
       const addition = await callRisuModel(
@@ -49349,6 +49464,7 @@ class RisuHelperApp {
         canContinue: false,
         continuation: null,
         callsUsed: (Number(prevMeta.callsUsed) || 1) + 1,
+        attemptsUsed: (Number(prevMeta.attemptsUsed) || Number(prevMeta.callsUsed) || 1) + 1,
         maxCalls: Math.max((Number(prevMeta.callsUsed) || 1) + 1, Number(prevMeta.maxCalls) || 1),
         totalPromptChars: measureMsgs(contMessages),
         budgetTrimmedNotes: prevMeta.budgetTrimmedNotes || [],
@@ -49867,9 +49983,13 @@ class RisuHelperApp {
       if (isModuleEdit) {
         item.moduleDbSaved = true;
         item.moduleDomSynced = false;
-        const savedText = (!item.preview?.previewDeferred && item.preview?.after !== undefined)
+        let savedText = (!item.preview?.previewDeferred && item.preview?.after !== undefined)
           ? item.preview.after
           : this._moduleSyncText(this.activeSnapshot);
+        if (!savedText) {
+          const resolvedFull = await this._resolveProposalFullText(item, { allowLivePreview: false });
+          if (resolvedFull.ok && resolvedFull.text) savedText = resolvedFull.text;
+        }
         const canFillDom = this.tracker?.enabled && this._isModuleDomFillable(pinnedTarget, item.proposal);
         if (this.settings.autoFillModuleEditor && canFillDom) {
           const syncRes = await this.syncOpenModuleEditor(pinnedTarget, savedText, {

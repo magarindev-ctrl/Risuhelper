@@ -6002,20 +6002,23 @@ class HostAdapter {
         const res = revertOps(scoped, ops);
         if (res.reverted > 0) {
           const partial = {};
-          const removedKeys = [];
+          const clearedKeys = [];
           for (const k of entity.keys) {
             if (Object.hasOwn(res.value, k)) {
               partial[k] = res.value[k];
+              if (res.value[k] === undefined && Object.hasOwn(scoped, k) && scoped[k] !== undefined) {
+                clearedKeys.push(k);
+              }
             } else if (Object.hasOwn(scoped, k)) {
               partial[k] = undefined;
-              removedKeys.push(k);
+              clearedKeys.push(k);
             }
           }
           if (Object.keys(partial).length > 0) {
             await this.writeDbSubset(partial);
-            if (removedKeys.length > 0) {
-              const afterCheck = (await this.readDbSubset(removedKeys)) || {};
-              for (const rk of removedKeys) {
+            if (clearedKeys.length > 0) {
+              const afterCheck = (await this.readDbSubset(clearedKeys)) || {};
+              for (const rk of clearedKeys) {
                 if (Object.hasOwn(afterCheck, rk) && afterCheck[rk] !== undefined) {
                   res.reverted = Math.max(0, res.reverted - 1);
                   res.conflicts.push({

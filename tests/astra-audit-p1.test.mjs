@@ -432,3 +432,230 @@ test('P1-7 (L-03): Two-tier fallback tracks actual attemptsUsed separately from 
   assert.ok(bodyText.includes('시도 2회'), 'L-03: UI badge must display actual attempt count when attemptsUsed > callsUsed');
   await app.destroy();
 });
+
+test('P1-8 (P1 Review #1 regressions): H1 pruned previewDeferred, H2 full theme preset rollback & missing getter, M1 own-undefined DB Undo, M2 prompt-over-attachment budget, M3 continueOutput ceiling, M4 focused+discovery Lua, and Lows', async () => {
+  const { createE2eState, createSimulatedForkApi } = await import('../tools/e2e/hosts.mjs');
+  const { deserializeMessageFromStorage } = await import('../src/conversations.js');
+
+  const makeSim = (runLLMModel = async () => ({ type: 'success', result: 'ok' })) => {
+    const state = createE2eState();
+    const api = createSimulatedForkApi('risuai', state, {
+      storage: createMemoryStorage(),
+      registeredButtons: [],
+      onUnloadRef: {},
+      runLLMModel,
+    });
+    const app = new RisuHelperApp(api, createMockDocument());
+    return { state, api, app, ad: app.adapter, db: state.db };
+  };
+
+  // H1: Oversized conversation pruning sets preview.previewDeferred = true and preserves full executable proposal.code
+  {
+    const { app, ad, state } = makeSim();
+    const luaCode = '-- story event handler\n' + 'local x = "story"\n'.repeat(70) + 'return "END"';
+    state.db.modules = [{ id: 'A', name: 'ModA', lorebook: [], assets: [], regex: [], trigger: [{ type: 'start', effect: [{ type: 'triggerlua', code: 'return 1' }] }] }];
+    const proposal = { action: 'update_lua', scope: 'module', moduleIndex: 0, code: luaCode };
+    const pre = await ad.previewProposal(proposal, { targetKind: 'general', itemsShownFull: ['lua:module:0'] });
+    assert.equal(pre.ok, true);
+    const props = [{ proposal, preview: pre, pinnedTarget: pre.target, hostBinding: pre.hostBinding }];
+    const messages = Array.from({ length: 80 }, (_, i) => ({
+      role: i % 2 ? 'assistant' : 'user',
+      content: '한국어 시나리오 번역문입니다. '.repeat(1250),
+    }));
+    messages.push({ role: 'user', content: 'edit' }, { role: 'assistant', content: 'done', proposals: props });
+    const store = upsertConversation(createEmptyStore(), createConversation({ messages }));
+    const exported = exportConversationStore(store);
+    assert.ok(utf8Bytes(exported) <= 4000000);
+    const reloadedConv = JSON.parse(exported).conversations[0];
+    const reloadedItem = deserializeMessageFromStorage(reloadedConv.messages.at(-1)).proposals[0];
+    assert.equal(reloadedItem.preview.previewDeferred, true, 'H1: preview.previewDeferred must be set on preview object');
+    assert.equal(reloadedItem.proposal.code.length, luaCode.length, 'H1: executable proposal.code must never be truncated');
+    const resolved = await app._resolveProposalFullText(reloadedItem, { allowLivePreview: false });
+    assert.equal(resolved.ok, true);
+    assert.equal(resolved.text.length, luaCode.length, 'H1: full text resolution must return full untruncated Lua code');
+    await app.destroy();
+  }
+
+  // H2: Custom color rollback restores named preset (`default`, not `custom`), and failed initial getter reports incomplete rollback with Undo
+  {
+    // Custom color followed by textTheme failure -> must restore BOTH colors AND colorSchemeName === 'default'
+    const { api, ad, db, app, state } = makeSim();
+    const origBg = state.hostMeta.colorScheme.scheme.bgcolor;
+    api.changeTextTheme = async () => { throw new Error('text failed'); };
+    const p = { action: 'update_theme', colorScheme: { bgcolor: '#220044' }, textThemeName: 'highcontrast' };
+    const pre = await ad.previewProposal(p, { targetKind: 'general' });
+    await assert.rejects(() => ad.applyProposal(p, pre.target, { hostBinding: pre.hostBinding }), /원복했습니다/);
+    assert.equal(db.colorSchemeName, 'default', 'H2: preset name must be restored from custom back to default');
+    assert.equal(state.hostMeta.colorScheme.scheme.bgcolor, origBg);
+    assert.equal(ad.undoStack.length, 0);
+    await app.destroy();
+  }
+  {
+    // Initial getColorScheme fails -> rollback cannot prove restoration -> must report partialApplied + partial Undo
+    const { api, ad, app } = makeSim();
+    api.getColorScheme = async () => { throw new Error('read unavailable'); };
+    api.changeTextTheme = async () => { throw new Error('text failed'); };
+    const p = { action: 'update_theme', colorScheme: { bgcolor: '#220044' }, textThemeName: 'highcontrast' };
+    const pre = await ad.previewProposal(p, { targetKind: 'general' });
+    let err = null;
+    try { await ad.applyProposal(p, pre.target, { hostBinding: pre.hostBinding }); } catch (e) { err = e; }
+    assert.ok(err && err.partialApplied === true && err.undoId, 'H2: unavailable pre-change state must report incomplete rollback with undoId');
+    assert.equal(ad.undoStack.length, 1);
+    await app.destroy();
+  }
+
+  // M1: Host returning own `undefined` property on getDatabase + stripping `undefined` on setDatabase must detect failed Undo
+  {
+    const db = { temperature: 50 };
+    const api = {
+      getDatabase: async (keys) => {
+        const out = {};
+        for (const k of keys || ['temperature', 'maxResponse']) out[k] = db[k]; // own undefined for absent keys!
+        return out;
+      },
+      setDatabase: async (patch) => {
+        Object.assign(db, JSON.parse(JSON.stringify(patch))); // strips undefined!
+      },
+      requestPluginPermission: async () => true,
+    };
+    const ad = new HostAdapter(api);
+    ad._dbWritePermission = true;
+    const prop = { action: 'update_config', changes: { maxResponse: 250 } };
+    const pre = await ad.previewProposal(prop, { targetKind: 'general' });
+    const appRes = await ad.applyProposal(prop, pre.target, { hostBinding: pre.hostBinding });
+    assert.equal(db.maxResponse, 250);
+    await assert.rejects(
+      () => ad.undo(appRes.undoId),
+      (e) => e && e.code === 'UNDO_CONFLICT' && String(e.message).includes('maxResponse'),
+      'M1: own-undefined key reverted against JSON-stripping setDatabase must reject with UNDO_CONFLICT'
+    );
+  }
+
+  // M2: Request budgeting keeps complete user prompt intact and drops/trims attachment when prompt fits within userBudget
+  {
+    const sys = { role: 'system', content: 'S'.repeat(4200) };
+    const promptBody = 'USER_START ' + 'P'.repeat(43500) + ' FINAL_USER_INSTRUCTION';
+    const attachBlock = '\n\n⚠️ [사용자 첨부 파일 — 참고 자료 전용]\n' + 'A'.repeat(44000);
+    const r = enforceRequestCharBudget([sys, { role: 'user', content: promptBody + attachBlock }], 48000);
+    assert.ok(r.finalChars <= 48000, `M2: finalChars ${r.finalChars} > 48000`);
+    assert.ok(r.messages[1].content.includes('FINAL_USER_INSTRUCTION'), 'M2: user final instruction must survive when prompt fits');
+    assert.ok(!r.messages[1].content.includes('A'.repeat(500)), 'M2: oversized attachment must be dropped rather than truncating user prompt');
+  }
+
+  // M3 + Low #1: continueAssistantOutput strictly obeys maxRequestChars ceiling and preserves attemptsUsed
+  {
+    for (const limit of [48000, 80000, 120000]) {
+      let outgoingChars = 0;
+      const { api, app } = makeSim(async ({ messages }) => {
+        outgoingChars = messages.reduce((s, x) => s + String(x?.content || '').length, 0);
+        return { type: 'success', result: ' continued_tail' };
+      });
+      app.settings.maxRequestChars = limit;
+      app.settings.maxContentChars = 24000;
+      const before = 'Please analyze Lua.\n' + 'local test_line=10\n'.repeat(5000) + ' END_USER';
+      const msg = {
+        role: 'assistant',
+        content: 'some content\n'.repeat(2000),
+        rawText: 'some content\n'.repeat(2000),
+        proposals: [],
+        loopMeta: { callsUsed: 1, attemptsUsed: 2, maxCalls: 6 },
+      };
+      app.messages = [{ role: 'user', content: before }, msg];
+      await app.continueAssistantOutput(msg);
+      assert.ok(outgoingChars > 0 && outgoingChars <= limit, `M3 (${limit}): outgoing ${outgoingChars} exceeded ${limit}`);
+      assert.equal(msg.loopMeta.callsUsed, 2);
+      assert.equal(msg.loopMeta.attemptsUsed, 3, 'Low #1: manual continue must preserve prior attemptsUsed + 1');
+      await app.destroy();
+    }
+  }
+
+  // M4: Staged module Lua relocation succeeds even when BOTH requestBinding (focused/open) AND list_items discovery are present
+  {
+    const mkMod = (id, name, marker) => ({
+      id,
+      name,
+      namespace: `ns_${id}`,
+      description: `Desc ${name}`,
+      lorebook: [],
+      regex: [],
+      trigger: [{ type: 'start', effect: [{ type: 'triggerlua', code: `-- ${marker}\n` + Array.from({ length: 160 }, (_, i) => `local v_${marker}_${i} = ${i}`).join('\n') }] }],
+      assets: [],
+    });
+    const modules = [mkMod('A', 'ModA', 'ALPHA'), mkMod('B', 'ModB', 'BETA'), mkMod('C', 'ModC', 'GAMMA')];
+    const state = {
+      chars: [{ chaId: 'CHAR_M4', name: 'CharM4', chatPage: 0, globalLore: [], chats: [{ id: 'CHAT_M4', name: 'Main', message: [] }] }],
+      modules,
+    };
+    const api = {
+      getDatabase: async () => ({ characters: state.chars, modules: state.modules, enabledModules: [] }),
+      setDatabase: async (patch) => { if (patch.modules) state.modules = patch.modules; },
+      setDatabaseLite: async (patch) => { if (patch.modules) state.modules = patch.modules; },
+      getCurrentCharacterIndex: async () => 0,
+      getCurrentChatIndex: async () => 0,
+      getCharacter: async () => state.chars[0],
+      getChar: async () => state.chars[0],
+      setCharacter: async (c) => { state.chars[0] = c; },
+      getChat: async () => state.chars[0].chats[0],
+      getCurrentChat: async () => state.chars[0].chats[0],
+      getPersona: async () => null,
+      getPlugins: async () => [],
+      requestPluginPermission: async () => true,
+      pluginStorage: createMemoryStorage(),
+    };
+    const app = new RisuHelperApp(api, createMockDocument());
+    app.adapter._dbWritePermission = true;
+    let step = 0;
+    const res = await runAgentLoop({
+      adapter: app.adapter,
+      initialMessages: [{ role: 'user', content: 'Rewrite ModA Lua' }],
+      pinnedCtx: {
+        targetKind: 'module_lua',
+        moduleIndex: 0,
+        requestBinding: { charIndex: 0, charId: 'CHAR_M4', chatIndex: 0, chatId: 'CHAT_M4', moduleIndex: 0, moduleId: 'A' },
+      },
+      maxCalls: 6,
+      enablePipeline: true,
+      confirmLargePlan: false,
+      callModel: async () => {
+        step++;
+        if (step === 1) return '```risuhelper-tool\n[{"tool":"list_items","args":{"kind":"module"}}]\n```';
+        if (step === 2) {
+          state.modules = [state.modules[1], state.modules[0], state.modules[2]]; // Swap A & B!
+          return '```risuhelper-plan\n' + JSON.stringify({
+            mode: 'chunked_rewrite',
+            goal: 'Rewrite ModA Lua',
+            target: { kind: 'lua', scope: 'module', moduleIndex: 0 },
+            step2Tasks: [],
+            step3Estimate: 2,
+            chunkSizeChars: 2000,
+          }) + '\n```';
+        }
+        return `<<<CHUNK>>>\n-- REVISED_M4_${step}\nreturn ${step}\n<<<END_CHUNK>>>`;
+      },
+    });
+    assert.equal(res.previewedProposals.length, 1, 'M4: focused + discovery staged Lua after swap must succeed');
+    assert.equal(res.previewedProposals[0].preview.ok, true, `M4: preview must succeed, got ${res.previewedProposals[0].preview.error}`);
+    assert.equal(res.previewedProposals[0].preview.hostBinding?.moduleId, 'A');
+    await app.destroy();
+  }
+
+  // Low #2: Local fallback compaction summary preserves newly compacted items even when existingSummary is already ~3,000 chars
+  {
+    const longExisting = '## 기존 요약\n' + '기존내용 '.repeat(590); // ~2,960 chars
+    const res = await compactConversationMessages({
+      api: {},
+      callModel: async () => { throw new Error('model offline'); },
+      messages: [
+        { role: 'user', content: 'NEW_COMPACT_FACT_XYZ' },
+        { role: 'assistant', content: 'recent' },
+      ],
+      compactedCount: 0,
+      keepRecent: 1,
+      existingSummary: longExisting,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.usedFallback, true);
+    assert.ok(res.summary.includes('NEW_COMPACT_FACT_XYZ'), 'Low #2: fallback summary must retain newly compacted fact');
+    assert.ok(res.summary.length <= 3000);
+  }
+});

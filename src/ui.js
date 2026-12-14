@@ -45,7 +45,7 @@ import {
   sameItemPinEntry,
   hashTextExact,
 } from './host-adapter.js';
-import { callRisuModel, buildConversationMessages, reconcileFullTextUnlocks, reconcileTrackingStateForMessages, parseAssistantReply, findUnknownProposalKeys, DELETE_ACTIONS, requiresConfirmation } from './llm.js';
+import { callRisuModel, buildConversationMessages, enforceRequestCharBudget, reconcileFullTextUnlocks, reconcileTrackingStateForMessages, parseAssistantReply, findUnknownProposalKeys, DELETE_ACTIONS, requiresConfirmation } from './llm.js';
 import {
   DEFAULT_AGENT_CALLS,
   runAgentLoop,
@@ -3971,7 +3971,7 @@ class RisuHelperApp {
         throw new Error('프리셋 요청 점검에서 중단되었습니다:\n- ' + assembled.issues.join('\n- '));
       }
 
-      const contMessages = [
+      let contMessages = [
         ...assembled.messages,
         { role: 'assistant', content: assistantTail },
         { role: 'user', content: contInstruction },
@@ -3983,6 +3983,37 @@ class RisuHelperApp {
         if (dropAt >= contMessages.length - 3) break;
         contMessages.splice(dropAt, 1);
         contTrimmed = true;
+      }
+      // M3: Enforce the exact `maxRequestChars` ceiling across the complete continuation payload
+      // while strictly keeping the trailing continuation instruction intact.
+      if (measureMsgs(contMessages) > budget) {
+        const tailMsg = contMessages[contMessages.length - 2];
+        const instrMsg = contMessages[contMessages.length - 1];
+        const baseMsgs = contMessages.slice(0, -2);
+        const reservedTail = String(tailMsg?.content || '').length + String(instrMsg?.content || '').length;
+        const baseBudget = Math.max(8000, budget - reservedTail);
+        const budgetedBase = enforceRequestCharBudget(baseMsgs, baseBudget);
+        contMessages = [...budgetedBase.messages, tailMsg, instrMsg];
+        if (budgetedBase.trimmed) contTrimmed = true;
+        if (measureMsgs(contMessages) > budget) {
+          const excess = measureMsgs(contMessages) - budget;
+          const tailStr = String(tailMsg?.content || '');
+          const nextTailLen = Math.max(1200, tailStr.length - excess);
+          if (nextTailLen < tailStr.length) {
+            const prefix = '[직전 응답 앞부분 생략 — 아래 마지막 내용에 이어서 출력하세요]\n';
+            const keepSlice = Math.max(200, nextTailLen - prefix.length);
+            contMessages[contMessages.length - 2] = {
+              ...tailMsg,
+              content: `${prefix}${tailStr.slice(-keepSlice)}`.slice(0, nextTailLen),
+            };
+            contTrimmed = true;
+          }
+        }
+        if (measureMsgs(contMessages) > budget) {
+          const finalBudgeted = enforceRequestCharBudget(contMessages, budget);
+          contMessages = finalBudgeted.messages;
+          if (finalBudgeted.trimmed) contTrimmed = true;
+        }
       }
 
       const addition = await callRisuModel(
@@ -4119,6 +4150,7 @@ class RisuHelperApp {
         canContinue: false,
         continuation: null,
         callsUsed: (Number(prevMeta.callsUsed) || 1) + 1,
+        attemptsUsed: (Number(prevMeta.attemptsUsed) || Number(prevMeta.callsUsed) || 1) + 1,
         maxCalls: Math.max((Number(prevMeta.callsUsed) || 1) + 1, Number(prevMeta.maxCalls) || 1),
         totalPromptChars: measureMsgs(contMessages),
         budgetTrimmedNotes: prevMeta.budgetTrimmedNotes || [],
@@ -4637,9 +4669,13 @@ class RisuHelperApp {
       if (isModuleEdit) {
         item.moduleDbSaved = true;
         item.moduleDomSynced = false;
-        const savedText = (!item.preview?.previewDeferred && item.preview?.after !== undefined)
+        let savedText = (!item.preview?.previewDeferred && item.preview?.after !== undefined)
           ? item.preview.after
           : this._moduleSyncText(this.activeSnapshot);
+        if (!savedText) {
+          const resolvedFull = await this._resolveProposalFullText(item, { allowLivePreview: false });
+          if (resolvedFull.ok && resolvedFull.text) savedText = resolvedFull.text;
+        }
         const canFillDom = this.tracker?.enabled && this._isModuleDomFillable(pinnedTarget, item.proposal);
         if (this.settings.autoFillModuleEditor && canFillDom) {
           const syncRes = await this.syncOpenModuleEditor(pinnedTarget, savedText, {

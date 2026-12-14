@@ -698,12 +698,14 @@ function pruneConversationStore(store, maxCount = MAX_SAVED_CONVERSATIONS, maxBy
             if (p?.preview) {
               if (p.preview.diff) p.preview.diff = '';
               if (typeof p.preview.before === 'string' && p.preview.before.length > 600) {
+                p.preview.beforeLen = p.preview.beforeLen ?? p.preview.before.length;
                 p.preview.before = `${p.preview.before.slice(0, 600)}…`;
-                p.previewDeferred = true;
+                p.preview.previewDeferred = true;
               }
               if (typeof p.preview.after === 'string' && p.preview.after.length > 600) {
+                p.preview.afterLen = p.preview.afterLen ?? p.preview.after.length;
                 p.preview.after = `${p.preview.after.slice(0, 600)}…`;
-                p.previewDeferred = true;
+                p.preview.previewDeferred = true;
               }
             }
           }
@@ -718,16 +720,13 @@ function pruneConversationStore(store, maxCount = MAX_SAVED_CONVERSATIONS, maxBy
         sole.compactedCount = Math.max(0, (sole.compactedCount || 0) - actualDrop);
         serialized = JSON.stringify(next);
       }
-      // Pass 3: If the single remaining message itself exceeds maxBytes, shrink its text fields cleanly.
+      // Pass 3: If the single remaining message itself exceeds maxBytes, shrink ONLY non-executable
+      // text fields (`attachments`, `summary`, `rawText`, `content`), preserving executable proposal payloads.
       if (byteLength(serialized) > maxBytes && sole.messages.length === 1) {
         const lastMsg = sole.messages[0];
         if (lastMsg.attachments) delete lastMsg.attachments;
-        if (lastMsg.proposals && byteLength(JSON.stringify(next)) > maxBytes) {
-          for (const p of lastMsg.proposals) {
-            if (p?.proposal && typeof p.proposal.content === 'string' && p.proposal.content.length > 2000) {
-              p.proposal.content = `${p.proposal.content.slice(0, 2000)}…`;
-            }
-          }
+        if (lastMsg.rawText && byteLength(JSON.stringify(next)) > maxBytes) {
+          delete lastMsg.rawText;
         }
         if (sole.summary && byteLength(JSON.stringify(next)) > maxBytes) {
           sole.summary = sole.summary.slice(0, 1000);
@@ -738,9 +737,6 @@ function pruneConversationStore(store, maxCount = MAX_SAVED_CONVERSATIONS, maxBy
           if (curLen <= 128) break;
           const nextLen = Math.max(128, Math.floor(curLen * 0.5));
           lastMsg.content = `${String(lastMsg.content).slice(0, nextLen)}…`;
-          if (lastMsg.rawText && lastMsg.rawText.length > nextLen) {
-            lastMsg.rawText = lastMsg.content;
-          }
         }
       }
     }
@@ -1007,12 +1003,7 @@ function buildCompactionPromptMessages(opts = {}) {
  * Deterministic 0-LLM fallback summary used if the model call fails during compaction.
  */
 function buildLocalFallbackSummary({ existingSummary = '', messagesToCompact = [] } = {}) {
-  const lines = [];
-  if (existingSummary) {
-    lines.push(existingSummary.trim());
-    lines.push('');
-  }
-  lines.push('## 추가 요약 (로컬 자동 정리)');
+  const newLines = ['## 추가 요약 (로컬 자동 정리)'];
   for (const m of messagesToCompact || []) {
     if (!m || m.streaming || m.error) continue;
     const role = m.role === 'assistant' ? 'RisuHelper' : '사용자';
@@ -1021,9 +1012,28 @@ function buildLocalFallbackSummary({ existingSummary = '', messagesToCompact = [
     const clipped = oneLine.length > 140 ? `${oneLine.slice(0, 139)}…` : oneLine;
     const applied = (m.proposals || []).filter(p => p.applied).map(p => p.proposal?.title || p.proposal?.action);
     const suffix = applied.length > 0 ? ` [적용: ${applied.join(', ')}]` : '';
-    lines.push(`- ${role}: ${clipped}${suffix}`);
+    newLines.push(`- ${role}: ${clipped}${suffix}`);
   }
-  return clampSummaryText(lines.join('\n'));
+  const newSection = newLines.join('\n');
+  const prev = String(existingSummary || '').trim();
+  if (!prev) return clampSummaryText(newSection);
+
+  const combined = `${prev}\n\n${newSection}`;
+  if (combined.length <= MAX_CONV_SUMMARY_CHARS) return combined;
+
+  // Preserve newly compacted fallback entries even when existingSummary is already near MAX_CONV_SUMMARY_CHARS.
+  const reservedForNew = Math.min(newSection.length, Math.floor(MAX_CONV_SUMMARY_CHARS * 0.6));
+  const clippedNew = newSection.length > reservedForNew
+    ? `${newSection.slice(0, Math.max(80, reservedForNew - 24))}\n… (일부 생략)`
+    : newSection;
+  const prevBudget = Math.max(0, MAX_CONV_SUMMARY_CHARS - clippedNew.length - 4);
+  if (prevBudget < 120) {
+    return clampSummaryText(clippedNew);
+  }
+  const trimmedPrev = prev.length > prevBudget
+    ? `… (이전 요약 앞부분 축약)\n${prev.slice(prev.length - Math.max(60, prevBudget - 24))}`
+    : prev;
+  return clampSummaryText(`${trimmedPrev}\n\n${clippedNew}`);
 }
 
 /**

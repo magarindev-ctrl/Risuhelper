@@ -1684,13 +1684,29 @@ function enforceRequestCharBudget(messages, maxRequestChars = DEFAULT_MAX_REQUES
         const idx = userText.indexOf(mk);
         if (idx !== -1 && (attachIdx === -1 || idx < attachIdx)) attachIdx = idx;
       }
-      if (attachIdx > 0 && attachIdx < userBudget - 160) {
+      if (attachIdx > 0) {
         const promptPart = userText.slice(0, attachIdx);
         const attachPart = userText.slice(attachIdx);
-        const attachBudget = Math.max(0, userBudget - promptPart.length);
-        const cut = truncateWithNotice(attachPart, attachBudget, `요청 한도 ${limit.toLocaleString()}자 초과로 첨부 파일`);
-        list[protectedUserIdx].content = promptPart + cut.text;
-        notes.push(`첨부 파일 ${cut.omitted.toLocaleString()}자 자동 축약`);
+        if (promptPart.length <= userBudget) {
+          const attachBudget = Math.max(0, userBudget - promptPart.length);
+          const dropNote = '\n\n[요청 한도 초과로 첨부 파일 생략]';
+          if (attachBudget >= 240) {
+            const cut = truncateWithNotice(attachPart, attachBudget, `요청 한도 ${limit.toLocaleString()}자 초과로 첨부 파일`);
+            list[protectedUserIdx].content = promptPart + cut.text;
+            notes.push(`첨부 파일 ${cut.omitted.toLocaleString()}자 자동 축약`);
+          } else if (attachBudget >= dropNote.length) {
+            list[protectedUserIdx].content = promptPart + dropNote;
+            notes.push(`첨부 파일 ${attachPart.length.toLocaleString()}자 생략`);
+          } else {
+            list[protectedUserIdx].content = promptPart;
+            notes.push(`첨부 파일 ${attachPart.length.toLocaleString()}자 생략`);
+          }
+        } else {
+          const cut = truncateWithNotice(promptPart, userBudget, `요청 한도 ${limit.toLocaleString()}자 초과로 사용자 입력`);
+          list[protectedUserIdx].content = cut.text;
+          notes.push(`첨부 파일 ${attachPart.length.toLocaleString()}자 생략`);
+          notes.push(`사용자 입력 ${cut.omitted.toLocaleString()}자 자동 축약`);
+        }
       } else {
         const cut = truncateWithNotice(userText, userBudget, `요청 한도 ${limit.toLocaleString()}자 초과로 사용자 입력`);
         list[protectedUserIdx].content = cut.text;
