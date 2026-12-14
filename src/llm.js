@@ -1444,12 +1444,20 @@ function enforceRequestCharBudget(messages, maxRequestChars = DEFAULT_MAX_REQUES
   }
 
   const notes = [];
-  const lastIdx = list.length - 1;
   const sysIdx = list[0]?.role === 'system' ? 0 : -1;
+  // Locate the latest user message so preset mode's trailing system/prefill blocks never cause
+  // the current user turn (which also holds [RisuHelper 작업 지침] in preset mode) to be dropped.
+  let protectedUserIdx = list.length - 1;
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i]?.role === 'user') {
+      protectedUserIdx = i;
+      break;
+    }
+  }
 
   // Step 1: Compact large fenced code/proposal blocks in older history messages (linear O(N))
   let compactedBlocks = 0;
-  for (let i = sysIdx + 1; i < lastIdx; i++) {
+  for (let i = sysIdx + 1; i < protectedUserIdx; i++) {
     if (measure(list) <= limit) break;
     const orig = list[i].content;
     const replaced = compactLargeFencedBlocksInHistory(orig, 600, (blockLen) => {
@@ -1462,11 +1470,14 @@ function enforceRequestCharBudget(messages, maxRequestChars = DEFAULT_MAX_REQUES
     notes.push(`이전 대화 큰 블록 ${compactedBlocks}건 축약`);
   }
 
-  // Step 2: Drop oldest history turns (FIFO) while preserving system prompt and latest user turn
+  // Step 2: Drop oldest history turns (FIFO) strictly before the latest user turn,
+  // always preserving the leading system prompt and latest user turn.
   let droppedTurns = 0;
-  while (measure(list) > limit && list.length > (sysIdx === 0 ? 2 : 1)) {
+  while (measure(list) > limit) {
     const dropAt = sysIdx === 0 ? 1 : 0;
+    if (dropAt >= protectedUserIdx) break;
     list.splice(dropAt, 1);
+    protectedUserIdx--;
     droppedTurns++;
   }
   if (droppedTurns > 0) {
@@ -1501,6 +1512,88 @@ function enforceRequestCharBudget(messages, maxRequestChars = DEFAULT_MAX_REQUES
     originalChars,
     finalChars,
     trimmedNotes: notes,
+  };
+}
+
+function _evidenceSpecSurvived(haystack, spec) {
+  if (!spec || typeof spec !== 'object') return false;
+  if (spec.marker && !haystack.includes(String(spec.marker))) return false;
+  const text = String(spec.text ?? '');
+  if (!text) return true;
+  if (spec.format === 'json') {
+    return haystack.includes(JSON.stringify(text));
+  }
+  return haystack.includes(text);
+}
+
+/**
+ * Reconciles full-text overwrite-guard unlocks (`fieldsShownFull`, `greetingsShownFull`,
+ * `itemsShownFull`, `contentTruncated`) against the final outgoing prompt messages.
+ * Any unlock whose recorded verbatim evidence did not survive budget trimming or preset
+ * assembly is revoked so full-overwrite proposals remain blocked.
+ */
+function reconcileFullTextUnlocks(messages, {
+  fieldsShownFull = [],
+  greetingsShownFull = [],
+  itemsShownFull = [],
+  unlockEvidence = null,
+  activeSnapshotText = '',
+  activeUnlock = null,
+  contentTruncated = false,
+  dropUnverified = false,
+} = {}) {
+  const haystack = (Array.isArray(messages) ? messages : [])
+    .filter(m => m && (m.role === 'system' || m.role === 'user'))
+    .map(m => String(m.content ?? ''))
+    .join('\n');
+
+  const evFields = unlockEvidence?.fields || {};
+  const evGreetings = unlockEvidence?.greetings || {};
+  const evItems = unlockEvidence?.items || {};
+
+  const checkBucket = (keys, evidenceMap) => {
+    const kept = [];
+    for (const k of keys || []) {
+      const specs = evidenceMap[String(k)];
+      if (Array.isArray(specs) && specs.length > 0) {
+        if (specs.some(spec => _evidenceSpecSurvived(haystack, spec))) {
+          if (!kept.includes(k)) kept.push(k);
+        }
+      } else if (!dropUnverified) {
+        if (!kept.includes(k)) kept.push(k);
+      }
+    }
+    return kept;
+  };
+
+  let nextFields = checkBucket(fieldsShownFull, evFields);
+  let nextGreetings = checkBucket(greetingsShownFull, evGreetings);
+  let nextItems = checkBucket(itemsShownFull, evItems);
+  let nextTruncated = Boolean(contentTruncated);
+
+  const snapText = String(activeSnapshotText ?? '');
+  if (snapText && !haystack.includes(snapText)) {
+    nextTruncated = true;
+    const hasOtherSurvivingEvidence = (evidenceMap, key) => {
+      const specs = evidenceMap[String(key)];
+      if (!Array.isArray(specs)) return false;
+      return specs.some(spec => spec && !spec.fromActiveSnapshot && _evidenceSpecSurvived(haystack, spec));
+    };
+    if (activeUnlock) {
+      const dropFields = new Set(activeUnlock.fields || []);
+      const dropGreetings = new Set(activeUnlock.greetings || []);
+      const dropItems = new Set(activeUnlock.items || []);
+      nextFields = nextFields.filter(f => !dropFields.has(f) || hasOtherSurvivingEvidence(evFields, f));
+      nextGreetings = nextGreetings.filter(g => !dropGreetings.has(g) || hasOtherSurvivingEvidence(evGreetings, g));
+      nextItems = nextItems.filter(it => !dropItems.has(it) || hasOtherSurvivingEvidence(evItems, it));
+    }
+  }
+
+  return {
+    fieldsShownFull: nextFields,
+    greetingsShownFull: nextGreetings,
+    itemsShownFull: nextItems,
+    contentTruncated: nextTruncated,
   };
 }
 
@@ -1945,6 +2038,7 @@ export {
   validateProposal,
   formatLargeTargetOutline,
   enforceRequestCharBudget,
+  reconcileFullTextUnlocks,
   buildConversationMessages,
   buildToolResultsFollowUpMessage,
   buildAutoRepairFollowUpMessage,

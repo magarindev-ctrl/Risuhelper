@@ -151,39 +151,109 @@ test('H-05: reloaded 9,000-char ghostwrite draft sends full content and persists
   await s3.unload();
 });
 
-test('H-04: preset mode post-budget trimming inside runAgentLoop marks contentTruncated and blocks overwrite', async () => {
-  const state = makeBaseState();
-  state.character.desc = 'DESC-BEGIN-' + 'f'.repeat(9000) + '-ENDING_A';
-  const api = {
-    getCharacter: async () => structuredClone(state.character),
-    setCharacter: async (c) => { state.character = structuredClone(c); },
-    getCurrentCharacterIndex: async () => 0,
-    getCurrentChatIndex: async () => 0,
-    runLLMModel: async () => proposalBlock({ action: 'replace_text', title: 'preset replace', content: 'OVERWRITTEN' }),
-  };
+test('H-04: preset mode preserves user message under leading 42K system preset, and revokes full-text unlocks when content is actually evicted', async () => {
+  // Part 1: Single-turn preset with trailing system block must preserve current user message
+  // (and its embedded [RisuHelper 작업 지침] + full desc) by trimming the leading 42K system block instead.
+  {
+    const state = makeBaseState();
+    state.character.desc = 'DESC-BEGIN-' + 'f'.repeat(9000) + '-ENDING_A';
+    let capturedReq = null;
+    const api = {
+      getCharacter: async () => structuredClone(state.character),
+      setCharacter: async (c) => { state.character = structuredClone(c); },
+      getCurrentCharacterIndex: async () => 0,
+      getCurrentChatIndex: async () => 0,
+      runLLMModel: async (req) => {
+        capturedReq = req;
+        return proposalBlock({ action: 'update_field', title: 'preset free-talk edit', field: 'desc', content: 'REVISED_FULL' });
+      },
+    };
+    const app = new RisuHelperApp(api, createMockDocument());
+    app.manualTarget = { targetKind: 'general', freeTalk: true };
+    app.settings.maxRequestChars = 48000;
+    app.presetState = {
+      ...newPresetState(),
+      mode: 'preset',
+      preset: normalizePreset({
+        name: 'TrailingSystemPreset',
+        promptTemplate: [
+          { type: 'plain', name: 'system', role: 'system', text: 'a'.repeat(42000) },
+          { type: 'chat', rangeStart: 0, rangeEnd: 'end' },
+          { type: 'plain', name: 'end', role: 'system', text: 'END' },
+        ],
+      }),
+    };
+    await app.sendMessage('캐릭터 설명 desc 전체 수정');
+    const sentStr = JSON.stringify(capturedReq.messages);
+    assert.ok(sentStr.includes('DESC-BEGIN-') && sentStr.includes('-ENDING_A'), 'full desc must survive in outgoing preset messages');
+    assert.ok(sentStr.includes('캐릭터 설명 desc 전체 수정'), 'current user request must survive before trailing system block');
+    assert.equal(app.messages.at(-1).proposals[0].preview?.ok, true, 'valid full-text update_field succeeds when desc actually survived');
+    await app.destroy();
+  }
 
-  const app = new RisuHelperApp(api, createMockDocument());
-  app.manualTarget = { targetKind: 'char_field', fieldKey: 'desc' };
-  app.settings.maxRequestChars = 48000;
-  app.presetState = {
-    ...newPresetState(),
-    mode: 'preset',
-    preset: normalizePreset({
-      name: 'TrailingSystemPreset',
-      promptTemplate: [
-        { type: 'plain', name: 'system', role: 'system', text: 'a'.repeat(40000) },
-        { type: 'chat', rangeStart: 0, rangeEnd: 'end' },
-        { type: 'plain', name: 'end', role: 'system', text: 'END' },
-      ],
-    }),
-  };
+  // Part 2: When post-budget trimming inside runAgentLoop actually evicts the message carrying desc
+  // (e.g., on call 2 after a large tool output pushes the prompt over 48K), BOTH contentTruncated AND fieldsShownFull
+  // must be reconciled so full overwrite (replace_text & free-talk update_field) is blocked!
+  for (const mode of ['char_field', 'general']) {
+    const state = makeBaseState();
+    state.character.desc = 'DESC-BEGIN-' + 'f'.repeat(9000) + '-ENDING_B';
+    state.character.globalLore = Array.from({ length: 40 }, (_, i) => ({
+      id: `L-${i}`,
+      comment: `Entry ${i} ${'x'.repeat(180)}`,
+      key: `key_${i}`,
+      content: 'body'.repeat(200),
+    }));
+    let callNo = 0;
+    let call2HasDesc = true;
+    const api = {
+      getCharacter: async () => structuredClone(state.character),
+      setCharacter: async (c) => { state.character = structuredClone(c); },
+      getCurrentCharacterIndex: async () => 0,
+      getCurrentChatIndex: async () => 0,
+      runLLMModel: async (req) => {
+        callNo++;
+        if (callNo === 1) {
+          return '```risuhelper-tool\n[{"tool":"list_items","args":{"kind":"lorebook","scope":"character","limit":40}}]\n```';
+        }
+        call2HasDesc = JSON.stringify(req.messages).includes('-ENDING_B');
+        return proposalBlock(
+          mode === 'char_field'
+            ? { action: 'replace_text', title: 'evicted replace', content: 'OVERWRITTEN' }
+            : { action: 'update_field', title: 'evicted field overwrite', field: 'desc', content: 'OVERWRITTEN' }
+        );
+      },
+    };
+    const app = new RisuHelperApp(api, createMockDocument());
+    app.manualTarget = mode === 'char_field'
+      ? { targetKind: 'char_field', fieldKey: 'desc' }
+      : { targetKind: 'general', freeTalk: true };
+    app.settings.maxRequestChars = 48000;
+    app.settings.maxCalls = 2;
+    app.presetState = {
+      ...newPresetState(),
+      mode: 'preset',
+      preset: normalizePreset({
+        name: 'EvictOnCall2Preset',
+        promptTemplate: [
+          { type: 'plain', name: 'system', role: 'system', text: 'a'.repeat(42000) },
+          { type: 'chat', rangeStart: 0, rangeEnd: 'end' },
+          { type: 'plain', name: 'end', role: 'system', text: 'END' },
+        ],
+      }),
+    };
 
-  await app.sendMessage('Revise the description');
-  const lastMsg = app.messages.at(-1);
-  assert.equal(lastMsg.proposals.length, 1);
-  assert.equal(lastMsg.proposals[0].pinnedTarget?.contentTruncated, true, 'preset post-budget trim must set contentTruncated');
-  assert.equal(lastMsg.proposals[0].preview?.ok, false, 'replace_text must be blocked after preset budget trim');
-  await app.destroy();
+    await app.sendMessage('캐릭터 설명 desc 전체 수정');
+    assert.equal(call2HasDesc, false, `${mode}: call 2 must have evicted desc from prompt`);
+    const lastMsg = app.messages.at(-1);
+    assert.equal(lastMsg.proposals.length, 1, `${mode}: proposal emitted`);
+    if (mode === 'char_field') {
+      assert.equal(lastMsg.proposals[0].pinnedTarget?.contentTruncated, true, 'evicted active target must set contentTruncated');
+    } else {
+      assert.equal(lastMsg.proposals[0].pinnedTarget?.fieldsShownFull?.includes('desc'), false, 'evicted free-talk desc must be revoked from fieldsShownFull');
+    }
+    assert.equal(lastMsg.proposals[0].preview?.ok, false, `${mode}: full overwrite must be blocked after eviction`);
+    await app.destroy();
+  }
 });
 
 test('H-05: legacy stored ghostwrite without previewDeferred still sends full proposal.content', async () => {
@@ -865,5 +935,239 @@ test('H-03: lorebook reorder re-identifies by ID or fingerprint, rejects duplica
     await adapter.applyProposal(prop, prev.target, { hostBinding: prev.hostBinding });
     assert.equal(state.character.globalLore[0].comment, 'NewTitle');
     assert.equal(state.character.globalLore[0].content, 'USER_EDITED_BODY', 'user manual content edit must be preserved on metadata-only update');
+  }
+});
+
+test('P0 residual hardening: persona/module char identity, read_item aliases, no messageId over-block, duplicate active chatId, in-flight lore reorder, ambiguous ID-less lore, complete beforeFields/folderIndex/insertorder/dedicated paths', async () => {
+  const toolBlock = (tool, args = {}) => '```risuhelper-tool\n' + JSON.stringify([{ tool, args }]) + '\n```';
+
+  function makeDualHost() {
+    const db = {
+      temperature: 50,
+      customCSS: 'orig-css',
+      personas: [{ name: 'P1', id: 'P1', personaPrompt: 'orig-persona' }],
+      selectedPersona: 0,
+    };
+    const state = {
+      ci: 0,
+      ti: 0,
+      chars: ['A', 'B'].map(c => ({
+        chaId: c,
+        name: c,
+        desc: 'desc' + c,
+        chatPage: 0,
+        triggerscript: [],
+        globalLore: [{ id: 'L1', comment: 'lore1', key: 'ka', insertorder: 100, activationPercent: 25, content: 't1' }],
+        chats: [0, 1].map(i => ({
+          id: c + i,
+          name: 'Chat' + c + i,
+          note: 'note' + c + i,
+          supaMemoryData: 'MEM_' + c + i,
+          localLore: [{ id: 'local' + i, comment: 'lore' + i, content: 'text' + i }],
+          scriptstate: { $var: 'VAR_' + c + i },
+          message: [{ chatId: 'msg' + c + i, role: 'user', data: 'msgdata' + i }],
+        })),
+      })),
+    };
+    const api = {
+      getCurrentCharacterIndex: async () => state.ci,
+      getCurrentChatIndex: async () => state.ti,
+      getCharacter: async () => structuredClone(state.chars[state.ci]),
+      getCharacterFromIndex: async i => structuredClone(state.chars[i]),
+      setCharacter: async c => { state.chars[state.ci] = structuredClone(c); },
+      getChatFromIndex: async (i, j) => structuredClone(state.chars[i].chats[j]),
+      setChatToIndex: async (i, j, chat) => { state.chars[i].chats[j] = structuredClone(chat); },
+      getDatabase: async () => structuredClone(db),
+      setDatabase: async (patch) => { Object.assign(db, structuredClone(patch)); },
+    };
+    const app = new RisuHelperApp(api, createMockDocument());
+    return { state, db, api, app, ad: app.adapter };
+  }
+
+  // 1) H-01: persona focus still pins active character identity and blocks char switch on update_field
+  {
+    const { state, api, app, ad } = makeDualHost();
+    app.manualTarget = { targetKind: 'persona', personaIndex: 0, fieldKey: 'personaPrompt' };
+    api.runLLMModel = async () => {
+      state.ci = 1;
+      return proposalBlock({ action: 'update_field', field: 'desc', edits: [{ before: 'desc', after: 'NEW' }], title: 'edit' });
+    };
+    await app.sendMessage('edit desc');
+    const item = app.messages.at(-1).proposals[0];
+    assert.equal(item.preview.ok, false);
+    assert.equal(item.preview.code, 'TARGET_CHANGED');
+    assert.equal(state.chars[1].desc, 'descB');
+
+    // Identity-less binding must also never pass character validation
+    const idless = await ad.validateRequestBinding({ personaIndex: 0, personaId: 'P1' }, 'character', '검증');
+    assert.equal(idless.ok, false);
+    assert.equal(idless.code, 'TARGET_CHANGED');
+    await app.destroy();
+  }
+
+  // 2) H-01: chat_message focus must NOT over-block a legitimate character update_field
+  {
+    const { api, app } = makeDualHost();
+    app.manualTarget = { targetKind: 'chat_message', messageIndex: 0, fieldKey: 'data' };
+    api.runLLMModel = async () => proposalBlock({ action: 'update_field', field: 'desc', edits: [{ before: 'desc', after: 'NEW' }], title: 'edit' });
+    await app.sendMessage('edit desc');
+    const item = app.messages.at(-1).proposals[0];
+    assert.equal(item.preview.ok, true, 'chat_message focus must allow normal character update_field');
+    await app.destroy();
+  }
+
+  // 3) H-01: read_item kind aliases ('memory', 'author_note', 'char_field' + field:'authorNote') block chat switch with zero leak
+  for (const args of [{ kind: 'memory' }, { kind: 'author_note' }, { kind: 'char_field', field: 'authorNote' }]) {
+    const { state, api, app } = makeDualHost();
+    app.manualTarget = { targetKind: 'chat_note', fieldKey: 'note' };
+    let calls = 0;
+    api.runLLMModel = async () => {
+      calls++;
+      state.ti = 1;
+      state.chars[0].chatPage = 1;
+      return toolBlock('read_item', args);
+    };
+    await app.sendMessage('check chat');
+    assert.equal(calls, 1, `${JSON.stringify(args)}: must abort before leaking switched chat into call 2`);
+    assert.match(app.messages.at(-1).error, /다른 채팅으로 전환/);
+    await app.destroy();
+  }
+
+  // 4) H-02: duplicate chatId blocks active chat apply in _requireSameActiveChat
+  {
+    const { state, app, ad } = makeDualHost();
+    const prop = { action: 'replace_text', title: 'edit', content: 'NEW' };
+    const prev = await ad.previewProposal(prop, { targetKind: 'chat_note', fieldKey: 'note' });
+    assert.equal(prev.ok, true);
+    state.chars[0].chats[1].id = state.chars[0].chats[0].id;
+    state.chars[0].chats.reverse();
+    await assert.rejects(
+      () => ad.applyProposal(prop, prev.target, { hostBinding: prev.hostBinding }),
+      /채팅이 중복되어/
+    );
+    await app.destroy();
+  }
+
+  // 5) H-03: in-flight lorebook reorder during LLM call still targets originally focused L1, leaving L2 untouched
+  {
+    const { state, api, app, ad } = makeDualHost();
+    state.chars[0].globalLore.push({ id: 'L2', comment: 'lore2', content: 't2' });
+    app.manualTarget = { targetKind: 'char_lorebook', loreIndex: 0, fieldKey: 'content' };
+    api.runLLMModel = async () => {
+      state.chars[0].globalLore.reverse();
+      return proposalBlock({ action: 'replace_text', title: 'rep', content: 'NEW_L1' });
+    };
+    await app.sendMessage('edit lore1');
+    const item = app.messages.at(-1).proposals[0];
+    assert.equal(item.preview.ok, true);
+    await ad.applyProposal(item.proposal, item.pinnedTarget, { hostBinding: item.hostBinding });
+    assert.equal(state.chars[0].globalLore[0].id, 'L2');
+    assert.equal(state.chars[0].globalLore[0].content, 't2', 'L2 must stay untouched');
+    assert.equal(state.chars[0].globalLore[1].id, 'L1');
+    assert.equal(state.chars[0].globalLore[1].content, 'NEW_L1', 'L1 must receive the edit at its new index');
+    await app.destroy();
+  }
+
+  // 6) H-03: ID-less lorebook with ambiguous metadata at preview refuses relaxed fallback when original is deleted
+  {
+    const { state, app, ad } = makeDualHost();
+    delete state.chars[0].globalLore[0].id;
+    state.chars[0].globalLore.push({ ...state.chars[0].globalLore[0], content: 'different' });
+    const prop = { action: 'update_lorebook', scope: 'character', loreIndex: 0, comment: 'RENAME' };
+    const prev = await ad.previewProposal(prop, { targetKind: 'char_lorebook', loreIndex: 0, fieldKey: 'content' });
+    assert.equal(prev.hostBinding.pinnedLore.relaxedUniqueAtPreview, false);
+    state.chars[0].globalLore.shift();
+    await assert.rejects(
+      () => ad.applyProposal(prop, prev.target, { hostBinding: prev.hostBinding }),
+      /동일한 메타데이터의 로어북/
+    );
+    assert.equal(state.chars[0].globalLore[0].comment, 'lore1');
+    await app.destroy();
+  }
+
+  // 7) H-03: activationPercent, non-fieldKey content, mode:'folder' content wipe, folderIndex pinning, insertorder normalization, and dedicated paths (Lua/Persona/Config)
+  {
+    const loreTarget = { targetKind: 'char_lorebook', loreIndex: 0, fieldKey: 'content' };
+    const baseUpdate = { action: 'update_lorebook', scope: 'character', loreIndex: 0 };
+
+    // activationPercent conflict
+    {
+      const { state, app, ad } = makeDualHost();
+      const prop = { ...baseUpdate, activationPercent: 75 };
+      const prev = await ad.previewProposal(prop, loreTarget);
+      state.chars[0].globalLore[0].activationPercent = 80;
+      await assert.rejects(() => ad.applyProposal(prop, prev.target, { hostBinding: prev.hostBinding }), /직접 수정/);
+      await app.destroy();
+    }
+
+    // fieldKey:'comment' with explicit content overwrite
+    {
+      const { state, app, ad } = makeDualHost();
+      const prop = { ...baseUpdate, fieldKey: 'comment', comment: 'Revised', content: 'overwrite' };
+      const prev = await ad.previewProposal(prop, loreTarget);
+      state.chars[0].globalLore[0].content = 'manual';
+      await assert.rejects(() => ad.applyProposal(prop, prev.target, { hostBinding: prev.hostBinding }), /직접 수정/);
+      await app.destroy();
+    }
+
+    // mode:'folder' clears content -> blocks if content manually changed after preview
+    {
+      const { state, app, ad } = makeDualHost();
+      const prop = { ...baseUpdate, mode: 'folder' };
+      const prev = await ad.previewProposal(prop, loreTarget);
+      state.chars[0].globalLore[0].content = 'manual';
+      await assert.rejects(() => ad.applyProposal(prop, prev.target, { hostBinding: prev.hostBinding }), /직접 수정/);
+      await app.destroy();
+    }
+
+    // fieldKey:'insertorder' numeric normalization: unchanged succeeds, manually edited blocks
+    {
+      const { state, app, ad } = makeDualHost();
+      const prop = { ...baseUpdate, fieldKey: 'insertorder', insertorder: 200 };
+      const prev = await ad.previewProposal(prop, loreTarget);
+      await ad.applyProposal(prop, prev.target, { hostBinding: prev.hostBinding });
+      assert.equal(state.chars[0].globalLore[0].insertorder, 200);
+
+      const prop2 = { ...baseUpdate, fieldKey: 'insertorder', insertorder: 300 };
+      const prev2 = await ad.previewProposal(prop2, loreTarget);
+      state.chars[0].globalLore[0].insertorder = 250;
+      await assert.rejects(() => ad.applyProposal(prop2, prev2.target, { hostBinding: prev2.hostBinding }), /직접 수정/);
+      await app.destroy();
+    }
+
+    // folderIndex destination pinned to folder key even if folders swap before apply
+    {
+      const { state, app, ad } = makeDualHost();
+      state.chars[0].globalLore.push(
+        { mode: 'folder', key: 'F1', comment: 'folder1' },
+        { mode: 'folder', key: 'F2', comment: 'folder2' }
+      );
+      const prop = { ...baseUpdate, folderIndex: 1 };
+      const prev = await ad.previewProposal(prop, loreTarget);
+      assert.equal(prev.hostBinding.pinnedFolderKey, 'F1');
+      [state.chars[0].globalLore[1], state.chars[0].globalLore[2]] = [state.chars[0].globalLore[2], state.chars[0].globalLore[1]];
+      await ad.applyProposal(prop, prev.target, { hostBinding: prev.hostBinding });
+      assert.equal(state.chars[0].globalLore[0].folder, 'F1', 'must move into pinned F1, not swapped F2');
+      await app.destroy();
+    }
+
+    // Dedicated paths (Lua, Persona, Config) honor beforeFields on replace_text
+    {
+      const { state, db, app, ad } = makeDualHost();
+      const repl = { action: 'replace_text', title: 'rep', content: 'NEW' };
+
+      const luaPrev = await ad.previewProposal(repl, { targetKind: 'char_lua' });
+      state.chars[0].triggerscript = [{ type: 'start', effect: [{ type: 'triggerlua', code: 'MANUAL_LUA' }] }];
+      await assert.rejects(() => ad.applyProposal(repl, luaPrev.target, { hostBinding: luaPrev.hostBinding }), /직접 수정/);
+
+      const persPrev = await ad.previewProposal(repl, { targetKind: 'persona', personaIndex: 0, fieldKey: 'personaPrompt' });
+      db.personas[0].personaPrompt = 'MANUAL_PERSONA';
+      await assert.rejects(() => ad.applyProposal(repl, persPrev.target, { hostBinding: persPrev.hostBinding }), /직접 수정/);
+
+      const cfgPrev = await ad.previewProposal(repl, { targetKind: 'config', fieldKey: 'customCSS' });
+      db.customCSS = 'MANUAL_CSS';
+      await assert.rejects(() => ad.applyProposal(repl, cfgPrev.target, { hostBinding: cfgPrev.hostBinding }), /직접 수정/);
+      await app.destroy();
+    }
   }
 });

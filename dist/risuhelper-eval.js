@@ -9201,19 +9201,32 @@ function snapshotFieldToken(value) {
   return `s:${hashTextExact(String(value))}`;
 }
 
-function buildPinnedLoreIdentity(entry, originalIndex) {
+function buildPinnedLoreIdentity(entry, originalIndex, list = null) {
   if (!entry || typeof entry !== 'object') return null;
+  const fingerprint = {
+    mode: String(entry.mode || 'normal'),
+    comment: String(entry.comment ?? ''),
+    key: String(entry.key ?? ''),
+    secondkey: String(entry.secondkey ?? ''),
+    folder: entry.folder ? String(entry.folder) : '',
+    contentHash: hashTextExact(entry.content ?? ''),
+  };
+  let relaxedUniqueAtPreview = true;
+  if (!entry.id && Array.isArray(list)) {
+    let relaxedCount = 0;
+    for (let i = 0; i < list.length; i++) {
+      if (matchesLoreEditIdentity(list[i], fingerprint, { includeContent: false })) {
+        relaxedCount++;
+        if (relaxedCount > 1) break;
+      }
+    }
+    relaxedUniqueAtPreview = relaxedCount === 1;
+  }
   return {
     id: entry.id ? String(entry.id) : null,
     originalIndex: Number.isInteger(originalIndex) ? originalIndex : null,
-    fingerprint: {
-      mode: String(entry.mode || 'normal'),
-      comment: String(entry.comment ?? ''),
-      key: String(entry.key ?? ''),
-      secondkey: String(entry.secondkey ?? ''),
-      folder: entry.folder ? String(entry.folder) : '',
-      contentHash: hashTextExact(entry.content ?? ''),
-    },
+    relaxedUniqueAtPreview,
+    fingerprint,
   };
 }
 
@@ -9283,6 +9296,13 @@ function resolvePinnedLoreIndex(list, rawIndex, pinnedLore, { actionVerb = '수�
 
   // Fallback for ID-less entry whose unrelated field (e.g., content during metadata-only edit,
   // or text edited non-overlappingly before patch_text) changed since preview.
+  // Refuse relaxed fallback when metadata was already ambiguous (non-unique) at preview time.
+  if (pinnedLore.relaxedUniqueAtPreview === false) {
+    return {
+      ok: false,
+      error: `동일한 메타데이터의 로어북 항목이 여러 개였고 원본 본문이 일치하지 않아 ${actionVerb}을(를) 중단했습니다. 다시 요청해 주세요.`,
+    };
+  }
   const relaxedHits = [];
   for (let i = 0; i < arr.length; i++) {
     if (matchesLoreEditIdentity(arr[i], fp, { includeContent: false, ignoreFields })) relaxedHits.push(i);
@@ -9300,37 +9320,85 @@ function resolvePinnedLoreIndex(list, rawIndex, pinnedLore, { actionVerb = '수�
   };
 }
 
+const LORE_STRING_FIELDS = new Set(['comment', 'key', 'secondkey', 'content', 'mode']);
+const LORE_BOOL_FIELDS = new Set(['alwaysActive', 'selective', 'useRegex']);
+const LORE_NUMBER_FIELDS = new Set(['insertorder', 'activationPercent']);
+
+function canonicalLoreFieldValue(entry, key) {
+  const raw = entry ? entry[key] : undefined;
+  if (key === 'folder') return raw ? String(raw) : '';
+  if (LORE_NUMBER_FIELDS.has(key)) {
+    if (raw === undefined || raw === null || raw === '') return undefined;
+    const num = Number(raw);
+    return Number.isFinite(num) ? num : String(raw);
+  }
+  if (LORE_BOOL_FIELDS.has(key)) return Boolean(raw);
+  if (key === 'mode') return String(raw || 'normal');
+  if (LORE_STRING_FIELDS.has(key)) return String(raw ?? '');
+  return raw;
+}
+
 function collectLoreBeforeFields(proposal, entry, fieldKey) {
   const beforeFields = {};
   if (!entry || typeof entry !== 'object') return beforeFields;
+  const keysToRecord = new Set();
   const isFullFieldOverwrite = !proposal.edits &&
     (proposal[fieldKey] !== undefined || (fieldKey === 'content' && proposal.content !== undefined));
   if (isFullFieldOverwrite) {
-    beforeFields[fieldKey] = snapshotFieldToken(String(entry[fieldKey] ?? ''));
+    keysToRecord.add(fieldKey);
   }
-  const metaKeys = ['comment', 'key', 'secondkey', 'insertorder', 'alwaysActive', 'selective', 'useRegex', 'mode'];
+  if (proposal.content !== undefined && !(fieldKey === 'content' && proposal.edits)) {
+    keysToRecord.add('content');
+  }
+  const metaKeys = [
+    'comment', 'key', 'secondkey', 'insertorder',
+    'alwaysActive', 'selective', 'useRegex', 'activationPercent', 'mode',
+  ];
   for (const k of metaKeys) {
     if (k === fieldKey && proposal.edits) continue;
     if (proposal[k] !== undefined) {
-      beforeFields[k] = snapshotFieldToken(entry[k]);
+      keysToRecord.add(k);
     }
   }
-  if (proposal.folder !== undefined || proposal.folderName !== undefined || proposal.removeFolder) {
-    beforeFields.folder = snapshotFieldToken(entry.folder ? String(entry.folder) : '');
+  if (
+    proposal.folder !== undefined ||
+    proposal.folderName !== undefined ||
+    proposal.folderIndex !== undefined ||
+    proposal.removeFolder
+  ) {
+    keysToRecord.add('folder');
+  }
+  const nextMode = proposal.mode && ['normal', 'constant', 'multiple', 'child', 'folder'].includes(proposal.mode)
+    ? proposal.mode
+    : String(entry.mode || 'normal');
+  if (nextMode === 'folder') {
+    keysToRecord.add('key');
+    keysToRecord.add('content');
+    keysToRecord.add('secondkey');
+    keysToRecord.add('selective');
+    keysToRecord.add('folder');
+  }
+  for (const k of keysToRecord) {
+    beforeFields[k] = snapshotFieldToken(canonicalLoreFieldValue(entry, k));
   }
   return beforeFields;
 }
 
-function assertBeforeFieldsUnchanged(holder, beforeFields, label, { stringKeys = null } = {}) {
+function assertBeforeFieldsUnchanged(holder, beforeFields, label, { stringKeys = null, canonicalizer = null } = {}) {
   if (!beforeFields || typeof beforeFields !== 'object') return;
   const strSet = stringKeys instanceof Set ? stringKeys : new Set();
   for (const [k, expectedToken] of Object.entries(beforeFields)) {
     if (expectedToken === undefined || expectedToken === null) continue;
-    let currentVal = holder ? holder[k] : undefined;
-    if (k === 'folder') {
-      currentVal = currentVal ? String(currentVal) : '';
-    } else if (strSet.has(k)) {
-      currentVal = String(currentVal ?? '');
+    let currentVal;
+    if (typeof canonicalizer === 'function') {
+      currentVal = canonicalizer(holder, k);
+    } else {
+      currentVal = holder ? holder[k] : undefined;
+      if (k === 'folder') {
+        currentVal = currentVal ? String(currentVal) : '';
+      } else if (strSet.has(k)) {
+        currentVal = String(currentVal ?? '');
+      }
     }
     const actualToken = snapshotFieldToken(currentVal);
     if (actualToken !== expectedToken) {
@@ -9568,9 +9636,19 @@ function getCharIdentity(char) {
   };
 }
 
+function hasCharacterIdentity(binding) {
+  if (!binding || typeof binding !== 'object') return false;
+  return Boolean(
+    binding.charId ||
+    Number.isInteger(binding.charIndex) ||
+    (binding.charName !== null && binding.charName !== undefined)
+  );
+}
+
 function isSameCharacter(char, charIndex, binding) {
   if (!binding) return true;
   if (!char) return false;
+  if (!hasCharacterIdentity(binding)) return false;
   const cur = getCharIdentity(char);
   if (binding.charId && cur.charId) {
     return binding.charId === cur.charId;
@@ -10993,19 +11071,23 @@ class HostAdapter {
     return 'character';
   }
 
-  doesHostBindingMatch(expected, actual, scope = 'character') {
+  doesHostBindingMatch(expected, actual, scope = 'character', { checkMessageId = false } = {}) {
     if (!expected || typeof expected !== 'object' || scope === 'none') return true;
     if (!actual || typeof actual !== 'object') return true;
     if (scope === 'module') {
       if (expected.moduleId && actual.moduleId && expected.moduleId !== actual.moduleId) return false;
       return true;
     }
+    if (!hasCharacterIdentity(expected) || !hasCharacterIdentity(actual)) return false;
     if (expected.charId && actual.charId) {
       if (expected.charId !== actual.charId) return false;
-    } else if (expected.charName && actual.charName) {
-      if (expected.charName !== actual.charName) return false;
-    } else if (Number.isInteger(expected.charIndex) && Number.isInteger(actual.charIndex)) {
-      if (expected.charIndex !== actual.charIndex) return false;
+    } else {
+      if (Number.isInteger(expected.charIndex) && Number.isInteger(actual.charIndex) && expected.charIndex !== actual.charIndex) {
+        return false;
+      }
+      if (expected.charName != null && actual.charName != null && expected.charName !== actual.charName) {
+        return false;
+      }
     }
     if (scope === 'chat') {
       if (expected.chatId) {
@@ -11014,7 +11096,7 @@ class HostAdapter {
         if (expected.chatIndex !== actual.chatIndex) return false;
       }
     }
-    if (expected.messageId && actual.messageId !== expected.messageId) {
+    if (checkMessageId && expected.messageId && actual.messageId !== expected.messageId) {
       return false;
     }
     return true;
@@ -11061,6 +11143,20 @@ class HostAdapter {
             code: 'TARGET_CHANGED',
             error: `요청 처리 중 다른 채팅으로 전환되어 ${actionVerb}을(를) 중단했습니다. 원래 채팅으로 돌아온 뒤 다시 시도해 주세요.`,
           };
+        }
+        if (Array.isArray(char?.chats) && char.chats.length > 0) {
+          try {
+            const pinnedIdx = this._resolvePinnedChatIndex(char.chats, chatIndex, binding.chatId, actionVerb);
+            if (pinnedIdx !== chatIndex) {
+              return {
+                ok: false,
+                code: 'TARGET_CHANGED',
+                error: `요청 처리 중 채팅 순서가 변경되어 ${actionVerb}을(를) 중단했습니다. 원래 채팅을 확인한 뒤 다시 시도해 주세요.`,
+              };
+            }
+          } catch (err) {
+            return { ok: false, code: 'TARGET_CHANGED', error: err.message };
+          }
         }
       } else if (Number.isInteger(binding.chatIndex) && binding.chatIndex !== chatIndex) {
         return {
@@ -11129,8 +11225,16 @@ class HostAdapter {
           Number.isInteger(binding.messageIndex) &&
           chat.id !== binding.chatId &&
           chat.message?.[binding.messageIndex]?.chatId === binding.chatId;
-        if (!isLegacyMessageIdPin && chat.id !== binding.chatId) {
-          throw new Error(`채팅 순서가 변경되었거나 다른 채팅으로 전환되어 ${actionVerb}을(를) 중단했습니다. 원래 채팅을 확인한 뒤 다시 시도해 주세요.`);
+        if (!isLegacyMessageIdPin) {
+          if (chat.id !== binding.chatId) {
+            throw new Error(`채팅 순서가 변경되었거나 다른 채팅으로 전환되어 ${actionVerb}을(를) 중단했습니다. 원래 채팅을 확인한 뒤 다시 시도해 주세요.`);
+          }
+          if (Array.isArray(char?.chats) && char.chats.length > 0) {
+            const pinnedIdx = this._resolvePinnedChatIndex(char.chats, chatIndex, binding.chatId, actionVerb);
+            if (pinnedIdx !== chatIndex) {
+              throw new Error(`채팅 순서가 변경되었거나 다른 채팅으로 전환되어 ${actionVerb}을(를) 중단했습니다. 원래 채팅을 확인한 뒤 다시 시도해 주세요.`);
+            }
+          }
         }
       }
     }
@@ -11807,7 +11911,12 @@ class HostAdapter {
       return {
         ok: true,
         target: { ...t, loreIndex: idx, fieldKey, ...(crossCharacter ? { targetCharIndex: charIndex } : {}) },
-        hostBinding: { charIndex, ...getCharIdentity(char), ...(crossCharacter ? { targetCharIndex: charIndex, crossCharacter: true } : {}) },
+        hostBinding: {
+          charIndex,
+          ...getCharIdentity(char),
+          ...(entry ? { pinnedLore: buildPinnedLoreIdentity(entry, idx, list), pinnedLoreKind: 'char_lorebook' } : {}),
+          ...(crossCharacter ? { targetCharIndex: charIndex, crossCharacter: true } : {}),
+        },
         label: entry ? `${prefix}캐릭터 로어북 #${idx + 1} (${entry.comment || '무제'})` : `${prefix}캐릭터 로어북 (${list.length}개)`,
         content: entry ? String(entry[fieldKey] ?? '') : '',
         entry,
@@ -11849,6 +11958,7 @@ class HostAdapter {
           chatIndex,
           chatId: chat.id || null,
           ...getCharIdentity(char),
+          ...(entry ? { pinnedLore: buildPinnedLoreIdentity(entry, idx, list), pinnedLoreKind: 'chat_lorebook' } : {}),
           ...(crossCharacter ? { targetCharIndex: charIndex, crossCharacter: true } : {}),
           ...(crossChat ? { targetChatIndex: chatIndex, crossChat: true } : {}),
         },
@@ -12023,7 +12133,13 @@ class HostAdapter {
           ...(t.targetKind === 'module_lorebook' ? { loreIndex: resolvedLoreIdx } : {}),
           ...(t.targetKind === 'module_regex' ? { regexIndex: resolvedRegexIdx } : {}),
         },
-        hostBinding: { moduleIndex: modIdx, moduleId: mod.id || null },
+        hostBinding: {
+          moduleIndex: modIdx,
+          moduleId: mod.id || null,
+          ...(t.targetKind === 'module_lorebook' && entry
+            ? { pinnedLore: buildPinnedLoreIdentity(entry, resolvedLoreIdx, mod.lorebook), pinnedLoreKind: 'module_lorebook' }
+            : {}),
+        },
         moduleMatchedBy: resolvedMod.matchedBy,
         moduleUncertain,
         label,
@@ -12805,7 +12921,9 @@ class HostAdapter {
     if (res?.ok && requestBinding && res.hostBinding) {
       const effectiveTarget = res.target || activeTarget;
       const scope = this.getProposalBindingScope(proposal, effectiveTarget, requestBinding);
-      if (scope !== 'none' && !this.doesHostBindingMatch(requestBinding, res.hostBinding, scope)) {
+      const isMessageEdit = effectiveTarget?.targetKind === 'chat_message' &&
+        (proposal?.action === 'replace_text' || proposal?.action === 'patch_text');
+      if (scope !== 'none' && !this.doesHostBindingMatch(requestBinding, res.hostBinding, scope, { checkMessageId: isMessageEdit })) {
         return {
           ok: false,
           code: 'TARGET_CHANGED',
@@ -12840,6 +12958,43 @@ class HostAdapter {
     return res;
   }
 
+  async _resolveInFlightPinnedLore(targetKind, rawLoreIndex, proposal, target, requestBinding) {
+    if (!requestBinding?.pinnedLore || requestBinding.pinnedLoreKind !== targetKind) {
+      return { used: false };
+    }
+    if (proposal?.targetCharIndex !== undefined && proposal?.targetCharIndex !== null) return { used: false };
+    if (proposal?.targetChatIndex !== undefined && proposal?.targetChatIndex !== null) return { used: false };
+    if (requestBinding.crossCharacter || requestBinding.crossChat) return { used: false };
+    if (
+      targetKind === 'module_lorebook' &&
+      proposal?.moduleIndex !== undefined &&
+      proposal?.moduleIndex !== null &&
+      proposal.moduleIndex !== requestBinding.moduleIndex
+    ) {
+      return { used: false };
+    }
+    const origIdx = requestBinding.pinnedLore.originalIndex;
+    if (Number.isInteger(rawLoreIndex) && Number.isInteger(origIdx) && rawLoreIndex !== origIdx) {
+      return { used: false };
+    }
+    const scope = targetKind === 'chat_lorebook' ? 'chat' : targetKind === 'module_lorebook' ? 'module' : 'character';
+    const loaded = await this._loadLorebookForPreview(scope, proposal, target, requestBinding);
+    if (!loaded.ok) {
+      return { used: true, ok: false, error: loaded.error };
+    }
+    const resolved = resolvePinnedLoreIndex(loaded.list, rawLoreIndex, requestBinding.pinnedLore, { actionVerb: '미리보기' });
+    if (!resolved.ok) {
+      return { used: true, ok: false, code: 'TARGET_CHANGED', error: resolved.error };
+    }
+    return {
+      used: true,
+      ok: true,
+      index: resolved.index,
+      originalIndex: Number.isInteger(origIdx) ? origIdx : resolved.index,
+      list: loaded.list,
+    };
+  }
+
   async _previewProposalInner(proposal, activeTarget, options = {}) {
     let target;
     try {
@@ -12867,7 +13022,27 @@ class HostAdapter {
     if (referenceError) return { ok: false, error: referenceError };
 
     if (proposal.action === 'patch_text' || proposal.action === 'replace_text') {
-      const snap = await this.readTargetSnapshot(target);
+      let snapTarget = target;
+      let inFlightLore = { used: false };
+      if (
+        (target.targetKind === 'char_lorebook' || target.targetKind === 'chat_lorebook' || target.targetKind === 'module_lorebook') &&
+        requestBinding?.pinnedLore
+      ) {
+        inFlightLore = await this._resolveInFlightPinnedLore(target.targetKind, target.loreIndex, proposal, target, requestBinding);
+        if (inFlightLore.used && !inFlightLore.ok) {
+          return {
+            ok: false,
+            code: inFlightLore.code || 'TARGET_CHANGED',
+            error: inFlightLore.error,
+            target,
+            hostBinding: requestBinding,
+          };
+        }
+        if (inFlightLore.used && inFlightLore.ok) {
+          snapTarget = { ...target, loreIndex: inFlightLore.index };
+        }
+      }
+      const snap = await this.readTargetSnapshot(snapTarget);
       if (!snap.ok) return { ok: false, error: snap.reason };
       if (snap.moduleUncertain) return { ok: false, error: MODULE_UNCERTAIN_ERROR, label: snap.label, target: snap.target };
       const kind = snap.target?.targetKind || target.targetKind;
@@ -12966,7 +13141,10 @@ class HostAdapter {
         };
       }
       const before = snap.content;
-      const replaceKeys = this._keysForTextTarget(snap.target, snap.hostBinding);
+      const keyBindingHint = inFlightLore.used
+        ? { ...(snap.hostBinding || {}), pinnedLore: { ...(snap.hostBinding?.pinnedLore || {}), originalIndex: inFlightLore.originalIndex } }
+        : snap.hostBinding;
+      const replaceKeys = this._keysForTextTarget(snap.target, keyBindingHint);
       if (proposal.action === 'replace_text') {
         const truncErr = this._checkReplaceTargetGuard(before, target, '전체 덮어쓰기(replace_text)', replaceKeys);
         if (truncErr) {
@@ -12984,11 +13162,18 @@ class HostAdapter {
         const isLoreTarget = kind === 'char_lorebook' || kind === 'chat_lorebook' || kind === 'module_lorebook';
         const bindingOut = snap.hostBinding ? { ...snap.hostBinding } : {};
         if (isLoreTarget && snap.entry) {
-          bindingOut.pinnedLore = buildPinnedLoreIdentity(snap.entry, snap.target?.loreIndex);
+          const origIdx = inFlightLore.used ? inFlightLore.originalIndex : snap.target?.loreIndex;
+          bindingOut.pinnedLore = snap.hostBinding?.pinnedLore
+            ? { ...snap.hostBinding.pinnedLore, originalIndex: origIdx }
+            : buildPinnedLoreIdentity(snap.entry, origIdx, inFlightLore.list || null);
+          bindingOut.pinnedLoreKind = kind;
         }
         if (proposal.action === 'replace_text') {
           const fk = snap.target?.fieldKey || 'content';
-          bindingOut.beforeFields = { [fk]: snapshotFieldToken(String(before ?? '')) };
+          const beforeVal = isLoreTarget && snap.entry
+            ? canonicalLoreFieldValue(snap.entry, fk)
+            : String(before ?? '');
+          bindingOut.beforeFields = { [fk]: snapshotFieldToken(beforeVal) };
         }
         return {
           ok: true,
@@ -13040,13 +13225,17 @@ class HostAdapter {
         const destructiveWarning = snap.hasOtherTriggers
           ? buildLuaDestructiveWarning(snap.otherTriggerCount)
           : null;
+        const luaBinding = snap.hostBinding ? { ...snap.hostBinding } : {};
+        if (!proposal.edits) {
+          luaBinding.beforeFields = { code: snapshotFieldToken(String(before ?? '')) };
+        }
         return {
           ok: true,
           before,
           after,
           label: snap.label,
           target: this._propagateTargetGuards(snap.target, target),
-          hostBinding: snap.hostBinding || null,
+          hostBinding: Object.keys(luaBinding).length > 0 ? luaBinding : null,
           warning: destructiveWarning,
           destructiveWarning,
           requiresConfirm: Boolean(destructiveWarning),
@@ -13060,7 +13249,19 @@ class HostAdapter {
     if (proposal.action === 'update_lorebook') {
       const scope = proposal.scope || target.loreScope || (target.targetKind?.startsWith('module_') ? 'module' : target.targetKind === 'chat_lorebook' ? 'chat' : 'character');
       const targetKind = scope === 'chat' ? 'chat_lorebook' : scope === 'module' ? 'module_lorebook' : 'char_lorebook';
-      const loreIndex = Number.isInteger(proposal.loreIndex) ? proposal.loreIndex : target.loreIndex;
+      const rawLoreIndex = Number.isInteger(proposal.loreIndex) ? proposal.loreIndex : target.loreIndex;
+      const inFlightLore = await this._resolveInFlightPinnedLore(targetKind, rawLoreIndex, proposal, target, requestBinding);
+      if (inFlightLore.used && !inFlightLore.ok) {
+        return {
+          ok: false,
+          code: inFlightLore.code || 'TARGET_CHANGED',
+          error: inFlightLore.error,
+          target,
+          hostBinding: requestBinding,
+        };
+      }
+      const loreIndex = inFlightLore.used ? inFlightLore.index : rawLoreIndex;
+      const originalLoreIndex = inFlightLore.used ? inFlightLore.originalIndex : loreIndex;
       const fieldKey = proposal.fieldKey || 'content';
       const fieldErr = validateAllowedFieldKey(targetKind, fieldKey);
       if (fieldErr) return { ok: false, error: fieldErr };
@@ -13078,22 +13279,29 @@ class HostAdapter {
       if (!snap.entry) return { ok: false, error: `수정할 로어북 항목(#${loreIndex})을 찾을 수 없습니다.` };
 
       const before = String(snap.entry[fieldKey] ?? '');
+      const buildLoreKeys = (idxVal) => this._candidateItemKeys('lorebook', {
+        scope,
+        loreIndex: idxVal,
+        moduleIndex: snap.target?.moduleIndex,
+        charIndex: snap.hostBinding?.charIndex,
+        chatIndex: snap.hostBinding?.chatIndex,
+        crossCharacter: Boolean(snap.hostBinding?.crossCharacter),
+        crossChat: Boolean(snap.hostBinding?.crossChat),
+      });
+      const loreKeys = originalLoreIndex !== loreIndex
+        ? [...new Set([...buildLoreKeys(loreIndex), ...buildLoreKeys(originalLoreIndex)])]
+        : buildLoreKeys(loreIndex);
+      const isDirectFocus = target.targetKind === targetKind &&
+        (target.loreIndex === loreIndex || target.loreIndex === originalLoreIndex) &&
+        !snap.hostBinding?.crossCharacter &&
+        !snap.hostBinding?.crossChat &&
+        (scope !== 'module' || target.moduleIndex === snap.target?.moduleIndex);
       if (!proposal.edits && (proposal[fieldKey] !== undefined || (fieldKey === 'content' && proposal.content !== undefined))) {
-        const loreKeys = this._candidateItemKeys('lorebook', {
-          scope,
-          loreIndex,
-          moduleIndex: snap.target?.moduleIndex,
-          charIndex: snap.hostBinding?.charIndex,
-          chatIndex: snap.hostBinding?.chatIndex,
-          crossCharacter: Boolean(snap.hostBinding?.crossCharacter),
-          crossChat: Boolean(snap.hostBinding?.crossChat),
-        });
-        const isDirectFocus = target.targetKind === targetKind &&
-          target.loreIndex === loreIndex &&
-          !snap.hostBinding?.crossCharacter &&
-          !snap.hostBinding?.crossChat &&
-          (scope !== 'module' || target.moduleIndex === snap.target?.moduleIndex);
         const truncErr = this._itemOverwriteError(loreKeys, before, target, '로어북 본문 전체 덮어쓰기', { isDirectFocus });
+        if (truncErr) return { ok: false, error: truncErr, before, label: snap.label, target: this._propagateTargetGuards(snap.target, target) };
+      }
+      if (fieldKey !== 'content' && proposal.content !== undefined) {
+        const truncErr = this._itemOverwriteError(loreKeys, String(snap.entry.content ?? ''), target, '로어북 본문 전체 덮어쓰기', { isDirectFocus });
         if (truncErr) return { ok: false, error: truncErr, before, label: snap.label, target: this._propagateTargetGuards(snap.target, target) };
       }
 
@@ -13120,8 +13328,10 @@ class HostAdapter {
       const metaChanges = computeLoreMetaChanges(snap.entry, nextEntry, loaded.list, fieldKey);
       const loreBinding = {
         ...(snap.hostBinding || {}),
-        pinnedLore: buildPinnedLoreIdentity(snap.entry, loreIndex),
+        pinnedLore: buildPinnedLoreIdentity(snap.entry, originalLoreIndex, loaded.list),
+        pinnedLoreKind: targetKind,
         beforeFields: collectLoreBeforeFields(proposal, snap.entry, fieldKey),
+        ...(folderRes.resolvedFolder !== undefined ? { pinnedFolderKey: folderRes.resolvedFolder } : {}),
       };
       return {
         ok: true,
@@ -13211,6 +13421,17 @@ class HostAdapter {
       const warning = isSelected && !flavor.activePersonaAutoSyncs && !proposal.bindToCurrentChat
         ? '원본 RisuAI/PocketRisu/RisuBard에서는 현재 선택된 전역 페르소나 UI가 즉시 갱신되지 않을 수 있습니다. "현재 채팅에 바인딩"을 체크하면 즉시 반영됩니다.'
         : null;
+      const personaBinding = snap.hostBinding ? { ...snap.hostBinding } : {};
+      const personaBefore = {};
+      if (proposal.name !== undefined) personaBefore.name = snapshotFieldToken(String(snap.entry.name ?? ''));
+      if (proposal.note !== undefined) personaBefore.note = snapshotFieldToken(String(snap.entry.note ?? ''));
+      if (proposal.largePortrait !== undefined) personaBefore.largePortrait = snapshotFieldToken(Boolean(snap.entry.largePortrait));
+      if (!proposal.edits && !proposal.fieldEdits && proposal.personaPrompt !== undefined) {
+        personaBefore.personaPrompt = snapshotFieldToken(String(snap.entry.personaPrompt ?? ''));
+      }
+      if (Object.keys(personaBefore).length > 0) {
+        personaBinding.beforeFields = personaBefore;
+      }
       return {
         ok: true,
         before,
@@ -13218,7 +13439,7 @@ class HostAdapter {
         metaChanges,
         label: snap.label,
         target: this._propagateTargetGuards(snap.target, target),
-        hostBinding: snap.hostBinding || null,
+        hostBinding: Object.keys(personaBinding).length > 0 ? personaBinding : null,
         warning,
       };
     }
@@ -14055,13 +14276,22 @@ class HostAdapter {
     if (kind === 'config' && target.fieldKey && ALLOWED_CONFIG_KEYS.includes(target.fieldKey)) {
       const cfg = await this.readAllowedConfig();
       if (!cfg) throw new Error(DB_PERMISSION_ERROR);
-      const nextVal = compute(String(cfg[target.fieldKey] ?? ''), target.fieldKey);
+      const currentStr = String(cfg[target.fieldKey] ?? '');
+      if (proposal.action === 'replace_text' && options.hostBinding?.beforeFields) {
+        const expectedTok = options.hostBinding.beforeFields[target.fieldKey];
+        if (expectedTok !== undefined && snapshotFieldToken(currentStr) !== expectedTok) {
+          throw new Error(
+            `미리보기 이후 사용자가 "설정(${target.fieldKey})" 내용을 직접 수정해 덮어쓰기를 중단했습니다. 변경된 원문을 기준으로 다시 요청해 주세요.`
+          );
+        }
+      }
+      const nextVal = compute(currentStr, target.fieldKey);
       return await this._applyUpdateConfig({ changes: { [target.fieldKey]: nextVal } });
     }
 
     // --- kinds that rewrite exactly one text slot of the character, the chat or a module ---
     // `locate(root)` returns where the text lives on the cloned entity: { holder, key, label,
-    // summary, numeric?, after?, beforeFieldKey? }. Reading, writing and undo are shared by every kind.
+    // summary, numeric?, after?, beforeFieldKey?, canonicalValue? }. Reading, writing and undo are shared by every kind.
     const writeSlot = async (scope, locate) => {
       const opened = await this._openScope(scope, proposal, target, options);
       const slot = locate(opened.root, opened);
@@ -14069,7 +14299,8 @@ class HostAdapter {
       if (proposal.action === 'replace_text' && options.hostBinding?.beforeFields) {
         const checkKey = slot.beforeFieldKey || target.fieldKey || String(slot.key);
         const expectedTok = options.hostBinding.beforeFields[checkKey];
-        if (expectedTok !== undefined && snapshotFieldToken(currentStr) !== expectedTok) {
+        const currentCheckVal = typeof slot.canonicalValue === 'function' ? slot.canonicalValue() : currentStr;
+        if (expectedTok !== undefined && snapshotFieldToken(currentCheckVal) !== expectedTok) {
           throw new Error(
             `미리보기 이후 사용자가 "${slot.label}" 내용을 직접 수정해 덮어쓰기를 중단했습니다. 변경된 원문을 기준으로 다시 요청해 주세요.`
           );
@@ -14104,6 +14335,7 @@ class HostAdapter {
         holder: root[listKey][idx],
         key: fieldKey,
         beforeFieldKey: fieldKey,
+        canonicalValue: () => canonicalLoreFieldValue(root[listKey][idx], fieldKey),
         numeric: fieldKey === 'insertorder',
         label: `${scopeName} 로어북 #${idx + 1}`,
         summary: `${scopeName} 로어북 #${idx + 1}의 ${fieldKey}을(를) 수정했습니다.`,
@@ -14768,13 +15000,28 @@ class HostAdapter {
       return this._candidateItemKeys('greeting', { greetingIndex: target.greetingIndex, charIndex, crossCharacter });
     }
     if (kind === 'char_lorebook' && Number.isInteger(target.loreIndex)) {
-      return this._candidateItemKeys('lorebook', { scope: 'character', loreIndex: target.loreIndex, charIndex, crossCharacter });
+      const orig = hostBinding?.pinnedLore?.originalIndex;
+      const keys = this._candidateItemKeys('lorebook', { scope: 'character', loreIndex: target.loreIndex, charIndex, crossCharacter });
+      if (Number.isInteger(orig) && orig !== target.loreIndex) {
+        return [...new Set([...keys, ...this._candidateItemKeys('lorebook', { scope: 'character', loreIndex: orig, charIndex, crossCharacter })])];
+      }
+      return keys;
     }
     if (kind === 'chat_lorebook' && Number.isInteger(target.loreIndex)) {
-      return this._candidateItemKeys('lorebook', { scope: 'chat', loreIndex: target.loreIndex, charIndex, chatIndex, crossCharacter, crossChat });
+      const orig = hostBinding?.pinnedLore?.originalIndex;
+      const keys = this._candidateItemKeys('lorebook', { scope: 'chat', loreIndex: target.loreIndex, charIndex, chatIndex, crossCharacter, crossChat });
+      if (Number.isInteger(orig) && orig !== target.loreIndex) {
+        return [...new Set([...keys, ...this._candidateItemKeys('lorebook', { scope: 'chat', loreIndex: orig, charIndex, chatIndex, crossCharacter, crossChat })])];
+      }
+      return keys;
     }
     if (kind === 'module_lorebook' && Number.isInteger(target.loreIndex)) {
-      return this._candidateItemKeys('lorebook', { scope: 'module', moduleIndex: target.moduleIndex, loreIndex: target.loreIndex });
+      const orig = hostBinding?.pinnedLore?.originalIndex;
+      const keys = this._candidateItemKeys('lorebook', { scope: 'module', moduleIndex: target.moduleIndex, loreIndex: target.loreIndex });
+      if (Number.isInteger(orig) && orig !== target.loreIndex) {
+        return [...new Set([...keys, ...this._candidateItemKeys('lorebook', { scope: 'module', moduleIndex: target.moduleIndex, loreIndex: orig })])];
+      }
+      return keys;
     }
     if (kind === 'char_lua') {
       return this._candidateItemKeys('lua', { scope: 'character', charIndex, crossCharacter });
@@ -14847,33 +15094,62 @@ class HostAdapter {
         existing,
         options.hostBinding.beforeFields,
         `${opened.name} 로어북 #${resolvedIndex + 1}`,
-        { stringKeys: new Set([fieldKey]) }
+        { canonicalizer: canonicalLoreFieldValue }
       );
     }
 
+    const targetKind = opened.scope === 'chat' ? 'chat_lorebook' : opened.scope === 'module' ? 'module_lorebook' : 'char_lorebook';
+    const guardLoreIndex = options.hostBinding?.pinnedLore && Number.isInteger(options.hostBinding.pinnedLore.originalIndex)
+      ? options.hostBinding.pinnedLore.originalIndex
+      : resolvedIndex;
+    const loreKeys = this._candidateItemKeys('lorebook', {
+      scope: opened.scope,
+      loreIndex: guardLoreIndex,
+      moduleIndex: opened.moduleIndex,
+      charIndex: opened.charIndex,
+      chatIndex: opened.chatIndex,
+      crossCharacter: opened.crossCharacter,
+      crossChat: opened.crossChat,
+    });
+    const isDirectFocus = target.targetKind === targetKind &&
+      (target.loreIndex === guardLoreIndex || target.loreIndex === resolvedIndex) &&
+      !opened.crossCharacter &&
+      !opened.crossChat &&
+      (opened.scope !== 'module' || target.moduleIndex === opened.moduleIndex);
     if (!proposal.edits && (proposal[fieldKey] !== undefined || (fieldKey === 'content' && proposal.content !== undefined))) {
-      const targetKind = opened.scope === 'chat' ? 'chat_lorebook' : opened.scope === 'module' ? 'module_lorebook' : 'char_lorebook';
-      const guardLoreIndex = options.hostBinding?.pinnedLore && Number.isInteger(options.hostBinding.pinnedLore.originalIndex)
-        ? options.hostBinding.pinnedLore.originalIndex
-        : resolvedIndex;
-      const loreKeys = this._candidateItemKeys('lorebook', {
-        scope: opened.scope,
-        loreIndex: guardLoreIndex,
-        moduleIndex: opened.moduleIndex,
-        charIndex: opened.charIndex,
-        chatIndex: opened.chatIndex,
-        crossCharacter: opened.crossCharacter,
-        crossChat: opened.crossChat,
-      });
-      const isDirectFocus = target.targetKind === targetKind &&
-        target.loreIndex === guardLoreIndex &&
-        !opened.crossCharacter &&
-        !opened.crossChat &&
-        (opened.scope !== 'module' || target.moduleIndex === opened.moduleIndex);
       const truncErr = this._itemOverwriteError(loreKeys, String(existing[fieldKey] ?? ''), target, '로어북 전체 덮어쓰기', { isDirectFocus });
       if (truncErr) throw new Error(truncErr);
     }
-    const folderRes = resolveLorebookFolderProposal(list, proposal, existing);
+    if (fieldKey !== 'content' && proposal.content !== undefined) {
+      const truncErr = this._itemOverwriteError(loreKeys, String(existing.content ?? ''), target, '로어북 전체 덮어쓰기', { isDirectFocus });
+      if (truncErr) throw new Error(truncErr);
+    }
+    let folderRes;
+    if (options.hostBinding?.pinnedFolderKey !== undefined) {
+      const pinnedKey = options.hostBinding.pinnedFolderKey;
+      if (pinnedKey === '') {
+        folderRes = resolveLorebookFolderProposal(
+          list,
+          { ...proposal, folder: '', folderIndex: undefined, folderName: undefined },
+          existing
+        );
+      } else {
+        const folderMatches = list.filter(e => e && e.mode === 'folder' && e.key === pinnedKey);
+        if (folderMatches.length === 0) {
+          throw new Error('미리보기에서 지정한 대상 폴더가 삭제되었거나 변경되어 수정할 수 없습니다. 다시 요청해 주세요.');
+        }
+        if (folderMatches.length > 1) {
+          throw new Error('동일한 키를 가진 대상 폴더가 중복되어 수정할 수 없습니다. 다시 요청해 주세요.');
+        }
+        folderRes = resolveLorebookFolderProposal(
+          list,
+          { ...proposal, folder: pinnedKey, folderIndex: undefined, folderName: undefined },
+          existing
+        );
+      }
+    } else {
+      folderRes = resolveLorebookFolderProposal(list, proposal, existing);
+    }
     if (!folderRes.ok) throw new Error(folderRes.error);
     const next = normalizeLorebookEntry(
       folderRes.resolvedFolder !== undefined ? { ...proposal, folder: folderRes.resolvedFolder } : proposal,
@@ -14952,6 +15228,14 @@ class HostAdapter {
     const luaInfo = extractLuaFromTriggers(opened.root[triggerKey]);
     if (luaInfo.hasOtherTriggers && options.requireDestructiveConfirm && !options.destructiveConfirmed) {
       throw new Error('기존 V1/V2 트리거 삭제 확인 체크가 필요합니다.');
+    }
+    if (!proposal.edits && options.hostBinding?.beforeFields) {
+      const expectedTok = options.hostBinding.beforeFields.code ?? options.hostBinding.beforeFields.content;
+      if (expectedTok !== undefined && snapshotFieldToken(String(luaInfo.code ?? '')) !== expectedTok) {
+        throw new Error(
+          `미리보기 이후 사용자가 "${opened.name} Lua" 내용을 직접 수정해 덮어쓰기를 중단했습니다. 변경된 원문을 기준으로 다시 요청해 주세요.`
+        );
+      }
     }
     if (!proposal.edits) {
       const targetKind = opened.scope === 'module' ? 'module_lua' : 'char_lua';
@@ -15072,6 +15356,19 @@ class HostAdapter {
     const nextPersonas = clone(personas);
     const cur = nextPersonas[idx];
     if (!cur.id) cur.id = makeUuid();
+
+    if (!proposal.edits && !proposal.fieldEdits && options.hostBinding?.beforeFields) {
+      assertBeforeFieldsUnchanged(
+        cur,
+        options.hostBinding.beforeFields,
+        `페르소나 "${cur.name || `#${idx + 1}`}"`,
+        {
+          canonicalizer: (holder, k) => (
+            k === 'largePortrait' ? Boolean(holder?.[k]) : String(holder?.[k] ?? '')
+          ),
+        }
+      );
+    }
 
     if (!proposal.edits && !proposal.fieldEdits) {
       const checkKey = proposal.fieldKey || 'personaPrompt';
@@ -18173,6 +18470,7 @@ const GLOBAL_INDEPENDENT_READ_TOOLS = new Set([
 function hasExplicitIndexArg(args, ...keys) {
   for (const k of keys) {
     const v = args?.[k];
+    if (v === 'current') continue;
     if (Number.isInteger(v) && v >= 0) return true;
   }
   return false;
@@ -18192,30 +18490,49 @@ function inferReadToolBindingScope(toolCalls, requestBinding = null) {
     const name = String(call.tool || call.name || '');
     if (GLOBAL_INDEPENDENT_READ_TOOLS.has(name)) continue;
     const args = call.args && typeof call.args === 'object' ? call.args : call;
-    const explicitChar = hasExplicitIndexArg(args, 'targetCharIndex', 'charIndex');
+    const explicitChar = hasExplicitIndexArg(args, 'targetCharIndex', 'charIndex', 'sourceCharIndex');
     if (explicitChar) continue;
 
-    const explicitChat = hasExplicitIndexArg(args, 'targetChatIndex', 'chatIndex');
-    const scope = String(args.scope || '');
-    const kind = String(args.kind || '');
+    const explicitChat = hasExplicitIndexArg(args, 'targetChatIndex', 'chatIndex', 'sourceChatIndex');
+    const scope = String(args.scope || '').trim().toLowerCase();
+    const rawKind = String(args.kind || '').trim();
+    let kind = name === 'read_item'
+      ? (READ_ITEM_KIND_ALIASES[rawKind.toLowerCase()] || rawKind)
+      : rawKind;
+    if (name === 'read_item' && kind === 'char_field' && String(args.field || 'desc') === AUTHOR_NOTE_FIELD) {
+      kind = 'authorNote';
+    }
 
     if (scope === 'module' || scope === 'persona' || scope === 'config') continue;
-    if (name === 'list_items' && (kind === 'character' || kind === 'persona' || kind === 'module' || kind === 'config')) continue;
-    if (name === 'read_item' && (kind === 'persona' || kind === 'module' || kind === 'module_lorebook' || kind === 'module_lua' || kind === 'module_regex' || kind === 'config')) continue;
+    if (name === 'list_items' && (kind === 'character' || kind === 'persona' || kind === 'module' || kind === 'config' || kind === 'extensions')) continue;
+    if (name === 'read_item' && (
+      kind === 'persona' ||
+      kind === 'module' ||
+      kind === 'module_lorebook' ||
+      kind === 'module_lua' ||
+      kind === 'module_regex' ||
+      kind === 'config' ||
+      kind === 'theme' ||
+      kind === 'extensions' ||
+      kind === 'attachment'
+    )) continue;
 
     const isChatTool =
       name === 'active_lorebook' ||
       name === 'read_chat' ||
       name === 'read_vars' ||
+      (name === 'test_regex_cbs' && (!args.text && args.sampleFromChat !== false)) ||
       (name === 'read_item' && (
         kind === 'authorNote' ||
         kind === 'chat_note' ||
+        kind === 'memory' ||
         kind === 'chat_lorebook' ||
         kind === 'chat_message' ||
         scope === 'chat'
       )) ||
       (name === 'list_items' && kind === 'lorebook' && scope === 'chat') ||
-      (name === 'search_workspace' && scope === 'chat');
+      (name === 'search_workspace' && (!scope || scope === 'all' || scope === 'chat' || scope === 'lorebook' || scope === 'fields')) ||
+      (name === 'audit_workspace' && (!scope || scope === 'all' || scope === 'chat'));
 
     if (isChatTool) {
       if (explicitChat) {
@@ -20632,12 +20949,20 @@ function enforceRequestCharBudget(messages, maxRequestChars = DEFAULT_MAX_REQUES
   }
 
   const notes = [];
-  const lastIdx = list.length - 1;
   const sysIdx = list[0]?.role === 'system' ? 0 : -1;
+  // Locate the latest user message so preset mode's trailing system/prefill blocks never cause
+  // the current user turn (which also holds [RisuHelper 작업 지침] in preset mode) to be dropped.
+  let protectedUserIdx = list.length - 1;
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i]?.role === 'user') {
+      protectedUserIdx = i;
+      break;
+    }
+  }
 
   // Step 1: Compact large fenced code/proposal blocks in older history messages (linear O(N))
   let compactedBlocks = 0;
-  for (let i = sysIdx + 1; i < lastIdx; i++) {
+  for (let i = sysIdx + 1; i < protectedUserIdx; i++) {
     if (measure(list) <= limit) break;
     const orig = list[i].content;
     const replaced = compactLargeFencedBlocksInHistory(orig, 600, (blockLen) => {
@@ -20650,11 +20975,14 @@ function enforceRequestCharBudget(messages, maxRequestChars = DEFAULT_MAX_REQUES
     notes.push(`이전 대화 큰 블록 ${compactedBlocks}건 축약`);
   }
 
-  // Step 2: Drop oldest history turns (FIFO) while preserving system prompt and latest user turn
+  // Step 2: Drop oldest history turns (FIFO) strictly before the latest user turn,
+  // always preserving the leading system prompt and latest user turn.
   let droppedTurns = 0;
-  while (measure(list) > limit && list.length > (sysIdx === 0 ? 2 : 1)) {
+  while (measure(list) > limit) {
     const dropAt = sysIdx === 0 ? 1 : 0;
+    if (dropAt >= protectedUserIdx) break;
     list.splice(dropAt, 1);
+    protectedUserIdx--;
     droppedTurns++;
   }
   if (droppedTurns > 0) {
@@ -20689,6 +21017,88 @@ function enforceRequestCharBudget(messages, maxRequestChars = DEFAULT_MAX_REQUES
     originalChars,
     finalChars,
     trimmedNotes: notes,
+  };
+}
+
+function _evidenceSpecSurvived(haystack, spec) {
+  if (!spec || typeof spec !== 'object') return false;
+  if (spec.marker && !haystack.includes(String(spec.marker))) return false;
+  const text = String(spec.text ?? '');
+  if (!text) return true;
+  if (spec.format === 'json') {
+    return haystack.includes(JSON.stringify(text));
+  }
+  return haystack.includes(text);
+}
+
+/**
+ * Reconciles full-text overwrite-guard unlocks (`fieldsShownFull`, `greetingsShownFull`,
+ * `itemsShownFull`, `contentTruncated`) against the final outgoing prompt messages.
+ * Any unlock whose recorded verbatim evidence did not survive budget trimming or preset
+ * assembly is revoked so full-overwrite proposals remain blocked.
+ */
+function reconcileFullTextUnlocks(messages, {
+  fieldsShownFull = [],
+  greetingsShownFull = [],
+  itemsShownFull = [],
+  unlockEvidence = null,
+  activeSnapshotText = '',
+  activeUnlock = null,
+  contentTruncated = false,
+  dropUnverified = false,
+} = {}) {
+  const haystack = (Array.isArray(messages) ? messages : [])
+    .filter(m => m && (m.role === 'system' || m.role === 'user'))
+    .map(m => String(m.content ?? ''))
+    .join('\n');
+
+  const evFields = unlockEvidence?.fields || {};
+  const evGreetings = unlockEvidence?.greetings || {};
+  const evItems = unlockEvidence?.items || {};
+
+  const checkBucket = (keys, evidenceMap) => {
+    const kept = [];
+    for (const k of keys || []) {
+      const specs = evidenceMap[String(k)];
+      if (Array.isArray(specs) && specs.length > 0) {
+        if (specs.some(spec => _evidenceSpecSurvived(haystack, spec))) {
+          if (!kept.includes(k)) kept.push(k);
+        }
+      } else if (!dropUnverified) {
+        if (!kept.includes(k)) kept.push(k);
+      }
+    }
+    return kept;
+  };
+
+  let nextFields = checkBucket(fieldsShownFull, evFields);
+  let nextGreetings = checkBucket(greetingsShownFull, evGreetings);
+  let nextItems = checkBucket(itemsShownFull, evItems);
+  let nextTruncated = Boolean(contentTruncated);
+
+  const snapText = String(activeSnapshotText ?? '');
+  if (snapText && !haystack.includes(snapText)) {
+    nextTruncated = true;
+    const hasOtherSurvivingEvidence = (evidenceMap, key) => {
+      const specs = evidenceMap[String(key)];
+      if (!Array.isArray(specs)) return false;
+      return specs.some(spec => spec && !spec.fromActiveSnapshot && _evidenceSpecSurvived(haystack, spec));
+    };
+    if (activeUnlock) {
+      const dropFields = new Set(activeUnlock.fields || []);
+      const dropGreetings = new Set(activeUnlock.greetings || []);
+      const dropItems = new Set(activeUnlock.items || []);
+      nextFields = nextFields.filter(f => !dropFields.has(f) || hasOtherSurvivingEvidence(evFields, f));
+      nextGreetings = nextGreetings.filter(g => !dropGreetings.has(g) || hasOtherSurvivingEvidence(evGreetings, g));
+      nextItems = nextItems.filter(it => !dropItems.has(it) || hasOtherSurvivingEvidence(evItems, it));
+    }
+  }
+
+  return {
+    fieldsShownFull: nextFields,
+    greetingsShownFull: nextGreetings,
+    itemsShownFull: nextItems,
+    contentTruncated: nextTruncated,
   };
 }
 
@@ -21132,6 +21542,7 @@ function buildAutoRepairFollowUpMessage({
   __exports.validateProposal = validateProposal;
   __exports.formatLargeTargetOutline = formatLargeTargetOutline;
   __exports.enforceRequestCharBudget = enforceRequestCharBudget;
+  __exports.reconcileFullTextUnlocks = reconcileFullTextUnlocks;
   __exports.buildConversationMessages = buildConversationMessages;
   __exports.buildToolResultsFollowUpMessage = buildToolResultsFollowUpMessage;
   __exports.buildAutoRepairFollowUpMessage = buildAutoRepairFollowUpMessage;
@@ -27930,7 +28341,7 @@ async function runStagedPipeline({
 // All automatic steps are 100% Read-Only; writes happen ONLY when the user clicks "적용".
 
 const { DEFAULT_MAX_REQUEST_CHARS } = __require("src/version.js");
-const { callRisuModel, parseAssistantReply, buildToolResultsFollowUpMessage, buildAutoRepairFollowUpMessage, enforceRequestCharBudget } = __require("src/llm.js");
+const { callRisuModel, parseAssistantReply, buildToolResultsFollowUpMessage, buildAutoRepairFollowUpMessage, enforceRequestCharBudget, reconcileFullTextUnlocks } = __require("src/llm.js");
 const { executeReadToolBatch, describeToolCall, inferSkillsFromToolBatch, inferReadToolBindingScope } = __require("src/read-tools.js");
 const { getOwnerSkillForAction, loadSkillPack, formatCompactSkillAttachment } = __require("src/skills.js");
 const { runStagedPipeline } = __require("src/staged-pipeline.js");
@@ -28063,6 +28474,7 @@ async function runAgentLoop({
   job = null,
   pinnedCtx = null,
   currentSourceExcerpt = '',
+  unlockEvidence = null,
   maxCalls = DEFAULT_AGENT_CALLS,
   maxRequestChars = DEFAULT_MAX_REQUEST_CHARS,
   initialLoadedSkillIds = [],
@@ -28137,23 +28549,27 @@ async function runAgentLoop({
     currentMessages = budgeted.messages;
     if (budgeted.trimmed) {
       budgetTrimmedNotes = budgeted.trimmedNotes;
-      if (typeof currentSourceExcerpt === 'string' && currentSourceExcerpt.length > 0 && livePinnedCtx) {
-        const excerptVisible = currentMessages.some(
-          m => m && (m.role === 'system' || m.role === 'user') && String(m.content ?? '').includes(currentSourceExcerpt)
-        );
-        if (!excerptVisible) {
-          livePinnedCtx.contentTruncated = true;
-          const unlock = livePinnedCtx._activeUnlock;
-          if (unlock) {
-            for (const f of unlock.fields || []) fieldsShownFull.delete(f);
-            for (const g of unlock.greetings || []) greetingsShownFull.delete(g);
-            for (const it of unlock.items || []) itemsShownFull.delete(it);
-            livePinnedCtx.fieldsShownFull = [...fieldsShownFull];
-            livePinnedCtx.greetingsShownFull = [...greetingsShownFull];
-            livePinnedCtx.itemsShownFull = [...itemsShownFull];
-          }
-        }
-      }
+    }
+    if ((budgeted.trimmed || (localCall === 1 && unlockEvidence)) && livePinnedCtx) {
+      const reconciled = reconcileFullTextUnlocks(currentMessages, {
+        fieldsShownFull: [...fieldsShownFull],
+        greetingsShownFull: [...greetingsShownFull],
+        itemsShownFull: [...itemsShownFull],
+        unlockEvidence,
+        activeSnapshotText: typeof currentSourceExcerpt === 'string' ? currentSourceExcerpt : '',
+        activeUnlock: livePinnedCtx._activeUnlock || null,
+        contentTruncated: Boolean(livePinnedCtx.contentTruncated),
+      });
+      fieldsShownFull.clear();
+      for (const f of reconciled.fieldsShownFull) fieldsShownFull.add(f);
+      greetingsShownFull.clear();
+      for (const g of reconciled.greetingsShownFull) greetingsShownFull.add(g);
+      itemsShownFull.clear();
+      for (const it of reconciled.itemsShownFull) itemsShownFull.add(it);
+      livePinnedCtx.fieldsShownFull = [...fieldsShownFull];
+      livePinnedCtx.greetingsShownFull = [...greetingsShownFull];
+      livePinnedCtx.itemsShownFull = [...itemsShownFull];
+      livePinnedCtx.contentTruncated = reconciled.contentTruncated;
     }
 
     const promptChars = measureMessagesChars(currentMessages);
@@ -28550,6 +28966,7 @@ async function runAgentLoop({
           fieldsShownFull: [...fieldsShownFull],
           greetingsShownFull: [...greetingsShownFull],
           itemsShownFull: [...itemsShownFull],
+          unlockEvidence: unlockEvidence || null,
           lastSourceExcerpt,
           callsUsed: displayCall,
           maxCalls: displayMaxCalls,
@@ -28753,6 +29170,7 @@ async function continueAgentLoop({
     job,
     pinnedCtx: livePinnedCtx,
     currentSourceExcerpt: lastSourceExcerpt,
+    unlockEvidence: continuation.unlockEvidence || null,
     maxCalls: extra,
     maxRequestChars,
     initialLoadedSkillIds: initialSkillIds,
@@ -33583,7 +34001,7 @@ const { VERSION, STORAGE_KEY, PRESET_STORAGE_KEY, UNDO_STORAGE_KEY, CONVERSATION
 const { STYLES } = __require("src/style.js");
 const { FocusTracker, normalizeChipPos, normalizeQuickWidgetPos, clampQuickWidgetRect, MIN_DOCK_VIEWPORT_PX } = __require("src/focus-detector.js");
 const { HostAdapter, resolveModuleIndex, summarizeLoreList, buildShownItemKey } = __require("src/host-adapter.js");
-const { callRisuModel, buildConversationMessages, parseAssistantReply, findUnknownProposalKeys, DELETE_ACTIONS, requiresConfirmation } = __require("src/llm.js");
+const { callRisuModel, buildConversationMessages, reconcileFullTextUnlocks, parseAssistantReply, findUnknownProposalKeys, DELETE_ACTIONS, requiresConfirmation } = __require("src/llm.js");
 const { DEFAULT_AGENT_CALLS, runAgentLoop, continueAgentLoop, normalizeMaxCalls } = __require("src/agent-loop.js");
 const { executeReadTool } = __require("src/read-tools.js");
 const { dryRunExtensionRule } = __require("src/extensions-runtime.js");
@@ -35676,6 +36094,13 @@ class RisuHelperApp {
     }
     // First messages & character fields: full text when the request mentions them (or on the
     // chat/greeting screen for first messages), otherwise short previews when char summary is on.
+    const unlockEvidence = { fields: {}, greetings: {}, items: {} };
+    const recordEvidence = (bucket, key, spec) => {
+      if (key === undefined || key === null || key === '') return;
+      const k = String(key);
+      if (!unlockEvidence[bucket][k]) unlockEvidence[bucket][k] = [];
+      unlockEvidence[bucket][k].push(spec);
+    };
     const recentSkillIds = extractRecentAssistantSkillIds(historyMessages);
     const wantGreetingText = wantsGreetingText(ctx, userInput);
     const wantFields = mentionedFields(userInput);
@@ -35711,6 +36136,9 @@ class RisuHelperApp {
             const plan = planGreetingContext(char, await getActiveChat(), { includeFullText: wantGreetingText });
             extra.greetings = { activeIndex: plan.activeIndex, greetings: plan.greetings };
             extra.greetingsShownFull = plan.shownFull;
+            for (const g of plan.greetings || []) {
+              if (!g.truncated) recordEvidence('greetings', g.index, { text: g.text, format: 'json' });
+            }
           }
           if (this.settings.includeCharSummary || wantFields.length > 0) {
             // Character text fields + author note: previews, and the full text of whichever
@@ -35721,6 +36149,9 @@ class RisuHelperApp {
             });
             if (fieldPlan.fields.length > 0) extra.fields = fieldPlan.fields;
             extra.fieldsShownFull = fieldPlan.shownFull;
+            for (const f of fieldPlan.fields || []) {
+              if (!f.truncated) recordEvidence('fields', f.field, { text: f.text, format: 'json' });
+            }
           }
           if (this.settings.includeCharSummary || wantChatVars) {
             const chat = await getActiveChat();
@@ -35770,9 +36201,10 @@ class RisuHelperApp {
     extra.itemsShownFull = [];
     extra.contentTruncated = false;
     const activeUnlock = { fields: [], greetings: [], items: [] };
-    const addFullItem = (key) => {
+    const addFullItem = (key, spec = null, { fromActiveSnapshot = false } = {}) => {
       if (key && !extra.itemsShownFull.includes(key)) extra.itemsShownFull.push(key);
-      if (key && !activeUnlock.items.includes(key)) activeUnlock.items.push(key);
+      if (fromActiveSnapshot && key && !activeUnlock.items.includes(key)) activeUnlock.items.push(key);
+      if (key && spec) recordEvidence('items', key, fromActiveSnapshot ? { ...spec, fromActiveSnapshot: true } : spec);
     };
     const toolsEnabledNow = this.getEffectiveMaxCalls() > 1;
     const effectiveInlineLimit = toolsEnabledNow
@@ -35785,46 +36217,51 @@ class RisuHelperApp {
         extra.contentTruncated = true;
       } else {
         const st = snap.target;
+        const activeSnapSpec = { text: snapText, format: 'raw', fromActiveSnapshot: true };
         const addFullField = (field) => {
           if (!Array.isArray(extra.fieldsShownFull)) extra.fieldsShownFull = [];
           if (!extra.fieldsShownFull.includes(field)) extra.fieldsShownFull.push(field);
           if (field && !activeUnlock.fields.includes(field)) activeUnlock.fields.push(field);
+          if (field) recordEvidence('fields', field, activeSnapSpec);
         };
         const addFullGreeting = (idx) => {
           if (!Array.isArray(extra.greetingsShownFull)) extra.greetingsShownFull = [];
           if (!extra.greetingsShownFull.includes(idx)) extra.greetingsShownFull.push(idx);
           if (Number.isInteger(idx) && !activeUnlock.greetings.includes(idx)) activeUnlock.greetings.push(idx);
+          if (Number.isInteger(idx)) recordEvidence('greetings', idx, activeSnapSpec);
         };
+        const addActiveItem = (key) => addFullItem(key, activeSnapSpec, { fromActiveSnapshot: true });
         if (st?.targetKind === 'char_field' && st.fieldKey) {
           addFullField(st.fieldKey);
-          addFullItem(buildShownItemKey('char_field', { field: st.fieldKey }));
+          addActiveItem(buildShownItemKey('char_field', { field: st.fieldKey }));
           if (st.fieldKey === 'firstMessage') addFullGreeting(-1);
         } else if (st?.targetKind === 'chat_note') {
           addFullField(AUTHOR_NOTE_FIELD);
-          addFullItem(buildShownItemKey('authorNote', {}));
+          addActiveItem(buildShownItemKey('authorNote', {}));
         } else if (st?.targetKind === 'char_alt_greeting' && Number.isInteger(st.greetingIndex)) {
           addFullGreeting(st.greetingIndex);
-          addFullItem(buildShownItemKey('greeting', { greetingIndex: st.greetingIndex }));
+          addActiveItem(buildShownItemKey('greeting', { greetingIndex: st.greetingIndex }));
         } else if (st?.targetKind === 'char_lorebook' && Number.isInteger(st.loreIndex)) {
-          addFullItem(buildShownItemKey('lorebook', { scope: 'character', loreIndex: st.loreIndex }));
+          addActiveItem(buildShownItemKey('lorebook', { scope: 'character', loreIndex: st.loreIndex }));
         } else if (st?.targetKind === 'chat_lorebook' && Number.isInteger(st.loreIndex)) {
-          addFullItem(buildShownItemKey('lorebook', { scope: 'chat', loreIndex: st.loreIndex }));
+          addActiveItem(buildShownItemKey('lorebook', { scope: 'chat', loreIndex: st.loreIndex }));
         } else if (st?.targetKind === 'module_lorebook' && Number.isInteger(st.loreIndex)) {
-          addFullItem(buildShownItemKey('lorebook', { scope: 'module', moduleIndex: st.moduleIndex, loreIndex: st.loreIndex }));
+          addActiveItem(buildShownItemKey('lorebook', { scope: 'module', moduleIndex: st.moduleIndex, loreIndex: st.loreIndex }));
         } else if (st?.targetKind === 'char_lua') {
-          addFullItem(buildShownItemKey('lua', { scope: 'character' }));
+          addActiveItem(buildShownItemKey('lua', { scope: 'character' }));
         } else if (st?.targetKind === 'module_lua') {
-          addFullItem(buildShownItemKey('lua', { scope: 'module', moduleIndex: st.moduleIndex }));
+          addActiveItem(buildShownItemKey('lua', { scope: 'module', moduleIndex: st.moduleIndex }));
         } else if (st?.targetKind === 'char_regex' && Number.isInteger(st.regexIndex)) {
-          addFullItem(buildShownItemKey('regex', { scope: 'character', regexIndex: st.regexIndex }));
+          addActiveItem(buildShownItemKey('regex', { scope: 'character', regexIndex: st.regexIndex }));
         } else if (st?.targetKind === 'module_regex' && Number.isInteger(st.regexIndex)) {
-          addFullItem(buildShownItemKey('regex', { scope: 'module', moduleIndex: st.moduleIndex, regexIndex: st.regexIndex }));
+          addActiveItem(buildShownItemKey('regex', { scope: 'module', moduleIndex: st.moduleIndex, regexIndex: st.regexIndex }));
         } else if (st?.targetKind === 'persona' && Number.isInteger(st.personaIndex)) {
-          addFullItem(buildShownItemKey('persona', { personaIndex: st.personaIndex }));
+          addActiveItem(buildShownItemKey('persona', { personaIndex: st.personaIndex }));
         }
       }
     }
     extra._activeUnlock = activeUnlock;
+    extra._unlockEvidence = unlockEvidence;
 
     if (
       this.settings.includeLoreSummary &&
@@ -35902,14 +36339,20 @@ class RisuHelperApp {
               om.expandedLoreTitle = snap.entry.comment || '';
               om.expandedLoreContent = rawLore.slice(0, effectiveInlineLimit);
               if (rawLore.length <= effectiveInlineLimit) {
-                addFullItem(buildShownItemKey('lorebook', { scope: 'module', moduleIndex: snap.target?.moduleIndex, loreIndex: snap.target.loreIndex }));
+                addFullItem(
+                  buildShownItemKey('lorebook', { scope: 'module', moduleIndex: snap.target?.moduleIndex, loreIndex: snap.target.loreIndex }),
+                  { text: rawLore, format: 'raw' }
+                );
               }
             } else if (probeKind === 'module_lua') {
               const rawLua = String(snap.content ?? '');
               om.luaCode = rawLua.slice(0, effectiveInlineLimit);
               om.hasOtherTriggers = Boolean(snap.hasOtherTriggers);
               if (rawLua.length <= effectiveInlineLimit) {
-                addFullItem(buildShownItemKey('lua', { scope: 'module', moduleIndex: snap.target?.moduleIndex }));
+                addFullItem(
+                  buildShownItemKey('lua', { scope: 'module', moduleIndex: snap.target?.moduleIndex }),
+                  { text: rawLua, format: 'raw' }
+                );
               }
             } else if (probeKind === 'module_regex') {
               if (Array.isArray(snap.regexList) && snap.regexList.length > 0) {
@@ -35924,7 +36367,10 @@ class RisuHelperApp {
                 om.expandedRegexIndex = snap.target.regexIndex;
                 om.expandedRegex = snap.entry;
                 if (String(snap.entry.out ?? '').length <= effectiveInlineLimit) {
-                  addFullItem(buildShownItemKey('regex', { scope: 'module', moduleIndex: snap.target?.moduleIndex, regexIndex: snap.target.regexIndex }));
+                  addFullItem(
+                    buildShownItemKey('regex', { scope: 'module', moduleIndex: snap.target?.moduleIndex, regexIndex: snap.target.regexIndex }),
+                    { text: String(snap.entry.out ?? ''), format: 'json' }
+                  );
                 }
               }
             }
@@ -35947,7 +36393,7 @@ class RisuHelperApp {
             const promptText = String(item.personaPrompt ?? '');
             const fitInline = promptText.length <= 300;
             if (fitInline) {
-              addFullItem(buildShownItemKey('persona', { personaIndex: i }));
+              addFullItem(buildShownItemKey('persona', { personaIndex: i }), { text: promptText, format: 'json' });
             }
             return {
               index: i,
@@ -36074,52 +36520,65 @@ class RisuHelperApp {
       maxHistoryTurns: this.settings.maxHistoryTurns,
     });
 
-    // Reconcile full-text overwrite-guard unlocks against the FINAL budget-enforced prompt text.
-    // If enforceRequestCharBudget truncated the system prompt, drop any full-text unlock whose
-    // verbatim content did not survive in the outgoing payload so full overwrite remains blocked.
+    // Reconcile full-text overwrite-guard unlocks against the FINAL outgoing prompt text.
+    // Merge mention evidence into unlockEvidence and verify every field/greeting/item/active target
+    // so full overwrite remains blocked whenever verbatim content did not survive assembly/budgeting.
     const finalOutgoingMessages = Array.isArray(assembled.messages) && assembled.messages.length > 0
       ? assembled.messages
       : directMessages;
-    const finalPromptText = finalOutgoingMessages
-      .filter(m => m && (m.role === 'system' || m.role === 'user'))
-      .map(m => String(m.content ?? ''))
-      .join('\n');
     const budgetTrimmedSystem = String(directMessages?.[0]?.content ?? '').includes('어시스턴트 요청 한도');
-
-    const verifiedFieldsFull = new Set(budgetTrimmedSystem ? [] : (extraContext.fieldsShownFull || []));
-    const verifiedGreetingsFull = new Set(budgetTrimmedSystem ? [] : (extraContext.greetingsShownFull || []));
-    const verifiedItemsFull = new Set(budgetTrimmedSystem ? [] : (extraContext.itemsShownFull || []));
+    const unlockEvidence = {
+      fields: { ...(extraContext._unlockEvidence?.fields || {}) },
+      greetings: { ...(extraContext._unlockEvidence?.greetings || {}) },
+      items: { ...(extraContext._unlockEvidence?.items || {}) },
+    };
+    const pushMentionEvidence = (bucket, key, spec) => {
+      const k = String(key);
+      unlockEvidence[bucket][k] = [...(unlockEvidence[bucket][k] || []), spec];
+    };
+    const candidateFields = [...(extraContext.fieldsShownFull || [])];
+    const candidateGreetings = [...(extraContext.greetingsShownFull || [])];
+    const candidateItems = [...(extraContext.itemsShownFull || [])];
 
     for (const mention of atResolved.mentions || []) {
       if (!mention || mention.truncated || !mention._unlock) continue;
-      const headerMarker = String(mention.label || mention.token || '');
-      const contentText = String(mention.content ?? '');
-      const survived = (!headerMarker || finalPromptText.includes(headerMarker))
-        && (!contentText || finalPromptText.includes(contentText));
-      if (!survived) continue;
-      if (mention._unlock.field) verifiedFieldsFull.add(mention._unlock.field);
-      if (Number.isInteger(mention._unlock.greetingIndex)) verifiedGreetingsFull.add(mention._unlock.greetingIndex);
-      if (mention._unlock.itemKey) verifiedItemsFull.add(mention._unlock.itemKey);
+      const spec = {
+        text: String(mention.content ?? ''),
+        format: 'raw',
+        marker: String(mention.label || mention.token || ''),
+      };
+      if (mention._unlock.field) {
+        if (!candidateFields.includes(mention._unlock.field)) candidateFields.push(mention._unlock.field);
+        pushMentionEvidence('fields', mention._unlock.field, spec);
+      }
+      if (Number.isInteger(mention._unlock.greetingIndex)) {
+        if (!candidateGreetings.includes(mention._unlock.greetingIndex)) candidateGreetings.push(mention._unlock.greetingIndex);
+        pushMentionEvidence('greetings', mention._unlock.greetingIndex, spec);
+      }
+      if (mention._unlock.itemKey) {
+        if (!candidateItems.includes(mention._unlock.itemKey)) candidateItems.push(mention._unlock.itemKey);
+        pushMentionEvidence('items', mention._unlock.itemKey, spec);
+      }
     }
 
     const activeUnlock = extraContext._activeUnlock || { fields: [], greetings: [], items: [] };
-    let contentTruncated = Boolean(extraContext.contentTruncated);
-    const snapText = String(snap?.content ?? '');
-    const snapSearchHaystack = assembled.mode === 'preset'
-      ? finalPromptText
-      : String(finalOutgoingMessages?.[0]?.content ?? '');
-    if (snap?.ok && snapText && !snapSearchHaystack.includes(snapText)) {
-      contentTruncated = true;
-      for (const f of activeUnlock.fields || []) verifiedFieldsFull.delete(f);
-      for (const g of activeUnlock.greetings || []) verifiedGreetingsFull.delete(g);
-      for (const it of activeUnlock.items || []) verifiedItemsFull.delete(it);
-    }
+    const reconciled = reconcileFullTextUnlocks(finalOutgoingMessages, {
+      fieldsShownFull: candidateFields,
+      greetingsShownFull: candidateGreetings,
+      itemsShownFull: candidateItems,
+      unlockEvidence,
+      activeSnapshotText: snap?.ok ? String(snap.content ?? '') : '',
+      activeUnlock,
+      contentTruncated: Boolean(extraContext.contentTruncated),
+      dropUnverified: budgetTrimmedSystem,
+    });
 
-    assembled.greetingsShownFull = [...verifiedGreetingsFull];
-    assembled.fieldsShownFull = [...verifiedFieldsFull];
-    assembled.itemsShownFull = [...verifiedItemsFull];
-    assembled.contentTruncated = contentTruncated;
+    assembled.greetingsShownFull = reconciled.greetingsShownFull;
+    assembled.fieldsShownFull = reconciled.fieldsShownFull;
+    assembled.itemsShownFull = reconciled.itemsShownFull;
+    assembled.contentTruncated = reconciled.contentTruncated;
     assembled._activeUnlock = activeUnlock;
+    assembled._unlockEvidence = unlockEvidence;
     assembled.initialSkillIds = initialSkillIds;
     return assembled;
   }
@@ -36352,6 +36811,13 @@ class RisuHelperApp {
       if (!requestBinding) {
         requestBinding = activeIdentity;
       } else if (activeIdentity && !requestBinding.crossCharacter && !requestBinding.crossChat) {
+        if (!requestBinding.charId && activeIdentity.charId) requestBinding.charId = activeIdentity.charId;
+        if (requestBinding.charName === undefined && activeIdentity.charName !== undefined) {
+          requestBinding.charName = activeIdentity.charName;
+        }
+        if (!Number.isInteger(requestBinding.charIndex) && Number.isInteger(activeIdentity.charIndex)) {
+          requestBinding.charIndex = activeIdentity.charIndex;
+        }
         if (!requestBinding.chatId && activeIdentity.chatId) requestBinding.chatId = activeIdentity.chatId;
         if (!Number.isInteger(requestBinding.chatIndex) && Number.isInteger(activeIdentity.chatIndex)) {
           requestBinding.chatIndex = activeIdentity.chatIndex;
@@ -36516,6 +36982,7 @@ class RisuHelperApp {
         job,
         pinnedCtx,
         currentSourceExcerpt: targetSnapshot?.content || '',
+        unlockEvidence: assembled._unlockEvidence || null,
         maxCalls,
         maxRequestChars: this.settings.maxRequestChars,
         initialLoadedSkillIds: assembled.initialSkillIds || [],
@@ -36926,9 +37393,24 @@ class RisuHelperApp {
           ? JSON.parse(JSON.stringify(this.activeSnapshot))
           : await this.adapter.readTargetSnapshot(ctx);
       }
-      const effectiveBinding = savedBinding
-        || (targetSnapshot?.hostBinding ? JSON.parse(JSON.stringify(targetSnapshot.hostBinding)) : null)
-        || await this.adapter.captureActiveRequestBinding();
+      let effectiveBinding = savedBinding
+        || (targetSnapshot?.hostBinding ? JSON.parse(JSON.stringify(targetSnapshot.hostBinding)) : null);
+      const contActiveIdentity = await this.adapter.captureActiveRequestBinding();
+      if (!effectiveBinding) {
+        effectiveBinding = contActiveIdentity;
+      } else if (contActiveIdentity && !effectiveBinding.crossCharacter && !effectiveBinding.crossChat) {
+        if (!effectiveBinding.charId && contActiveIdentity.charId) effectiveBinding.charId = contActiveIdentity.charId;
+        if (effectiveBinding.charName === undefined && contActiveIdentity.charName !== undefined) {
+          effectiveBinding.charName = contActiveIdentity.charName;
+        }
+        if (!Number.isInteger(effectiveBinding.charIndex) && Number.isInteger(contActiveIdentity.charIndex)) {
+          effectiveBinding.charIndex = contActiveIdentity.charIndex;
+        }
+        if (!effectiveBinding.chatId && contActiveIdentity.chatId) effectiveBinding.chatId = contActiveIdentity.chatId;
+        if (!Number.isInteger(effectiveBinding.chatIndex) && Number.isInteger(contActiveIdentity.chatIndex)) {
+          effectiveBinding.chatIndex = contActiveIdentity.chatIndex;
+        }
+      }
       const budget = Math.max(Number(this.settings.maxRequestChars) || DEFAULT_MAX_REQUEST_CHARS, 48000);
       const tailBudget = Math.min(24000, Math.floor(budget * 0.35));
       const assistantTail = baseRaw.length > tailBudget
@@ -36995,26 +37477,21 @@ class RisuHelperApp {
       const combinedRaw = baseRaw + addStr;
       const parsed = parseAssistantReply(combinedRaw);
       const pinnedCtx = JSON.parse(JSON.stringify(targetSnapshot?.target ? { ...ctx, ...targetSnapshot.target } : ctx));
-      pinnedCtx.greetingsShownFull = [...(assembled.greetingsShownFull || [])];
-      pinnedCtx.fieldsShownFull = [...(assembled.fieldsShownFull || [])];
-      pinnedCtx.itemsShownFull = [...(assembled.itemsShownFull || [])];
-      pinnedCtx.contentTruncated = Boolean(assembled.contentTruncated);
+      const contReconciled = reconcileFullTextUnlocks(contMessages, {
+        fieldsShownFull: assembled.fieldsShownFull || [],
+        greetingsShownFull: assembled.greetingsShownFull || [],
+        itemsShownFull: assembled.itemsShownFull || [],
+        unlockEvidence: assembled._unlockEvidence || null,
+        activeSnapshotText: targetSnapshot?.ok ? String(targetSnapshot.content ?? '') : '',
+        activeUnlock: assembled._activeUnlock || null,
+        contentTruncated: Boolean(assembled.contentTruncated),
+        dropUnverified: contTrimmed,
+      });
+      pinnedCtx.greetingsShownFull = contReconciled.greetingsShownFull;
+      pinnedCtx.fieldsShownFull = contReconciled.fieldsShownFull;
+      pinnedCtx.itemsShownFull = contReconciled.itemsShownFull;
+      pinnedCtx.contentTruncated = contReconciled.contentTruncated;
       pinnedCtx._activeUnlock = assembled._activeUnlock || { fields: [], greetings: [], items: [] };
-      const contSnapText = String(targetSnapshot?.content ?? '');
-      if (contTrimmed && contSnapText) {
-        const survivedCont = contMessages.some(
-          m => m && (m.role === 'system' || m.role === 'user') && String(m.content ?? '').includes(contSnapText)
-        );
-        if (!survivedCont) {
-          pinnedCtx.contentTruncated = true;
-          const unlock = pinnedCtx._activeUnlock;
-          if (unlock) {
-            pinnedCtx.fieldsShownFull = pinnedCtx.fieldsShownFull.filter(f => !(unlock.fields || []).includes(f));
-            pinnedCtx.greetingsShownFull = pinnedCtx.greetingsShownFull.filter(g => !(unlock.greetings || []).includes(g));
-            pinnedCtx.itemsShownFull = pinnedCtx.itemsShownFull.filter(it => !(unlock.items || []).includes(it));
-          }
-        }
-      }
       if (effectiveBinding) {
         pinnedCtx.requestBinding = JSON.parse(JSON.stringify(effectiveBinding));
       }

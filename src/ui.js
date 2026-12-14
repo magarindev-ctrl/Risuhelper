@@ -31,7 +31,7 @@ import {
   MIN_DOCK_VIEWPORT_PX,
 } from './focus-detector.js';
 import { HostAdapter, resolveModuleIndex, summarizeLoreList, buildShownItemKey } from './host-adapter.js';
-import { callRisuModel, buildConversationMessages, parseAssistantReply, findUnknownProposalKeys, DELETE_ACTIONS, requiresConfirmation } from './llm.js';
+import { callRisuModel, buildConversationMessages, reconcileFullTextUnlocks, parseAssistantReply, findUnknownProposalKeys, DELETE_ACTIONS, requiresConfirmation } from './llm.js';
 import {
   DEFAULT_AGENT_CALLS,
   runAgentLoop,
@@ -2168,6 +2168,13 @@ class RisuHelperApp {
     }
     // First messages & character fields: full text when the request mentions them (or on the
     // chat/greeting screen for first messages), otherwise short previews when char summary is on.
+    const unlockEvidence = { fields: {}, greetings: {}, items: {} };
+    const recordEvidence = (bucket, key, spec) => {
+      if (key === undefined || key === null || key === '') return;
+      const k = String(key);
+      if (!unlockEvidence[bucket][k]) unlockEvidence[bucket][k] = [];
+      unlockEvidence[bucket][k].push(spec);
+    };
     const recentSkillIds = extractRecentAssistantSkillIds(historyMessages);
     const wantGreetingText = wantsGreetingText(ctx, userInput);
     const wantFields = mentionedFields(userInput);
@@ -2203,6 +2210,9 @@ class RisuHelperApp {
             const plan = planGreetingContext(char, await getActiveChat(), { includeFullText: wantGreetingText });
             extra.greetings = { activeIndex: plan.activeIndex, greetings: plan.greetings };
             extra.greetingsShownFull = plan.shownFull;
+            for (const g of plan.greetings || []) {
+              if (!g.truncated) recordEvidence('greetings', g.index, { text: g.text, format: 'json' });
+            }
           }
           if (this.settings.includeCharSummary || wantFields.length > 0) {
             // Character text fields + author note: previews, and the full text of whichever
@@ -2213,6 +2223,9 @@ class RisuHelperApp {
             });
             if (fieldPlan.fields.length > 0) extra.fields = fieldPlan.fields;
             extra.fieldsShownFull = fieldPlan.shownFull;
+            for (const f of fieldPlan.fields || []) {
+              if (!f.truncated) recordEvidence('fields', f.field, { text: f.text, format: 'json' });
+            }
           }
           if (this.settings.includeCharSummary || wantChatVars) {
             const chat = await getActiveChat();
@@ -2262,9 +2275,10 @@ class RisuHelperApp {
     extra.itemsShownFull = [];
     extra.contentTruncated = false;
     const activeUnlock = { fields: [], greetings: [], items: [] };
-    const addFullItem = (key) => {
+    const addFullItem = (key, spec = null, { fromActiveSnapshot = false } = {}) => {
       if (key && !extra.itemsShownFull.includes(key)) extra.itemsShownFull.push(key);
-      if (key && !activeUnlock.items.includes(key)) activeUnlock.items.push(key);
+      if (fromActiveSnapshot && key && !activeUnlock.items.includes(key)) activeUnlock.items.push(key);
+      if (key && spec) recordEvidence('items', key, fromActiveSnapshot ? { ...spec, fromActiveSnapshot: true } : spec);
     };
     const toolsEnabledNow = this.getEffectiveMaxCalls() > 1;
     const effectiveInlineLimit = toolsEnabledNow
@@ -2277,46 +2291,51 @@ class RisuHelperApp {
         extra.contentTruncated = true;
       } else {
         const st = snap.target;
+        const activeSnapSpec = { text: snapText, format: 'raw', fromActiveSnapshot: true };
         const addFullField = (field) => {
           if (!Array.isArray(extra.fieldsShownFull)) extra.fieldsShownFull = [];
           if (!extra.fieldsShownFull.includes(field)) extra.fieldsShownFull.push(field);
           if (field && !activeUnlock.fields.includes(field)) activeUnlock.fields.push(field);
+          if (field) recordEvidence('fields', field, activeSnapSpec);
         };
         const addFullGreeting = (idx) => {
           if (!Array.isArray(extra.greetingsShownFull)) extra.greetingsShownFull = [];
           if (!extra.greetingsShownFull.includes(idx)) extra.greetingsShownFull.push(idx);
           if (Number.isInteger(idx) && !activeUnlock.greetings.includes(idx)) activeUnlock.greetings.push(idx);
+          if (Number.isInteger(idx)) recordEvidence('greetings', idx, activeSnapSpec);
         };
+        const addActiveItem = (key) => addFullItem(key, activeSnapSpec, { fromActiveSnapshot: true });
         if (st?.targetKind === 'char_field' && st.fieldKey) {
           addFullField(st.fieldKey);
-          addFullItem(buildShownItemKey('char_field', { field: st.fieldKey }));
+          addActiveItem(buildShownItemKey('char_field', { field: st.fieldKey }));
           if (st.fieldKey === 'firstMessage') addFullGreeting(-1);
         } else if (st?.targetKind === 'chat_note') {
           addFullField(AUTHOR_NOTE_FIELD);
-          addFullItem(buildShownItemKey('authorNote', {}));
+          addActiveItem(buildShownItemKey('authorNote', {}));
         } else if (st?.targetKind === 'char_alt_greeting' && Number.isInteger(st.greetingIndex)) {
           addFullGreeting(st.greetingIndex);
-          addFullItem(buildShownItemKey('greeting', { greetingIndex: st.greetingIndex }));
+          addActiveItem(buildShownItemKey('greeting', { greetingIndex: st.greetingIndex }));
         } else if (st?.targetKind === 'char_lorebook' && Number.isInteger(st.loreIndex)) {
-          addFullItem(buildShownItemKey('lorebook', { scope: 'character', loreIndex: st.loreIndex }));
+          addActiveItem(buildShownItemKey('lorebook', { scope: 'character', loreIndex: st.loreIndex }));
         } else if (st?.targetKind === 'chat_lorebook' && Number.isInteger(st.loreIndex)) {
-          addFullItem(buildShownItemKey('lorebook', { scope: 'chat', loreIndex: st.loreIndex }));
+          addActiveItem(buildShownItemKey('lorebook', { scope: 'chat', loreIndex: st.loreIndex }));
         } else if (st?.targetKind === 'module_lorebook' && Number.isInteger(st.loreIndex)) {
-          addFullItem(buildShownItemKey('lorebook', { scope: 'module', moduleIndex: st.moduleIndex, loreIndex: st.loreIndex }));
+          addActiveItem(buildShownItemKey('lorebook', { scope: 'module', moduleIndex: st.moduleIndex, loreIndex: st.loreIndex }));
         } else if (st?.targetKind === 'char_lua') {
-          addFullItem(buildShownItemKey('lua', { scope: 'character' }));
+          addActiveItem(buildShownItemKey('lua', { scope: 'character' }));
         } else if (st?.targetKind === 'module_lua') {
-          addFullItem(buildShownItemKey('lua', { scope: 'module', moduleIndex: st.moduleIndex }));
+          addActiveItem(buildShownItemKey('lua', { scope: 'module', moduleIndex: st.moduleIndex }));
         } else if (st?.targetKind === 'char_regex' && Number.isInteger(st.regexIndex)) {
-          addFullItem(buildShownItemKey('regex', { scope: 'character', regexIndex: st.regexIndex }));
+          addActiveItem(buildShownItemKey('regex', { scope: 'character', regexIndex: st.regexIndex }));
         } else if (st?.targetKind === 'module_regex' && Number.isInteger(st.regexIndex)) {
-          addFullItem(buildShownItemKey('regex', { scope: 'module', moduleIndex: st.moduleIndex, regexIndex: st.regexIndex }));
+          addActiveItem(buildShownItemKey('regex', { scope: 'module', moduleIndex: st.moduleIndex, regexIndex: st.regexIndex }));
         } else if (st?.targetKind === 'persona' && Number.isInteger(st.personaIndex)) {
-          addFullItem(buildShownItemKey('persona', { personaIndex: st.personaIndex }));
+          addActiveItem(buildShownItemKey('persona', { personaIndex: st.personaIndex }));
         }
       }
     }
     extra._activeUnlock = activeUnlock;
+    extra._unlockEvidence = unlockEvidence;
 
     if (
       this.settings.includeLoreSummary &&
@@ -2394,14 +2413,20 @@ class RisuHelperApp {
               om.expandedLoreTitle = snap.entry.comment || '';
               om.expandedLoreContent = rawLore.slice(0, effectiveInlineLimit);
               if (rawLore.length <= effectiveInlineLimit) {
-                addFullItem(buildShownItemKey('lorebook', { scope: 'module', moduleIndex: snap.target?.moduleIndex, loreIndex: snap.target.loreIndex }));
+                addFullItem(
+                  buildShownItemKey('lorebook', { scope: 'module', moduleIndex: snap.target?.moduleIndex, loreIndex: snap.target.loreIndex }),
+                  { text: rawLore, format: 'raw' }
+                );
               }
             } else if (probeKind === 'module_lua') {
               const rawLua = String(snap.content ?? '');
               om.luaCode = rawLua.slice(0, effectiveInlineLimit);
               om.hasOtherTriggers = Boolean(snap.hasOtherTriggers);
               if (rawLua.length <= effectiveInlineLimit) {
-                addFullItem(buildShownItemKey('lua', { scope: 'module', moduleIndex: snap.target?.moduleIndex }));
+                addFullItem(
+                  buildShownItemKey('lua', { scope: 'module', moduleIndex: snap.target?.moduleIndex }),
+                  { text: rawLua, format: 'raw' }
+                );
               }
             } else if (probeKind === 'module_regex') {
               if (Array.isArray(snap.regexList) && snap.regexList.length > 0) {
@@ -2416,7 +2441,10 @@ class RisuHelperApp {
                 om.expandedRegexIndex = snap.target.regexIndex;
                 om.expandedRegex = snap.entry;
                 if (String(snap.entry.out ?? '').length <= effectiveInlineLimit) {
-                  addFullItem(buildShownItemKey('regex', { scope: 'module', moduleIndex: snap.target?.moduleIndex, regexIndex: snap.target.regexIndex }));
+                  addFullItem(
+                    buildShownItemKey('regex', { scope: 'module', moduleIndex: snap.target?.moduleIndex, regexIndex: snap.target.regexIndex }),
+                    { text: String(snap.entry.out ?? ''), format: 'json' }
+                  );
                 }
               }
             }
@@ -2439,7 +2467,7 @@ class RisuHelperApp {
             const promptText = String(item.personaPrompt ?? '');
             const fitInline = promptText.length <= 300;
             if (fitInline) {
-              addFullItem(buildShownItemKey('persona', { personaIndex: i }));
+              addFullItem(buildShownItemKey('persona', { personaIndex: i }), { text: promptText, format: 'json' });
             }
             return {
               index: i,
@@ -2566,52 +2594,65 @@ class RisuHelperApp {
       maxHistoryTurns: this.settings.maxHistoryTurns,
     });
 
-    // Reconcile full-text overwrite-guard unlocks against the FINAL budget-enforced prompt text.
-    // If enforceRequestCharBudget truncated the system prompt, drop any full-text unlock whose
-    // verbatim content did not survive in the outgoing payload so full overwrite remains blocked.
+    // Reconcile full-text overwrite-guard unlocks against the FINAL outgoing prompt text.
+    // Merge mention evidence into unlockEvidence and verify every field/greeting/item/active target
+    // so full overwrite remains blocked whenever verbatim content did not survive assembly/budgeting.
     const finalOutgoingMessages = Array.isArray(assembled.messages) && assembled.messages.length > 0
       ? assembled.messages
       : directMessages;
-    const finalPromptText = finalOutgoingMessages
-      .filter(m => m && (m.role === 'system' || m.role === 'user'))
-      .map(m => String(m.content ?? ''))
-      .join('\n');
     const budgetTrimmedSystem = String(directMessages?.[0]?.content ?? '').includes('어시스턴트 요청 한도');
-
-    const verifiedFieldsFull = new Set(budgetTrimmedSystem ? [] : (extraContext.fieldsShownFull || []));
-    const verifiedGreetingsFull = new Set(budgetTrimmedSystem ? [] : (extraContext.greetingsShownFull || []));
-    const verifiedItemsFull = new Set(budgetTrimmedSystem ? [] : (extraContext.itemsShownFull || []));
+    const unlockEvidence = {
+      fields: { ...(extraContext._unlockEvidence?.fields || {}) },
+      greetings: { ...(extraContext._unlockEvidence?.greetings || {}) },
+      items: { ...(extraContext._unlockEvidence?.items || {}) },
+    };
+    const pushMentionEvidence = (bucket, key, spec) => {
+      const k = String(key);
+      unlockEvidence[bucket][k] = [...(unlockEvidence[bucket][k] || []), spec];
+    };
+    const candidateFields = [...(extraContext.fieldsShownFull || [])];
+    const candidateGreetings = [...(extraContext.greetingsShownFull || [])];
+    const candidateItems = [...(extraContext.itemsShownFull || [])];
 
     for (const mention of atResolved.mentions || []) {
       if (!mention || mention.truncated || !mention._unlock) continue;
-      const headerMarker = String(mention.label || mention.token || '');
-      const contentText = String(mention.content ?? '');
-      const survived = (!headerMarker || finalPromptText.includes(headerMarker))
-        && (!contentText || finalPromptText.includes(contentText));
-      if (!survived) continue;
-      if (mention._unlock.field) verifiedFieldsFull.add(mention._unlock.field);
-      if (Number.isInteger(mention._unlock.greetingIndex)) verifiedGreetingsFull.add(mention._unlock.greetingIndex);
-      if (mention._unlock.itemKey) verifiedItemsFull.add(mention._unlock.itemKey);
+      const spec = {
+        text: String(mention.content ?? ''),
+        format: 'raw',
+        marker: String(mention.label || mention.token || ''),
+      };
+      if (mention._unlock.field) {
+        if (!candidateFields.includes(mention._unlock.field)) candidateFields.push(mention._unlock.field);
+        pushMentionEvidence('fields', mention._unlock.field, spec);
+      }
+      if (Number.isInteger(mention._unlock.greetingIndex)) {
+        if (!candidateGreetings.includes(mention._unlock.greetingIndex)) candidateGreetings.push(mention._unlock.greetingIndex);
+        pushMentionEvidence('greetings', mention._unlock.greetingIndex, spec);
+      }
+      if (mention._unlock.itemKey) {
+        if (!candidateItems.includes(mention._unlock.itemKey)) candidateItems.push(mention._unlock.itemKey);
+        pushMentionEvidence('items', mention._unlock.itemKey, spec);
+      }
     }
 
     const activeUnlock = extraContext._activeUnlock || { fields: [], greetings: [], items: [] };
-    let contentTruncated = Boolean(extraContext.contentTruncated);
-    const snapText = String(snap?.content ?? '');
-    const snapSearchHaystack = assembled.mode === 'preset'
-      ? finalPromptText
-      : String(finalOutgoingMessages?.[0]?.content ?? '');
-    if (snap?.ok && snapText && !snapSearchHaystack.includes(snapText)) {
-      contentTruncated = true;
-      for (const f of activeUnlock.fields || []) verifiedFieldsFull.delete(f);
-      for (const g of activeUnlock.greetings || []) verifiedGreetingsFull.delete(g);
-      for (const it of activeUnlock.items || []) verifiedItemsFull.delete(it);
-    }
+    const reconciled = reconcileFullTextUnlocks(finalOutgoingMessages, {
+      fieldsShownFull: candidateFields,
+      greetingsShownFull: candidateGreetings,
+      itemsShownFull: candidateItems,
+      unlockEvidence,
+      activeSnapshotText: snap?.ok ? String(snap.content ?? '') : '',
+      activeUnlock,
+      contentTruncated: Boolean(extraContext.contentTruncated),
+      dropUnverified: budgetTrimmedSystem,
+    });
 
-    assembled.greetingsShownFull = [...verifiedGreetingsFull];
-    assembled.fieldsShownFull = [...verifiedFieldsFull];
-    assembled.itemsShownFull = [...verifiedItemsFull];
-    assembled.contentTruncated = contentTruncated;
+    assembled.greetingsShownFull = reconciled.greetingsShownFull;
+    assembled.fieldsShownFull = reconciled.fieldsShownFull;
+    assembled.itemsShownFull = reconciled.itemsShownFull;
+    assembled.contentTruncated = reconciled.contentTruncated;
     assembled._activeUnlock = activeUnlock;
+    assembled._unlockEvidence = unlockEvidence;
     assembled.initialSkillIds = initialSkillIds;
     return assembled;
   }
@@ -2844,6 +2885,13 @@ class RisuHelperApp {
       if (!requestBinding) {
         requestBinding = activeIdentity;
       } else if (activeIdentity && !requestBinding.crossCharacter && !requestBinding.crossChat) {
+        if (!requestBinding.charId && activeIdentity.charId) requestBinding.charId = activeIdentity.charId;
+        if (requestBinding.charName === undefined && activeIdentity.charName !== undefined) {
+          requestBinding.charName = activeIdentity.charName;
+        }
+        if (!Number.isInteger(requestBinding.charIndex) && Number.isInteger(activeIdentity.charIndex)) {
+          requestBinding.charIndex = activeIdentity.charIndex;
+        }
         if (!requestBinding.chatId && activeIdentity.chatId) requestBinding.chatId = activeIdentity.chatId;
         if (!Number.isInteger(requestBinding.chatIndex) && Number.isInteger(activeIdentity.chatIndex)) {
           requestBinding.chatIndex = activeIdentity.chatIndex;
@@ -3008,6 +3056,7 @@ class RisuHelperApp {
         job,
         pinnedCtx,
         currentSourceExcerpt: targetSnapshot?.content || '',
+        unlockEvidence: assembled._unlockEvidence || null,
         maxCalls,
         maxRequestChars: this.settings.maxRequestChars,
         initialLoadedSkillIds: assembled.initialSkillIds || [],
@@ -3418,9 +3467,24 @@ class RisuHelperApp {
           ? JSON.parse(JSON.stringify(this.activeSnapshot))
           : await this.adapter.readTargetSnapshot(ctx);
       }
-      const effectiveBinding = savedBinding
-        || (targetSnapshot?.hostBinding ? JSON.parse(JSON.stringify(targetSnapshot.hostBinding)) : null)
-        || await this.adapter.captureActiveRequestBinding();
+      let effectiveBinding = savedBinding
+        || (targetSnapshot?.hostBinding ? JSON.parse(JSON.stringify(targetSnapshot.hostBinding)) : null);
+      const contActiveIdentity = await this.adapter.captureActiveRequestBinding();
+      if (!effectiveBinding) {
+        effectiveBinding = contActiveIdentity;
+      } else if (contActiveIdentity && !effectiveBinding.crossCharacter && !effectiveBinding.crossChat) {
+        if (!effectiveBinding.charId && contActiveIdentity.charId) effectiveBinding.charId = contActiveIdentity.charId;
+        if (effectiveBinding.charName === undefined && contActiveIdentity.charName !== undefined) {
+          effectiveBinding.charName = contActiveIdentity.charName;
+        }
+        if (!Number.isInteger(effectiveBinding.charIndex) && Number.isInteger(contActiveIdentity.charIndex)) {
+          effectiveBinding.charIndex = contActiveIdentity.charIndex;
+        }
+        if (!effectiveBinding.chatId && contActiveIdentity.chatId) effectiveBinding.chatId = contActiveIdentity.chatId;
+        if (!Number.isInteger(effectiveBinding.chatIndex) && Number.isInteger(contActiveIdentity.chatIndex)) {
+          effectiveBinding.chatIndex = contActiveIdentity.chatIndex;
+        }
+      }
       const budget = Math.max(Number(this.settings.maxRequestChars) || DEFAULT_MAX_REQUEST_CHARS, 48000);
       const tailBudget = Math.min(24000, Math.floor(budget * 0.35));
       const assistantTail = baseRaw.length > tailBudget
@@ -3487,26 +3551,21 @@ class RisuHelperApp {
       const combinedRaw = baseRaw + addStr;
       const parsed = parseAssistantReply(combinedRaw);
       const pinnedCtx = JSON.parse(JSON.stringify(targetSnapshot?.target ? { ...ctx, ...targetSnapshot.target } : ctx));
-      pinnedCtx.greetingsShownFull = [...(assembled.greetingsShownFull || [])];
-      pinnedCtx.fieldsShownFull = [...(assembled.fieldsShownFull || [])];
-      pinnedCtx.itemsShownFull = [...(assembled.itemsShownFull || [])];
-      pinnedCtx.contentTruncated = Boolean(assembled.contentTruncated);
+      const contReconciled = reconcileFullTextUnlocks(contMessages, {
+        fieldsShownFull: assembled.fieldsShownFull || [],
+        greetingsShownFull: assembled.greetingsShownFull || [],
+        itemsShownFull: assembled.itemsShownFull || [],
+        unlockEvidence: assembled._unlockEvidence || null,
+        activeSnapshotText: targetSnapshot?.ok ? String(targetSnapshot.content ?? '') : '',
+        activeUnlock: assembled._activeUnlock || null,
+        contentTruncated: Boolean(assembled.contentTruncated),
+        dropUnverified: contTrimmed,
+      });
+      pinnedCtx.greetingsShownFull = contReconciled.greetingsShownFull;
+      pinnedCtx.fieldsShownFull = contReconciled.fieldsShownFull;
+      pinnedCtx.itemsShownFull = contReconciled.itemsShownFull;
+      pinnedCtx.contentTruncated = contReconciled.contentTruncated;
       pinnedCtx._activeUnlock = assembled._activeUnlock || { fields: [], greetings: [], items: [] };
-      const contSnapText = String(targetSnapshot?.content ?? '');
-      if (contTrimmed && contSnapText) {
-        const survivedCont = contMessages.some(
-          m => m && (m.role === 'system' || m.role === 'user') && String(m.content ?? '').includes(contSnapText)
-        );
-        if (!survivedCont) {
-          pinnedCtx.contentTruncated = true;
-          const unlock = pinnedCtx._activeUnlock;
-          if (unlock) {
-            pinnedCtx.fieldsShownFull = pinnedCtx.fieldsShownFull.filter(f => !(unlock.fields || []).includes(f));
-            pinnedCtx.greetingsShownFull = pinnedCtx.greetingsShownFull.filter(g => !(unlock.greetings || []).includes(g));
-            pinnedCtx.itemsShownFull = pinnedCtx.itemsShownFull.filter(it => !(unlock.items || []).includes(it));
-          }
-        }
-      }
       if (effectiveBinding) {
         pinnedCtx.requestBinding = JSON.parse(JSON.stringify(effectiveBinding));
       }

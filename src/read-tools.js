@@ -2706,6 +2706,7 @@ const GLOBAL_INDEPENDENT_READ_TOOLS = new Set([
 function hasExplicitIndexArg(args, ...keys) {
   for (const k of keys) {
     const v = args?.[k];
+    if (v === 'current') continue;
     if (Number.isInteger(v) && v >= 0) return true;
   }
   return false;
@@ -2725,30 +2726,49 @@ function inferReadToolBindingScope(toolCalls, requestBinding = null) {
     const name = String(call.tool || call.name || '');
     if (GLOBAL_INDEPENDENT_READ_TOOLS.has(name)) continue;
     const args = call.args && typeof call.args === 'object' ? call.args : call;
-    const explicitChar = hasExplicitIndexArg(args, 'targetCharIndex', 'charIndex');
+    const explicitChar = hasExplicitIndexArg(args, 'targetCharIndex', 'charIndex', 'sourceCharIndex');
     if (explicitChar) continue;
 
-    const explicitChat = hasExplicitIndexArg(args, 'targetChatIndex', 'chatIndex');
-    const scope = String(args.scope || '');
-    const kind = String(args.kind || '');
+    const explicitChat = hasExplicitIndexArg(args, 'targetChatIndex', 'chatIndex', 'sourceChatIndex');
+    const scope = String(args.scope || '').trim().toLowerCase();
+    const rawKind = String(args.kind || '').trim();
+    let kind = name === 'read_item'
+      ? (READ_ITEM_KIND_ALIASES[rawKind.toLowerCase()] || rawKind)
+      : rawKind;
+    if (name === 'read_item' && kind === 'char_field' && String(args.field || 'desc') === AUTHOR_NOTE_FIELD) {
+      kind = 'authorNote';
+    }
 
     if (scope === 'module' || scope === 'persona' || scope === 'config') continue;
-    if (name === 'list_items' && (kind === 'character' || kind === 'persona' || kind === 'module' || kind === 'config')) continue;
-    if (name === 'read_item' && (kind === 'persona' || kind === 'module' || kind === 'module_lorebook' || kind === 'module_lua' || kind === 'module_regex' || kind === 'config')) continue;
+    if (name === 'list_items' && (kind === 'character' || kind === 'persona' || kind === 'module' || kind === 'config' || kind === 'extensions')) continue;
+    if (name === 'read_item' && (
+      kind === 'persona' ||
+      kind === 'module' ||
+      kind === 'module_lorebook' ||
+      kind === 'module_lua' ||
+      kind === 'module_regex' ||
+      kind === 'config' ||
+      kind === 'theme' ||
+      kind === 'extensions' ||
+      kind === 'attachment'
+    )) continue;
 
     const isChatTool =
       name === 'active_lorebook' ||
       name === 'read_chat' ||
       name === 'read_vars' ||
+      (name === 'test_regex_cbs' && (!args.text && args.sampleFromChat !== false)) ||
       (name === 'read_item' && (
         kind === 'authorNote' ||
         kind === 'chat_note' ||
+        kind === 'memory' ||
         kind === 'chat_lorebook' ||
         kind === 'chat_message' ||
         scope === 'chat'
       )) ||
       (name === 'list_items' && kind === 'lorebook' && scope === 'chat') ||
-      (name === 'search_workspace' && scope === 'chat');
+      (name === 'search_workspace' && (!scope || scope === 'all' || scope === 'chat' || scope === 'lorebook' || scope === 'fields')) ||
+      (name === 'audit_workspace' && (!scope || scope === 'all' || scope === 'chat'));
 
     if (isChatTool) {
       if (explicitChat) {

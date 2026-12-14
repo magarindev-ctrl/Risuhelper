@@ -13,6 +13,7 @@ import {
   buildToolResultsFollowUpMessage,
   buildAutoRepairFollowUpMessage,
   enforceRequestCharBudget,
+  reconcileFullTextUnlocks,
 } from './llm.js';
 import {
   executeReadToolBatch,
@@ -157,6 +158,7 @@ async function runAgentLoop({
   job = null,
   pinnedCtx = null,
   currentSourceExcerpt = '',
+  unlockEvidence = null,
   maxCalls = DEFAULT_AGENT_CALLS,
   maxRequestChars = DEFAULT_MAX_REQUEST_CHARS,
   initialLoadedSkillIds = [],
@@ -231,23 +233,27 @@ async function runAgentLoop({
     currentMessages = budgeted.messages;
     if (budgeted.trimmed) {
       budgetTrimmedNotes = budgeted.trimmedNotes;
-      if (typeof currentSourceExcerpt === 'string' && currentSourceExcerpt.length > 0 && livePinnedCtx) {
-        const excerptVisible = currentMessages.some(
-          m => m && (m.role === 'system' || m.role === 'user') && String(m.content ?? '').includes(currentSourceExcerpt)
-        );
-        if (!excerptVisible) {
-          livePinnedCtx.contentTruncated = true;
-          const unlock = livePinnedCtx._activeUnlock;
-          if (unlock) {
-            for (const f of unlock.fields || []) fieldsShownFull.delete(f);
-            for (const g of unlock.greetings || []) greetingsShownFull.delete(g);
-            for (const it of unlock.items || []) itemsShownFull.delete(it);
-            livePinnedCtx.fieldsShownFull = [...fieldsShownFull];
-            livePinnedCtx.greetingsShownFull = [...greetingsShownFull];
-            livePinnedCtx.itemsShownFull = [...itemsShownFull];
-          }
-        }
-      }
+    }
+    if ((budgeted.trimmed || (localCall === 1 && unlockEvidence)) && livePinnedCtx) {
+      const reconciled = reconcileFullTextUnlocks(currentMessages, {
+        fieldsShownFull: [...fieldsShownFull],
+        greetingsShownFull: [...greetingsShownFull],
+        itemsShownFull: [...itemsShownFull],
+        unlockEvidence,
+        activeSnapshotText: typeof currentSourceExcerpt === 'string' ? currentSourceExcerpt : '',
+        activeUnlock: livePinnedCtx._activeUnlock || null,
+        contentTruncated: Boolean(livePinnedCtx.contentTruncated),
+      });
+      fieldsShownFull.clear();
+      for (const f of reconciled.fieldsShownFull) fieldsShownFull.add(f);
+      greetingsShownFull.clear();
+      for (const g of reconciled.greetingsShownFull) greetingsShownFull.add(g);
+      itemsShownFull.clear();
+      for (const it of reconciled.itemsShownFull) itemsShownFull.add(it);
+      livePinnedCtx.fieldsShownFull = [...fieldsShownFull];
+      livePinnedCtx.greetingsShownFull = [...greetingsShownFull];
+      livePinnedCtx.itemsShownFull = [...itemsShownFull];
+      livePinnedCtx.contentTruncated = reconciled.contentTruncated;
     }
 
     const promptChars = measureMessagesChars(currentMessages);
@@ -644,6 +650,7 @@ async function runAgentLoop({
           fieldsShownFull: [...fieldsShownFull],
           greetingsShownFull: [...greetingsShownFull],
           itemsShownFull: [...itemsShownFull],
+          unlockEvidence: unlockEvidence || null,
           lastSourceExcerpt,
           callsUsed: displayCall,
           maxCalls: displayMaxCalls,
@@ -847,6 +854,7 @@ async function continueAgentLoop({
     job,
     pinnedCtx: livePinnedCtx,
     currentSourceExcerpt: lastSourceExcerpt,
+    unlockEvidence: continuation.unlockEvidence || null,
     maxCalls: extra,
     maxRequestChars,
     initialLoadedSkillIds: initialSkillIds,
