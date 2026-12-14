@@ -2978,18 +2978,8 @@ function applyLoreReadPins(existingPins, incomingPins, itemsShownFullSet, unlock
         nextPins.push({ ...pin, isFull: false });
       }
     } else {
-      // A fresh full read at this index supersedes any earlier evidence for a different entry/content at the same index.
-      const hadDifferentAtKeys = nextPins.some(prev =>
-        prev &&
-        Array.isArray(prev.unlockKeys) &&
-        keys.some(k => prev.unlockKeys.includes(k)) &&
-        !sameLorePinIdentity(prev, pin)
-      );
-      if (hadDifferentAtKeys && unlockEvidenceObj?.items) {
-        for (const k of keys) {
-          delete unlockEvidenceObj.items[String(k)];
-        }
-      }
+      // Old evidence for a superseded entry at overlapping unlockKeys is cleared BEFORE merging
+      // new batch evidence (in executeReadToolBatch / applyReadBatchToTrackingState), never here!
       nextPins.push({ ...pin, isFull: true });
     }
   }
@@ -3006,12 +2996,20 @@ function createReadTrackingState({
   readLorePins = null,
   loadedSkillIds = null,
 } = {}) {
+  const pins = Array.isArray(readLorePins) ? readLorePins.map(p => ({ ...p })) : [];
+  const toolAcquiredItems = new Set();
+  for (const p of pins) {
+    for (const k of p?.unlockKeys || []) toolAcquiredItems.add(String(k));
+  }
   return {
     fieldsShownFull: new Set(Array.isArray(pinnedCtx?.fieldsShownFull) ? pinnedCtx.fieldsShownFull : []),
     greetingsShownFull: new Set(Array.isArray(pinnedCtx?.greetingsShownFull) ? pinnedCtx.greetingsShownFull : []),
     itemsShownFull: new Set(Array.isArray(pinnedCtx?.itemsShownFull) ? pinnedCtx.itemsShownFull : []),
+    toolAcquiredFields: new Set(),
+    toolAcquiredGreetings: new Set(),
+    toolAcquiredItems,
     unlockEvidence: cloneUnlockEvidence(unlockEvidence),
-    readLorePins: Array.isArray(readLorePins) ? readLorePins.map(p => ({ ...p })) : [],
+    readLorePins: pins,
     loadedSkillIds: new Set(Array.isArray(loadedSkillIds) ? loadedSkillIds : []),
   };
 }
@@ -3022,8 +3020,8 @@ function applyReadBatchToTrackingState(tracking, batch, pinnedCtx = null) {
     tracking.loadedSkillIds.add(id);
   }
   const incomingPins = Array.isArray(batch.loreReadPins) ? batch.loreReadPins : [];
-  // Step 1: If an incoming FULL lore read replaces a different entry/content at overlapping unlockKeys,
-  // clear the old entry's evidence BEFORE merging the batch's new full evidence.
+  // Step 1: Clear superseded evidence BEFORE merging new batch evidence so consecutive full reads
+  // at the same index (e.g., reorder or body edit) replace old evidence without wiping the new one.
   for (const pin of incomingPins) {
     if (!pin || typeof pin !== 'object' || !pin.isFull) continue;
     const keys = Array.isArray(pin.unlockKeys) ? pin.unlockKeys : [];
@@ -3038,9 +3036,23 @@ function applyReadBatchToTrackingState(tracking, batch, pinnedCtx = null) {
     }
   }
   // Step 2: Merge batch's committed full-text unlocks and verbatim evidence.
-  for (const f of batch.fieldsShownFull || []) tracking.fieldsShownFull.add(f);
-  for (const g of batch.greetingsShownFull || []) tracking.greetingsShownFull.add(g);
-  for (const k of batch.itemsShownFull || []) tracking.itemsShownFull.add(k);
+  for (const f of batch.fieldsShownFull || []) {
+    tracking.fieldsShownFull.add(f);
+    tracking.toolAcquiredFields?.add?.(String(f));
+  }
+  for (const g of batch.greetingsShownFull || []) {
+    tracking.greetingsShownFull.add(g);
+    tracking.toolAcquiredGreetings?.add?.(String(g));
+  }
+  for (const k of batch.itemsShownFull || []) {
+    tracking.itemsShownFull.add(k);
+    tracking.toolAcquiredItems?.add?.(String(k));
+  }
+  for (const pin of incomingPins) {
+    for (const k of pin?.unlockKeys || []) {
+      tracking.toolAcquiredItems?.add?.(String(k));
+    }
+  }
   if (batch.unlockEvidence) {
     tracking.unlockEvidence = mergeUnlockEvidence(tracking.unlockEvidence, batch.unlockEvidence);
   }

@@ -30,6 +30,7 @@ import {
 } from './skills.js';
 import {
   runStagedPipeline,
+  inferPlanBindingScope,
 } from './staged-pipeline.js';
 
 const DEFAULT_AGENT_CALLS = 6;
@@ -368,7 +369,11 @@ async function runAgentLoop({
 
     // Branch P: Dynamic 3-Stage Planned Pipeline (`risuhelper-plan`)
     if (enablePipeline && displayMaxCalls > 1 && parsed.plan) {
-      await assertInFlightBinding(adapter, livePinnedCtx, inferPinnedTargetBindingScope(livePinnedCtx), '다단계 계획 실행');
+      const pinnedScope = inferPinnedTargetBindingScope(livePinnedCtx);
+      const planScope = inferPlanBindingScope(parsed.plan, livePinnedCtx);
+      const scopeRank = { none: 0, module: 1, character: 2, chat: 3 };
+      const requiredScope = (scopeRank[planScope] || 0) >= (scopeRank[pinnedScope] || 0) ? planScope : pinnedScope;
+      await assertInFlightBinding(adapter, livePinnedCtx, requiredScope, '다단계 계획 실행');
       const pipeRes = await runStagedPipeline({
         api,
         adapter,
@@ -509,7 +514,7 @@ async function runAgentLoop({
     for (const prop of parsed.proposals) {
       throwIfCancelled(job);
       const preview = await adapter.previewProposal(prop, livePinnedCtx, previewOpts);
-      previewedProposals.push({ proposal: prop, preview });
+      previewedProposals.push({ proposal: prop, preview, readLorePins: [...tracking.readLorePins] });
     }
 
     const failedProposals = previewedProposals.filter(item => !item.preview?.ok);

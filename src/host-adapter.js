@@ -317,9 +317,19 @@ function assertBeforeFieldsUnchanged(holder, beforeFields, label, { stringKeys =
   }
 }
 
-function loreDeleteFingerprint(entry) {
+function matchesPinnedLoreEntry(entry, pinnedLore) {
+  if (!entry || typeof entry !== 'object' || !pinnedLore || typeof pinnedLore !== 'object') return false;
+  if (pinnedLore.id) {
+    return String(entry.id || '') === pinnedLore.id;
+  }
+  if (entry.id) return false;
+  if (!pinnedLore.fingerprint) return false;
+  return matchesLoreEditIdentity(entry, pinnedLore.fingerprint, { includeContent: true });
+}
+
+function loreDeleteFingerprint(entry, list = null) {
   if (!entry || typeof entry !== 'object') return null;
-  return {
+  const fp = {
     id: entry.id ? String(entry.id) : null,
     mode: String(entry.mode || 'normal'),
     comment: String(entry.comment ?? ''),
@@ -333,11 +343,22 @@ function loreDeleteFingerprint(entry) {
     useRegex: canonicalLoreFieldValue(entry, 'useRegex'),
     activationPercent: canonicalLoreFieldValue(entry, 'activationPercent'),
   };
+  if (Array.isArray(list) && !fp.id) {
+    let matches = 0;
+    for (const item of list) {
+      if (matchesLoreFingerprint(item, fp)) matches++;
+    }
+    fp.uniqueAtPreview = matches === 1;
+  }
+  return fp;
 }
 
 function matchesLoreFingerprint(entry, fp) {
   if (!entry || typeof entry !== 'object' || !fp) return false;
-  if (fp.id && String(entry.id || '') !== fp.id) return false;
+  if ('id' in fp) {
+    const entryId = entry.id ? String(entry.id) : null;
+    if ((fp.id || null) !== entryId) return false;
+  }
   if (
     String(entry.mode || 'normal') !== fp.mode ||
     String(entry.comment ?? '') !== fp.comment ||
@@ -376,6 +397,12 @@ function resolvePinnedLoreDeleteIndex(list, rawIndex, deleteLore, itemLabel) {
     return { ok: true, index: idx };
   }
   if (deleteLore && typeof deleteLore === 'object') {
+    if (deleteLore.uniqueAtPreview === false) {
+      return {
+        ok: false,
+        error: `미리보기 시점부터 동일한 ID 없는 ${itemLabel} 항목이 여러 개 존재해 안전하게 삭제할 수 없습니다. 항목을 구분한 뒤 다시 요청해 주세요.`,
+      };
+    }
     // Even without an ID, always scan the full list rather than blindly trusting rawIndex
     // so an identical clone inserted at rawIndex cannot be deleted in place of the original entry.
     const hits = [];
@@ -4010,14 +4037,40 @@ class HostAdapter {
       return true;
     };
 
-    // 1) Check focused lorebook pin on requestBinding first; 2) fall back to tool-read lorebook pins
+    // 1) Proposal-level pin (e.g., from a DEPENDENCY_MISSING sibling re-preview) ALWAYS wins;
+    // 2) Priority read pin (e.g., chunked_rewrite captured source pin);
+    // 3) Focused lorebook pin on requestBinding; 4) Tool-read lorebook pins
     let selectedPinnedLore = null;
     let selectedOwnerBinding = requestBinding || null;
     let selectedContentHash = null;
     let selectedSource = 'focus';
     let selectedIsFull = true;
+    let selectedBeforeFields = null;
 
-    if (requestBinding?.pinnedLore && requestBinding.pinnedLoreKind === targetKind) {
+    if (requestBinding?.fromProposalPin && requestBinding?.pinnedLore && requestBinding.pinnedLoreKind === targetKind) {
+      selectedPinnedLore = requestBinding.pinnedLore;
+      selectedOwnerBinding = requestBinding;
+      selectedContentHash = requestBinding.pinnedLore.fingerprint?.contentHash || null;
+      selectedSource = 'proposal_pin';
+      selectedIsFull = true;
+      selectedBeforeFields = requestBinding.beforeFields || null;
+    }
+
+    if (!selectedPinnedLore && readLorePins && readLorePins.length > 0) {
+      for (let i = readLorePins.length - 1; i >= 0; i--) {
+        const pin = readLorePins[i];
+        if (!pin || !pin.priority || pin.targetKind !== targetKind || !pin.pinnedLore) continue;
+        if (!matchesOwnerHints(pin)) continue;
+        selectedPinnedLore = pin.pinnedLore;
+        selectedOwnerBinding = pin;
+        selectedContentHash = pin.contentHash || pin.pinnedLore.fingerprint?.contentHash || null;
+        selectedSource = pin.source || 'read_item';
+        selectedIsFull = Boolean(pin.isFull);
+        break;
+      }
+    }
+
+    if (!selectedPinnedLore && requestBinding?.pinnedLore && requestBinding.pinnedLoreKind === targetKind) {
       const origIdx = requestBinding.pinnedLore.originalIndex;
       const idxMatches = !Number.isInteger(rawLoreIndex) || !Number.isInteger(origIdx) || rawLoreIndex === origIdx;
       if (idxMatches && matchesOwnerHints(requestBinding)) {
@@ -4075,6 +4128,18 @@ class HostAdapter {
     if (!resolved.ok) {
       return { used: true, ok: false, code: 'TARGET_CHANGED', error: resolved.error };
     }
+    if (selectedBeforeFields && loaded.list[resolved.index]) {
+      try {
+        assertBeforeFieldsUnchanged(
+          loaded.list[resolved.index],
+          selectedBeforeFields,
+          `${loaded.scopeLabel} #${resolved.index + 1}`,
+          { canonicalizer: canonicalLoreFieldValue }
+        );
+      } catch (err) {
+        return { used: true, ok: false, code: 'TARGET_CHANGED', error: err.message };
+      }
+    }
     const origIdx = selectedPinnedLore.originalIndex;
     return {
       used: true,
@@ -4089,6 +4154,7 @@ class HostAdapter {
       contentHash: selectedContentHash,
       source: selectedSource,
       isFull: selectedIsFull,
+      beforeFields: selectedBeforeFields,
     };
   }
 
@@ -4458,19 +4524,31 @@ class HostAdapter {
         crossCharacter: Boolean(loaded.hostBinding?.crossCharacter),
         crossChat: Boolean(loaded.hostBinding?.crossChat),
       });
-      const loreKeysSet = new Set(buildLoreKeys(loreIndex, snapTarget.moduleIndex));
-      if (originalLoreIndex !== loreIndex || originalModuleIndex !== snapTarget.moduleIndex) {
-        for (const k of buildLoreKeys(originalLoreIndex, originalModuleIndex)) loreKeysSet.add(k);
-      }
-      const loreKeys = [...loreKeysSet];
+      // Use ONLY the read/focus-time index (originalLoreIndex / originalModuleIndex) for full-text unlock keys
+      // so a DIFFERENT entry reordered into another entry's old index can never borrow its itemsShownFull permission!
+      const loreKeys = buildLoreKeys(originalLoreIndex, originalModuleIndex);
       const focus = target?.directFocus || target;
       const focusedFieldKey = focus.fieldKey || 'content';
-      const isDirectFocusFor = (fk) => focus.targetKind === targetKind &&
-        (focus.loreIndex === loreIndex || focus.loreIndex === originalLoreIndex) &&
-        focusedFieldKey === fk &&
+      const focusPinnedLore =
+        (focus.pinnedLore && focus.pinnedLoreKind === targetKind ? focus.pinnedLore : null) ||
+        (!requestBinding?.fromProposalPin && requestBinding?.pinnedLore && requestBinding.pinnedLoreKind === targetKind ? requestBinding.pinnedLore : null);
+      const focusOwnerMatches = () => {
+        if (scope === 'module') {
+          if (focus.moduleId && loaded.hostBinding?.moduleId) return focus.moduleId === loaded.hostBinding.moduleId;
+          return focus.moduleIndex === originalModuleIndex;
+        }
+        if (focus.charId && loaded.hostBinding?.charId && focus.charId !== loaded.hostBinding.charId) return false;
+        if (scope === 'chat' && focus.chatId && loaded.hostBinding?.chatId && focus.chatId !== loaded.hostBinding.chatId) return false;
+        return true;
+      };
+      const isDirectFocusEntry = focus.targetKind === targetKind &&
         !loaded.hostBinding?.crossCharacter &&
         !loaded.hostBinding?.crossChat &&
-        (scope !== 'module' || focus.moduleIndex === snapTarget.moduleIndex || focus.moduleIndex === originalModuleIndex);
+        focusOwnerMatches() &&
+        (focusPinnedLore
+          ? matchesPinnedLoreEntry(entry, focusPinnedLore)
+          : (focus.loreIndex === originalLoreIndex && (!inFlightLore.used || inFlightLore.source !== 'read_item' || originalLoreIndex === focus.loreIndex)));
+      const isDirectFocusFor = (fk) => isDirectFocusEntry && focusedFieldKey === fk;
       if (!proposal.edits && (proposal[fieldKey] !== undefined || (fieldKey === 'content' && proposal.content !== undefined))) {
         const truncErr = this._itemOverwriteError(loreKeys, before, target, '로어북 본문 전체 덮어쓰기', {
           isDirectFocus: isDirectFocusFor(fieldKey),
@@ -4522,6 +4600,23 @@ class HostAdapter {
         if (truncErr) return { ok: false, code: 'TRUNCATED_OVERWRITE', error: truncErr, before, label: snapLabel, target: this._propagateTargetGuards(snapTarget, target) };
       }
 
+      // Pin the existing lorebook entry & its beforeFields BEFORE checking folder dependency
+      // so a DEPENDENCY_MISSING sibling re-preview can never lose identity or divert to a reordered entry!
+      const baseLoreBinding = {
+        ...(loaded.hostBinding || {}),
+        fromProposalPin: true,
+        pinnedLore: {
+          ...(inFlightLore.used && inFlightLore.source === 'proposal_pin' && inFlightLore.pinnedLore
+            ? inFlightLore.pinnedLore
+            : buildPinnedLoreIdentity(entry, originalLoreIndex, loaded.list)),
+          ...(scope === 'module' && Number.isInteger(originalModuleIndex) ? { originalModuleIndex } : {}),
+        },
+        pinnedLoreKind: targetKind,
+        beforeFields: (inFlightLore.used && inFlightLore.source === 'proposal_pin' && inFlightLore.beforeFields)
+          ? inFlightLore.beforeFields
+          : collectLoreBeforeFields(proposal, entry, fieldKey),
+      };
+
       const folderRes = resolveLorebookFolderProposal(loaded.list, proposal, entry);
       if (!folderRes.ok) {
         return {
@@ -4532,6 +4627,7 @@ class HostAdapter {
           before,
           label: snapLabel,
           target: this._propagateTargetGuards(snapTarget, target),
+          hostBinding: baseLoreBinding,
         };
       }
 
@@ -4543,19 +4639,13 @@ class HostAdapter {
         try {
           nextEntry[fieldKey] = applyTextEdits(before, proposal.edits, '로어북');
         } catch (err) {
-          return { ok: false, error: err.message, before, label: snapLabel, target: snapTarget };
+          return { ok: false, error: err.message, before, label: snapLabel, target: this._propagateTargetGuards(snapTarget, target) };
         }
       }
       const after = String(nextEntry[fieldKey] ?? '');
       const metaChanges = computeLoreMetaChanges(entry, nextEntry, loaded.list, fieldKey);
       const loreBinding = {
-        ...(loaded.hostBinding || {}),
-        pinnedLore: {
-          ...buildPinnedLoreIdentity(entry, originalLoreIndex, loaded.list),
-          ...(scope === 'module' && Number.isInteger(originalModuleIndex) ? { originalModuleIndex } : {}),
-        },
-        pinnedLoreKind: targetKind,
-        beforeFields: collectLoreBeforeFields(proposal, entry, fieldKey),
+        ...baseLoreBinding,
         ...(folderRes.resolvedFolder !== undefined ? { pinnedFolderKey: folderRes.resolvedFolder } : {}),
       };
       return {
@@ -5128,6 +5218,16 @@ class HostAdapter {
           hostBinding: loaded.hostBinding || requestBinding,
         };
       }
+      const deleteFp = loreDeleteFingerprint(entry, loaded.list);
+      if (!deleteFp.id && deleteFp.uniqueAtPreview === false) {
+        return {
+          ok: false,
+          code: 'AMBIGUOUS_DELETE',
+          error: `동일한 내용의 ID 없는 ${loaded.scopeLabel} 항목이 여러 개 존재해 삭제 대상을 안전하게 특정할 수 없습니다. 항목 이름이나 키를 구분한 뒤 다시 요청해 주세요.`,
+          target: { ...loaded.target, loreIndex: idx },
+          hostBinding: loaded.hostBinding || requestBinding,
+        };
+      }
       const entryTitle = entry.comment || `#${idx + 1}`;
       return {
         ok: true,
@@ -5140,7 +5240,7 @@ class HostAdapter {
         ],
         label: `${loaded.scopeLabel} 삭제 (#${idx + 1} · ${entryTitle})`,
         target: { ...loaded.target, loreIndex: idx },
-        hostBinding: { ...(loaded.hostBinding || {}), deleteLore: loreDeleteFingerprint(entry) },
+        hostBinding: { ...(loaded.hostBinding || {}), deleteLore: deleteFp },
         warning: `이 작업은 ${loaded.scopeLabel} "${entryTitle}" 항목을 삭제합니다. 적용 시 확인 창이 뜨며, 적용 후에도 되돌리기로 복구할 수 있습니다.`,
       };
     }
@@ -6234,6 +6334,7 @@ class HostAdapter {
     if (sourceTarget.directFocus && typeof sourceTarget.directFocus === 'object') {
       out.directFocus = { ...sourceTarget.directFocus };
     } else if (sourceTarget.targetKind) {
+      const rb = sourceTarget.requestBinding || null;
       out.directFocus = {
         targetKind: sourceTarget.targetKind,
         fieldKey: sourceTarget.fieldKey ?? null,
@@ -6243,6 +6344,14 @@ class HostAdapter {
         regexIndex: sourceTarget.regexIndex ?? null,
         personaIndex: sourceTarget.personaIndex ?? null,
         greetingIndex: sourceTarget.greetingIndex ?? null,
+        ...(rb?.charId ? { charId: rb.charId } : {}),
+        ...(Number.isInteger(rb?.charIndex) ? { charIndex: rb.charIndex } : {}),
+        ...(rb?.chatId ? { chatId: rb.chatId } : {}),
+        ...(Number.isInteger(rb?.chatIndex) ? { chatIndex: rb.chatIndex } : {}),
+        ...(rb?.moduleId ? { moduleId: rb.moduleId } : {}),
+        ...(rb?.pinnedLore && rb.pinnedLoreKind === sourceTarget.targetKind
+          ? { pinnedLore: JSON.parse(JSON.stringify(rb.pinnedLore)), pinnedLoreKind: rb.pinnedLoreKind }
+          : {}),
       };
     }
     return out;
@@ -6325,27 +6434,20 @@ class HostAdapter {
     }
     if (kind === 'char_lorebook' && Number.isInteger(target.loreIndex)) {
       const orig = hostBinding?.pinnedLore?.originalIndex;
-      const keys = this._candidateItemKeys('lorebook', { scope: 'character', loreIndex: target.loreIndex, charIndex, crossCharacter });
-      if (Number.isInteger(orig) && orig !== target.loreIndex) {
-        return [...new Set([...keys, ...this._candidateItemKeys('lorebook', { scope: 'character', loreIndex: orig, charIndex, crossCharacter })])];
-      }
-      return keys;
+      const idx = Number.isInteger(orig) ? orig : target.loreIndex;
+      return this._candidateItemKeys('lorebook', { scope: 'character', loreIndex: idx, charIndex, crossCharacter });
     }
     if (kind === 'chat_lorebook' && Number.isInteger(target.loreIndex)) {
       const orig = hostBinding?.pinnedLore?.originalIndex;
-      const keys = this._candidateItemKeys('lorebook', { scope: 'chat', loreIndex: target.loreIndex, charIndex, chatIndex, crossCharacter, crossChat });
-      if (Number.isInteger(orig) && orig !== target.loreIndex) {
-        return [...new Set([...keys, ...this._candidateItemKeys('lorebook', { scope: 'chat', loreIndex: orig, charIndex, chatIndex, crossCharacter, crossChat })])];
-      }
-      return keys;
+      const idx = Number.isInteger(orig) ? orig : target.loreIndex;
+      return this._candidateItemKeys('lorebook', { scope: 'chat', loreIndex: idx, charIndex, chatIndex, crossCharacter, crossChat });
     }
     if (kind === 'module_lorebook' && Number.isInteger(target.loreIndex)) {
       const orig = hostBinding?.pinnedLore?.originalIndex;
-      const keys = this._candidateItemKeys('lorebook', { scope: 'module', moduleIndex: target.moduleIndex, loreIndex: target.loreIndex });
-      if (Number.isInteger(orig) && orig !== target.loreIndex) {
-        return [...new Set([...keys, ...this._candidateItemKeys('lorebook', { scope: 'module', moduleIndex: target.moduleIndex, loreIndex: orig })])];
-      }
-      return keys;
+      const origMod = hostBinding?.pinnedLore?.originalModuleIndex;
+      const idx = Number.isInteger(orig) ? orig : target.loreIndex;
+      const modIdx = Number.isInteger(origMod) ? origMod : target.moduleIndex;
+      return this._candidateItemKeys('lorebook', { scope: 'module', moduleIndex: modIdx, loreIndex: idx });
     }
     if (kind === 'char_lua') {
       return this._candidateItemKeys('lua', { scope: 'character', charIndex, crossCharacter });
@@ -6429,34 +6531,36 @@ class HostAdapter {
     const guardModuleIndex = options.hostBinding?.pinnedLore && Number.isInteger(options.hostBinding.pinnedLore.originalModuleIndex)
       ? options.hostBinding.pinnedLore.originalModuleIndex
       : opened.moduleIndex;
-    const loreKeys = [...new Set([
-      ...this._candidateItemKeys('lorebook', {
-        scope: opened.scope,
-        loreIndex: guardLoreIndex,
-        moduleIndex: guardModuleIndex,
-        charIndex: opened.charIndex,
-        chatIndex: opened.chatIndex,
-        crossCharacter: opened.crossCharacter,
-        crossChat: opened.crossChat,
-      }),
-      ...this._candidateItemKeys('lorebook', {
-        scope: opened.scope,
-        loreIndex: resolvedIndex,
-        moduleIndex: opened.moduleIndex,
-        charIndex: opened.charIndex,
-        chatIndex: opened.chatIndex,
-        crossCharacter: opened.crossCharacter,
-        crossChat: opened.crossChat,
-      }),
-    ])];
+    const loreKeys = this._candidateItemKeys('lorebook', {
+      scope: opened.scope,
+      loreIndex: guardLoreIndex,
+      moduleIndex: guardModuleIndex,
+      charIndex: opened.charIndex,
+      chatIndex: opened.chatIndex,
+      crossCharacter: opened.crossCharacter,
+      crossChat: opened.crossChat,
+    });
     const focus = target?.directFocus || target;
     const focusedFieldKey = focus.fieldKey || 'content';
-    const isDirectFocusFor = (fk) => focus.targetKind === targetKind &&
-      (focus.loreIndex === guardLoreIndex || focus.loreIndex === resolvedIndex) &&
-      focusedFieldKey === fk &&
+    const focusPinnedLore = focus.pinnedLore && focus.pinnedLoreKind === targetKind ? focus.pinnedLore : null;
+    const focusOwnerMatches = () => {
+      if (opened.scope === 'module') {
+        if (focus.moduleId && opened.root?.id) return focus.moduleId === opened.root.id;
+        return focus.moduleIndex === guardModuleIndex;
+      }
+      const liveCharId = opened.char?.chaId ?? opened.char?.id ?? opened.root?.chaId ?? opened.root?.id ?? null;
+      if (focus.charId && liveCharId && focus.charId !== liveCharId) return false;
+      if (opened.scope === 'chat' && focus.chatId && opened.chat?.id && focus.chatId !== opened.chat.id) return false;
+      return true;
+    };
+    const isDirectFocusEntry = focus.targetKind === targetKind &&
       !opened.crossCharacter &&
       !opened.crossChat &&
-      (opened.scope !== 'module' || focus.moduleIndex === opened.moduleIndex || focus.moduleIndex === guardModuleIndex);
+      focusOwnerMatches() &&
+      (focusPinnedLore
+        ? matchesPinnedLoreEntry(existing, focusPinnedLore)
+        : focus.loreIndex === guardLoreIndex);
+    const isDirectFocusFor = (fk) => isDirectFocusEntry && focusedFieldKey === fk;
     if (!proposal.edits && (proposal[fieldKey] !== undefined || (fieldKey === 'content' && proposal.content !== undefined))) {
       const truncErr = this._itemOverwriteError(loreKeys, String(existing[fieldKey] ?? ''), target, '로어북 전체 덮어쓰기', {
         isDirectFocus: isDirectFocusFor(fieldKey),

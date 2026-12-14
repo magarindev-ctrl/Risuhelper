@@ -13,7 +13,7 @@ import {
   DEFAULT_MAX_REQUEST_CHARS,
 } from './version.js';
 import { splitTextIntoChunks } from './text-edits.js';
-import { hashTextExact } from './host-adapter.js';
+import { hashTextExact, buildPinnedLoreIdentity } from './host-adapter.js';
 import {
   executeReadToolBatch,
   inferReadToolBindingScope,
@@ -215,18 +215,118 @@ function stitchChunks(originalChunks, transformedTexts) {
 }
 
 /**
+ * Infers the strictest active-host binding scope ('none' | 'character' | 'chat' | 'module')
+ * required before executing a staged plan (especially `chunked_rewrite` plan.target) so an
+ * in-flight character/chat/module switch aborts BEFORE reading the switched target's content.
+ */
+function inferPlanBindingScope(plan, pinnedCtx = {}) {
+  const binding = pinnedCtx?.requestBinding || null;
+  if (!binding || !plan || typeof plan !== 'object') return 'none';
+  if (plan.mode !== 'chunked_rewrite') return 'none';
+  const t = plan.target && typeof plan.target === 'object' ? plan.target : { kind: 'current' };
+  const kind = String(t.kind || 'current');
+  const hasChatPin = Boolean(binding.chatId || Number.isInteger(binding.chatIndex));
+  const explicitChar = Number.isInteger(t.charIndex) && t.charIndex >= 0;
+  const explicitChat = Number.isInteger(t.chatIndex) && t.chatIndex >= 0;
+  const targetsDifferentChar = explicitChar &&
+    Number.isInteger(binding.charIndex) &&
+    t.charIndex !== binding.charIndex;
+
+  if (kind === 'current') {
+    if (binding.crossCharacter || (Number.isInteger(pinnedCtx?.targetCharIndex) && pinnedCtx.targetCharIndex >= 0)) {
+      return 'none';
+    }
+    const pk = String(pinnedCtx?.targetKind || '');
+    if (pk === 'config' || pk === 'persona' || pk === 'general' || !pk) return 'none';
+    if (pk.startsWith('module_')) return binding.moduleId ? 'module' : 'none';
+    if (pk === 'chat_note' || pk === 'chat_input' || pk === 'chat_message' || pk === 'chat_lorebook') {
+      return (binding.crossChat || (Number.isInteger(pinnedCtx?.targetChatIndex) && pinnedCtx.targetChatIndex >= 0))
+        ? 'character'
+        : (hasChatPin ? 'chat' : 'character');
+    }
+    return 'character';
+  }
+  if (kind === 'persona') return 'none';
+  if ((kind === 'lorebook' || kind === 'lua') && String(t.scope || '').toLowerCase() === 'module') {
+    return binding.moduleId ? 'module' : 'none';
+  }
+  if (kind === 'authorNote' || kind === 'chat_note' || (kind === 'lorebook' && String(t.scope || '').toLowerCase() === 'chat')) {
+    if (targetsDifferentChar) return 'none';
+    if (explicitChat) return explicitChar ? 'none' : 'character';
+    return hasChatPin ? 'chat' : 'character';
+  }
+  return explicitChar ? 'none' : 'character';
+}
+
+/**
  * Resolves a `chunked_rewrite` plan target strictly Read-Only via HostAdapter and returns:
  *   - `beforeText`: full original string
  *   - `label`: display label
  *   - `itemKeys`: canonical ShownFull/verifiedRewrite keys
  *   - `buildProposal(nextText, { partialEdits?, titleSuffix? })`: constructs the atomic proposal
  */
-async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, goal = '') {
+async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, goal = '', readLorePins = []) {
   const t = planTarget && typeof planTarget === 'object' ? planTarget : { kind: 'current' };
   const kind = t.kind || 'current';
 
   const makeDesc = async (snapTarget, kindType, meta) => {
-    const snap = await adapter.readTargetSnapshot(snapTarget);
+    let snap;
+    let resolvedMeta = { ...meta };
+    let pinnedLoreList = null;
+
+    // For lorebooks, re-identify any in-flight request/tool pin BEFORE reading `beforeText`
+    // so an in-flight reorder cannot read L2's text and later apply it to L1!
+    if (kindType === 'lorebook' && typeof adapter._resolveInFlightPinnedLore === 'function') {
+      const loreHintProposal = {
+        scope: meta.scope || 'character',
+        loreIndex: meta.loreIndex,
+        ...(meta.scope === 'module' && Number.isInteger(meta.moduleIndex) ? { moduleIndex: meta.moduleIndex } : {}),
+        ...(Number.isInteger(meta.charIndex) ? { targetCharIndex: meta.charIndex } : {}),
+        ...(Number.isInteger(meta.chatIndex) ? { targetChatIndex: meta.chatIndex } : {}),
+      };
+      const inFlight = await adapter._resolveInFlightPinnedLore(
+        snapTarget.targetKind,
+        meta.loreIndex,
+        loreHintProposal,
+        pinnedCtx,
+        pinnedCtx?.requestBinding || null,
+        readLorePins
+      );
+      if (inFlight.used && !inFlight.ok) {
+        return { ok: false, code: inFlight.code || 'TARGET_CHANGED', error: inFlight.error };
+      }
+      if (inFlight.used && inFlight.ok && inFlight.entry) {
+        pinnedLoreList = inFlight.list;
+        resolvedMeta = {
+          ...meta,
+          loreIndex: inFlight.index,
+          moduleIndex: inFlight.loaded?.target?.moduleIndex ?? meta.moduleIndex,
+        };
+        const liveContent = String(inFlight.entry.content ?? '');
+        if (inFlight.contentHash && hashTextExact(liveContent) !== inFlight.contentHash) {
+          return {
+            ok: false,
+            code: 'TARGET_CHANGED',
+            error: '요청/조회 이후 로어북 본문이 직접 변경되어 분할 개편을 중단했습니다. 변경된 원문을 다시 확인한 뒤 요청해 주세요.',
+          };
+        }
+        snap = {
+          ok: true,
+          content: liveContent,
+          label: `${inFlight.loaded.scopeLabel} #${inFlight.index + 1} (${inFlight.entry.comment || '무제'})`,
+          target: { ...inFlight.loaded.target, loreIndex: inFlight.index, fieldKey: 'content' },
+          hostBinding: {
+            ...(inFlight.loaded.hostBinding || {}),
+            pinnedLore: buildPinnedLoreIdentity(inFlight.entry, inFlight.index, inFlight.list),
+          },
+          entry: inFlight.entry,
+        };
+      }
+    }
+
+    if (!snap) {
+      snap = await adapter.readTargetSnapshot(snapTarget);
+    }
     if (!snap.ok) {
       return { ok: false, error: snap.reason || '대상 원문을 읽을 수 없습니다.' };
     }
@@ -237,11 +337,11 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
 
     const crossChar = Boolean(snap.hostBinding?.crossCharacter);
     const crossChat = Boolean(snap.hostBinding?.crossChat);
-    const charIndex = snap.hostBinding?.charIndex ?? meta.charIndex;
-    const chatIndex = snap.hostBinding?.chatIndex ?? meta.chatIndex;
+    const charIndex = snap.hostBinding?.charIndex ?? resolvedMeta.charIndex;
+    const chatIndex = snap.hostBinding?.chatIndex ?? resolvedMeta.chatIndex;
 
     const itemKeys = adapter._candidateItemKeys(kindType, {
-      ...meta,
+      ...resolvedMeta,
       charIndex,
       chatIndex,
       crossCharacter: crossChar,
@@ -254,11 +354,11 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
         const base = {
           action: 'update_lorebook',
           title,
-          scope: meta.scope || 'character',
-          loreIndex: meta.loreIndex,
-          ...(meta.scope === 'module' ? { moduleIndex: snap.target?.moduleIndex ?? meta.moduleIndex } : {}),
-          ...(Number.isInteger(meta.charIndex) ? { targetCharIndex: meta.charIndex } : {}),
-          ...(Number.isInteger(meta.chatIndex) ? { targetChatIndex: meta.chatIndex } : {}),
+          scope: resolvedMeta.scope || 'character',
+          loreIndex: resolvedMeta.loreIndex,
+          ...(resolvedMeta.scope === 'module' ? { moduleIndex: snap.target?.moduleIndex ?? resolvedMeta.moduleIndex } : {}),
+          ...(Number.isInteger(resolvedMeta.charIndex) ? { targetCharIndex: resolvedMeta.charIndex } : {}),
+          ...(Number.isInteger(resolvedMeta.chatIndex) ? { targetChatIndex: resolvedMeta.chatIndex } : {}),
         };
         return partialEdits ? { ...base, edits: partialEdits } : { ...base, content: nextText };
       }
@@ -266,9 +366,9 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
         const base = {
           action: 'update_lua',
           title,
-          scope: meta.scope || 'character',
-          ...(meta.scope === 'module' ? { moduleIndex: snap.target?.moduleIndex ?? meta.moduleIndex } : {}),
-          ...(Number.isInteger(meta.charIndex) ? { targetCharIndex: meta.charIndex } : {}),
+          scope: resolvedMeta.scope || 'character',
+          ...(resolvedMeta.scope === 'module' ? { moduleIndex: snap.target?.moduleIndex ?? resolvedMeta.moduleIndex } : {}),
+          ...(Number.isInteger(resolvedMeta.charIndex) ? { targetCharIndex: resolvedMeta.charIndex } : {}),
         };
         return partialEdits ? { ...base, edits: partialEdits } : { ...base, code: nextText };
       }
@@ -276,9 +376,9 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
         const base = {
           action: 'update_field',
           title,
-          field: kindType === 'authorNote' ? 'authorNote' : meta.field,
-          ...(Number.isInteger(meta.charIndex) ? { targetCharIndex: meta.charIndex } : {}),
-          ...(Number.isInteger(meta.chatIndex) ? { targetChatIndex: meta.chatIndex } : {}),
+          field: kindType === 'authorNote' ? 'authorNote' : resolvedMeta.field,
+          ...(Number.isInteger(resolvedMeta.charIndex) ? { targetCharIndex: resolvedMeta.charIndex } : {}),
+          ...(Number.isInteger(resolvedMeta.chatIndex) ? { targetChatIndex: resolvedMeta.chatIndex } : {}),
         };
         return partialEdits ? { ...base, edits: partialEdits } : { ...base, content: nextText };
       }
@@ -286,8 +386,8 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
         const base = {
           action: 'update_greeting',
           title,
-          greetingIndex: meta.greetingIndex,
-          ...(Number.isInteger(meta.charIndex) ? { targetCharIndex: meta.charIndex } : {}),
+          greetingIndex: resolvedMeta.greetingIndex,
+          ...(Number.isInteger(resolvedMeta.charIndex) ? { targetCharIndex: resolvedMeta.charIndex } : {}),
         };
         return partialEdits ? { ...base, edits: partialEdits } : { ...base, content: nextText };
       }
@@ -295,7 +395,7 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
         const base = {
           action: 'update_persona',
           title,
-          personaIndex: snap.target?.personaIndex ?? meta.personaIndex,
+          personaIndex: snap.target?.personaIndex ?? resolvedMeta.personaIndex,
         };
         return partialEdits ? { ...base, edits: partialEdits } : { ...base, personaPrompt: nextText };
       }
@@ -306,8 +406,8 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
 
     const lorePin = (kindType === 'lorebook' && snap.hostBinding?.pinnedLore)
       ? {
-          targetKind: snap.target?.targetKind || (meta.scope === 'chat' ? 'chat_lorebook' : meta.scope === 'module' ? 'module_lorebook' : 'char_lorebook'),
-          scope: meta.scope || 'character',
+          targetKind: snap.target?.targetKind || (resolvedMeta.scope === 'chat' ? 'chat_lorebook' : resolvedMeta.scope === 'module' ? 'module_lorebook' : 'char_lorebook'),
+          scope: resolvedMeta.scope || 'character',
           charIndex: snap.hostBinding.charIndex,
           charId: snap.hostBinding.charId ?? null,
           charName: snap.hostBinding.charName ?? null,
@@ -318,6 +418,8 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
           pinnedLore: snap.hostBinding.pinnedLore,
           contentHash: hashTextExact(beforeText),
           isFull: true,
+          priority: true,
+          source: 'chunked_rewrite',
           unlockKeys: itemKeys,
         }
       : null;
@@ -649,9 +751,20 @@ async function runStagedPipeline({
   let targetInfo = null;
   let chunks = [];
   if (plan.mode === 'chunked_rewrite') {
-    targetInfo = await resolveChunkedRewriteTarget(adapter, plan.target, livePinnedCtx, plan.goal);
+    const planScope = inferPlanBindingScope(plan, livePinnedCtx);
+    if (planScope !== 'none' && typeof adapter?.validateRequestBinding === 'function') {
+      const check = await adapter.validateRequestBinding(livePinnedCtx.requestBinding, planScope, '분할 개편 준비');
+      if (!check?.ok) {
+        return makeCancelResult(check?.error || '요청 처리 중 대상이 변경되어 분할 개편을 중단했습니다.');
+      }
+    }
+    targetInfo = await resolveChunkedRewriteTarget(adapter, plan.target, livePinnedCtx, plan.goal, tracking.readLorePins);
     if (!targetInfo.ok) {
-      return makeCancelResult(`분할 개편 대상을 준비하지 못했습니다: ${targetInfo.error}`);
+      return makeCancelResult(
+        targetInfo.code === 'TARGET_CHANGED'
+          ? targetInfo.error
+          : `분할 개편 대상을 준비하지 못했습니다: ${targetInfo.error}`
+      );
     }
     const maxAllowedStep3 = Math.min(limits.maxStep3Calls, Math.max(1, limits.maxTotalCalls - callsUsed));
     const defaultChunkChars = plan.chunkSizeChars || Math.max(4000, Math.min(10000, Math.ceil(targetInfo.beforeText.length / Math.min(5, maxAllowedStep3))));
@@ -707,6 +820,7 @@ async function runStagedPipeline({
   let step2Executed = 0;
   let dynamicStep3FromStep2 = null;
   let abortedError = '';
+  let partial = false;
 
   const STEP2_SYSTEM = [
     '당신은 RisuHelper 계획형 파이프라인의 [Step 2 · 읽기·분석] 단계입니다.',
@@ -844,7 +958,6 @@ async function runStagedPipeline({
   const previewedProposals = [];
   const parseErrors = [];
   let step3Executed = 0;
-  let partial = false;
   let lastRawReply = '';
 
   if (!abortedError && plan.mode === 'chunked_rewrite') {
@@ -936,7 +1049,7 @@ async function runStagedPipeline({
         livePinnedCtx,
         chunkPreviewOpts
       );
-      previewedProposals.push({ proposal, preview });
+      previewedProposals.push({ proposal, preview, readLorePins: chunkLorePins });
     } else if (completedOutputs.length > 0) {
       // Partial checkpoint preservation: emit a safe lineRange-scoped partial edit for ONLY completed chunks 1..k!
       partial = true;
@@ -957,7 +1070,7 @@ async function runStagedPipeline({
         livePinnedCtx,
         chunkPreviewOpts
       );
-      previewedProposals.push({ proposal: partialProp, preview });
+      previewedProposals.push({ proposal: partialProp, preview, readLorePins: chunkLorePins });
     }
   } else if (!abortedError && plan.mode === 'batch_proposals') {
     const capabilities = adapter?.getCapabilities ? adapter.getCapabilities() : null;
@@ -1068,7 +1181,7 @@ async function runStagedPipeline({
             effectivePinnedCtx,
             batchPreviewOpts
           );
-          previewedProposals.push({ proposal: prop, preview });
+          previewedProposals.push({ proposal: prop, preview, readLorePins: effectiveReadLorePins });
         }
         steps.push({
           call: callsUsed,
@@ -1172,6 +1285,7 @@ export {
   parseStep2Output,
   parseStep3ChunkOutput,
   stitchChunks,
+  inferPlanBindingScope,
   resolveChunkedRewriteTarget,
   runStagedPipeline,
 };

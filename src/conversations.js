@@ -155,6 +155,9 @@ function serializeProposalForStorage(item) {
     preview: storedPreview,
     pinnedTarget: item.pinnedTarget ? JSON.parse(JSON.stringify(item.pinnedTarget)) : null,
     hostBinding: item.hostBinding ? JSON.parse(JSON.stringify(item.hostBinding)) : null,
+    ...(Array.isArray(item.readLorePins) && item.readLorePins.length > 0
+      ? { readLorePins: JSON.parse(JSON.stringify(item.readLorePins.slice(-32))) }
+      : {}),
     applied: Boolean(item.applied),
     sent: Boolean(item.sent),
     undoId: item.undoId || null,
@@ -175,6 +178,9 @@ function deserializeProposalFromStorage(raw, nextCardKey) {
     preview: raw.preview ? JSON.parse(JSON.stringify(raw.preview)) : { ok: false, error: '저장된 미리보기 정보가 없습니다.' },
     pinnedTarget: raw.pinnedTarget ? JSON.parse(JSON.stringify(raw.pinnedTarget)) : null,
     hostBinding: raw.hostBinding ? JSON.parse(JSON.stringify(raw.hostBinding)) : null,
+    ...(Array.isArray(raw.readLorePins) && raw.readLorePins.length > 0
+      ? { readLorePins: JSON.parse(JSON.stringify(raw.readLorePins.slice(-32))) }
+      : {}),
     applied: Boolean(raw.applied),
     sent: Boolean(raw.sent),
     undoId: raw.undoId || null,

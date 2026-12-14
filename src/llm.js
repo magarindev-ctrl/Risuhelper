@@ -1541,6 +1541,7 @@ function reconcileFullTextUnlocks(messages, {
   activeUnlock = null,
   contentTruncated = false,
   dropUnverified = false,
+  requireEvidenceFor = null,
 } = {}) {
   const haystack = (Array.isArray(messages) ? messages : [])
     .filter(m => m && (m.role === 'system' || m.role === 'user'))
@@ -1551,7 +1552,7 @@ function reconcileFullTextUnlocks(messages, {
   const evGreetings = unlockEvidence?.greetings || {};
   const evItems = unlockEvidence?.items || {};
 
-  const checkBucket = (keys, evidenceMap) => {
+  const checkBucket = (keys, evidenceMap, requiredSet = null) => {
     const kept = [];
     for (const k of keys || []) {
       const specs = evidenceMap[String(k)];
@@ -1559,16 +1560,16 @@ function reconcileFullTextUnlocks(messages, {
         if (specs.some(spec => _evidenceSpecSurvived(haystack, spec))) {
           if (!kept.includes(k)) kept.push(k);
         }
-      } else if (!dropUnverified) {
+      } else if (!dropUnverified && !(requiredSet instanceof Set && requiredSet.has(String(k)))) {
         if (!kept.includes(k)) kept.push(k);
       }
     }
     return kept;
   };
 
-  let nextFields = checkBucket(fieldsShownFull, evFields);
-  let nextGreetings = checkBucket(greetingsShownFull, evGreetings);
-  let nextItems = checkBucket(itemsShownFull, evItems);
+  let nextFields = checkBucket(fieldsShownFull, evFields, requireEvidenceFor?.fields);
+  let nextGreetings = checkBucket(greetingsShownFull, evGreetings, requireEvidenceFor?.greetings);
+  let nextItems = checkBucket(itemsShownFull, evItems, requireEvidenceFor?.items);
   let nextTruncated = Boolean(contentTruncated);
 
   const snapText = String(activeSnapshotText ?? '');
@@ -1608,6 +1609,10 @@ function reconcileTrackingStateForMessages(tracking, pinnedCtx, outgoingMessages
   activeSnapshotText = '',
   mutateTracking = false,
 } = {}) {
+  const requiredItems = new Set(tracking?.toolAcquiredItems || []);
+  for (const pin of tracking?.readLorePins || []) {
+    for (const k of pin?.unlockKeys || []) requiredItems.add(String(k));
+  }
   const reconciled = reconcileFullTextUnlocks(outgoingMessages, {
     fieldsShownFull: tracking ? [...tracking.fieldsShownFull] : (pinnedCtx?.fieldsShownFull || []),
     greetingsShownFull: tracking ? [...tracking.greetingsShownFull] : (pinnedCtx?.greetingsShownFull || []),
@@ -1616,6 +1621,11 @@ function reconcileTrackingStateForMessages(tracking, pinnedCtx, outgoingMessages
     activeSnapshotText,
     activeUnlock: pinnedCtx?._activeUnlock || null,
     contentTruncated: Boolean(pinnedCtx?.contentTruncated),
+    requireEvidenceFor: {
+      fields: tracking?.toolAcquiredFields instanceof Set ? tracking.toolAcquiredFields : null,
+      greetings: tracking?.toolAcquiredGreetings instanceof Set ? tracking.toolAcquiredGreetings : null,
+      items: requiredItems,
+    },
   });
 
   const survivingItems = new Set(reconciled.itemsShownFull);

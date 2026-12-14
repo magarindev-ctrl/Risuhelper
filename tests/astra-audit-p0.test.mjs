@@ -2025,3 +2025,370 @@ test('P0 Review #7 hardening: persistent block codes & directFocus separation, p
     }
   }
 });
+
+test('P0 Review #8 hardening: chunked_rewrite pin/scope, directFocus identity, consecutive-read evidence, DEPENDENCY_MISSING pin/reload, ID-less ambiguity, and Step 2 TDZ', async () => {
+  const toolBlock = (tool, args = {}) => '```risuhelper-tool\n' + JSON.stringify([{ tool, args }]) + '\n```';
+  const planBlock = (obj) => '```risuhelper-plan\n' + JSON.stringify(obj) + '\n```';
+
+  function makeHost({ withStorage = false } = {}) {
+    const storage = withStorage ? createMemoryStorage() : null;
+    const state = {
+      ci: 0,
+      ti: 0,
+      chars: ['A', 'B'].map(c => ({
+        chaId: c,
+        name: `Char${c}`,
+        desc: `desc${c}`,
+        chatPage: 0,
+        globalLore: [
+          { id: `${c}_L1`, comment: 'L1', key: 'k1', content: `SOURCE_${c}_L1_CONTENT` },
+          { id: `${c}_L2`, comment: 'L2', key: 'k2', content: `SOURCE_${c}_L2_CONTENT` },
+        ],
+        chats: [
+          {
+            id: `${c}_chat0`,
+            name: `Chat${c}0`,
+            note: `NOTE_${c}_CHAT0`,
+            localLore: [{ id: `${c}_CL0`, comment: 'CL0', key: 'ck0', content: `CHAT_LORE_${c}_0` }],
+            message: [],
+          },
+          {
+            id: `${c}_chat1`,
+            name: `Chat${c}1`,
+            note: `SECRET_NOTE_${c}_CHAT1`,
+            localLore: [{ id: `${c}_CL1`, comment: 'CL1', key: 'ck1', content: `SECRET_CHAT_LORE_${c}_1` }],
+            message: [],
+          },
+        ],
+      })),
+    };
+    const api = {
+      getCurrentCharacterIndex: async () => state.ci,
+      getCurrentChatIndex: async () => state.ti,
+      getCharacter: async () => structuredClone(state.chars[state.ci]),
+      getCharacterFromIndex: async i => structuredClone(state.chars[i]),
+      setCharacter: async c => { state.chars[state.ci] = structuredClone(c); },
+      setCharacterToIndex: async (i, c) => { state.chars[i] = structuredClone(c); },
+      getChatFromIndex: async (i, j) => structuredClone(state.chars[i].chats[j]),
+      setChatToIndex: async (i, j, chat) => { state.chars[i].chats[j] = structuredClone(chat); },
+      getDatabase: async () => ({ modules: [], temperature: 50 }),
+      setDatabase: async () => {},
+      ...(storage ? { pluginStorage: storage } : {}),
+    };
+    const app = new RisuHelperApp(api, createMockDocument());
+    return { state, api, app, ad: app.adapter, storage };
+  }
+
+  // 12a) High ①: chunked_rewrite (`current` and explicit `loreIndex:0`) re-identifies pinned L1 BEFORE reading source text
+  for (const planTarget of [{ kind: 'current' }, { kind: 'lorebook', scope: 'character', loreIndex: 0 }]) {
+    const { state, api, app } = makeHost();
+    app.manualTarget = { targetKind: 'char_lorebook', loreIndex: 0, fieldKey: 'content' };
+    app.settings.confirmLargePlan = false;
+    let callNum = 0;
+    let seenSourceChunk = '';
+    api.runLLMModel = async (req) => {
+      callNum++;
+      if (callNum === 1) {
+        // Reorder [L1, L2] -> [L2, L1] while Call 1 is in-flight!
+        state.chars[0].globalLore.reverse();
+        return planBlock({
+          mode: 'chunked_rewrite',
+          goal: 'rewrite L1',
+          target: planTarget,
+          step2Tasks: [],
+          chunkSizeChars: 4000,
+        });
+      }
+      seenSourceChunk = String(req.messages.at(-1)?.content || '');
+      return '<<<CHUNK>>>\nREWRITTEN_FROM_L1\n<<<END_CHUNK>>>';
+    };
+    await app.sendMessage('rewrite lore 1');
+    assert.match(seenSourceChunk, /SOURCE_A_L1_CONTENT/, `chunked_rewrite(${planTarget.kind}) must transform L1 source, not L2`);
+    assert.equal(/SOURCE_A_L2_CONTENT/.test(seenSourceChunk), false);
+    const item = app.messages.at(-1).proposals[0];
+    assert.equal(item.preview.ok, true);
+    await app.adapter.applyProposal(item.proposal, item.pinnedTarget, { hostBinding: item.hostBinding });
+    assert.equal(state.chars[0].globalLore.find(e => e.id === 'A_L1').content, 'REWRITTEN_FROM_L1');
+    assert.equal(state.chars[0].globalLore.find(e => e.id === 'A_L2').content, 'SOURCE_A_L2_CONTENT');
+    await app.destroy();
+  }
+
+  // 12b) High ②: Free-talk chat switch before chunked_rewrite(authorNote / chat lorebook) aborts with ZERO leak & ZERO Call 2
+  for (const planTarget of [
+    { kind: 'authorNote' },
+    { kind: 'lorebook', scope: 'chat', loreIndex: 0 },
+  ]) {
+    const { state, api, app } = makeHost();
+    app.manualTarget = { targetKind: 'general', freeTalk: true };
+    app.settings.confirmLargePlan = false;
+    let calls = 0;
+    let leaked = false;
+    api.runLLMModel = async (req) => {
+      calls++;
+      if (calls === 1) {
+        state.ti = 1;
+        state.chars[0].chatPage = 1;
+        return planBlock({
+          mode: 'chunked_rewrite',
+          goal: 'rewrite chat target',
+          target: planTarget,
+          step2Tasks: [],
+        });
+      }
+      leaked = /SECRET_NOTE_A_CHAT1|SECRET_CHAT_LORE_A_1/.test(JSON.stringify(req.messages));
+      return '<<<CHUNK>>>\nBAD\n<<<END_CHUNK>>>';
+    };
+    await app.sendMessage('rewrite chat note');
+    assert.equal(calls, 1, `chunked_rewrite(${planTarget.kind}) must abort before 2nd LLM call on chat switch`);
+    assert.equal(leaked, false);
+    assert.match(app.messages.at(-1).error, /다른 채팅으로 전환|대상이 변경/);
+    await app.destroy();
+  }
+
+  // 12c) High ③: Reordered L2 moving into L1's focused index 0 must NOT inherit directFocus or L1's itemsShownFull!
+  for (const propPatch of [
+    { content: 'WIPED_L2_OVERWRITE' },
+    { mode: 'folder' },
+  ]) {
+    const { state, api, app } = makeHost();
+    const bigL2 = 'BIG_L2_START_' + 'q'.repeat(21500) + '_BIG_L2_END';
+    state.chars[0].globalLore[1].content = bigL2;
+    app.manualTarget = { targetKind: 'char_lorebook', loreIndex: 0, fieldKey: 'content' };
+    app._maxCallsOverride = 2;
+    let n = 0;
+    api.runLLMModel = async () => {
+      n++;
+      if (n === 1) {
+        return toolBlock('read_item', { kind: 'lorebook', scope: 'character', loreIndex: 1, outlineOnly: true });
+      }
+      // Swap [L1, L2] -> [L2, L1] so L2 now occupies index 0 (L1's original focused index!)
+      state.chars[0].globalLore.reverse();
+      return proposalBlock({ action: 'update_lorebook', scope: 'character', loreIndex: 1, ...propPatch });
+    };
+    await app.sendMessage('edit lore 2');
+    const item = app.messages.at(-1).proposals[0];
+    assert.equal(item.preview.ok, false, `reordered L2 (${JSON.stringify(propPatch)}) must NOT inherit L1 directFocus`);
+    assert.equal(item.preview.code, 'TRUNCATED_OVERWRITE');
+    assert.equal(state.chars[0].globalLore.find(e => e.id === 'A_L2').content, bigL2);
+    await app.destroy();
+  }
+
+  // 12d) High ④: Consecutive full reads at index 0 in Step 2 (after reorder OR body edit) preserve new evidence and block Step 3 overwrite when body omitted
+  for (const mode of ['reorder', 'body_edit']) {
+    const { state, api, app } = makeHost();
+    state.chars[0].globalLore[0].content = 'STEP2_L1_BODY_' + 'a'.repeat(2000);
+    state.chars[0].globalLore[1].content = 'STEP2_L2_BODY_' + 'b'.repeat(2000);
+    app.manualTarget = { targetKind: 'general', freeTalk: true };
+    app.settings.confirmLargePlan = false;
+    let stepCall = 0;
+    api.runLLMModel = async () => {
+      stepCall++;
+      if (stepCall === 1) {
+        return planBlock({
+          mode: 'batch_proposals',
+          goal: `consecutive full read ${mode}`,
+          step2Tasks: [
+            { label: 'read 1', readCalls: [{ tool: 'read_item', args: { kind: 'lorebook', scope: 'character', loreIndex: 0 } }] },
+            { label: 'read 2', readCalls: [{ tool: 'read_item', args: { kind: 'lorebook', scope: 'character', loreIndex: 0 } }] },
+          ],
+          step3Tasks: [
+            { label: 'propose without body', instruction: 'overwrite lore 0', readCalls: [] },
+          ],
+        });
+      }
+      if (stepCall === 2) {
+        if (mode === 'reorder') state.chars[0].globalLore.reverse();
+        else state.chars[0].globalLore[0].content = 'STEP2_L1_EDITED_BODY_' + 'c'.repeat(2000);
+        return '<<<SUMMARY>>>\n첫 번째 요약\n<<<END_SUMMARY>>>';
+      }
+      if (stepCall === 3) {
+        return '<<<SUMMARY>>>\n두 번째 요약만 전달됨\n<<<END_SUMMARY>>>';
+      }
+      return proposalBlock({ action: 'update_lorebook', scope: 'character', loreIndex: 0, content: 'OVERWRITE_WITHOUT_BODY' });
+    };
+    await app.sendMessage('consecutive read test');
+    const item = app.messages.at(-1).proposals[0];
+    assert.equal(item.preview.ok, false, `consecutive full read (${mode}) must NOT lose evidence and must block Step 3 overwrite`);
+    assert.equal(item.preview.code, 'TRUNCATED_OVERWRITE');
+    await app.destroy();
+  }
+
+  // 12e) High ⑤: DEPENDENCY_MISSING pins existing L1 + beforeFields BEFORE folder check (survives reorder, blocks manual edit, isolates per-proposal pins across reload)
+  {
+    // Part A: reorder [L1, L2] -> [L2, L1] before applyAllProposals -> moves L1 (NOT L2!)
+    const { state, api, app } = makeHost();
+    app.manualTarget = { targetKind: 'general', freeTalk: true };
+    app._maxCallsOverride = 1;
+    api.runLLMModel = async () => [
+      proposalBlock({ action: 'create_lorebook', scope: 'character', mode: 'folder', comment: 'TargetFolder' }),
+      proposalBlock({ action: 'update_lorebook', scope: 'character', loreIndex: 0, comment: 'L1_MOVED', folderName: 'TargetFolder' }),
+    ].join('\n');
+    await app.sendMessage('move L1 into new folder');
+    const msg = app.messages.at(-1);
+    assert.equal(msg.proposals[1].preview.code, 'DEPENDENCY_MISSING');
+    assert.ok(msg.proposals[1].hostBinding?.pinnedLore, 'DEPENDENCY_MISSING must pin existing L1 immediately');
+
+    // Reorder before clicking applyAllProposals
+    state.chars[0].globalLore.reverse();
+    await app.applyAllProposals(msg);
+    assert.equal(msg.proposals[0].applied, true);
+    assert.equal(msg.proposals[1].applied, true);
+    const l1 = state.chars[0].globalLore.find(e => e.id === 'A_L1');
+    const l2 = state.chars[0].globalLore.find(e => e.id === 'A_L2');
+    assert.equal(l1.comment, 'L1_MOVED', 'pinned L1 must be moved/renamed');
+    assert.ok(l1.folder, 'L1 must be placed in TargetFolder');
+    assert.equal(l2.comment, 'L2', 'L2 must remain completely untouched');
+    assert.ok(!l2.folder, 'L2 must NOT be moved');
+    await app.destroy();
+
+    // Part B: manual edit to L1 comment before applyAllProposals -> sibling re-preview refuses with TARGET_CHANGED
+    const h2 = makeHost();
+    h2.app.manualTarget = { targetKind: 'general', freeTalk: true };
+    h2.app._maxCallsOverride = 1;
+    h2.api.runLLMModel = async () => [
+      proposalBlock({ action: 'create_lorebook', scope: 'character', mode: 'folder', comment: 'TargetFolder' }),
+      proposalBlock({ action: 'update_lorebook', scope: 'character', loreIndex: 0, comment: 'L1_MOVED', folderName: 'TargetFolder' }),
+    ].join('\n');
+    await h2.app.sendMessage('move L1');
+    h2.state.chars[0].globalLore[0].comment = 'USER_RENAMED_L1';
+    await h2.app.applyAllProposals(h2.app.messages.at(-1));
+    assert.equal(h2.app.messages.at(-1).proposals[1].applied, false, 'manual edit on L1 must block DEPENDENCY_MISSING re-preview');
+    assert.equal(h2.state.chars[0].globalLore[0].comment, 'USER_RENAMED_L1');
+    await h2.app.destroy();
+
+    // Part C: Multi-batch pipeline + save/reload: Batch 1 pins L1 (DEPENDENCY_MISSING), Batch 2 reads L2 at index 0 after reorder -> reload & applyAll updates L1 (NOT L2!)
+    const h3 = makeHost({ withStorage: true });
+    h3.app.manualTarget = { targetKind: 'general', freeTalk: true };
+    h3.app.settings.confirmLargePlan = false;
+    let sc = 0;
+    h3.api.runLLMModel = async () => {
+      sc++;
+      if (sc === 1) {
+        return planBlock({
+          mode: 'batch_proposals',
+          goal: 'two batch folder move',
+          step2Tasks: [],
+          step3Tasks: [
+            { label: 'b1', instruction: 'create folder + move L1', readCalls: [{ tool: 'read_item', args: { kind: 'lorebook', scope: 'character', loreIndex: 0 } }] },
+            { label: 'b2', instruction: 'inspect L2', readCalls: [{ tool: 'read_item', args: { kind: 'lorebook', scope: 'character', loreIndex: 0 } }] },
+          ],
+        });
+      }
+      if (sc === 2) {
+        // Reorder right after Batch 1 outputs proposals so Batch 2 reads L2 at index 0!
+        setTimeout(() => {}, 0);
+        return [
+          proposalBlock({ action: 'create_lorebook', scope: 'character', mode: 'folder', comment: 'BatchFolder' }),
+          proposalBlock({ action: 'update_lorebook', scope: 'character', loreIndex: 0, content: 'L1_FOR_FOLDER', folderName: 'BatchFolder' }),
+        ].join('\n');
+      }
+      return 'Batch 2 inspection done.';
+    };
+    // Intercept Batch 2 read by hooking getCharacter on the 2nd read_item call:
+    // Actually reorder right before Batch 2 runs by reversing inside runLLMModel when sc === 2 after returning? No,
+    // previewProposal runs right after sc === 2 returns, BEFORE Batch 2's readCalls! So hook readModules/getCharacter?
+    // Even cleaner: reverse inside Batch 2's getCharacter call by checking sc === 2 after preview finishes!
+    const origGetChar = h3.api.getCharacter;
+    let reorderedForB2 = false;
+    let readsAfterSc2 = 0;
+    h3.api.getCharacter = async () => {
+      if (sc === 2) {
+        readsAfterSc2++;
+        // First 2 reads after sc===2 are Batch 1's 2 previewProposal calls; 3rd read is Batch 2's read_item!
+        if (readsAfterSc2 === 3 && !reorderedForB2) {
+          reorderedForB2 = true;
+          h3.state.chars[0].globalLore.reverse();
+        }
+      }
+      return await origGetChar();
+    };
+    await h3.app.sendMessage('run two-batch move');
+    assert.equal(reorderedForB2, true);
+    await h3.app.syncActiveConversationToStore({ touchTimestamp: true, persistNow: true });
+    const savedId = h3.app.activeConversationId;
+    await h3.app.startNewConversation({ saveCurrent: true });
+    await h3.app.loadConversationById(savedId);
+    const reloaded = h3.app.messages.at(-1);
+    await h3.app.applyAllProposals(reloaded);
+    assert.equal(h3.state.chars[0].globalLore.find(e => e.id === 'A_L1').content, 'L1_FOR_FOLDER', 'reloaded Batch 1 proposal must still apply to L1');
+    assert.equal(h3.state.chars[0].globalLore.find(e => e.id === 'A_L2').content, 'SOURCE_A_L2_CONTENT', 'Batch 2 L2 read pin must NEVER hijack Batch 1 L1 proposal');
+    await h3.app.destroy();
+  }
+
+  // 12f) High ⑥: ID-less delete refuses preview-time duplicates AND refuses ID-absent -> ID-present replacement
+  {
+    const { state, app, ad } = makeHost();
+    state.chars[0].globalLore = [
+      { comment: 'Dup', key: 'k', content: 'same', activationPercent: 50 },
+      { comment: 'Dup', key: 'k', content: 'same', activationPercent: 50 },
+    ];
+    const delProp = { action: 'delete_lorebook', scope: 'character', loreIndex: 0 };
+    const pr = await ad.previewProposal(delProp, { targetKind: 'general' });
+    assert.equal(pr.ok, false, 'duplicate ID-less entries must be rejected at preview time');
+    assert.equal(pr.code, 'AMBIGUOUS_DELETE');
+
+    // Even if a binding with uniqueAtPreview:false reaches apply after A is mutated, it must NOT delete B
+    state.chars[0].globalLore[0].content = 'edited-A';
+    await assert.rejects(
+      () => ad.applyProposal(
+        delProp,
+        { targetKind: 'char_lorebook', loreIndex: 0 },
+        { hostBinding: { charIndex: 0, charId: 'A', deleteLore: { id: null, mode: 'normal', comment: 'Dup', key: 'k', secondkey: '', content: 'same', folder: '', uniqueAtPreview: false } } }
+      ),
+      /미리보기 시점부터|안전하게 삭제할 수 없습니다/
+    );
+    assert.equal(state.chars[0].globalLore.length, 2);
+
+    // ID-less original replaced with same-content entry that HAS an id -> must refuse!
+    state.chars[0].globalLore = [{ comment: 'NoId', key: 'k', content: 'body' }];
+    const pr2 = await ad.previewProposal(delProp, { targetKind: 'general' });
+    assert.equal(pr2.ok, true);
+    state.chars[0].globalLore[0] = { id: 'BRAND_NEW_ID', comment: 'NoId', key: 'k', content: 'body' };
+    await assert.rejects(
+      () => ad.applyProposal(delProp, pr2.target, { hostBinding: pr2.hostBinding }),
+      /이미 수정되었거나 삭제되었습니다/
+    );
+    assert.equal(state.chars[0].globalLore.length, 1);
+    await app.destroy();
+  }
+
+  // 12g) Medium: Step 2 chat-switch binding failure aborts cleanly without TDZ ReferenceError on `partial`
+  {
+    const { state, api, app } = makeHost();
+    app.manualTarget = { targetKind: 'chat_note', fieldKey: 'note' };
+    app.settings.confirmLargePlan = false;
+    let calls = 0;
+    api.runLLMModel = async () => {
+      calls++;
+      if (calls === 1) {
+        return planBlock({
+          mode: 'batch_proposals',
+          goal: 'step2 chat switch',
+          step2Tasks: [
+            { label: 'read note', readCalls: [{ tool: 'read_item', args: { kind: 'authorNote' } }] },
+          ],
+          step3Tasks: [],
+        });
+      }
+      return '<<<SUMMARY>>>\nok\n<<<END_SUMMARY>>>';
+    };
+    // Switch chat right after Call 1 returns and before Step 2 validates binding
+    const origValidate = app.adapter.validateRequestBinding.bind(app.adapter);
+    let valCount = 0;
+    app.adapter.validateRequestBinding = async (binding, scope, actionLabel) => {
+      valCount++;
+      // Call 1 handoff check is #1 (passes), Step 2 readCalls check is #2 (switch chat right before!)
+      if (valCount === 2) {
+        state.ti = 1;
+        state.chars[0].chatPage = 1;
+      }
+      return await origValidate(binding, scope, actionLabel);
+    };
+    await app.sendMessage('run step2 switch');
+    const msg = app.messages.at(-1);
+    assert.equal(calls, 1, 'Step 2 binding abort must not run Step 2 LLM call');
+    assert.equal(msg.error || '', '', 'should return clean partial pipeline notice, not uncaught TDZ crash');
+    assert.match(msg.content, /다른 채팅으로 전환|부분 완료/);
+    await app.destroy();
+  }
+});

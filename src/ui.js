@@ -3203,13 +3203,14 @@ class RisuHelperApp {
     };
 
     assistantMsg.proposals = [...preservedCards];
-    for (const { proposal: prop, preview } of previewedProposals) {
+    for (const { proposal: prop, preview, readLorePins: itemReadLorePins } of previewedProposals) {
       if (preserveApplied) {
         const sig = this._proposalDedupSignature(prop);
         if (sig && appliedSigs.has(sig)) continue;
       }
       const resolvedPinnedTarget = preview.target ? JSON.parse(JSON.stringify(preview.target)) : finalPinnedCtx;
       if (resolvedPinnedTarget && !resolvedPinnedTarget.directFocus && finalPinnedCtx && typeof finalPinnedCtx === 'object') {
+        const rb = finalPinnedCtx.requestBinding || null;
         resolvedPinnedTarget.directFocus = finalPinnedCtx.directFocus
           ? { ...finalPinnedCtx.directFocus }
           : (finalPinnedCtx.targetKind
@@ -3222,6 +3223,14 @@ class RisuHelperApp {
                   regexIndex: finalPinnedCtx.regexIndex ?? null,
                   personaIndex: finalPinnedCtx.personaIndex ?? null,
                   greetingIndex: finalPinnedCtx.greetingIndex ?? null,
+                  ...(rb?.charId ? { charId: rb.charId } : {}),
+                  ...(Number.isInteger(rb?.charIndex) ? { charIndex: rb.charIndex } : {}),
+                  ...(rb?.chatId ? { chatId: rb.chatId } : {}),
+                  ...(Number.isInteger(rb?.chatIndex) ? { chatIndex: rb.chatIndex } : {}),
+                  ...(rb?.moduleId ? { moduleId: rb.moduleId } : {}),
+                  ...(rb?.pinnedLore && rb.pinnedLoreKind === finalPinnedCtx.targetKind
+                    ? { pinnedLore: JSON.parse(JSON.stringify(rb.pinnedLore)), pinnedLoreKind: rb.pinnedLoreKind }
+                    : {}),
                 }
               : undefined);
       }
@@ -3231,6 +3240,9 @@ class RisuHelperApp {
         preview,
         pinnedTarget: resolvedPinnedTarget,
         hostBinding: preview.hostBinding ? JSON.parse(JSON.stringify(preview.hostBinding)) : null,
+        ...(Array.isArray(itemReadLorePins) && itemReadLorePins.length > 0
+          ? { readLorePins: JSON.parse(JSON.stringify(itemReadLorePins)) }
+          : {}),
         applied: false,
         undoId: null,
         bindToCurrentChat: Boolean(prop.bindToCurrentChat),
@@ -3990,12 +4002,15 @@ class RisuHelperApp {
       try {
         const expectedBinding = sibling.hostBinding || ownerMsg._requestBinding || null;
         const previewTarget = sibling.pinnedTarget || ownerMsg._requestCtx || {};
+        const siblingReadPins = Array.isArray(sibling.readLorePins) && sibling.readLorePins.length > 0
+          ? sibling.readLorePins
+          : readLorePins;
         const nextPreview = await this.adapter.previewProposal(
           sibling.proposal,
           previewTarget,
           {
             ...(expectedBinding ? { requestBinding: expectedBinding } : {}),
-            ...(readLorePins ? { readLorePins } : {}),
+            ...(siblingReadPins ? { readLorePins: siblingReadPins } : {}),
           }
         );
         if (nextPreview?.code === 'TARGET_CHANGED' || (expectedBinding && nextPreview?.hostBinding && !this._isSameHostBinding(expectedBinding, nextPreview.hostBinding))) {
@@ -4005,8 +4020,10 @@ class RisuHelperApp {
         if (nextPreview.target) {
           sibling.pinnedTarget = JSON.parse(JSON.stringify(nextPreview.target));
         }
-        if (nextPreview.hostBinding && !expectedBinding) {
-          sibling.hostBinding = JSON.parse(JSON.stringify(nextPreview.hostBinding));
+        if (nextPreview.hostBinding) {
+          if (!expectedBinding || expectedBinding.fromProposalPin) {
+            sibling.hostBinding = JSON.parse(JSON.stringify(nextPreview.hostBinding));
+          }
         }
       } catch {}
     }
