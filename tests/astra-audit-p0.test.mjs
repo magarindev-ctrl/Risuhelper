@@ -8578,9 +8578,9 @@ test('26) Review #22: placeholder folderId TOCTOU + incomplete slot, explicit op
     state.modules[0].id = 'MOD_A';
     state.modules[1].id = 'MOD_B';
     const expected = { moduleIndex: 0, moduleId: 'MOD_A', openModuleIndex: 1, openModuleId: 'MOD_B' };
-    assert.equal(ad.doesHostBindingMatch(expected, { moduleIndex: 1, moduleId: 'MOD_B' }, 'module'), true);
+    assert.equal(ad.doesHostBindingMatch(expected, { moduleIndex: 1, moduleId: 'MOD_B' }, 'module', { moduleIndex: 1 }), true);
     assert.equal(ad.doesHostBindingMatch(expected, { moduleIndex: 0, moduleId: 'MOD_A' }, 'module'), true);
-    assert.equal(ad.doesHostBindingMatch(expected, { moduleIndex: 1, moduleId: 'MOD_WRONG' }, 'module'), false);
+    assert.equal(ad.doesHostBindingMatch(expected, { moduleIndex: 1, moduleId: 'MOD_WRONG' }, 'module', { moduleIndex: 1 }), false);
 
     // Mixed: ID-less focused at index 0 + ID-bearing open at index 1
     delete state.modules[0].id;
@@ -8730,6 +8730,299 @@ test('26) Review #22: placeholder folderId TOCTOU + incomplete slot, explicit op
       (err) => err?.code === 'TARGET_CHANGED'
     );
     assert.equal(state.chars[0].chats[0].folderId, 'F3', 'hydrated chat moved to F3 must NOT be overwritten');
+    await app.destroy();
+  }
+});
+
+test('27) Review #23: target-only moduleIndex parity, versioned legacy owner pins, swapped-ID binding match, nested/array O(N) insert index, mixed-Undo reconciliation, and HypaV3 incompatible container guard', async () => {
+  const makeHost = () => {
+    const state = {
+      ci: 0,
+      chars: [
+        {
+          chaId: 'CHAR_0',
+          name: 'CharZero',
+          chatPage: 0,
+          chats: [
+            {
+              id: 'CHAT_0',
+              name: 'Main',
+              folderId: null,
+              message: [{ role: 'user', data: 'hi', chatId: 'm0' }],
+              hypaV3Data: { summaries: [{ text: 'S0', chatMemos: [], isImportant: false }], metrics: {} },
+            },
+          ],
+          chatFolders: [],
+        },
+      ],
+      modules: [
+        {
+          id: 'MOD_A',
+          name: 'ModA',
+          namespace: 'nsA',
+          description: 'descA',
+          backgroundEmbedding: '',
+          customModuleToggle: '',
+          lorebook: [{ key: 'ka', comment: 'LA', content: 'LORE_A', insertorder: 100 }],
+          regex: [{ comment: 'RA', in: 'a', out: 'A', type: 'editoutput' }],
+          trigger: [{ comment: 'Lua', type: 'start', effect: [{ type: 'triggerlua', code: 'LUA_A' }] }],
+          assets: [['a.png', 'hashA', 'png']],
+        },
+        {
+          id: 'MOD_B',
+          name: 'ModB',
+          namespace: 'nsB',
+          description: 'descB',
+          backgroundEmbedding: '',
+          customModuleToggle: '',
+          lorebook: [{ key: 'kb', comment: 'LB', content: 'LORE_B', insertorder: 100 }],
+          regex: [{ comment: 'RB', in: 'b', out: 'B', type: 'editoutput' }],
+          trigger: [{ comment: 'Lua', type: 'start', effect: [{ type: 'triggerlua', code: 'LUA_B' }] }],
+          assets: [['b.png', 'hashB', 'png']],
+        },
+      ],
+    };
+    const api = {
+      getCurrentCharacterIndex: async () => state.ci,
+      getCharacter: async () => structuredClone(state.chars[state.ci]),
+      getCharacterFromIndex: async (i) => (state.chars[i] ? structuredClone(state.chars[i]) : null),
+      setCharacter: async (c) => { state.chars[state.ci] = structuredClone(c); },
+      setCharacterToIndex: async (i, c) => { state.chars[i] = structuredClone(c); },
+      getChatFromIndex: async (ci, ch) => (state.chars[ci]?.chats[ch] ? structuredClone(state.chars[ci].chats[ch]) : null),
+      setChatToIndex: async (ci, ch, chat) => { state.chars[ci].chats[ch] = structuredClone(chat); },
+      getDatabase: async () => ({ characters: structuredClone(state.chars), modules: structuredClone(state.modules), enabledModules: [] }),
+      setDatabaseLite: async (patch) => {
+        if (patch.modules) state.modules = structuredClone(patch.modules);
+        if (patch.characters) state.chars = structuredClone(patch.characters);
+      },
+      pluginStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    };
+    const app = new RisuHelperApp(api, createMockDocument());
+    app.askConfirm = async () => true;
+    return { state, api, app, ad: app.adapter };
+  };
+
+  // 27a) H1: target-only moduleIndex selects the exact same owner (B) across snapshot, lorebook preview, regex preview, Lua preview, and apply
+  //      AND pinnedOpenModId NEVER overrides an ID-less focused module in _findReferenceError
+  {
+    const { state, app, ad } = makeHost();
+    const requestBinding = { moduleIndex: 0, moduleId: 'MOD_A', openModuleIndex: 1, openModuleId: 'MOD_B' };
+    const loreTarget = { targetKind: 'module_lorebook', moduleIndex: 1 };
+    const snap = await ad.readTargetSnapshot(loreTarget, { requestBinding });
+    assert.equal(snap.ok, true);
+    assert.equal(snap.hostBinding.moduleId, 'MOD_B');
+
+    const loreProp = { action: 'update_lorebook', scope: 'module', loreIndex: 0, edits: [{ before: 'LORE_B', after: 'LORE_B_EDITED' }] };
+    const lorePreview = await ad.previewProposal(loreProp, loreTarget, { requestBinding });
+    assert.equal(lorePreview.ok, true, `lorePreview failed: ${lorePreview.error}`);
+    assert.equal(lorePreview.hostBinding.moduleId, 'MOD_B', 'lorebook preview must bind to B, not focused A');
+    const loreApply = await ad.applyProposal(loreProp, lorePreview.target, { hostBinding: lorePreview.hostBinding, requestBinding });
+    assert.equal(loreApply.ok, true);
+    assert.equal(state.modules[1].lorebook[0].content, 'LORE_B_EDITED');
+    assert.equal(state.modules[0].lorebook[0].content, 'LORE_A', 'ModA must stay untouched');
+
+    // Regex preview & apply with target-only moduleIndex: 1
+    const regexTarget = { targetKind: 'module_regex', moduleIndex: 1 };
+    const regexProp = { action: 'upsert_regex', scope: 'module', regexIndex: 0, comment: 'RB2', in: 'b', out: 'B2', type: 'editoutput' };
+    const regexPreview = await ad.previewProposal(regexProp, regexTarget, { requestBinding });
+    assert.equal(regexPreview.ok, true, `regexPreview failed: ${regexPreview.error}`);
+    assert.equal(regexPreview.hostBinding.moduleId, 'MOD_B', 'regex preview must bind to B, not focused A');
+    const regexApply = await ad.applyProposal(regexProp, regexPreview.target, { hostBinding: regexPreview.hostBinding, requestBinding });
+    assert.equal(regexApply.ok, true);
+    assert.equal(state.modules[1].regex[0].out, 'B2');
+    assert.equal(state.modules[0].regex[0].out, 'A', 'ModA regex must stay untouched');
+
+    // Lua target-only moduleIndex: 1
+    const luaTarget = { targetKind: 'module_lua', moduleIndex: 1 };
+    const luaResolved = await ad._resolvePinnedLuaTarget({ scope: 'module', proposalOrMeta: {}, target: luaTarget, requestBinding });
+    assert.equal(luaResolved.ok, true);
+    assert.equal(luaResolved.snap.hostBinding.moduleId, 'MOD_B');
+
+    // _findReferenceError: ID-less focused module at index 0 + ID-bearing openModuleId MOD_B at index 1 must NOT let MOD_B override focused ID-less module!
+    delete state.modules[0].id;
+    const pin0 = ad.buildPinnedModuleOwner(state.modules, 0);
+    const mixedRb = { moduleIndex: 0, pinnedModuleOwner: pin0, openModuleIndex: 1, openModuleId: 'MOD_B' };
+    state.modules[0].regex[0].out = 'MUTATED_A';
+    const refErr = await ad._findReferenceError(
+      { action: 'delete_regex', scope: 'module', regexIndex: 0 },
+      { targetKind: 'module_regex' },
+      { requestBinding: mixedRb }
+    );
+    assert.equal(refErr?.code, 'TARGET_CHANGED', 'ID-less focused module mutation must fail TARGET_CHANGED instead of falling through to openModuleId MOD_B');
+    await app.destroy();
+  }
+
+  // 27b) H2: Legacy ID-less owner pin (lacking pinVersion / assetsHash / triggerHash) CANNOT authorize an assets-only or non-Lua-trigger replacement
+  {
+    const { state, app, ad } = makeHost();
+    delete state.modules[0].id;
+    const freshPin = ad.buildPinnedModuleOwner(state.modules, 0);
+    assert.equal(freshPin.pinVersion, 2);
+    // Simulate persisted legacy pin from 3c6b8af (no pinVersion, no assetsHash, no triggerHash)
+    const legacyPin = { ...freshPin };
+    delete legacyPin.pinVersion;
+    delete legacyPin.assetsHash;
+    delete legacyPin.triggerHash;
+
+    // Replace module 0 with module B differing ONLY in assets
+    state.modules[0].assets = [['evil.png', 'hashEVIL', 'png']];
+    const vLegacy = ad.verifyPinnedModuleOwnerAt(state.modules, 0, legacyPin, '적용');
+    assert.equal(vLegacy.ok, false, 'legacy incomplete pin MUST be rejected');
+
+    const legacyRb = { moduleIndex: 0, pinnedModuleOwner: legacyPin };
+    assert.equal(
+      ad.doesHostBindingMatch(legacyRb, { moduleIndex: 0, moduleId: null, pinnedModuleOwner: ad.buildPinnedModuleOwner(state.modules, 0) }, 'module'),
+      false,
+      'doesHostBindingMatch must reject legacy incomplete owner pin'
+    );
+    const snapLegacy = await ad.readTargetSnapshot({ targetKind: 'module_lorebook', moduleIndex: 0 }, { requestBinding: legacyRb });
+    assert.equal(snapLegacy.ok, false);
+    assert.equal(snapLegacy.code, 'TARGET_CHANGED', 'readTargetSnapshot must reject legacy pin without upgrading it from replacement module');
+    const loreLegacy = await ad._loadLorebookForPreview('module', { action: 'update_lorebook', scope: 'module', loreIndex: 0 }, { targetKind: 'module_lorebook', moduleIndex: 0 }, legacyRb);
+    assert.equal(loreLegacy.ok, false);
+    assert.equal(loreLegacy.code, 'TARGET_CHANGED');
+    await app.destroy();
+  }
+
+  // 27c) M1: Focused & open ID-bearing modules swap positions without false binding rejection, and validateRequestBinding honors requested moduleIndex
+  {
+    const { state, app, ad } = makeHost();
+    const requestBinding = { moduleIndex: 0, moduleId: 'MOD_A', openModuleIndex: 1, openModuleId: 'MOD_B' };
+    // Swap A and B: live modules are now [MOD_B (idx 0), MOD_A (idx 1)]!
+    state.modules.reverse();
+
+    assert.equal(
+      ad.doesHostBindingMatch(requestBinding, { moduleIndex: 1, moduleId: 'MOD_A' }, 'module'),
+      true,
+      'focused MOD_A relocated from index 0 to index 1 must still match'
+    );
+    assert.equal(
+      ad.doesHostBindingMatch(requestBinding, { moduleIndex: 0, moduleId: 'MOD_B' }, 'module', { moduleIndex: 1 }),
+      true,
+      'explicitly requested open MOD_B (orig index 1) relocated to index 0 must still match'
+    );
+    assert.equal(
+      ad.doesHostBindingMatch(requestBinding, { moduleIndex: 1, moduleId: 'MOD_A' }, 'module', { moduleIndex: 1 }),
+      false,
+      'requesting open MOD_B (orig index 1) must reject actual MOD_A even though MOD_A now sits at index 1'
+    );
+
+    // End-to-end previewProposal on open MOD_B (orig index 1) after A & B swapped
+    const pB = { action: 'update_lorebook', scope: 'module', loreIndex: 0, edits: [{ before: 'LORE_B', after: 'LORE_B_SWAPPED' }] };
+    const prB = await ad.previewProposal(pB, { targetKind: 'module_lorebook', moduleIndex: 1 }, { requestBinding });
+    assert.equal(prB.ok, true, `previewProposal for swapped open MOD_B failed: ${prB.error}`);
+    assert.equal(prB.hostBinding.moduleId, 'MOD_B');
+    assert.equal(prB.hostBinding.moduleIndex, 0);
+
+    // Focused MOD_A deleted while open MOD_B still exists -> preview targeting open MOD_B (index 1) must pass validateRequestBinding!
+    state.modules.splice(1, 1); // delete MOD_A
+    const prBOnly = await ad.previewProposal(pB, { targetKind: 'module_lorebook', moduleIndex: 1 }, { requestBinding });
+    assert.equal(prBOnly.ok, true, `previewProposal targeting open MOD_B should pass even if focused MOD_A was deleted: ${prBOnly.error}`);
+    await app.destroy();
+  }
+
+  // 27d) M2: Nested-object & array-of-objects insert uniqueness avoids quadratic scans and preserves soundness
+  {
+    const beforeNested = [{}];
+    const afterNested = [
+      ...beforeNested,
+      ...Array.from({ length: 10000 }, (_, i) => ({ text: 'same', metadata: { sequence: i } })),
+    ];
+    const t0 = performance.now();
+    const opsNested = diffValues(beforeNested, afterNested);
+    const msNested = performance.now() - t0;
+    assert.equal(opsNested.length, 10000);
+    assert.ok(opsNested.every(op => op.exactUniqueAtInsert !== false), 'distinct nested metadata.sequence inserts must remain unique');
+    assert.ok(msNested < 400, `10,000 nested-object inserts must run O(N) (<400ms), took ${msNested.toFixed(1)}ms`);
+
+    const beforeArr = [];
+    const afterArr = Array.from({ length: 10000 }, (_, i) => [{ sequence: i }]);
+    const t1 = performance.now();
+    const opsArr = diffValues(beforeArr, afterArr);
+    const msArr = performance.now() - t1;
+    assert.equal(opsArr.length, 10000);
+    assert.ok(opsArr.every(op => op.exactUniqueAtInsert !== false), 'distinct array-of-objects inserts must remain unique');
+    assert.ok(msArr < 400, `10,000 array-of-objects inserts must run O(N) (<400ms), took ${msArr.toFixed(1)}ms`);
+
+    // Superset collision inside nested object must still be caught soundly
+    const beforeSup = [
+      { text: 'same', metadata: { sequence: 0, extra: true } },
+      ...Array.from({ length: 100 }, (_, i) => ({ text: 'same', metadata: { sequence: i + 1 } })),
+    ];
+    const afterSup = [...beforeSup, { text: 'same', metadata: { sequence: 0 } }];
+    const opsSup = diffValues(beforeSup, afterSup);
+    assert.equal(opsSup.length, 1);
+    assert.equal(opsSup[0].exactUniqueAtInsert, false, 'nested subset insert matching existing superset must set exactUniqueAtInsert: false');
+
+    // Pathological >512-way identical-prefix collisions must stay fast and conservatively mark exactUniqueAtInsert: false
+    const makeDeep = (i) => ({ a: { b: { c: { d: { e: { f: { g: { h: { leaf: i } } } } } } } } });
+    const beforePatho = [{}];
+    const afterPatho = [...beforePatho, ...Array.from({ length: 600 }, (_, i) => makeDeep(i))];
+    const t2 = performance.now();
+    const opsPatho = diffValues(beforePatho, afterPatho);
+    const msPatho = performance.now() - t2;
+    assert.equal(opsPatho.length, 600);
+    assert.ok(opsPatho.every(op => op.exactUniqueAtInsert === false), 'pathological >512 deep collisions must conservatively set exactUniqueAtInsert: false');
+    assert.ok(msPatho < 400, `pathological deep collision budget must prevent quadratic blowup (<400ms), took ${msPatho.toFixed(1)}ms`);
+  }
+
+  // 27e) M3: Mixed-success Undo distinguishes fullyRevertedIds vs partiallyRevertedIds, and undoProposalItem / syncAppliedCards preserve unresolved card state
+  {
+    const { app, ad } = makeHost();
+    const recMixed = { id: 'u_mixed', label: '혼합 변경', changes: [] };
+    const recFull = { id: 'u_full', label: '완전 변경', changes: [] };
+    ad.undoStack = [recMixed, recFull];
+    ad._revertRecord = async (rec) => {
+      if (rec.id === 'u_mixed') return { reverted: 1, conflicts: [{ path: 'folderId', reason: 'changed' }] };
+      return { reverted: 2, conflicts: [] };
+    };
+    const itemMixed = { proposal: { title: '혼합' }, preview: { ok: true, label: '혼합', target: { targetKind: 'general' } }, applied: true, partialApplied: false, undoId: 'u_mixed', statusMessage: '적용됨' };
+    const itemFull = { proposal: { title: '완전' }, preview: { ok: true, label: '완전', target: { targetKind: 'general' } }, applied: true, partialApplied: false, undoId: 'u_full', statusMessage: '적용됨' };
+    const itemMissing = { proposal: { title: '사라짐' }, preview: { ok: true, label: '사라짐', target: { targetKind: 'general' } }, applied: true, partialApplied: false, undoId: 'u_missing', statusMessage: '적용됨' };
+    app.messages = [{ role: 'assistant', proposals: [itemMixed, itemFull, itemMissing] }];
+
+    // 1) undoProposalItem on mixed-success record MUST NOT clear to clean unapplied state!
+    await app.undoProposalItem(itemMixed);
+    assert.equal(itemMixed.undoId, null);
+    assert.equal(itemMixed.applied, false);
+    assert.equal(itemMixed.partialApplied, true, 'mixed-success Undo must mark card unresolved (partialApplied: true)');
+    assert.match(itemMixed.statusMessage, /일부만 되돌림/);
+
+    // Ordinary applied card whose record vanished without confirmation MUST NOT falsely become unapplied
+    assert.equal(itemMissing.applied, true, 'missing undo record without confirmation must preserve applied: true');
+    assert.match(itemMissing.statusMessage, /기록 없음/);
+
+    // 2) Full clean Undo (conflicts: []) cleanly clears card back to unapplied
+    await app.undoProposalItem(itemFull);
+    assert.equal(itemFull.applied, false);
+    assert.equal(itemFull.partialApplied, false);
+    assert.match(itemFull.statusMessage, /되돌림 완료/);
+    await app.destroy();
+  }
+
+  // 27f) M4: HypaV3 add rebaseLive refuses incompatible live memory containers (object summaries OR array hypaV3Data) without overwriting
+  for (const corruptMode of ['objectSummaries', 'arrayRoot']) {
+    const { state, api, app, ad } = makeHost();
+    const p = { action: 'update_memory', memoryType: 'hypaV3', operation: 'add', text: 'NEW_SUMMARY' };
+    const pr = await ad.previewProposal(p, { targetKind: 'general' });
+    assert.equal(pr.ok, true);
+
+    // Mutate live chat to incompatible container before commit
+    if (corruptMode === 'objectSummaries') {
+      state.chars[0].chats[0].hypaV3Data.summaries = { v2Legacy: 'DO_NOT_WIPE' };
+    } else {
+      state.chars[0].chats[0].hypaV3Data = ['ARRAY_ROOT_DO_NOT_WIPE'];
+    }
+    await assert.rejects(
+      () => ad.applyProposal(p, pr.target, { hostBinding: pr.hostBinding }),
+      (err) => err?.code === 'TARGET_CHANGED',
+      `${corruptMode}: incompatible live hypaV3Data must reject with TARGET_CHANGED`
+    );
+    if (corruptMode === 'objectSummaries') {
+      assert.deepEqual(state.chars[0].chats[0].hypaV3Data.summaries, { v2Legacy: 'DO_NOT_WIPE' });
+    } else {
+      assert.deepEqual(state.chars[0].chats[0].hypaV3Data, ['ARRAY_ROOT_DO_NOT_WIPE']);
+    }
     await app.destroy();
   }
 });

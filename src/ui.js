@@ -1006,30 +1006,41 @@ class RisuHelperApp {
     this.showToast(toast);
   }
 
-  /** Reconciles applied cards whose undo record was removed (undone or skipped due to conflict). */
-  syncAppliedCards({ conflict = false, revertedIds = null } = {}) {
+  /** Reconciles applied cards whose undo record was removed (fully undone, partially undone, or conflicted). */
+  syncAppliedCards({
+    conflict = false,
+    revertedIds = null,
+    fullyRevertedIds = null,
+    partiallyRevertedIds = null,
+    conflictedIds = null,
+  } = {}) {
     const liveIds = new Set(this.adapter.undoStack.map(r => r.id));
-    const confirmedReverted = Array.isArray(revertedIds) ? new Set(revertedIds) : null;
+    const confirmedFull = Array.isArray(fullyRevertedIds)
+      ? new Set(fullyRevertedIds)
+      : (Array.isArray(revertedIds) ? new Set(revertedIds) : null);
+    const partialSet = Array.isArray(partiallyRevertedIds) ? new Set(partiallyRevertedIds) : null;
+    const conflictSet = Array.isArray(conflictedIds) ? new Set(conflictedIds) : null;
     for (const msg of this.messages) {
       for (const item of msg.proposals || []) {
         if ((item.applied || item.partialApplied) && item.undoId && !liveIds.has(item.undoId)) {
           const prevUndoId = item.undoId;
           item.undoId = null;
-          if (conflict) {
+          if (confirmedFull && confirmedFull.has(prevUndoId)) {
+            item.applied = false;
+            item.partialApplied = false;
+            item.statusMessage = '되돌림 완료';
+          } else if (partialSet && partialSet.has(prevUndoId)) {
+            item.applied = false;
+            item.partialApplied = true;
+            item.statusMessage = '일부만 되돌림 (이후 직접 수정된 항목은 그대로 둠 — 현재 상태를 확인해 주세요)';
+          } else if (conflict || (conflictSet && conflictSet.has(prevUndoId))) {
             item.statusMessage = item.partialApplied
               ? '부분 적용됨 (이후 직접 수정되어 되돌리지 않음)'
               : '적용됨 (이후 직접 수정되어 되돌리지 않음)';
-          } else if (item.partialApplied) {
-            if (confirmedReverted && confirmedReverted.has(prevUndoId)) {
-              item.applied = false;
-              item.partialApplied = false;
-              item.statusMessage = '되돌림 완료';
-            } else {
-              item.statusMessage = '부분 적용됨 (되돌리기 기록 없음 — 현재 상태를 직접 확인해 주세요)';
-            }
           } else {
-            item.applied = false;
-            item.statusMessage = '되돌림 완료';
+            item.statusMessage = item.partialApplied
+              ? '부분 적용됨 (되돌리기 기록 없음 — 현재 상태를 직접 확인해 주세요)'
+              : '적용됨 (되돌리기 기록 없음 — 현재 상태를 직접 확인해 주세요)';
           }
         }
       }
@@ -1175,12 +1186,12 @@ class RisuHelperApp {
     if (!confirmed || this.applyingGroup || this.adapter.undoUnitCount() === 0) return;
     try {
       const res = await this.adapter.undo();
-      this.syncAppliedCards({ revertedIds: res?.revertedIds });
+      this.syncAppliedCards(res);
       await this.refreshContextSnapshot();
       this.syncActiveConversationToStore({ touchTimestamp: false });
       this.showToast(this.describeUndoResult(res));
     } catch (err) {
-      this.syncAppliedCards({ conflict: err?.code === 'UNDO_CONFLICT' });
+      this.syncAppliedCards({ conflict: err?.code === 'UNDO_CONFLICT', conflictedIds: err?.conflictedIds });
       this.showToast(err.message);
     }
     this.render();
@@ -1203,12 +1214,12 @@ class RisuHelperApp {
     if (!confirmed || !msg.groupId || this.applyingGroup) return;
     try {
       const res = await this.adapter.undoGroup(msg.groupId);
-      this.syncAppliedCards({ revertedIds: res?.revertedIds });
+      this.syncAppliedCards(res);
       await this.refreshContextSnapshot();
       this.syncActiveConversationToStore({ touchTimestamp: false });
       this.showToast(this.describeUndoResult(res));
     } catch (err) {
-      this.syncAppliedCards({ conflict: err?.code === 'UNDO_CONFLICT' });
+      this.syncAppliedCards({ conflict: err?.code === 'UNDO_CONFLICT', conflictedIds: err?.conflictedIds });
       this.showToast(`되돌리기 실패: ${err.message}`);
     }
     this.render();
@@ -3850,15 +3861,21 @@ class RisuHelperApp {
       let targetSnapshot;
       if (savedBinding && savedCtx) {
         const contKind = String(savedCtx.targetKind || '');
+        const contModIdx = Number.isInteger(savedCtx.moduleIndex) && savedCtx.moduleIndex >= 0 ? savedCtx.moduleIndex : null;
         const contScope = (contKind === 'chat_note' || contKind === 'chat_input' || contKind === 'chat_message' || contKind === 'chat_lorebook')
           ? 'chat'
           : contKind.startsWith('module_')
-            ? (savedBinding.moduleId ? 'module' : 'none')
+            ? (this.adapter.selectEffectiveModuleBinding(savedBinding, contModIdx) ? 'module' : 'none')
             : (contKind === 'config' || contKind === 'persona')
               ? 'none'
               : 'character';
         if (contScope !== 'none') {
-          const check = await this.adapter.validateRequestBinding(savedBinding, contScope, '이어서 출력');
+          const check = await this.adapter.validateRequestBinding(
+            savedBinding,
+            contScope,
+            '이어서 출력',
+            contScope === 'module' && contModIdx !== null ? { moduleIndex: contModIdx } : {}
+          );
           if (!check.ok) throw new Error(check.error);
         }
         ctx = savedCtx;
@@ -4648,16 +4665,19 @@ class RisuHelperApp {
       confirmLabel: '예, 되돌립니다',
     });
     if (!confirmed || !item.undoId || this.applyingGroup) return;
+    const targetUndoId = item.undoId;
     try {
-      const res = await this.adapter.undo(item.undoId);
-      item.applied = false;
-      item.partialApplied = false;
-      item.undoId = null;
-      item.statusMessage = `되돌림 완료 (${res.label})`;
-      this.syncAppliedCards({ revertedIds: res?.revertedIds });
+      const res = await this.adapter.undo(targetUndoId);
+      const fullyReverted = Array.isArray(res?.fullyRevertedIds)
+        ? res.fullyRevertedIds.includes(targetUndoId)
+        : Array.isArray(res?.revertedIds) && res.revertedIds.includes(targetUndoId);
+      this.syncAppliedCards(res);
+      if (fullyReverted) {
+        item.statusMessage = `되돌림 완료 (${res.label})`;
+      }
       await this.refreshContextSnapshot();
 
-      if (item.moduleDbSaved) {
+      if (fullyReverted && item.moduleDbSaved) {
         item.moduleDbSaved = false;
         item.moduleDomSynced = false;
         const pinnedTarget = item.pinnedTarget || item.preview?.target;
@@ -4679,7 +4699,7 @@ class RisuHelperApp {
       this.syncActiveConversationToStore({ touchTimestamp: false });
       this.showToast(this.describeUndoResult(res));
     } catch (err) {
-      this.syncAppliedCards({ conflict: err?.code === 'UNDO_CONFLICT' });
+      this.syncAppliedCards({ conflict: err?.code === 'UNDO_CONFLICT', conflictedIds: err?.conflictedIds });
       this.showToast(`되돌리기 실패: ${err.message}`);
     }
     this.render();

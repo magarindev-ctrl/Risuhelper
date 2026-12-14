@@ -828,10 +828,16 @@ async function planUpdateMemory(adapter, proposal, binding = null) {
     label = `${crossPrefix}Supa 메모리 요약 수정`;
   } else if (memoryType === 'hypaV3') {
     notice = '⚠️ HypaV3 임베딩 안내: 요약 본문·중요도만 수정되며 기존 검색 임베딩 벡터는 플러그인이 재계산하지 않아 일시적으로 어긋날 수 있습니다.';
-    if (!nextChat.hypaV3Data || typeof nextChat.hypaV3Data !== 'object') {
+    if (nextChat.hypaV3Data === undefined || nextChat.hypaV3Data === null) {
       nextChat.hypaV3Data = { summaries: [], metrics: {} };
+    } else if (typeof nextChat.hypaV3Data !== 'object' || Array.isArray(nextChat.hypaV3Data)) {
+      throw adapter.targetChangedError('HypaV3 메모리 데이터 형식이 호환되지 않아 작업을 중단했습니다.');
     }
-    if (!Array.isArray(nextChat.hypaV3Data.summaries)) nextChat.hypaV3Data.summaries = [];
+    if (nextChat.hypaV3Data.summaries === undefined || nextChat.hypaV3Data.summaries === null) {
+      nextChat.hypaV3Data.summaries = [];
+    } else if (!Array.isArray(nextChat.hypaV3Data.summaries)) {
+      throw adapter.targetChangedError('HypaV3 요약 목록 형식이 호환되지 않아 작업을 중단했습니다.');
+    }
     const summaries = nextChat.hypaV3Data.summaries;
     const op = String(proposal.operation || (Number.isInteger(proposal.summaryIndex) ? 'edit' : 'add')).trim();
     memOp = op;
@@ -2700,10 +2706,16 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
             : (plan.memoryType === 'hypaV3' && plan.op === 'add' && plan.addedEntry
                 ? (liveChat) => {
                     const nextLive = clone(liveChat);
-                    if (!nextLive.hypaV3Data || typeof nextLive.hypaV3Data !== 'object') {
+                    if (nextLive.hypaV3Data === undefined || nextLive.hypaV3Data === null) {
                       nextLive.hypaV3Data = { summaries: [], metrics: {} };
+                    } else if (typeof nextLive.hypaV3Data !== 'object' || Array.isArray(nextLive.hypaV3Data)) {
+                      throw adapter.targetChangedError('저장 직전 HypaV3 메모리 데이터 형식이 변경되어 추가를 중단했습니다. 다시 시도해 주세요.');
                     }
-                    if (!Array.isArray(nextLive.hypaV3Data.summaries)) nextLive.hypaV3Data.summaries = [];
+                    if (nextLive.hypaV3Data.summaries === undefined || nextLive.hypaV3Data.summaries === null) {
+                      nextLive.hypaV3Data.summaries = [];
+                    } else if (!Array.isArray(nextLive.hypaV3Data.summaries)) {
+                      throw adapter.targetChangedError('저장 직전 HypaV3 요약 목록 형식이 변경되어 추가를 중단했습니다. 다시 시도해 주세요.');
+                    }
                     nextLive.hypaV3Data.summaries.push(clone(plan.addedEntry));
                     return nextLive;
                   }

@@ -154,45 +154,77 @@ function canonicalValueKey(v) {
   return `other:${String(v)}`;
 }
 
+const MAX_STRUCT_INDEX_DEPTH = 8;
+const MAX_STRUCT_INDEX_TOKENS = 64;
+const MAX_STRUCT_CANDIDATE_CHECKS = 512;
+
+function escapePathSegment(seg) {
+  return String(seg).replace(/[\\\0/.[\]]/g, ch => `\\${ch}`);
+}
+
 /**
- * Sound O(N) structural index for `matchesWritten(el, inserted)` uniqueness checks in large arrays:
- * - Object-free values (`hasNoPlainObject`) require exact equality under `matchesWritten` -> O(1) lookup.
- * - Plain objects check `exactCount` in O(1) first, then scan ONLY the smallest inverted posting list
- *   across all defined keys (exact `(k, canonicalValueKey)` for object-free properties, key-presence
- *   for properties containing nested plain objects), guaranteeing zero false negatives and avoiding
- *   O(N^2) blowups when many items share one field (e.g., identical `text` with distinct `tags`).
+ * Extract discriminating structural constraints that ANY `el` satisfying `matchesWritten(el, val)`
+ * MUST also possess (sound necessary conditions under superset object matching & exact-length
+ * array matching). Indexes nested scalar paths inside plain objects AND arrays of objects so
+ * nested-object / array-of-object lists avoid O(N^2) candidate scans (M2).
+ */
+function collectStructuralTokens(val, prefix, out, depth = 0) {
+  if (out.length >= MAX_STRUCT_INDEX_TOKENS) return;
+  if (hasNoPlainObject(val)) {
+    out.push(`${prefix}\0eq:${canonicalValueKey(val)}`);
+    return;
+  }
+  if (depth >= MAX_STRUCT_INDEX_DEPTH) {
+    if (Array.isArray(val)) out.push(`${prefix}\0arr:${val.length}`);
+    else if (isPlainObject(val)) out.push(`${prefix}\0obj`);
+    return;
+  }
+  if (Array.isArray(val)) {
+    out.push(`${prefix}\0arr:${val.length}`);
+    for (let i = 0; i < val.length && out.length < MAX_STRUCT_INDEX_TOKENS; i++) {
+      collectStructuralTokens(val[i], `${prefix}/a${val.length}[${i}]`, out, depth + 1);
+    }
+    return;
+  }
+  if (isPlainObject(val)) {
+    out.push(`${prefix}\0obj`);
+    const keys = Object.keys(val);
+    for (let i = 0; i < keys.length && out.length < MAX_STRUCT_INDEX_TOKENS; i++) {
+      const k = keys[i];
+      const v = val[k];
+      if (v === undefined) continue;
+      collectStructuralTokens(v, `${prefix}/.${escapePathSegment(k)}`, out, depth + 1);
+    }
+  }
+}
+
+/**
+ * Sound O(N) recursive structural index for `matchesWritten(el, inserted)` uniqueness checks in
+ * large arrays:
+ * - Object-free values (`hasNoPlainObject`) require exact equality under `matchesWritten` -> O(1).
+ * - Plain objects and arrays containing objects extract necessary nested scalar/structure tokens
+ *   and scan ONLY the smallest inverted posting list.
+ * - A bounded candidate check budget (`MAX_STRUCT_CANDIDATE_CHECKS`) guarantees worst-case O(N)
+ *   behavior even on adversarial inputs by conservatively returning `false` (strict conflict guard).
  */
 function buildInsertUniquenessIndex(list) {
   const exactCount = new Map();
-  const exactPropIndex = new Map();
-  const keyPresenceIndex = new Map();
-  const plainObjects = [];
+  const tokenIndex = new Map();
   for (let idx = 0; idx < list.length; idx++) {
     const el = list[idx];
     const ck = canonicalValueKey(el);
     exactCount.set(ck, (exactCount.get(ck) || 0) + 1);
-    if (isPlainObject(el)) {
-      plainObjects.push(el);
-      const keys = Object.keys(el);
-      for (let j = 0; j < keys.length; j++) {
-        const k = keys[j];
-        const v = el[k];
-        if (v === undefined) continue;
-        let pres = keyPresenceIndex.get(k);
-        if (!pres) {
-          pres = [];
-          keyPresenceIndex.set(k, pres);
+    if (!hasNoPlainObject(el)) {
+      const tokens = [];
+      collectStructuralTokens(el, '', tokens, 0);
+      for (let j = 0; j < tokens.length; j++) {
+        const tok = tokens[j];
+        let arr = tokenIndex.get(tok);
+        if (!arr) {
+          arr = [];
+          tokenIndex.set(tok, arr);
         }
-        pres.push(el);
-        if (hasNoPlainObject(v)) {
-          const pk = `${k}\0${canonicalValueKey(v)}`;
-          let arr = exactPropIndex.get(pk);
-          if (!arr) {
-            arr = [];
-            exactPropIndex.set(pk, arr);
-          }
-          arr.push(el);
-        }
+        arr.push(el);
       }
     }
   }
@@ -201,33 +233,29 @@ function buildInsertUniquenessIndex(list) {
       const ck = canonicalValueKey(inserted);
       if ((exactCount.get(ck) || 0) > 1) return false;
       if (hasNoPlainObject(inserted)) return true;
-      if (!isPlainObject(inserted)) {
-        let matches = 0;
-        for (let i = 0; i < list.length; i++) {
-          if (matchesWritten(list[i], inserted)) {
-            matches++;
-            if (matches > 1) return false;
-          }
-        }
-        return true;
-      }
-      const defKeys = Object.keys(inserted).filter(k => inserted[k] !== undefined);
-      if (defKeys.length === 0) {
-        return plainObjects.length <= 1;
-      }
+      const tokens = [];
+      collectStructuralTokens(inserted, '', tokens, 0);
       let smallest = null;
-      for (let i = 0; i < defKeys.length; i++) {
-        const k = defKeys[i];
-        const v = inserted[k];
-        const cand = hasNoPlainObject(v)
-          ? (exactPropIndex.get(`${k}\0${canonicalValueKey(v)}`) || [])
-          : (keyPresenceIndex.get(k) || []);
+      for (let i = 0; i < tokens.length; i++) {
+        const cand = tokenIndex.get(tokens[i]) || [];
         if (!smallest || cand.length < smallest.length) {
           smallest = cand;
           if (smallest.length <= 1) break;
         }
       }
       if (!smallest || smallest.length <= 1) return true;
+      if (smallest.length > MAX_STRUCT_CANDIDATE_CHECKS) {
+        let matches = 0;
+        for (let i = 0; i < MAX_STRUCT_CANDIDATE_CHECKS; i++) {
+          if (matchesWritten(smallest[i], inserted)) {
+            matches++;
+            if (matches > 1) return false;
+          }
+        }
+        // Conservative fallback for pathological >512-way identical-prefix collisions:
+        // avoid quadratic DoS by marking non-unique at insert time (safe conflict on Undo).
+        return false;
+      }
       let matches = 0;
       for (let i = 0; i < smallest.length; i++) {
         if (matchesWritten(smallest[i], inserted)) {

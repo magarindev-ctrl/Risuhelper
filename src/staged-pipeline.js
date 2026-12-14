@@ -1114,7 +1114,15 @@ async function runStagedPipeline({
   if (plan.mode === 'chunked_rewrite') {
     const planScope = inferPlanBindingScope(plan, livePinnedCtx);
     if (planScope !== 'none' && typeof adapter?.validateRequestBinding === 'function') {
-      const check = await adapter.validateRequestBinding(livePinnedCtx.requestBinding, planScope, '분할 개편 준비');
+      const planModIdx = planScope === 'module'
+        ? (Number.isInteger(plan?.target?.moduleIndex) ? plan.target.moduleIndex : (Number.isInteger(livePinnedCtx?.moduleIndex) ? livePinnedCtx.moduleIndex : null))
+        : null;
+      const check = await adapter.validateRequestBinding(
+        livePinnedCtx.requestBinding,
+        planScope,
+        '분할 개편 준비',
+        planModIdx !== null ? { moduleIndex: planModIdx } : {}
+      );
       if (!check?.ok) {
         return makeCancelResult(check?.error || '요청 처리 중 대상이 변경되어 분할 개편을 중단했습니다.');
       }
@@ -1219,7 +1227,18 @@ async function runStagedPipeline({
       });
       const readScope = inferReadToolBindingScope(task.readCalls, livePinnedCtx?.requestBinding);
       if (readScope !== 'none' && typeof adapter?.validateRequestBinding === 'function') {
-        const check = await adapter.validateRequestBinding(livePinnedCtx.requestBinding, readScope, '다단계 조회');
+        const callModIndices = readScope === 'module'
+          ? [...new Set(task.readCalls.map(c => c?.args?.moduleIndex).filter(v => Number.isInteger(v) && v >= 0))]
+          : [];
+        const readModIdx = readScope === 'module'
+          ? (callModIndices.length === 1 ? callModIndices[0] : (Number.isInteger(livePinnedCtx?.moduleIndex) ? livePinnedCtx.moduleIndex : null))
+          : null;
+        const check = await adapter.validateRequestBinding(
+          livePinnedCtx.requestBinding,
+          readScope,
+          '다단계 조회',
+          readModIdx !== null ? { moduleIndex: readModIdx } : {}
+        );
         if (!check?.ok) {
           abortedError = check?.error || '요청 처리 중 대상이 변경되어 다단계 조회를 중단했습니다.';
           partial = true;
@@ -1472,7 +1491,12 @@ async function runStagedPipeline({
           targetInfo.sourceScope &&
           targetInfo.sourceScope !== 'none' &&
           targetInfo.sourceScope !== 'persona' &&
-          !adapter.doesHostBindingMatch(targetInfo.sourceHostBinding, liveSnap.hostBinding, targetInfo.sourceScope)
+          !adapter.doesHostBindingMatch(
+            targetInfo.sourceHostBinding,
+            liveSnap.hostBinding,
+            targetInfo.sourceScope,
+            { moduleIndex: Number.isInteger(plan?.target?.moduleIndex) ? plan.target.moduleIndex : (Number.isInteger(livePinnedCtx?.moduleIndex) ? livePinnedCtx.moduleIndex : null) }
+          )
         ) {
           verifiedChunkSourceOk = false;
           abortedError = '분할 개편 진행 중 대상(캐릭터·채팅·모듈)이 변경되거나 순서가 바뀌어 덮어쓰기를 중단했습니다. 대상을 다시 확인한 뒤 요청해 주세요.';
@@ -1495,6 +1519,7 @@ async function runStagedPipeline({
               sourceScope: targetInfo.sourceScope || 'none',
               sourceHash: targetInfo.sourceHash,
               sourceHostBinding: targetInfo.sourceHostBinding || null,
+              sourceModuleIndex: Number.isInteger(plan?.target?.moduleIndex) ? plan.target.moduleIndex : (Number.isInteger(livePinnedCtx?.moduleIndex) ? livePinnedCtx.moduleIndex : null),
               personaId: targetInfo.personaId || null,
               pinnedPersona: targetInfo.pinnedPersona || null,
             },
@@ -1565,7 +1590,18 @@ async function runStagedPipeline({
         });
         const readScope = inferReadToolBindingScope(task.readCalls, livePinnedCtx?.requestBinding);
         if (readScope !== 'none' && typeof adapter?.validateRequestBinding === 'function') {
-          const check = await adapter.validateRequestBinding(livePinnedCtx.requestBinding, readScope, '다단계 조회');
+          const callModIndices = readScope === 'module'
+            ? [...new Set(task.readCalls.map(c => c?.args?.moduleIndex).filter(v => Number.isInteger(v) && v >= 0))]
+            : [];
+          const readModIdx = readScope === 'module'
+            ? (callModIndices.length === 1 ? callModIndices[0] : (Number.isInteger(livePinnedCtx?.moduleIndex) ? livePinnedCtx.moduleIndex : null))
+            : null;
+          const check = await adapter.validateRequestBinding(
+            livePinnedCtx.requestBinding,
+            readScope,
+            '다단계 조회',
+            readModIdx !== null ? { moduleIndex: readModIdx } : {}
+          );
           if (!check?.ok) {
             abortedError = check?.error || '요청 처리 중 대상이 변경되어 다단계 조회를 중단했습니다.';
             partial = true;
