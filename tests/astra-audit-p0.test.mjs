@@ -8343,3 +8343,393 @@ test('25) Review #21: post-owner slot strictness, ID-less duplicate placeholders
     assert.equal(rev.value.message[7999].data, 'msg-7999');
   }
 });
+
+test('26) Review #22: placeholder folderId TOCTOU + incomplete slot, explicit openModuleIndex pin, mixed-array remove idKey, O(N) structural insert index, consistent focused/open binding, M4 no pin leak, M5 partialApplied sync, M6 assets+trigger pin, concurrent HypaV3 add, and hydrated folder change', async () => {
+  const makeHost = () => {
+    const state = {
+      ci: 0,
+      chars: [
+        {
+          chaId: 'CH_26',
+          name: 'Char26',
+          desc: 'Desc26',
+          chatPage: 0,
+          chatFolders: [
+            { id: 'F1', name: 'Folder1' },
+            { id: 'F2', name: 'Folder2' },
+            { id: 'F3', name: 'Folder3' },
+          ],
+          chats: [
+            {
+              id: 'CHAT_A',
+              name: 'ChatA',
+              folderId: 'F1',
+              note: 'NOTE_A',
+              message: [{ role: 'user', data: 'hi', chatId: 'm0', time: 100 }],
+              hypaV3Data: {
+                summaries: [{ text: 'S0', chatMemos: ['m0'], isImportant: false, tags: ['t0'] }],
+                metrics: {},
+              },
+            },
+          ],
+          globalLore: [],
+          customscript: [],
+        },
+      ],
+      modules: [
+        {
+          name: 'ModZero',
+          namespace: 'ns0',
+          lorebook: [{ comment: 'L0', key: 'k0', content: 'L0_CONTENT' }],
+          regex: [{ comment: 'R0', in: 'a', out: 'b', type: 'editdisplay' }],
+          trigger: [{ effect: [{ type: 'triggerlua', code: 'print(0)' }] }],
+          assets: [['icon0', 'path0.png', 'png']],
+        },
+        {
+          name: 'ModOne',
+          namespace: 'ns1',
+          lorebook: [{ comment: 'L1', key: 'k1', content: 'L1_CONTENT' }],
+          regex: [{ comment: 'R1', in: 'c', out: 'd', type: 'editdisplay' }],
+          trigger: [{ effect: [{ type: 'triggerlua', code: 'print(1)' }] }],
+          assets: [['icon1', 'path1.png', 'png']],
+        },
+      ],
+    };
+    const api = {
+      getDatabase: async () => ({ characters: structuredClone(state.chars), modules: structuredClone(state.modules), personas: [], selectedPersona: 0 }),
+      setDatabaseLite: async (patch) => {
+        if (patch.modules) state.modules = structuredClone(patch.modules);
+      },
+      setDatabase: async (patch) => {
+        if (patch.modules) state.modules = structuredClone(patch.modules);
+      },
+      getCharacter: async () => structuredClone(state.chars[state.ci]),
+      setCharacter: async (c) => { state.chars[state.ci] = structuredClone(c); },
+      getCharacterFromIndex: async (i) => (state.chars[i] ? structuredClone(state.chars[i]) : null),
+      setCharacterToIndex: async (i, c) => { state.chars[i] = structuredClone(c); },
+      getChat: async () => structuredClone(state.chars[state.ci].chats[state.chars[state.ci].chatPage]),
+      setChat: async (c) => { state.chars[state.ci].chats[state.chars[state.ci].chatPage] = structuredClone(c); },
+      getChatFromIndex: async (ci, ch) => (state.chars[ci]?.chats?.[ch] ? structuredClone(state.chars[ci].chats[ch]) : null),
+      setChatToIndex: async (ci, ch, c) => { state.chars[ci].chats[ch] = structuredClone(c); },
+      getCurrentCharacterIndex: async () => state.ci,
+      getCurrentChatIndex: async () => state.chars[state.ci].chatPage,
+      getCharCount: () => state.chars.length,
+      getRootDocument: async () => createMockDocument(),
+      getArgument: async () => null,
+      setArgument: async () => {},
+      pluginStorage: createMemoryStorage(),
+      requestPluginPermission: async () => true,
+      registerSetting: async () => {},
+      onUnload: () => {},
+    };
+    const app = new RisuHelperApp(api, createMockDocument());
+    app.adapter._probedFlavor = { flavor: 'risuai' };
+    app.adapter._capabilities = {
+      getCharacterFromIndex: true,
+      setCharacterToIndex: true,
+      getChatFromIndex: true,
+      setChatToIndex: true,
+      getDatabase: true,
+      setDatabase: true,
+      setDatabaseLite: true,
+    };
+    app.adapter._dbWritePermission = true;
+    return { state, api, app, ad: app.adapter };
+  };
+
+  // 26a) H1 + Gap 1: Concurrent folderId move on ID-bearing _placeholder aborts commit AND Undo,
+  //      and incomplete non-placeholder slot (message: undefined when fetchedChat has message array) aborts
+  for (const mode of ['commitFolderRace', 'undoFolderRace', 'incompleteSlot']) {
+    const { state, api, app, ad } = makeHost();
+    let placeholderMode = mode !== 'incompleteSlot';
+    let postOwnerCount = 0;
+    const wrapOwner = (ch) => {
+      if (!ch) return null;
+      const c = structuredClone(ch);
+      if (mode === 'incompleteSlot') {
+        postOwnerCount++;
+        if (postOwnerCount >= 2) {
+          c.chats[0] = { id: 'CHAT_A', name: 'ChatA', folderId: 'F1' }; // non-placeholder lacking message[]
+        }
+        return c;
+      }
+      if (placeholderMode) {
+        c.chats = c.chats.map(x => ({ id: x.id, name: x.name, folderId: x.folderId, _placeholder: true, message: [] }));
+      }
+      return c;
+    };
+    api.getCharacterFromIndex = async (i) => wrapOwner(state.chars[i]);
+    api.getCharacter = async () => wrapOwner(state.chars[state.ci]);
+    api.setCharacterToIndex = async (i, c) => {
+      state.chars[i] = { ...structuredClone(c), chats: c.chats.map((cc, j) => (cc?._placeholder ? state.chars[i].chats[j] : cc)) };
+    };
+    if (mode === 'commitFolderRace') {
+      const p = { action: 'organize_chat_folders', operation: 'move_chats', folderId: 'F2', chatIndices: [0] };
+      const pr = await ad.previewProposal(p, { targetKind: 'general' });
+      let raceFired = false;
+      const origGetChat = api.getChatFromIndex;
+      api.getChatFromIndex = async (ci, ch) => {
+        const res = await origGetChat(ci, ch);
+        if (!raceFired && res && res.id === 'CHAT_A') {
+          // Concurrent move to F3 occurs AFTER getChatFromIndex returns F1!
+          raceFired = true;
+          state.chars[0].chats[0].folderId = 'F3';
+        }
+        return res;
+      };
+      await assert.rejects(
+        () => ad.applyProposal(p, pr.target, { hostBinding: pr.hostBinding }),
+        (err) => err?.code === 'TARGET_CHANGED'
+      );
+      assert.equal(state.chars[0].chats[0].folderId, 'F3', 'concurrent folder move to F3 must NOT be overwritten');
+    } else if (mode === 'undoFolderRace') {
+      const p = { action: 'organize_chat_folders', operation: 'move_chats', folderId: 'F2', chatIndices: [0] };
+      const pr = await ad.previewProposal(p, { targetKind: 'general' });
+      const applied = await ad.applyProposal(p, pr.target, { hostBinding: pr.hostBinding });
+      assert.equal(state.chars[0].chats[0].folderId, 'F2');
+      let raceFired = false;
+      const origGetChat = api.getChatFromIndex;
+      api.getChatFromIndex = async (ci, ch) => {
+        const res = await origGetChat(ci, ch);
+        if (!raceFired && res && res.id === 'CHAT_A') {
+          raceFired = true;
+          state.chars[0].chats[0].folderId = 'F3';
+        }
+        return res;
+      };
+      await assert.rejects(() => ad.undo(applied.undoId), (err) => err?.code === 'TARGET_CHANGED');
+      assert.equal(state.chars[0].chats[0].folderId, 'F3', 'Undo must NOT overwrite concurrent move to F3');
+    } else {
+      await assert.rejects(
+        () => ad._commitChat(
+          state.chars[0].chats[0],
+          0,
+          0,
+          { ...structuredClone(state.chars[0].chats[0]), note: 'NEW_NOTE' },
+          'incomplete-slot-test',
+          { char: state.chars[0], crossChat: true }
+        ),
+        (err) => err?.code === 'TARGET_CHANGED'
+      );
+      assert.equal(state.chars[0].chats[0].note, 'NOTE_A');
+    }
+    await app.destroy();
+  }
+
+  // 26b) H2: Explicit moduleIndex matching openModuleIndex retains openPinnedModuleOwner in _loadLorebookForPreview
+  {
+    const { state, app, ad } = makeHost();
+    const openPin = ad.buildPinnedModuleOwner(state.modules, 1);
+    const reqBinding = { openModuleIndex: 1, openPinnedModuleOwner: openPin };
+    state.modules[1] = {
+      name: 'ModOne',
+      namespace: 'ns1',
+      lorebook: [{ comment: 'L1', key: 'k1', content: 'REPLACED_BY_B' }],
+      regex: [],
+      trigger: [],
+      assets: [],
+    };
+    const res = await ad._loadLorebookForPreview(
+      'module',
+      { action: 'update_lorebook', scope: 'module', moduleIndex: 1, loreIndex: 0, content: 'X' },
+      { targetKind: 'general' },
+      reqBinding
+    );
+    assert.equal(res.ok, false);
+    assert.equal(res.code, 'TARGET_CHANGED', 'explicit moduleIndex matching openModuleIndex must NOT bypass openPinnedModuleOwner');
+    await app.destroy();
+  }
+
+  // 26c) M1: Removing an ID-bearing element from a mixed array preserves idKey on the remove op
+  {
+    const before = [{ id: 'a', text: 'first' }, { text: 'idless' }];
+    const after = [{ text: 'idless' }];
+    const ops = diffValues(before, after);
+    assert.equal(ops.length, 1);
+    assert.equal(ops[0].op, 'remove');
+    assert.equal(ops[0].idKey, 'id', 'mixed-array remove must preserve unique idKey');
+  }
+
+  // 26d) M2: 10,000 equal-text distinct-tag inserted objects run in O(N) (<250ms) and still detect true duplicates & superset matches
+  {
+    const before = [{ id: 'stable' }, {}];
+    const after = [
+      ...before,
+      ...Array.from({ length: 10000 }, (_, i) => ({ text: 'same', tags: [String(i)] })),
+    ];
+    const t0 = performance.now();
+    const ops = diffValues(before, after);
+    const elapsedMs = performance.now() - t0;
+    assert.equal(ops.length, 10000);
+    assert.ok(ops.every(op => op.op === 'insert' && op.exactUniqueAtInsert !== false), 'distinct-tag inserts must all be unique');
+    assert.ok(elapsedMs < 250, `10,000 equal-text distinct-tag inserts must run O(N) (<250ms), took ${elapsedMs.toFixed(1)}ms`);
+
+    // Superset match detection must remain 100% sound under matchesWritten semantics
+    const beforeSub = [{ text: 'same', extra: 1 }, ...Array.from({ length: 100 }, (_, i) => ({ text: 'same', tags: [String(i)] }))];
+    const afterSub = [...beforeSub, { text: 'same' }]; // matchesWritten({text:'same', extra:1}, {text:'same'}) is TRUE!
+    const opsSub = diffValues(beforeSub, afterSub);
+    assert.equal(opsSub.length, 1);
+    assert.equal(opsSub[0].exactUniqueAtInsert, false, 'subset insert matching an existing superset element must set exactUniqueAtInsert: false');
+  }
+
+  // 26e) M3: Consistent focused-vs-open module binding selection (ID-bearing focused + open, and mixed ID/ID-less)
+  {
+    const { state, app, ad } = makeHost();
+    state.modules[0].id = 'MOD_A';
+    state.modules[1].id = 'MOD_B';
+    const expected = { moduleIndex: 0, moduleId: 'MOD_A', openModuleIndex: 1, openModuleId: 'MOD_B' };
+    assert.equal(ad.doesHostBindingMatch(expected, { moduleIndex: 1, moduleId: 'MOD_B' }, 'module'), true);
+    assert.equal(ad.doesHostBindingMatch(expected, { moduleIndex: 0, moduleId: 'MOD_A' }, 'module'), true);
+    assert.equal(ad.doesHostBindingMatch(expected, { moduleIndex: 1, moduleId: 'MOD_WRONG' }, 'module'), false);
+
+    // Mixed: ID-less focused at index 0 + ID-bearing open at index 1
+    delete state.modules[0].id;
+    const pin0 = ad.buildPinnedModuleOwner(state.modules, 0);
+    const mixedBinding = { moduleIndex: 0, pinnedModuleOwner: pin0, openModuleIndex: 1, openModuleId: 'MOD_B' };
+    const vFocused = await ad.validateRequestBinding(mixedBinding, 'module', '검증');
+    assert.equal(vFocused.ok, true);
+    state.modules[0].lorebook[0].content = 'MUTATED_0';
+    const vFocusedMut = await ad.validateRequestBinding(mixedBinding, 'module', '검증');
+    assert.equal(vFocusedMut.ok, false, 'validateRequestBinding must validate focused ID-less pin instead of skipping to openModuleId');
+    assert.equal(vFocusedMut.code, 'TARGET_CHANGED');
+    const vOpenExplicit = await ad.validateRequestBinding(mixedBinding, 'module', '검증', { moduleIndex: 1 });
+    assert.equal(vOpenExplicit.ok, true, 'explicit openModuleIndex: 1 selects openModuleId MOD_B cleanly');
+    await app.destroy();
+  }
+
+  // 26f) M4: Explicit preview of different ID-less module B while focused on ID-less module A builds fresh pin for B (no pin leak!)
+  {
+    const { state, app, ad } = makeHost();
+    const pinA = ad.buildPinnedModuleOwner(state.modules, 0);
+    const focusedBinding = { moduleIndex: 0, pinnedModuleOwner: pinA };
+    const loadedB = await ad._loadLorebookForPreview(
+      'module',
+      { action: 'update_lorebook', scope: 'module', moduleIndex: 1, loreIndex: 0, content: 'L1_UPDATED' },
+      { targetKind: 'module_lorebook', moduleIndex: 0 },
+      focusedBinding
+    );
+    assert.equal(loadedB.ok, true);
+    assert.equal(loadedB.hostBinding.moduleIndex, 1);
+    assert.equal(loadedB.hostBinding.pinnedModuleOwner.moduleName, 'ModOne', 'must NOT leak ModZero pin onto ModOne');
+    const applyRes = await ad.applyProposal(
+      { action: 'update_lorebook', scope: 'module', moduleIndex: 1, loreIndex: 0, content: 'L1_UPDATED' },
+      loadedB.target,
+      { hostBinding: loadedB.hostBinding }
+    );
+    assert.equal(applyRes.ok, true);
+    assert.equal(state.modules[1].lorebook[0].content, 'L1_UPDATED');
+    await app.destroy();
+  }
+
+  // 26g) M5: syncAppliedCards NEVER clears partialApplied when Undo record vanishes without confirmed reversal,
+  //      and partialApplied persists across conversation serialization
+  {
+    const { app, ad } = makeHost();
+    ad.undoStack.push({ id: 'u_partial', label: 'partial', entities: [], timestamp: Date.now() });
+    const item = {
+      cardKey: 'c-partial',
+      proposal: { action: 'organize_chat_folders', operation: 'move_chats', folderId: 'F2', chatIndices: [0] },
+      preview: { ok: true, label: '폴더 이동' },
+      applied: false,
+      partialApplied: true,
+      undoId: 'u_partial',
+      statusMessage: '적용 실패',
+    };
+    const msg = { role: 'assistant', proposals: [item] };
+    app.messages.push(msg);
+    // Record disappears via eviction/clear (NOT confirmed undo)
+    ad.undoStack = [];
+    app.syncAppliedCards();
+    assert.equal(item.undoId, null);
+    assert.equal(item.partialApplied, true, 'unconfirmed missing Undo record must NEVER clear partialApplied');
+    assert.equal(app.applicableProposals(msg).length, 0, 'partialApplied card must stay excluded from bulk apply');
+
+    // Confirmed reversal clears partialApplied cleanly
+    item.undoId = 'u_partial_2';
+    app.syncAppliedCards({ revertedIds: ['u_partial_2'] });
+    assert.equal(item.partialApplied, false, 'confirmed revertedIds must clear partialApplied');
+
+    // Serialization preserves partialApplied across reload
+    item.partialApplied = true;
+    const { serializeProposalForStorage, deserializeProposalFromStorage } = await import('../src/conversations.js');
+    const ser = serializeProposalForStorage(item);
+    const deser = deserializeProposalFromStorage(ser, () => 'k-new');
+    assert.equal(deser.partialApplied, true, 'partialApplied must survive storage round-trip');
+    await app.destroy();
+  }
+
+  // 26h) M6: ID-less assets-only / non-Lua trigger module swap is blocked by moduleOwnerFingerprint
+  {
+    const { state, app, ad } = makeHost();
+    state.modules = [
+      { name: 'AssetMod', namespace: '', lorebook: [], regex: [], trigger: [{ conditions: [], effect: [{ type: 'setvar', var: 'x', value: '1' }] }], assets: [['hero', 'a.png', 'png']] },
+    ];
+    const rb = { moduleIndex: 0, pinnedModuleOwner: ad.buildPinnedModuleOwner(state.modules, 0) };
+    // Swap asset while keeping name/lore/regex/lua identical
+    state.modules[0].assets = [['villain', 'b.png', 'png']];
+    await assert.rejects(
+      () => executeReadTool(ad, { tool: 'inspect_assets', args: { scope: 'module', moduleIndex: 0 } }, { requestBinding: rb }),
+      (err) => err?.code === 'TARGET_CHANGED',
+      'inspect_assets must reject swapped ID-less module with different assets'
+    );
+    // Restore assets, swap non-Lua trigger
+    state.modules[0].assets = [['hero', 'a.png', 'png']];
+    state.modules[0].trigger = [{ conditions: [], effect: [{ type: 'setvar', var: 'x', value: '999' }] }];
+    const vTrig = ad.verifyPinnedModuleOwnerAt(state.modules, 0, rb.pinnedModuleOwner, '조회');
+    assert.equal(vTrig.ok, false, 'non-Lua trigger mutation must be detected by moduleOwnerFingerprint');
+    await app.destroy();
+  }
+
+  // 26i) Gap 3 (H5): Concurrent HypaV3 summary inserted before add commit is preserved AND post-pin pins list.length - 1
+  {
+    const { state, api, app, ad } = makeHost();
+    const p = { action: 'update_memory', memoryType: 'hypaV3', operation: 'add', text: 'ADDED_BY_HELPER', chatMemos: ['m0'], isImportant: false, tags: ['new'] };
+    const pr = await ad.previewProposal(p, { targetKind: 'general' });
+    let injected = false;
+    const origGetChat = api.getChatFromIndex;
+    api.getChatFromIndex = async (ci, ch) => {
+      if (!injected) {
+        injected = true;
+        state.chars[0].chats[0].hypaV3Data.summaries.push({ text: 'CONCURRENT_SUMMARY', chatMemos: ['m0'], isImportant: false, tags: ['c'] });
+      }
+      return origGetChat(ci, ch);
+    };
+    const res = await ad.applyProposal(p, pr.target, { hostBinding: pr.hostBinding });
+    assert.equal(res.ok, true);
+    const sums = state.chars[0].chats[0].hypaV3Data.summaries;
+    assert.equal(sums.length, 3, 'concurrent summary + added summary must both be preserved via rebaseLive');
+    assert.equal(sums[1].text, 'CONCURRENT_SUMMARY');
+    assert.equal(sums[2].text, 'ADDED_BY_HELPER');
+    const rec = ad.undoStack.find(r => r.id === res.undoId);
+    assert.equal(rec.changes[0].entity.binding.postMemoryPin.summaryIndex, 2, 'postMemoryPin must pin actual appended index (list.length - 1)');
+    await ad.undo(res.undoId);
+    assert.equal(state.chars[0].chats[0].hypaV3Data.summaries.length, 2);
+    assert.equal(state.chars[0].chats[0].hypaV3Data.summaries[1].text, 'CONCURRENT_SUMMARY');
+    await app.destroy();
+  }
+
+  // 26j) Gap 4 (H8): ID-bearing placeholder becoming hydrated with mutated folderId between preview and apply aborts with TARGET_CHANGED
+  {
+    const { state, api, app, ad } = makeHost();
+    let isPh = true;
+    const wrap = (ch) => {
+      if (!ch) return null;
+      const c = structuredClone(ch);
+      if (isPh) c.chats = c.chats.map(x => ({ id: x.id, name: x.name, folderId: x.folderId, _placeholder: true, message: [] }));
+      return c;
+    };
+    api.getCharacterFromIndex = async (i) => wrap(state.chars[i]);
+    api.getCharacter = async () => wrap(state.chars[state.ci]);
+    const p = { action: 'organize_chat_folders', operation: 'move_chats', folderId: 'F2', chatIndices: [0] };
+    const pr = await ad.previewProposal(p, { targetKind: 'general' });
+    // Placeholder becomes hydrated AND moves to F3 before apply!
+    isPh = false;
+    state.chars[0].chats[0].folderId = 'F3';
+    await assert.rejects(
+      () => ad.applyProposal(p, pr.target, { hostBinding: pr.hostBinding }),
+      (err) => err?.code === 'TARGET_CHANGED'
+    );
+    assert.equal(state.chars[0].chats[0].folderId, 'F3', 'hydrated chat moved to F3 must NOT be overwritten');
+    await app.destroy();
+  }
+});

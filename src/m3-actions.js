@@ -812,6 +812,7 @@ async function planUpdateMemory(adapter, proposal, binding = null) {
   let memOp = 'edit';
   let targetSummaryIndex = null;
   let pinnedMemory = null;
+  let addedEntry = null;
 
   if (memoryType === 'supa') {
     if (typeof proposal.text !== 'string') {
@@ -848,6 +849,7 @@ async function planUpdateMemory(adapter, proposal, binding = null) {
       before = `(기존 요약 ${summaries.length}개)`;
       after = `${JSON.stringify(entry, null, 2)}\n\n${notice}`;
       summaries.push(entry);
+      addedEntry = entry;
       targetSummaryIndex = summaries.length - 1;
       label = `${crossPrefix}HypaV3 요약 추가 (#${summaries.length})`;
     } else {
@@ -905,6 +907,7 @@ async function planUpdateMemory(adapter, proposal, binding = null) {
     op: memOp,
     summaryIndex: targetSummaryIndex,
     pinnedMemory,
+    ...(addedEntry ? { addedEntry } : {}),
     char,
     charIndex,
     chat,
@@ -1177,11 +1180,16 @@ async function planOrganizeChatFolders(adapter, proposal, binding = null) {
         if (idHits !== 1) {
           throw adapter.targetChangedError(`동일한 ID를 가진 채팅이 중복되어 폴더 이동을 중단했습니다.`);
         }
-        if (rawChat._placeholder) {
-          if (preHydrated && existingPin.expectedFolderId !== undefined && (preHydrated.folderId ?? null) !== existingPin.expectedFolderId) {
-            throw adapter.targetChangedError(`미리보기 이후 채팅 #${idx + 1}의 원래 소속 폴더가 변경되어 중단했습니다.`);
-          }
-          if (!preHydrated && Object.hasOwn(rawChat, 'folderId') && existingPin.expectedFolderId !== undefined && (rawChat.folderId ?? null) !== existingPin.expectedFolderId) {
+        if (existingPin.expectedFolderId !== undefined) {
+          if (!rawChat._placeholder) {
+            if ((rawChat.folderId ?? null) !== existingPin.expectedFolderId) {
+              throw adapter.targetChangedError(`미리보기 이후 채팅 #${idx + 1}의 원래 소속 폴더가 변경되어 중단했습니다.`);
+            }
+          } else if (preHydrated) {
+            if ((preHydrated.folderId ?? null) !== existingPin.expectedFolderId) {
+              throw adapter.targetChangedError(`미리보기 이후 채팅 #${idx + 1}의 원래 소속 폴더가 변경되어 중단했습니다.`);
+            }
+          } else if (Object.hasOwn(rawChat, 'folderId') && (rawChat.folderId ?? null) !== existingPin.expectedFolderId) {
             throw adapter.targetChangedError(`미리보기 이후 채팅 #${idx + 1}의 원래 소속 폴더가 변경되어 중단했습니다.`);
           }
         }
@@ -1196,6 +1204,9 @@ async function planOrganizeChatFolders(adapter, proposal, binding = null) {
         }
       } else {
         adapter._verifyPinnedChatIdentity(rawChat, idx, char, existingPin, '적용', { allowAppendedMessages: true });
+        if (existingPin.expectedFolderId !== undefined && (rawChat.folderId ?? null) !== existingPin.expectedFolderId) {
+          throw adapter.targetChangedError(`미리보기 이후 채팅 #${idx + 1}의 원래 소속 폴더가 변경되어 중단했습니다.`);
+        }
       }
       movedChatPins.push(existingPin);
       return existingPin;
@@ -2686,14 +2697,22 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
                 nextLive.hypaV3Data.summaries.splice(plan.summaryIndex, 1);
                 return nextLive;
               }
-            : null,
+            : (plan.memoryType === 'hypaV3' && plan.op === 'add' && plan.addedEntry
+                ? (liveChat) => {
+                    const nextLive = clone(liveChat);
+                    if (!nextLive.hypaV3Data || typeof nextLive.hypaV3Data !== 'object') {
+                      nextLive.hypaV3Data = { summaries: [], metrics: {} };
+                    }
+                    if (!Array.isArray(nextLive.hypaV3Data.summaries)) nextLive.hypaV3Data.summaries = [];
+                    nextLive.hypaV3Data.summaries.push(clone(plan.addedEntry));
+                    return nextLive;
+                  }
+                : null),
           buildPostMemoryPin: plan.op !== 'remove' && (memPin || (plan.memoryType === 'hypaV3' && plan.op === 'add'))
             ? (savedChat) => {
                 if (plan.memoryType === 'hypaV3' && plan.op === 'add') {
                   const list = Array.isArray(savedChat?.hypaV3Data?.summaries) ? savedChat.hypaV3Data.summaries : [];
-                  const addedIdx = Number.isInteger(plan.summaryIndex) && plan.summaryIndex >= 0 && plan.summaryIndex < list.length
-                    ? plan.summaryIndex
-                    : list.length - 1;
+                  const addedIdx = list.length - 1;
                   return addedIdx >= 0 ? adapter.buildMemoryPin(savedChat, 'hypaV3', addedIdx) : null;
                 }
                 return adapter.buildMemoryPin(savedChat, plan.memoryType, plan.summaryIndex);
@@ -2764,6 +2783,11 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
               }
             } else if (!lc._placeholder) {
               adapter._verifyPinnedChatIdentity(lc, pin.chatIndex, liveChar, pin, '저장', { allowAppendedMessages: true });
+            }
+            if (pin.expectedFolderId !== undefined && (!lc._placeholder || Object.hasOwn(lc, 'folderId'))) {
+              if ((lc.folderId ?? null) !== pin.expectedFolderId) {
+                throw adapter.targetChangedError(`저장 직전 채팅 #${pin.chatIndex + 1}의 원래 소속 폴더가 변경되어 중단했습니다.`);
+              }
             }
           }
         }

@@ -311,7 +311,11 @@ function validatePostOwnerChatSlot(postOwner, chatIndex, fetchedChat, expectedBi
     throw targetChangedError(`${actionVerb} 직전 대상 채팅이 콜드 스토리지로 전환되어 ${actionVerb}을(를) 중단했습니다. 다시 시도해 주세요.`);
   }
   if (!postSlot._placeholder) {
-    if (typeof postSlot !== 'object' || (postSlot.message !== undefined && !Array.isArray(postSlot.message))) {
+    if (
+      typeof postSlot !== 'object' ||
+      (postSlot.message !== undefined && !Array.isArray(postSlot.message)) ||
+      (Array.isArray(fetchedChat?.message) && !Array.isArray(postSlot.message))
+    ) {
       throw targetChangedError(`${actionVerb} 직전 대상 채팅 슬롯 상태를 확인할 수 없어 ${actionVerb}을(를) 중단했습니다. 다시 시도해 주세요.`);
     }
     return postSlot;
@@ -328,6 +332,12 @@ function validatePostOwnerChatSlot(postOwner, chatIndex, fetchedChat, expectedBi
     if (idHits !== 1) {
       throw targetChangedError(`${actionVerb} 직전 동일한 ID를 가진 채팅 슬롯이 중복되어 ${actionVerb}을(를) 중단했습니다.`);
     }
+    if (
+      Object.hasOwn(postSlot, 'folderId') &&
+      (fetchedChat?.folderId ?? null) !== (postSlot.folderId ?? null)
+    ) {
+      throw targetChangedError(`${actionVerb} 직전 대상 채팅의 소속 폴더가 변경되어 ${actionVerb}을(를) 중단했습니다. 다시 시도해 주세요.`);
+    }
     return fetchedChat;
   }
   if (expectedId || fetchedChat?.id) {
@@ -342,6 +352,8 @@ function moduleOwnerFingerprint(mod) {
   if (!mod || typeof mod !== 'object') return null;
   const loreList = Array.isArray(mod.lorebook) ? mod.lorebook : [];
   const regexList = Array.isArray(mod.regex) ? mod.regex : [];
+  const triggerList = Array.isArray(mod.trigger) ? mod.trigger : [];
+  const assetList = Array.isArray(mod.assets) ? mod.assets : [];
   const luaCode = extractLuaFromTriggers(mod.trigger).code;
   return {
     moduleName: String(mod.name ?? ''),
@@ -350,8 +362,10 @@ function moduleOwnerFingerprint(mod) {
     backgroundEmbeddingHash: hashTextExact(String(mod.backgroundEmbedding ?? '')),
     customModuleToggleHash: hashTextExact(String(mod.customModuleToggle ?? '')),
     luaHash: hashTextExact(String(luaCode ?? '')),
+    triggerHash: hashTextExact(JSON.stringify(triggerList)),
     loreHash: hashTextExact(JSON.stringify(loreList)),
     regexHash: hashTextExact(JSON.stringify(regexList)),
+    assetsHash: hashTextExact(JSON.stringify(assetList)),
   };
 }
 
@@ -368,9 +382,51 @@ function matchesModuleOwnerPin(cand, pin) {
   } else if (pin.codeHash !== undefined) {
     if (fp.luaHash !== pin.codeHash) return false;
   }
+  if (pin.triggerHash !== undefined && fp.triggerHash !== pin.triggerHash) return false;
   if (pin.loreHash !== undefined && fp.loreHash !== pin.loreHash) return false;
   if (pin.regexHash !== undefined && fp.regexHash !== pin.regexHash) return false;
+  if (pin.assetsHash !== undefined && fp.assetsHash !== pin.assetsHash) return false;
   return true;
+}
+
+/**
+ * Canonical focused-vs-open module binding selector shared across preview, read-tools,
+ * validation, binding comparison, and writes (H2, M3, M4).
+ * Never mixes focused `moduleId` with open `openPinnedModuleOwner`, never drops open-module
+ * pins when an explicit `moduleIndex` matches `openModuleIndex`, and never leaks a focused/open
+ * pin onto a different explicit module index.
+ */
+function selectEffectiveModuleBinding(binding, explicitModIdx = null) {
+  if (!binding || typeof binding !== 'object') return null;
+  const hasExplicit = Number.isInteger(explicitModIdx) && explicitModIdx >= 0;
+  const hasFocused = Boolean(binding.moduleId || binding.pinnedModuleOwner || binding.pinnedModuleLua);
+  const hasOpen = Boolean(binding.openModuleId || binding.openPinnedModuleOwner || binding.openPinnedModuleLua);
+  const focusedIdx = Number.isInteger(binding.moduleIndex)
+    ? binding.moduleIndex
+    : (Number.isInteger(binding.pinnedModuleOwner?.moduleIndex)
+        ? binding.pinnedModuleOwner.moduleIndex
+        : (Number.isInteger(binding.pinnedModuleLua?.moduleIndex) ? binding.pinnedModuleLua.moduleIndex : null));
+  const openIdx = Number.isInteger(binding.openModuleIndex)
+    ? binding.openModuleIndex
+    : (Number.isInteger(binding.openPinnedModuleOwner?.moduleIndex)
+        ? binding.openPinnedModuleOwner.moduleIndex
+        : (Number.isInteger(binding.openPinnedModuleLua?.moduleIndex) ? binding.openPinnedModuleLua.moduleIndex : null));
+  const makeEntry = (source) => {
+    if (source === 'focused') {
+      const ownerPin = !binding.moduleId ? (binding.pinnedModuleOwner || binding.pinnedModuleLua || null) : null;
+      return { source: 'focused', moduleId: binding.moduleId || null, ownerPin, index: focusedIdx };
+    }
+    const ownerPin = !binding.openModuleId ? (binding.openPinnedModuleOwner || binding.openPinnedModuleLua || null) : null;
+    return { source: 'open', moduleId: binding.openModuleId || null, ownerPin, index: openIdx };
+  };
+  if (hasExplicit) {
+    if (hasFocused && focusedIdx === explicitModIdx) return makeEntry('focused');
+    if (hasOpen && openIdx === explicitModIdx) return makeEntry('open');
+    return null;
+  }
+  if (hasFocused) return makeEntry('focused');
+  if (hasOpen) return makeEntry('open');
+  return null;
 }
 
 function buildPinnedModuleOwner(modules, modIdx) {
@@ -2406,6 +2462,10 @@ class HostAdapter {
     return buildPinnedModuleOwner(modules, modIdx);
   }
 
+  selectEffectiveModuleBinding(binding, explicitModIdx = null) {
+    return selectEffectiveModuleBinding(binding, explicitModIdx);
+  }
+
   verifyPinnedModuleOwnerAt(modules, modIdx, pin, actionVerb = '적용') {
     return verifyPinnedModuleOwnerAt(modules, modIdx, pin, actionVerb);
   }
@@ -2425,42 +2485,30 @@ class HostAdapter {
   _extractModuleOwnerPin(options = {}, target = null, { hasExplicitProposalMod = false, explicitModIdx = null } = {}) {
     const hb = options?.hostBinding || null;
     if (hb?.pinnedModuleOwner || hb?.pinnedModuleLua) {
+      const pin = hb.pinnedModuleOwner || hb.pinnedModuleLua;
       return {
-        pin: hb.pinnedModuleOwner || hb.pinnedModuleLua,
-        index: Number.isInteger(hb.moduleIndex) ? hb.moduleIndex : (Number.isInteger((hb.pinnedModuleOwner || hb.pinnedModuleLua).moduleIndex) ? (hb.pinnedModuleOwner || hb.pinnedModuleLua).moduleIndex : null),
+        pin,
+        index: Number.isInteger(hb.moduleIndex) ? hb.moduleIndex : (Number.isInteger(pin.moduleIndex) ? pin.moduleIndex : null),
       };
     }
     const reqB = options?.requestBinding || target?.requestBinding || null;
     if (!reqB) return null;
-    const effIdx = hasExplicitProposalMod ? explicitModIdx : target?.moduleIndex;
-    const matchesFocused =
-      (reqB.pinnedModuleOwner || reqB.pinnedModuleLua) &&
-      (effIdx === undefined || effIdx === null || effIdx === reqB.moduleIndex);
-    if (matchesFocused) {
-      const pin = reqB.pinnedModuleOwner || reqB.pinnedModuleLua;
-      return { pin, index: Number.isInteger(reqB.moduleIndex) ? reqB.moduleIndex : (Number.isInteger(pin.moduleIndex) ? pin.moduleIndex : null) };
-    }
-    const matchesOpen =
-      (reqB.openPinnedModuleOwner || reqB.openPinnedModuleLua) &&
-      (effIdx === undefined || effIdx === null || effIdx === reqB.openModuleIndex);
-    if (matchesOpen) {
-      const pin = reqB.openPinnedModuleOwner || reqB.openPinnedModuleLua;
-      return { pin, index: Number.isInteger(reqB.openModuleIndex) ? reqB.openModuleIndex : (Number.isInteger(pin.moduleIndex) ? pin.moduleIndex : null) };
-    }
-    return null;
+    const rawEffIdx = hasExplicitProposalMod ? explicitModIdx : target?.moduleIndex;
+    const effIdx = Number.isInteger(rawEffIdx) && rawEffIdx >= 0 ? rawEffIdx : null;
+    const sel = selectEffectiveModuleBinding(reqB, effIdx);
+    if (!sel?.ownerPin) return null;
+    return { pin: sel.ownerPin, index: sel.index };
   }
 
   _resolveWriteModuleIndex(modules, proposal, target, options = {}) {
     const hasExplicitProposalMod = proposal?.moduleIndex !== undefined && proposal?.moduleIndex !== null;
     const reqB = options?.requestBinding || target?.requestBinding || null;
-    const pinnedId = options?.hostBinding?.moduleId
-      || (!hasExplicitProposalMod
-        ? ((reqB?.moduleId && (target?.moduleIndex === undefined || target?.moduleIndex === reqB.moduleIndex))
-            ? reqB.moduleId
-            : (target?.moduleIndex === undefined ? (reqB?.openModuleId || null) : null))
-        : ((reqB?.moduleId && proposal.moduleIndex === reqB.moduleIndex)
-            ? reqB.moduleId
-            : ((reqB?.openModuleId && proposal.moduleIndex === reqB.openModuleIndex) ? reqB.openModuleId : null)));
+    const rawEffIdx = hasExplicitProposalMod ? proposal.moduleIndex : target?.moduleIndex;
+    const effIdx = Number.isInteger(rawEffIdx) && rawEffIdx >= 0 ? rawEffIdx : null;
+    const hbSel = selectEffectiveModuleBinding(options?.hostBinding || null, null);
+    const reqSel = !hbSel ? selectEffectiveModuleBinding(reqB, effIdx) : null;
+    const activeSel = hbSel || reqSel;
+    const pinnedId = activeSel?.moduleId || null;
     if (pinnedId) {
       const hits = [];
       for (let i = 0; i < modules.length; i++) {
@@ -2472,11 +2520,8 @@ class HostAdapter {
       }
       throw targetChangedError('대상 모듈이 삭제되었거나 변경되어 적용을 중단했습니다. 다시 요청해 주세요.');
     }
-    const ownerPinInfo = this._extractModuleOwnerPin(options, target, {
-      hasExplicitProposalMod,
-      explicitModIdx: hasExplicitProposalMod ? proposal.moduleIndex : null,
-    });
-    const ownerPin = ownerPinInfo?.pin || null;
+    const ownerPin = activeSel?.ownerPin || null;
+    const ownerPinIdx = activeSel?.index ?? null;
     if (hasExplicitProposalMod) {
       if (!Number.isInteger(proposal.moduleIndex) || proposal.moduleIndex < 0 || !modules[proposal.moduleIndex]) {
         throw new Error(`대상 모듈 #${Number(proposal.moduleIndex) + 1}을(를) 찾을 수 없습니다. (설치된 모듈 ${modules.length}개)`);
@@ -2488,8 +2533,8 @@ class HostAdapter {
       }
       return modIdx;
     }
-    if (ownerPin && Number.isInteger(ownerPinInfo.index)) {
-      const modIdx = ownerPinInfo.index;
+    if (ownerPin && Number.isInteger(ownerPinIdx)) {
+      const modIdx = ownerPinIdx;
       const v = verifyPinnedModuleOwnerAt(modules, modIdx, ownerPin, '적용');
       if (!v.ok) throw targetChangedError(v.error);
       return modIdx;
@@ -3207,23 +3252,10 @@ class HostAdapter {
       skipChatForActive ||
       (explicitChatIdx !== null && (!Number.isInteger(requestBinding?.chatIndex) || explicitChatIdx !== requestBinding.chatIndex));
 
-    const hasModPin = Boolean(
-      requestBinding?.moduleId ||
-      requestBinding?.openModuleId ||
-      requestBinding?.pinnedModuleOwner ||
-      requestBinding?.openPinnedModuleOwner ||
-      requestBinding?.pinnedModuleLua ||
-      requestBinding?.openPinnedModuleLua
-    );
-    const modPinApplies = (() => {
-      if (!hasModPin) return false;
-      if (Number.isInteger(proposal?.moduleIndex) && proposal.moduleIndex >= 0) {
-        const matchFocus = Number.isInteger(requestBinding?.moduleIndex) && proposal.moduleIndex === requestBinding.moduleIndex;
-        const matchOpen = Number.isInteger(requestBinding?.openModuleIndex) && proposal.moduleIndex === requestBinding.openModuleIndex;
-        if (!matchFocus && !matchOpen) return false;
-      }
-      return true;
-    })();
+    const explicitPropModIdx = Number.isInteger(proposal?.moduleIndex) && proposal.moduleIndex >= 0
+      ? proposal.moduleIndex
+      : null;
+    const modPinApplies = Boolean(selectEffectiveModuleBinding(requestBinding, explicitPropModIdx));
 
     // Lorebook actions resolve effective scope via _loreScopeOf (so omitted scope on chat_lorebook => 'chat')
     if (
@@ -3285,27 +3317,20 @@ class HostAdapter {
     if (!expected || typeof expected !== 'object' || scope === 'none') return true;
     if (!actual || typeof actual !== 'object') return true;
     if (scope === 'module') {
-      const expModId = expected.moduleId || expected.openModuleId || null;
-      if (expModId && Object.hasOwn(actual, 'moduleId')) {
-        return expModId === actual.moduleId;
+      const actIdx = Number.isInteger(actual.moduleIndex) && actual.moduleIndex >= 0 ? actual.moduleIndex : null;
+      const expSel = selectEffectiveModuleBinding(expected, actIdx) || selectEffectiveModuleBinding(expected, null);
+      if (!expSel) return true;
+      if (expSel.moduleId) {
+        if (Object.hasOwn(actual, 'moduleId')) return expSel.moduleId === actual.moduleId;
+        if (actual.moduleId) return expSel.moduleId === actual.moduleId;
+        return true;
       }
-      if (expModId && actual.moduleId) {
-        return expModId === actual.moduleId;
-      }
-      if (Object.hasOwn(expected, 'moduleId') && expected.moduleId === null && actual.moduleId) {
-        return false;
-      }
-      const expModIdx = Number.isInteger(expected.moduleIndex)
-        ? expected.moduleIndex
-        : (Number.isInteger(expected.openModuleIndex) ? expected.openModuleIndex : null);
-      if (expModIdx !== null && Number.isInteger(actual.moduleIndex) && expModIdx !== actual.moduleIndex) {
-        return false;
-      }
-      const expPin = expected.pinnedModuleOwner || expected.openPinnedModuleOwner || expected.pinnedModuleLua || expected.openPinnedModuleLua || null;
+      if (actual.moduleId) return false;
+      if (expSel.index !== null && actIdx !== null && expSel.index !== actIdx) return false;
       const actPin = actual.pinnedModuleOwner || actual.pinnedModuleLua || null;
-      if (expPin && actPin) {
-        for (const k of ['moduleName', 'namespace', 'descriptionHash', 'backgroundEmbeddingHash', 'customModuleToggleHash', 'luaHash', 'codeHash', 'loreHash', 'regexHash']) {
-          if (expPin[k] !== undefined && actPin[k] !== undefined && expPin[k] !== actPin[k]) return false;
+      if (expSel.ownerPin && actPin) {
+        for (const k of ['moduleName', 'namespace', 'descriptionHash', 'backgroundEmbeddingHash', 'customModuleToggleHash', 'luaHash', 'codeHash', 'triggerHash', 'loreHash', 'regexHash', 'assetsHash']) {
+          if (expSel.ownerPin[k] !== undefined && actPin[k] !== undefined && expSel.ownerPin[k] !== actPin[k]) return false;
         }
       }
       return true;
@@ -3351,18 +3376,18 @@ class HostAdapter {
     return true;
   }
 
-  async validateRequestBinding(binding, scope = 'character', actionVerb = '작업') {
+  async validateRequestBinding(binding, scope = 'character', actionVerb = '작업', options = {}) {
     if (!binding || typeof binding !== 'object' || scope === 'none') {
       return { ok: true };
     }
     if (scope === 'module') {
-      const pinnedId = binding.moduleId || binding.openModuleId || null;
-      const ownerPin = binding.pinnedModuleOwner || binding.openPinnedModuleOwner || binding.pinnedModuleLua || binding.openPinnedModuleLua || null;
-      if (!pinnedId && !ownerPin) return { ok: true };
+      const explicitIdx = Number.isInteger(options?.moduleIndex) && options.moduleIndex >= 0 ? options.moduleIndex : null;
+      const sel = selectEffectiveModuleBinding(binding, explicitIdx);
+      if (!sel) return { ok: true };
       const { modules, permissionDenied } = await this.readModules();
       if (permissionDenied) return { ok: true };
-      if (pinnedId) {
-        const hits = Array.isArray(modules) ? modules.filter(m => m && m.id === pinnedId).length : 0;
+      if (sel.moduleId) {
+        const hits = Array.isArray(modules) ? modules.filter(m => m && m.id === sel.moduleId).length : 0;
         if (hits !== 1) {
           return {
             ok: false,
@@ -3374,12 +3399,11 @@ class HostAdapter {
         }
         return { ok: true };
       }
-      const ownerPinIdx = (binding.pinnedModuleOwner || binding.pinnedModuleLua)
-        ? binding.moduleIndex
-        : binding.openModuleIndex;
-      const v = verifyPinnedModuleOwnerAt(modules, ownerPinIdx, ownerPin, actionVerb);
-      if (!v.ok) {
-        return { ok: false, code: 'TARGET_CHANGED', error: v.error };
+      if (sel.ownerPin) {
+        const v = verifyPinnedModuleOwnerAt(modules, sel.index, sel.ownerPin, actionVerb);
+        if (!v.ok) {
+          return { ok: false, code: 'TARGET_CHANGED', error: v.error };
+        }
       }
       return { ok: true };
     }
@@ -4641,26 +4665,16 @@ class HostAdapter {
       if (permissionDenied) return { ok: false, reason: DB_PERMISSION_ERROR, content: '' };
       const reqBinding = options?.requestBinding || null;
       const hasExplicitModIdx = t.moduleIndex !== undefined && t.moduleIndex !== null;
-      const matchesOpenSlot = !hasExplicitModIdx || (
-        Number.isInteger(reqBinding?.openModuleIndex) && t.moduleIndex === reqBinding.openModuleIndex
+      const reqModSel = selectEffectiveModuleBinding(
+        reqBinding,
+        hasExplicitModIdx && Number.isInteger(t.moduleIndex) ? t.moduleIndex : null
       );
-      const pinnedModId = reqBinding
-        ? ((reqBinding.moduleId && (!hasExplicitModIdx || t.moduleIndex === reqBinding.moduleIndex))
-            ? reqBinding.moduleId
-            : (matchesOpenSlot ? (reqBinding.openModuleId || null) : null))
-        : null;
-      const reqPinnedModuleOwner = reqBinding && !pinnedModId
-        ? (((reqBinding.pinnedModuleOwner || reqBinding.pinnedModuleLua) && (!hasExplicitModIdx || t.moduleIndex === reqBinding.moduleIndex))
-            ? { pin: reqBinding.pinnedModuleOwner || reqBinding.pinnedModuleLua, modIdx: reqBinding.moduleIndex }
-            : (matchesOpenSlot && (reqBinding.openPinnedModuleOwner || reqBinding.openPinnedModuleLua)
-                ? { pin: reqBinding.openPinnedModuleOwner || reqBinding.openPinnedModuleLua, modIdx: reqBinding.openModuleIndex }
-                : null))
-        : null;
       let resolvedMod;
-      if (pinnedModId) {
+      let verifiedOwnerPin = null;
+      if (reqModSel?.moduleId) {
         const hits = [];
         for (let mi = 0; mi < modules.length; mi++) {
-          if (modules[mi] && modules[mi].id === pinnedModId) hits.push(mi);
+          if (modules[mi] && modules[mi].id === reqModSel.moduleId) hits.push(mi);
         }
         if (hits.length !== 1) {
           return {
@@ -4673,15 +4687,16 @@ class HostAdapter {
           };
         }
         resolvedMod = { index: hits[0], matchedBy: 'pinned' };
-      } else if (reqPinnedModuleOwner) {
-        const checkIdx = Number.isInteger(reqPinnedModuleOwner.modIdx)
-          ? reqPinnedModuleOwner.modIdx
+      } else if (reqModSel?.ownerPin) {
+        const checkIdx = Number.isInteger(reqModSel.index)
+          ? reqModSel.index
           : (hasExplicitModIdx ? t.moduleIndex : null);
-        const v = verifyPinnedModuleOwnerAt(modules, checkIdx, reqPinnedModuleOwner.pin, '미리보기');
+        const v = verifyPinnedModuleOwnerAt(modules, checkIdx, reqModSel.ownerPin, '미리보기');
         if (!v.ok) {
           return { ok: false, code: 'TARGET_CHANGED', reason: v.error, content: '' };
         }
         resolvedMod = { index: checkIdx, matchedBy: 'pinned' };
+        verifiedOwnerPin = reqModSel.ownerPin;
       } else {
         resolvedMod = resolveModuleIndex(modules, t, this._lastMatchedModuleId);
         if (resolvedMod.matchedBy === 'out_of_range') {
@@ -4768,8 +4783,8 @@ class HostAdapter {
       }
 
       const pinnedModuleOwner = !mod.id
-        ? (reqPinnedModuleOwner?.pin?.loreHash !== undefined
-            ? { ...reqPinnedModuleOwner.pin }
+        ? (verifiedOwnerPin && verifiedOwnerPin.assetsHash !== undefined && verifiedOwnerPin.triggerHash !== undefined
+            ? { ...verifiedOwnerPin }
             : buildPinnedModuleOwner(modules, modIdx))
         : null;
 
@@ -5648,6 +5663,7 @@ class HostAdapter {
     let removedAny = false;
     const conflicts = [];
     const labels = [];
+    const revertedIds = [];
     if (needsDbWrite) this._dbWriteVerifiedDepth++;
     try {
       for (const rec of records) {
@@ -5669,7 +5685,10 @@ class HostAdapter {
         }
         reverted += res.reverted;
         conflicts.push(...res.conflicts);
-        if (res.reverted > 0) undone++;
+        if (res.reverted > 0) {
+          undone++;
+          if (rec.id) revertedIds.push(rec.id);
+        }
         labels.push(rec.label);
       }
     } finally {
@@ -5685,7 +5704,7 @@ class HostAdapter {
       throw err;
     }
     const label = records.length > 1 ? `${records[records.length - 1].groupLabel || '묶음 적용'} (${records.length}건)` : labels[0];
-    return { ok: true, label, undone, reverted, conflicts };
+    return { ok: true, label, undone, reverted, conflicts, revertedIds };
   }
 
   /**
@@ -5781,18 +5800,15 @@ class HostAdapter {
       };
       let modIdx = null;
       const hasExplicitModIdx = proposal?.moduleIndex !== undefined && proposal?.moduleIndex !== null;
-      const pinnedModId = binding?.moduleId || (!hasExplicitModIdx ? (binding?.openModuleId || null) : null);
-      const pinnedModOwner = !pinnedModId
-        ? (binding?.pinnedModuleOwner || binding?.pinnedModuleLua || (!hasExplicitModIdx ? (binding?.openPinnedModuleOwner || binding?.openPinnedModuleLua || null) : null))
-        : null;
-      const proposalTargetsSameMod =
-        !hasExplicitModIdx ||
-        !Number.isInteger(binding?.moduleIndex) ||
-        proposal.moduleIndex === binding.moduleIndex;
-      if (pinnedModId && proposalTargetsSameMod) {
+      const modSel = selectEffectiveModuleBinding(
+        binding,
+        hasExplicitModIdx && Number.isInteger(proposal.moduleIndex) ? proposal.moduleIndex : null
+      );
+      let verifiedOwnerPin = null;
+      if (modSel?.moduleId) {
         const modHits = [];
         for (let i = 0; i < modules.length; i++) {
-          if (modules[i] && modules[i].id === pinnedModId) modHits.push(i);
+          if (modules[i] && modules[i].id === modSel.moduleId) modHits.push(i);
         }
         if (modHits.length === 1) {
           modIdx = modHits[0];
@@ -5811,17 +5827,14 @@ class HostAdapter {
             target: modTarget,
           };
         }
-      } else if (pinnedModOwner && proposalTargetsSameMod) {
-        const checkIdx = hasExplicitModIdx
-          ? proposal.moduleIndex
-          : (Number.isInteger(binding?.moduleIndex)
-              ? binding.moduleIndex
-              : (Number.isInteger(binding?.openModuleIndex) ? binding.openModuleIndex : pinnedModOwner.moduleIndex));
-        const v = verifyPinnedModuleOwnerAt(modules, checkIdx, pinnedModOwner, '미리보기');
+      } else if (modSel?.ownerPin) {
+        const checkIdx = hasExplicitModIdx ? proposal.moduleIndex : modSel.index;
+        const v = verifyPinnedModuleOwnerAt(modules, checkIdx, modSel.ownerPin, '미리보기');
         if (!v.ok) {
           return { ok: false, code: 'TARGET_CHANGED', error: v.error, target: modTarget };
         }
         modIdx = checkIdx;
+        verifiedOwnerPin = modSel.ownerPin;
       }
       if (modIdx === null) {
         const resolvedMod = resolveModuleIndex(modules, modTarget, this._lastMatchedModuleId);
@@ -5841,7 +5854,9 @@ class HostAdapter {
       if (!mod) return { ok: false, code: 'DEPENDENCY_MISSING', repreviewable: true, error: '대상 모듈을 찾을 수 없습니다.' };
       const list = Array.isArray(mod.lorebook) ? mod.lorebook : [];
       const resolvedOwnerPin = !mod.id
-        ? (pinnedModOwner?.loreHash !== undefined ? { ...pinnedModOwner } : buildPinnedModuleOwner(modules, modIdx))
+        ? (verifiedOwnerPin && verifiedOwnerPin.assetsHash !== undefined && verifiedOwnerPin.triggerHash !== undefined
+            ? { ...verifiedOwnerPin }
+            : buildPinnedModuleOwner(modules, modIdx))
         : null;
       return {
         ok: true,
@@ -6161,12 +6176,14 @@ class HostAdapter {
           const { modules, permissionDenied } = await loadModules();
           if (permissionDenied) return DB_PERMISSION_ERROR;
           let modIdx = null;
-          const strictModId = options?.hostBinding?.moduleId || pinnedOpenModId || null;
-          const ownerPinInfo = !strictModId
-            ? this._extractModuleOwnerPin(options, target, {
-                hasExplicitProposalMod: hasExplicitModIdx,
-                explicitModIdx: hasExplicitModIdx ? proposal.moduleIndex : null,
-              })
+          const rawEffIdx = hasExplicitModIdx ? proposal.moduleIndex : target?.moduleIndex;
+          const effIdx = Number.isInteger(rawEffIdx) && rawEffIdx >= 0 ? rawEffIdx : null;
+          const hbSel = selectEffectiveModuleBinding(options?.hostBinding || null, null);
+          const reqSel = !hbSel ? selectEffectiveModuleBinding(options?.requestBinding || target?.requestBinding || null, effIdx) : null;
+          const activeSel = hbSel || reqSel;
+          const strictModId = activeSel?.moduleId || pinnedOpenModId || null;
+          const ownerPinInfo = !strictModId && activeSel?.ownerPin
+            ? { pin: activeSel.ownerPin, index: activeSel.index }
             : null;
           if (strictModId) {
             const hits = [];
@@ -7278,20 +7295,14 @@ class HostAdapter {
         : (Number.isInteger(target?.moduleIndex)
             ? target.moduleIndex
             : (Number.isInteger(requestBinding?.openModuleIndex) ? requestBinding.openModuleIndex : undefined));
-      const matchesOpenSlot = !hasExplicitModIdx || (
-        Number.isInteger(requestBinding?.openModuleIndex) && rawModIdx === requestBinding.openModuleIndex
+      const reqModSel = selectEffectiveModuleBinding(
+        requestBinding,
+        hasExplicitModIdx ? rawModIdx : null
       );
-      const matchesFocusedSlot = !hasExplicitModIdx || (
-        Number.isInteger(requestBinding?.moduleIndex) && rawModIdx === requestBinding.moduleIndex
-      );
-      const lookupModId = (matchesFocusedSlot && requestBinding?.moduleId)
-        ? requestBinding.moduleId
-        : (matchesOpenSlot && requestBinding?.openModuleId ? requestBinding.openModuleId : null);
-      const lookupPinnedModOwner = (matchesFocusedSlot && (requestBinding?.pinnedModuleOwner || requestBinding?.pinnedModuleLua))
-        ? { pin: requestBinding.pinnedModuleOwner || requestBinding.pinnedModuleLua, modIdx: requestBinding.moduleIndex }
-        : (matchesOpenSlot && (requestBinding?.openPinnedModuleOwner || requestBinding?.openPinnedModuleLua)
-            ? { pin: requestBinding.openPinnedModuleOwner || requestBinding.openPinnedModuleLua, modIdx: requestBinding.openModuleIndex }
-            : null);
+      const lookupModId = reqModSel?.moduleId || null;
+      const lookupPinnedModOwner = reqModSel?.ownerPin
+        ? { pin: reqModSel.ownerPin, modIdx: reqModSel.index }
+        : null;
 
       const pin = this._findInFlightItemPin(
         'lua',
@@ -7376,7 +7387,9 @@ class HostAdapter {
       }
       if (mod.id) this._lastMatchedModuleId = mod.id;
       const pinnedModuleOwner = !mod.id
-        ? (activeOwnerPin?.loreHash !== undefined ? { ...activeOwnerPin } : buildPinnedModuleOwner(modules, modIdx))
+        ? (activeOwnerPin && activeOwnerPin.assetsHash !== undefined && activeOwnerPin.triggerHash !== undefined
+            ? { ...activeOwnerPin }
+            : buildPinnedModuleOwner(modules, modIdx))
         : null;
       return {
         used: true,
@@ -7489,37 +7502,34 @@ class HostAdapter {
       if (permissionDenied) return { ok: false, permissionDenied: true, error: DB_PERMISSION_ERROR };
 
       const hasExplicitModIdx = Number.isInteger(proposal.moduleIndex) && proposal.moduleIndex >= 0;
+      const reqModSel = selectEffectiveModuleBinding(
+        requestBinding,
+        hasExplicitModIdx ? proposal.moduleIndex : null
+      );
       let lookupModIdx = hasExplicitModIdx
         ? proposal.moduleIndex
-        : (Number.isInteger(target?.moduleIndex) ? target.moduleIndex : undefined);
-      let lookupModId = null;
+        : (Number.isInteger(target?.moduleIndex)
+            ? target.moduleIndex
+            : (Number.isInteger(reqModSel?.index) ? reqModSel.index : undefined));
+      let lookupModId = reqModSel?.moduleId || null;
 
-      if (!hasExplicitModIdx) {
-        if (requestBinding?.moduleId && target?.targetKind?.startsWith('module_')) {
-          lookupModId = requestBinding.moduleId;
-        } else if (requestBinding?.openModuleId) {
-          lookupModId = requestBinding.openModuleId;
-          if (Number.isInteger(requestBinding.openModuleIndex)) {
-            lookupModIdx = requestBinding.openModuleIndex;
-          }
-        } else {
-          // Determine the intended request-time module (e.g., open module editor in free-talk mode)
-          // BEFORE looking up regex pins so reading another module's regex #0 never hijacks it!
-          const preMod = resolveModuleIndex(
-            modules,
-            {
-              moduleIndex: lookupModIdx,
-              moduleDomHints: target?.moduleDomHints,
-            },
-            this._lastMatchedModuleId
-          );
-          if (isUncertainModuleMatch(preMod.matchedBy)) {
-            return { ok: false, moduleUncertain: true, error: MODULE_UNCERTAIN_ERROR };
-          }
-          if (Number.isInteger(preMod.index) && modules[preMod.index]) {
-            lookupModIdx = preMod.index;
-            lookupModId = modules[preMod.index].id || null;
-          }
+      if (!hasExplicitModIdx && !lookupModId && !reqModSel?.ownerPin) {
+        // Determine the intended request-time module (e.g., open module editor in free-talk mode)
+        // BEFORE looking up regex pins so reading another module's regex #0 never hijacks it!
+        const preMod = resolveModuleIndex(
+          modules,
+          {
+            moduleIndex: lookupModIdx,
+            moduleDomHints: target?.moduleDomHints,
+          },
+          this._lastMatchedModuleId
+        );
+        if (isUncertainModuleMatch(preMod.matchedBy)) {
+          return { ok: false, moduleUncertain: true, error: MODULE_UNCERTAIN_ERROR };
+        }
+        if (Number.isInteger(preMod.index) && modules[preMod.index]) {
+          lookupModIdx = preMod.index;
+          lookupModId = modules[preMod.index].id || null;
         }
       }
 
@@ -7551,15 +7561,9 @@ class HostAdapter {
       let modIdx = null;
       const pinnedModId = inFlightRegexPin?.moduleId || lookupModId || null;
       const regexOwnerPin = !pinnedModId
-        ? (inFlightRegexPin?.pinnedModuleOwner ||
-            (!hasExplicitModIdx
-              ? (requestBinding?.pinnedModuleOwner || requestBinding?.openPinnedModuleOwner || requestBinding?.pinnedModuleLua || requestBinding?.openPinnedModuleLua || null)
-              : ((Number.isInteger(requestBinding?.moduleIndex) && proposal.moduleIndex === requestBinding.moduleIndex && (requestBinding.pinnedModuleOwner || requestBinding.pinnedModuleLua))
-                  ? (requestBinding.pinnedModuleOwner || requestBinding.pinnedModuleLua)
-                  : ((Number.isInteger(requestBinding?.openModuleIndex) && proposal.moduleIndex === requestBinding.openModuleIndex && (requestBinding.openPinnedModuleOwner || requestBinding.openPinnedModuleLua))
-                      ? (requestBinding.openPinnedModuleOwner || requestBinding.openPinnedModuleLua)
-                      : null))))
+        ? (inFlightRegexPin?.pinnedModuleOwner || reqModSel?.ownerPin || null)
         : null;
+      let verifiedRegexOwnerPin = null;
       if (pinnedModId) {
         const modHits = [];
         for (let mi = 0; mi < modules.length; mi++) {
@@ -7580,6 +7584,7 @@ class HostAdapter {
         const v = verifyPinnedModuleOwnerAt(modules, checkIdx, regexOwnerPin, actionVerb);
         if (!v.ok) return { ok: false, code: 'TARGET_CHANGED', error: v.error };
         modIdx = checkIdx;
+        verifiedRegexOwnerPin = regexOwnerPin;
       } else {
         const resolvedMod = resolveModuleIndex(
           modules,
@@ -7600,7 +7605,9 @@ class HostAdapter {
       fullList = Array.isArray(mod.regex) ? mod.regex : [];
       ownerBaseLabel = `모듈 "${mod.name || '무제'}" 정규식`;
       const resolvedOwnerPin = !mod.id
-        ? (regexOwnerPin?.loreHash !== undefined ? { ...regexOwnerPin } : buildPinnedModuleOwner(modules, modIdx))
+        ? (verifiedRegexOwnerPin && verifiedRegexOwnerPin.assetsHash !== undefined && verifiedRegexOwnerPin.triggerHash !== undefined
+            ? { ...verifiedRegexOwnerPin }
+            : buildPinnedModuleOwner(modules, modIdx))
         : null;
       snap = {
         ok: true,

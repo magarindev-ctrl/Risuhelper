@@ -562,25 +562,26 @@ function resolveBoundModuleForRead(adapter, modules, args, toolContext) {
   const rawIdx = optionalInt(args?.moduleIndex);
   const hasExplicitIdx = rawIdx !== undefined;
   const rb = toolContext?.requestBinding || null;
-  const focusedOwnerPin = rb?.pinnedModuleOwner || rb?.pinnedModuleLua || null;
-  const openOwnerPin = rb?.openPinnedModuleOwner || rb?.openPinnedModuleLua || null;
-  const matchesFocused = Boolean(
-    rb &&
-    (rb.moduleId || focusedOwnerPin) &&
-    (!hasExplicitIdx || (Number.isInteger(rb.moduleIndex) && rawIdx === rb.moduleIndex))
-  );
-  const matchesOpen = Boolean(
-    rb &&
-    (rb.openModuleId || openOwnerPin) &&
-    (!hasExplicitIdx || (Number.isInteger(rb.openModuleIndex) && rawIdx === rb.openModuleIndex))
-  );
-  const pinnedId = matchesFocused && rb.moduleId
-    ? rb.moduleId
-    : (matchesOpen && rb.openModuleId ? rb.openModuleId : null);
-  if (pinnedId) {
+  let sel = null;
+  if (rb && typeof adapter?.selectEffectiveModuleBinding === 'function') {
+    sel = adapter.selectEffectiveModuleBinding(rb, hasExplicitIdx ? rawIdx : null);
+  } else if (rb) {
+    const focusedOwnerPin = rb.pinnedModuleOwner || rb.pinnedModuleLua || null;
+    const openOwnerPin = rb.openPinnedModuleOwner || rb.openPinnedModuleLua || null;
+    const hasFocused = Boolean(rb.moduleId || focusedOwnerPin);
+    const hasOpen = Boolean(rb.openModuleId || openOwnerPin);
+    const matchesFocused = hasFocused && (!hasExplicitIdx || (Number.isInteger(rb.moduleIndex) && rawIdx === rb.moduleIndex));
+    const matchesOpen = hasOpen && (!hasExplicitIdx || (Number.isInteger(rb.openModuleIndex) && rawIdx === rb.openModuleIndex));
+    if (matchesFocused) {
+      sel = { source: 'focused', moduleId: rb.moduleId || null, ownerPin: !rb.moduleId ? focusedOwnerPin : null, index: rb.moduleIndex };
+    } else if (matchesOpen) {
+      sel = { source: 'open', moduleId: rb.openModuleId || null, ownerPin: !rb.openModuleId ? openOwnerPin : null, index: rb.openModuleIndex };
+    }
+  }
+  if (sel?.moduleId) {
     const hits = [];
     for (let i = 0; i < list.length; i++) {
-      if (list[i] && list[i].id === pinnedId) hits.push(i);
+      if (list[i] && list[i].id === sel.moduleId) hits.push(i);
     }
     if (hits.length !== 1) {
       return {
@@ -593,15 +594,12 @@ function resolveBoundModuleForRead(adapter, modules, args, toolContext) {
     }
     return { ok: true, modIdx: hits[0], mod: list[hits[0]], originalIndex: hasExplicitIdx ? rawIdx : hits[0] };
   }
-  const ownerEntry = matchesFocused && focusedOwnerPin
-    ? { pin: focusedOwnerPin, idx: rb.moduleIndex }
-    : (matchesOpen && openOwnerPin ? { pin: openOwnerPin, idx: rb.openModuleIndex } : null);
-  const modIdx = hasExplicitIdx ? rawIdx : (Number.isInteger(ownerEntry?.idx) ? ownerEntry.idx : 0);
+  const modIdx = hasExplicitIdx ? rawIdx : (Number.isInteger(sel?.index) ? sel.index : 0);
   const verifyFn = typeof adapter?.verifyPinnedModuleOwnerAt === 'function'
     ? adapter.verifyPinnedModuleOwnerAt.bind(adapter)
     : (typeof adapter?.verifyPinnedModuleLuaAt === 'function' ? adapter.verifyPinnedModuleLuaAt.bind(adapter) : null);
-  if (ownerEntry && verifyFn) {
-    const v = verifyFn(list, modIdx, ownerEntry.pin, '조회');
+  if (sel?.ownerPin && verifyFn) {
+    const v = verifyFn(list, modIdx, sel.ownerPin, '조회');
     if (!v.ok) {
       return { ok: false, code: 'TARGET_CHANGED', error: v.error };
     }

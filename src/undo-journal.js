@@ -120,11 +120,124 @@ function elementUniqueIdKeyInList(el, idMaps) {
   return null;
 }
 
-function fastInsertBucketKey(el) {
-  if (el === null || el === undefined) return `p:${String(el)}`;
-  if (typeof el !== 'object') return `${typeof el}:${String(el)}`;
-  if (Array.isArray(el)) return `a:${el.length}`;
-  return `o:${String(el.text ?? el.data ?? el.content ?? el.comment ?? el.name ?? el.key ?? '')}`;
+function hasNoPlainObject(v) {
+  if (v === null || typeof v !== 'object') return true;
+  if (Array.isArray(v)) {
+    for (let i = 0; i < v.length; i++) {
+      if (!hasNoPlainObject(v[i])) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function canonicalValueKey(v) {
+  if (v === null) return 'null';
+  const t = typeof v;
+  if (t === 'string') return JSON.stringify(v);
+  if (t === 'number' || t === 'boolean') return `${t}:${String(v)}`;
+  if (t === 'undefined') return 'undef';
+  if (Array.isArray(v)) {
+    const parts = new Array(v.length);
+    for (let i = 0; i < v.length; i++) parts[i] = canonicalValueKey(v[i]);
+    return `[${parts.join(',')}]`;
+  }
+  if (isPlainObject(v)) {
+    const keys = Object.keys(v).filter(k => v[k] !== undefined).sort();
+    const parts = new Array(keys.length);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      parts[i] = `${JSON.stringify(k)}:${canonicalValueKey(v[k])}`;
+    }
+    return `{${parts.join(',')}}`;
+  }
+  return `other:${String(v)}`;
+}
+
+/**
+ * Sound O(N) structural index for `matchesWritten(el, inserted)` uniqueness checks in large arrays:
+ * - Object-free values (`hasNoPlainObject`) require exact equality under `matchesWritten` -> O(1) lookup.
+ * - Plain objects check `exactCount` in O(1) first, then scan ONLY the smallest inverted posting list
+ *   across all defined keys (exact `(k, canonicalValueKey)` for object-free properties, key-presence
+ *   for properties containing nested plain objects), guaranteeing zero false negatives and avoiding
+ *   O(N^2) blowups when many items share one field (e.g., identical `text` with distinct `tags`).
+ */
+function buildInsertUniquenessIndex(list) {
+  const exactCount = new Map();
+  const exactPropIndex = new Map();
+  const keyPresenceIndex = new Map();
+  const plainObjects = [];
+  for (let idx = 0; idx < list.length; idx++) {
+    const el = list[idx];
+    const ck = canonicalValueKey(el);
+    exactCount.set(ck, (exactCount.get(ck) || 0) + 1);
+    if (isPlainObject(el)) {
+      plainObjects.push(el);
+      const keys = Object.keys(el);
+      for (let j = 0; j < keys.length; j++) {
+        const k = keys[j];
+        const v = el[k];
+        if (v === undefined) continue;
+        let pres = keyPresenceIndex.get(k);
+        if (!pres) {
+          pres = [];
+          keyPresenceIndex.set(k, pres);
+        }
+        pres.push(el);
+        if (hasNoPlainObject(v)) {
+          const pk = `${k}\0${canonicalValueKey(v)}`;
+          let arr = exactPropIndex.get(pk);
+          if (!arr) {
+            arr = [];
+            exactPropIndex.set(pk, arr);
+          }
+          arr.push(el);
+        }
+      }
+    }
+  }
+  return {
+    isUnique(inserted) {
+      const ck = canonicalValueKey(inserted);
+      if ((exactCount.get(ck) || 0) > 1) return false;
+      if (hasNoPlainObject(inserted)) return true;
+      if (!isPlainObject(inserted)) {
+        let matches = 0;
+        for (let i = 0; i < list.length; i++) {
+          if (matchesWritten(list[i], inserted)) {
+            matches++;
+            if (matches > 1) return false;
+          }
+        }
+        return true;
+      }
+      const defKeys = Object.keys(inserted).filter(k => inserted[k] !== undefined);
+      if (defKeys.length === 0) {
+        return plainObjects.length <= 1;
+      }
+      let smallest = null;
+      for (let i = 0; i < defKeys.length; i++) {
+        const k = defKeys[i];
+        const v = inserted[k];
+        const cand = hasNoPlainObject(v)
+          ? (exactPropIndex.get(`${k}\0${canonicalValueKey(v)}`) || [])
+          : (keyPresenceIndex.get(k) || []);
+        if (!smallest || cand.length < smallest.length) {
+          smallest = cand;
+          if (smallest.length <= 1) break;
+        }
+      }
+      if (!smallest || smallest.length <= 1) return true;
+      let matches = 0;
+      for (let i = 0; i < smallest.length; i++) {
+        if (matchesWritten(smallest[i], inserted)) {
+          matches++;
+          if (matches > 1) return false;
+        }
+      }
+      return true;
+    },
+  };
 }
 
 function anchorOf(element) {
@@ -236,8 +349,8 @@ function diffValues(before, after, path = [], ops = [], opts = null) {
       }
       if (after.length > before.length) {
         const insertCount = after.length - before.length;
-        const useBucket = after.length * insertCount > 4096;
-        let afterBuckets = null;
+        const useIndex = after.length * insertCount > 4096;
+        let uniquenessIndex = null;
         for (let i = before.length; i < after.length; i++) {
           const inserted = after[i];
           const insertedIdKey = isPlainObject(inserted)
@@ -248,25 +361,12 @@ function diffValues(before, after, path = [], ops = [], opts = null) {
             if (afterIdMaps[insertedIdKey].get(inserted[insertedIdKey]) > 1) {
               exactUniqueAtInsert = false;
             }
+          } else if (useIndex) {
+            if (!uniquenessIndex) uniquenessIndex = buildInsertUniquenessIndex(after);
+            if (!uniquenessIndex.isUnique(inserted)) exactUniqueAtInsert = false;
           } else {
-            let candidates = after;
-            if (useBucket) {
-              if (!afterBuckets) {
-                afterBuckets = new Map();
-                for (const el of after) {
-                  const bk = fastInsertBucketKey(el);
-                  let arr = afterBuckets.get(bk);
-                  if (!arr) {
-                    arr = [];
-                    afterBuckets.set(bk, arr);
-                  }
-                  arr.push(el);
-                }
-              }
-              candidates = afterBuckets.get(fastInsertBucketKey(inserted)) || [];
-            }
             let matches = 0;
-            for (const el of candidates) {
+            for (const el of after) {
               if (matchesWritten(el, inserted)) {
                 matches++;
                 if (matches > 1) break;
