@@ -1598,6 +1598,65 @@ function reconcileFullTextUnlocks(messages, {
 }
 
 /**
+ * Reconciles a shared read-tracking state (`fieldsShownFull`, `greetingsShownFull`,
+ * `itemsShownFull`, `unlockEvidence`, `readLorePins`) against the exact final messages
+ * sent to a model call (used identically by `runAgentLoop` and `runStagedPipeline`).
+ * Any lore pin whose unlock keys did not survive into `outgoingMessages` is downgraded
+ * to `isFull: false` while keeping its identity & `contentHash` intact for reorder/conflict guards.
+ */
+function reconcileTrackingStateForMessages(tracking, pinnedCtx, outgoingMessages, {
+  activeSnapshotText = '',
+  mutateTracking = false,
+} = {}) {
+  const reconciled = reconcileFullTextUnlocks(outgoingMessages, {
+    fieldsShownFull: tracking ? [...tracking.fieldsShownFull] : (pinnedCtx?.fieldsShownFull || []),
+    greetingsShownFull: tracking ? [...tracking.greetingsShownFull] : (pinnedCtx?.greetingsShownFull || []),
+    itemsShownFull: tracking ? [...tracking.itemsShownFull] : (pinnedCtx?.itemsShownFull || []),
+    unlockEvidence: tracking ? tracking.unlockEvidence : (pinnedCtx?._unlockEvidence || null),
+    activeSnapshotText,
+    activeUnlock: pinnedCtx?._activeUnlock || null,
+    contentTruncated: Boolean(pinnedCtx?.contentTruncated),
+  });
+
+  const survivingItems = new Set(reconciled.itemsShownFull);
+  const rawPins = Array.isArray(tracking?.readLorePins) ? tracking.readLorePins : [];
+  const effectiveReadLorePins = rawPins.map(pin => {
+    if (!pin || typeof pin !== 'object') return pin;
+    if (!pin.isFull) return { ...pin, isFull: false };
+    const keys = Array.isArray(pin.unlockKeys) ? pin.unlockKeys : [];
+    const survived = keys.length > 0 && keys.some(k => survivingItems.has(k));
+    return survived ? { ...pin, isFull: true } : { ...pin, isFull: false };
+  });
+
+  const effectivePinnedCtx = {
+    ...(pinnedCtx || {}),
+    fieldsShownFull: reconciled.fieldsShownFull,
+    greetingsShownFull: reconciled.greetingsShownFull,
+    itemsShownFull: reconciled.itemsShownFull,
+    contentTruncated: reconciled.contentTruncated,
+  };
+
+  if (mutateTracking && tracking) {
+    tracking.fieldsShownFull = new Set(reconciled.fieldsShownFull);
+    tracking.greetingsShownFull = new Set(reconciled.greetingsShownFull);
+    tracking.itemsShownFull = survivingItems;
+    tracking.readLorePins = effectiveReadLorePins;
+    if (pinnedCtx && typeof pinnedCtx === 'object') {
+      pinnedCtx.fieldsShownFull = reconciled.fieldsShownFull;
+      pinnedCtx.greetingsShownFull = reconciled.greetingsShownFull;
+      pinnedCtx.itemsShownFull = reconciled.itemsShownFull;
+      pinnedCtx.contentTruncated = reconciled.contentTruncated;
+    }
+  }
+
+  return {
+    effectivePinnedCtx,
+    effectiveReadLorePins,
+    reconciled,
+  };
+}
+
+/**
  * Builds the system prompt + message list sent to Risuai.runLLMModel().
  */
 function buildConversationMessages({
@@ -2039,6 +2098,7 @@ export {
   formatLargeTargetOutline,
   enforceRequestCharBudget,
   reconcileFullTextUnlocks,
+  reconcileTrackingStateForMessages,
   buildConversationMessages,
   buildToolResultsFollowUpMessage,
   buildAutoRepairFollowUpMessage,

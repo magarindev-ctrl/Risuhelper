@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { bootBundle, createMemoryStorage, proposalBlock } from './helpers/boot-bundle.mjs';
 import { createMockDocument } from './helpers/mock-document.mjs';
 import { RisuHelperApp } from '../src/ui.js';
+import { executeReadTool } from '../src/read-tools.js';
 import { newPresetState } from '../src/preset-engine.js';
 import { normalizePreset } from '../src/preset-format.js';
 import {
@@ -1666,5 +1667,361 @@ test('P0 residual hardening: persona/module char identity, read_item aliases, no
     assert.equal(calls, 2);
     assert.equal(/ChatA1|lore1/.test(call2Text), false, 'audit_workspace(targetChatIndex:0) must read chat 0, never chat 1');
     await app.destroy();
+  }
+});
+
+test('P0 Review #7 hardening: persistent block codes & directFocus separation, post-clipping revocation, staged-pipeline pins, ID-less delete uniqueness, and scope parity', async () => {
+  const toolBlock = (tool, args = {}) => '```risuhelper-tool\n' + JSON.stringify([{ tool, args }]) + '\n```';
+  const planBlock = (obj) => '```risuhelper-plan\n' + JSON.stringify(obj) + '\n```';
+
+  function makeHost({ withStorage = false } = {}) {
+    const storage = withStorage ? createMemoryStorage() : null;
+    const state = {
+      ci: 0,
+      ti: 0,
+      modules: [
+        { id: 'MOD_0', name: 'ModZero', lorebook: [{ id: 'ML0', comment: 'mod0-lore', key: 'm0', content: 'MOD0_ORIG' }] },
+      ],
+      chars: ['A', 'B'].map(c => ({
+        chaId: c,
+        name: `Char${c}`,
+        desc: `desc${c}`,
+        chatPage: 0,
+        globalLore: [
+          { id: `${c}_L1`, comment: 'L1', key: 'k1', content: `BODY_${c}_L1` },
+          { id: `${c}_L2`, comment: 'L2', key: 'k2', content: `BODY_${c}_L2` },
+        ],
+        chats: [
+          { id: `${c}_chat0`, name: `Chat${c}0`, note: `note${c}0`, localLore: [], message: [] },
+        ],
+      })),
+    };
+    const api = {
+      getCurrentCharacterIndex: async () => state.ci,
+      getCurrentChatIndex: async () => state.ti,
+      getCharacter: async () => structuredClone(state.chars[state.ci]),
+      getCharacterFromIndex: async i => structuredClone(state.chars[i]),
+      setCharacter: async c => { state.chars[state.ci] = structuredClone(c); },
+      setCharacterToIndex: async (i, c) => { state.chars[i] = structuredClone(c); },
+      getChatFromIndex: async (i, j) => structuredClone(state.chars[i].chats[j]),
+      setChatToIndex: async (i, j, chat) => { state.chars[i].chats[j] = structuredClone(chat); },
+      getDatabase: async () => ({ modules: structuredClone(state.modules), temperature: 50 }),
+      setDatabase: async (p) => { if (p?.modules) state.modules = structuredClone(p.modules); },
+      ...(storage ? { pluginStorage: storage } : {}),
+    };
+    const app = new RisuHelperApp(api, createMockDocument());
+    return { state, api, app, ad: app.adapter, storage };
+  }
+
+  // 11a) H-03/H-04 ①: Reloaded TARGET_CHANGED & outlineOnly partial-read siblings stay blocked across applyAllProposals,
+  // while genuine prerequisite dependencies (folder creation -> entry in folder) still re-preview and apply!
+  {
+    // Part A: TARGET_CHANGED persisted across startNewConversation -> switchConversation -> applyAllProposals
+    const { state, api, app } = makeHost({ withStorage: true });
+    app.manualTarget = { targetKind: 'general', freeTalk: true };
+    app._maxCallsOverride = 2;
+    let n = 0;
+    api.runLLMModel = async () => {
+      n++;
+      if (n === 1) return toolBlock('read_item', { kind: 'lorebook', scope: 'character', loreIndex: 0 });
+      state.chars[0].globalLore[0].content = 'USER_MANUAL_EDIT_A';
+      return [
+        proposalBlock({ action: 'create_lorebook', scope: 'character', comment: 'NEW_LORE', key: 'nk', content: 'NEW_BODY' }),
+        proposalBlock({ action: 'update_lorebook', scope: 'character', loreIndex: 0, content: 'STALE_OVERWRITE' }),
+      ].join('\n');
+    };
+    await app.sendMessage('update lore');
+    await app.syncActiveConversationToStore({ touchTimestamp: true, persistNow: true });
+    const convId = app.activeConversationId;
+    assert.equal(app.messages.at(-1).proposals[1].preview.code, 'TARGET_CHANGED');
+
+    // Switch to new conversation and reload original conversation
+    await app.startNewConversation({ saveCurrent: true });
+    await app.loadConversationById(convId);
+    const reloadedMsg = app.messages.at(-1);
+    assert.equal(reloadedMsg.proposals[1].preview.code, 'TARGET_CHANGED', 'preview.code must persist across reload');
+    assert.ok(Array.isArray(reloadedMsg._readLorePins) && reloadedMsg._readLorePins.length > 0, '_readLorePins must persist across reload');
+
+    await app.applyAllProposals(reloadedMsg);
+    assert.equal(reloadedMsg.proposals[0].applied, true, 'create_lorebook succeeds');
+    assert.equal(reloadedMsg.proposals[1].applied, false, 'reloaded TARGET_CHANGED sibling must NOT resurrect');
+    assert.equal(state.chars[0].globalLore[0].content, 'USER_MANUAL_EDIT_A');
+    await app.destroy();
+
+    // Part B: outlineOnly partial read of 21,512-char lorebook + create_lorebook sibling must NEVER be misread as directFocus
+    const h2 = makeHost();
+    const bigBody = 'PARTIAL_HEAD_' + 'x'.repeat(21486) + '_PARTIAL_TAIL';
+    h2.state.chars[0].globalLore[0].content = bigBody;
+    h2.app.manualTarget = { targetKind: 'general', freeTalk: true };
+    h2.app._maxCallsOverride = 2;
+    let n2 = 0;
+    h2.api.runLLMModel = async () => {
+      n2++;
+      if (n2 === 1) return toolBlock('read_item', { kind: 'lorebook', scope: 'character', loreIndex: 0, outlineOnly: true });
+      return [
+        proposalBlock({ action: 'create_lorebook', scope: 'character', comment: 'SIBLING_NEW', key: 'sn', content: 'OK' }),
+        proposalBlock({ action: 'update_lorebook', scope: 'character', loreIndex: 0, content: 'TRUNCATED_WIPE' }),
+      ].join('\n');
+    };
+    await h2.app.sendMessage('replace big lore');
+    const m2 = h2.app.messages.at(-1);
+    assert.equal(m2.proposals[1].preview.ok, false);
+    assert.equal(m2.proposals[1].preview.code, 'TRUNCATED_OVERWRITE');
+    await h2.app.applyAllProposals(m2);
+    assert.equal(m2.proposals[0].applied, true);
+    assert.equal(m2.proposals[1].applied, false, 'outlineOnly partial-read overwrite must stay blocked after sibling create_lorebook');
+    assert.equal(h2.state.chars[0].globalLore[0].content, bigBody);
+    await h2.app.destroy();
+
+    // Part C: Genuine prerequisite dependency (create folder -> create lorebook inside folder) still succeeds in applyAllProposals
+    const h3 = makeHost();
+    h3.app.manualTarget = { targetKind: 'general', freeTalk: true };
+    h3.app._maxCallsOverride = 1;
+    h3.api.runLLMModel = async () => [
+      proposalBlock({ action: 'create_lorebook', scope: 'character', mode: 'folder', comment: 'WorldFolder' }),
+      proposalBlock({ action: 'create_lorebook', scope: 'character', comment: 'InsideEntry', key: 'ie', content: 'hello', folderName: 'WorldFolder' }),
+    ].join('\n');
+    await h3.app.sendMessage('create folder and entry');
+    const m3 = h3.app.messages.at(-1);
+    assert.equal(m3.proposals[0].preview.ok, true);
+    assert.equal(m3.proposals[1].preview.ok, false);
+    assert.equal(m3.proposals[1].preview.code, 'DEPENDENCY_MISSING');
+    assert.equal(m3.proposals[1].preview.repreviewable, true);
+    await h3.app.applyAllProposals(m3);
+    assert.equal(m3.proposals[0].applied, true);
+    assert.equal(m3.proposals[1].applied, true, 'genuine prerequisite dependency sibling must re-preview and apply');
+    await h3.app.destroy();
+  }
+
+  // 11b) H-04 ②: Tool result serialization clipping (>16,000 chars) sets pin.isFull=false and revokes stale full permission at same index
+  {
+    const { state, api, app } = makeHost();
+    const hugeL2 = 'L2_HUGE_' + 'z'.repeat(21500) + '_END';
+    state.chars[0].globalLore = [
+      { id: 'L1', comment: 'L1', key: 'k1', content: 'SHORT_L1' },
+      { id: 'L2', comment: 'L2', key: 'k2', content: hugeL2 },
+    ];
+    app.manualTarget = { targetKind: 'general', freeTalk: true };
+    app._maxCallsOverride = 3;
+    let n = 0;
+    api.runLLMModel = async () => {
+      n++;
+      if (n === 1) return toolBlock('read_item', { kind: 'lorebook', scope: 'character', loreIndex: 0 });
+      if (n === 2) {
+        // Reorder so huge L2 moves into index 0, then request maxChars:30000 which gets clipped at 16,000!
+        state.chars[0].globalLore.reverse();
+        return toolBlock('read_item', { kind: 'lorebook', scope: 'character', loreIndex: 0, maxChars: 30000 });
+      }
+      return proposalBlock({ action: 'update_lorebook', scope: 'character', loreIndex: 0, content: 'WIPED_L2' });
+    };
+    await app.sendMessage('read and replace');
+    const item = app.messages.at(-1).proposals[0];
+    assert.equal(item.preview.ok, false, 'clipped tool serialization must revoke stale full permission at index 0');
+    assert.equal(item.preview.code, 'TRUNCATED_OVERWRITE');
+    assert.equal(state.chars[0].globalLore[0].content, hugeL2);
+    await app.destroy();
+  }
+
+  // 11c) H-03/H-04 ③: Staged pipeline (`batch_proposals`) enforces lore pins, manual-edit conflict, delete pins, and Step 2 -> Step 3 eviction
+  {
+    // Subcase 1 & 3: Step 3 reads L1 -> reorder [L2, L1] -> update_lorebook & delete_lorebook target L1 (NOT L2!)
+    for (const action of ['update_lorebook', 'delete_lorebook']) {
+      const { state, api, app } = makeHost();
+      app.manualTarget = { targetKind: 'general', freeTalk: true };
+      app.settings.confirmLargePlan = false;
+      let stepCall = 0;
+      api.runLLMModel = async () => {
+        stepCall++;
+        if (stepCall === 1) {
+          return planBlock({
+            mode: 'batch_proposals',
+            goal: `pipeline ${action}`,
+            step2Tasks: [],
+            step3Tasks: [
+              {
+                label: 'batch1',
+                instruction: 'edit lore 0',
+                readCalls: [{ tool: 'read_item', args: { kind: 'lorebook', scope: 'character', loreIndex: 0 } }],
+              },
+            ],
+          });
+        }
+        // Reorder [L1, L2] -> [L2, L1] right after Step 3 read_item(L1)
+        state.chars[0].globalLore.reverse();
+        return proposalBlock(
+          action === 'delete_lorebook'
+            ? { action: 'delete_lorebook', scope: 'character', loreIndex: 0 }
+            : { action: 'update_lorebook', scope: 'character', loreIndex: 0, comment: 'L1_UPDATED' }
+        );
+      };
+      await app.sendMessage('run pipeline');
+      const item = app.messages.at(-1).proposals[0];
+      assert.equal(item.preview.ok, true, `pipeline ${action} must re-identify L1 after reorder`);
+      await app.adapter.applyProposal(item.proposal, item.pinnedTarget, { hostBinding: item.hostBinding });
+      if (action === 'delete_lorebook') {
+        assert.deepEqual(state.chars[0].globalLore.map(e => e.id), ['A_L2'], 'pipeline delete_lorebook must delete L1, keeping L2');
+      } else {
+        assert.equal(state.chars[0].globalLore.find(e => e.id === 'A_L1').comment, 'L1_UPDATED');
+        assert.equal(state.chars[0].globalLore.find(e => e.id === 'A_L2').comment, 'L2');
+      }
+      await app.destroy();
+    }
+
+    // Subcase 2: Step 3 reads L1 -> user manually edits L1 -> full overwrite blocked with TARGET_CHANGED
+    {
+      const { state, api, app } = makeHost();
+      app.manualTarget = { targetKind: 'general', freeTalk: true };
+      app.settings.confirmLargePlan = false;
+      let stepCall = 0;
+      api.runLLMModel = async () => {
+        stepCall++;
+        if (stepCall === 1) {
+          return planBlock({
+            mode: 'batch_proposals',
+            goal: 'pipeline edit conflict',
+            step2Tasks: [],
+            step3Tasks: [
+              {
+                label: 'batch1',
+                instruction: 'rewrite L1',
+                readCalls: [{ tool: 'read_item', args: { kind: 'lorebook', scope: 'character', loreIndex: 0 } }],
+              },
+            ],
+          });
+        }
+        state.chars[0].globalLore[0].content = 'USER_CONCURRENT_EDIT';
+        return proposalBlock({ action: 'update_lorebook', scope: 'character', loreIndex: 0, content: 'OVERWRITE_L1' });
+      };
+      await app.sendMessage('run pipeline edit');
+      const item = app.messages.at(-1).proposals[0];
+      assert.equal(item.preview.ok, false);
+      assert.equal(item.preview.code, 'TARGET_CHANGED');
+      await app.destroy();
+    }
+
+    // Subcase 4: Step 2 reads L1 full -> Step 3 prompt drops L1 body (summary only) -> full overwrite BLOCKED
+    {
+      const { state, api, app } = makeHost();
+      state.chars[0].globalLore[0].content = 'FULL_STEP2_SECRET_' + 'm'.repeat(3000);
+      app.manualTarget = { targetKind: 'general', freeTalk: true };
+      app.settings.confirmLargePlan = false;
+      let stepCall = 0;
+      api.runLLMModel = async () => {
+        stepCall++;
+        if (stepCall === 1) {
+          return planBlock({
+            mode: 'batch_proposals',
+            goal: 'step2 read then step3 overwrite without body',
+            step2Tasks: [
+              {
+                label: 'analyze L1',
+                readCalls: [{ tool: 'read_item', args: { kind: 'lorebook', scope: 'character', loreIndex: 0 } }],
+              },
+            ],
+            step3Tasks: [
+              {
+                label: 'propose without reading L1 again',
+                instruction: 'overwrite L1',
+                readCalls: [],
+              },
+            ],
+          });
+        }
+        if (stepCall === 2) {
+          return '<<<SUMMARY>>>\nL1 요약만 유지됨\n<<<END_SUMMARY>>>';
+        }
+        return proposalBlock({ action: 'update_lorebook', scope: 'character', loreIndex: 0, content: 'UNSEEN_STEP3_OVERWRITE' });
+      };
+      await app.sendMessage('run step2->step3');
+      const item = app.messages.at(-1).proposals[0];
+      assert.equal(item.preview.ok, false, 'Step 2 full read evicted before Step 3 must block full overwrite');
+      assert.equal(item.preview.code, 'TRUNCATED_OVERWRITE');
+      await app.destroy();
+    }
+  }
+
+  // 11d) H-03 ④: ID-less delete_lorebook scans full list (re-locates when activationPercent differs, refuses when identical duplicate inserted)
+  {
+    const { state, app, ad } = makeHost();
+    state.chars[0].globalLore = [
+      { comment: 'NoId', key: 'k', content: 'same-body', activationPercent: 30 },
+    ];
+    const delProp = { action: 'delete_lorebook', scope: 'character', loreIndex: 0 };
+    const pr = await ad.previewProposal(delProp, { targetKind: 'general' });
+    assert.equal(pr.ok, true);
+
+    // Case A: Insert clone with DIFFERENT activationPercent at index 0 -> must re-locate & delete original L1 (30), keeping clone (90)
+    state.chars[0].globalLore.unshift({ comment: 'NoId', key: 'k', content: 'same-body', activationPercent: 90 });
+    await ad.applyProposal(delProp, pr.target, { hostBinding: pr.hostBinding });
+    assert.equal(state.chars[0].globalLore.length, 1);
+    assert.equal(state.chars[0].globalLore[0].activationPercent, 90, 'must delete original L1 (30), NOT inserted clone (90)');
+
+    // Case B: Insert 100% identical ID-less duplicate at index 0 -> must refuse loudly as ambiguous!
+    state.chars[0].globalLore = [
+      { comment: 'NoId2', key: 'k', content: 'exact-body', activationPercent: 50 },
+    ];
+    const pr2 = await ad.previewProposal(delProp, { targetKind: 'general' });
+    assert.equal(pr2.ok, true);
+    state.chars[0].globalLore.unshift({ comment: 'NoId2', key: 'k', content: 'exact-body', activationPercent: 50 });
+    await assert.rejects(
+      () => ad.applyProposal(delProp, pr2.target, { hostBinding: pr2.hostBinding }),
+      /여러 개|특정할 수 없습니다/
+    );
+    assert.equal(state.chars[0].globalLore.length, 2, 'ambiguous ID-less delete must abort without deleting either entry');
+    await app.destroy();
+  }
+
+  // 11e) H-01 ⑤: Scope normalization parity (`modules` rejected & not skipped; `MODULE` normalized to `module` in both inference and execution)
+  {
+    // Direct executeReadTool rejects invalid plural 'modules' explicitly instead of falling back to character
+    const { ad, app } = makeHost();
+    const badRead = await executeReadTool(ad, { tool: 'read_item', args: { kind: 'lorebook', scope: 'modules', loreIndex: 0 } }, {});
+    assert.equal(badRead.ok, false);
+    assert.match(badRead.result?.error || '', /지원하지 않는 scope/);
+    const badList = await executeReadTool(ad, { tool: 'list_items', args: { kind: 'lorebook', scope: 'modules' } }, {});
+    assert.equal(badList.ok, false);
+    assert.match(badList.result?.error || '', /지원하지 않는 scope/);
+    await app.destroy();
+
+    // Char A -> B switch + `scope: 'modules'` must NOT skip binding check -> aborts on Call 1 with zero leak!
+    {
+      const { state, api, app } = makeHost();
+      app.manualTarget = { targetKind: 'char_field', fieldKey: 'desc' };
+      let calls = 0;
+      api.runLLMModel = async () => {
+        calls++;
+        if (calls === 1) {
+          state.ci = 1;
+          return toolBlock('read_item', { kind: 'lorebook', scope: 'modules', loreIndex: 0 });
+        }
+        return 'done';
+      };
+      await app.sendMessage('check lore');
+      assert.equal(calls, 1, 'invalid scope "modules" must NOT bypass binding check');
+      assert.match(app.messages.at(-1).error, /다른 캐릭터로 전환|대상이 변경/);
+      await app.destroy();
+    }
+
+    // Char A -> B switch + `scope: 'MODULE'` normalizes to `'module'` in BOTH inference AND execution -> reads module, NEVER leaks Char B!
+    {
+      const { state, api, app } = makeHost();
+      app.manualTarget = { targetKind: 'char_field', fieldKey: 'desc' };
+      let calls = 0;
+      let call2Payload = '';
+      api.runLLMModel = async (req) => {
+        calls++;
+        if (calls === 1) {
+          state.ci = 1;
+          return toolBlock('list_items', { kind: 'lorebook', scope: 'MODULE', moduleIndex: 0 });
+        }
+        call2Payload = String(req.messages.at(-1)?.content || '');
+        return 'done';
+      };
+      await app.sendMessage('list module lore');
+      assert.equal(calls, 2);
+      assert.match(call2Payload, /mod0-lore/, 'uppercase MODULE must read module lorebook');
+      assert.equal(/CharB|B_L1|BODY_B_L1/.test(call2Payload), false, 'uppercase MODULE must NEVER fall back to Char B');
+      await app.destroy();
+    }
   }
 });

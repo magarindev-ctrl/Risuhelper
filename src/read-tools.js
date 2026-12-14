@@ -628,7 +628,9 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
   }
 
   if (kind === 'lorebook') {
-    const scope = args.scope || 'character';
+    const scopeRes = normalizeReadToolScope('read_item', 'lorebook', args.scope);
+    if (!scopeRes.ok) return { ok: false, error: scopeRes.error };
+    const scope = scopeRes.scope;
     const loreIndex = args.loreIndex;
     if (!Number.isInteger(loreIndex) || loreIndex < 0) {
       return { ok: false, error: 'lorebook 조회에는 0 이상의 정수 loreIndex가 필요합니다.' };
@@ -724,7 +726,9 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
   }
 
   if (kind === 'lua') {
-    const scope = args.scope || 'character';
+    const scopeRes = normalizeReadToolScope('read_item', 'lua', args.scope);
+    if (!scopeRes.ok) return { ok: false, error: scopeRes.error };
+    const scope = scopeRes.scope;
     if (scope === 'module') {
       const { modules, permissionDenied } = await adapter.readModules();
       if (permissionDenied) return { ok: false, error: 'DB 읽기 권한이 없습니다.' };
@@ -751,7 +755,9 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
   }
 
   if (kind === 'regex') {
-    const scope = args.scope || 'character';
+    const scopeRes = normalizeReadToolScope('read_item', 'regex', args.scope);
+    if (!scopeRes.ok) return { ok: false, error: scopeRes.error };
+    const scope = scopeRes.scope;
     const regexIndex = args.regexIndex;
     if (!Number.isInteger(regexIndex) || regexIndex < 0) {
       return { ok: false, error: 'regex 조회에는 0 이상의 정수 regexIndex가 필요합니다.' };
@@ -1024,7 +1030,9 @@ async function runListItems(adapter, args) {
   };
 
   if (kind === 'lorebook') {
-    const scope = args.scope || 'character';
+    const scopeRes = normalizeReadToolScope('list_items', 'lorebook', args.scope);
+    if (!scopeRes.ok) return { ok: false, error: scopeRes.error };
+    const scope = scopeRes.scope;
     let list = [];
     let ownerMeta = {};
     if (scope === 'chat') {
@@ -1049,7 +1057,9 @@ async function runListItems(adapter, args) {
   }
 
   if (kind === 'regex') {
-    const scope = args.scope || 'character';
+    const scopeRes = normalizeReadToolScope('list_items', 'regex', args.scope);
+    if (!scopeRes.ok) return { ok: false, error: scopeRes.error };
+    const scope = scopeRes.scope;
     let list = [];
     let ownerMeta = {};
     if (scope === 'module') {
@@ -1402,7 +1412,9 @@ async function runActiveLorebook(adapter) {
 }
 
 async function runAuditWorkspace(adapter, args) {
-  const scope = String(args.scope || 'all');
+  const scopeRes = normalizeReadToolScope('audit_workspace', '', args.scope);
+  if (!scopeRes.ok) return { ok: false, error: scopeRes.error };
+  const scope = scopeRes.scope;
   const charHint = { targetCharIndex: resolveCharIndexArg(args) };
   const chatHint = {
     targetCharIndex: resolveCharIndexArg(args),
@@ -1550,8 +1562,10 @@ async function runAuditWorkspace(adapter, args) {
 }
 
 async function runInspectAssets(adapter, args) {
-  const scope = String(args.scope || 'character');
-  const charHint = { targetCharIndex: optionalInt(args.charIndex) };
+  const scopeRes = normalizeReadToolScope('inspect_assets', '', args.scope);
+  if (!scopeRes.ok) return { ok: false, error: scopeRes.error };
+  const scope = scopeRes.scope;
+  const charHint = { targetCharIndex: resolveCharIndexArg(args) };
   const listed = [];
   const pathByName = new Map();
 
@@ -1973,7 +1987,9 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
   }
   const useRegex = Boolean(args.useRegex);
   const caseSensitive = Boolean(args.caseSensitive);
-  const scope = String(args.scope || 'all').trim().toLowerCase();
+  const scopeRes = normalizeReadToolScope('search_workspace', '', args.scope);
+  if (!scopeRes.ok) return { ok: false, error: scopeRes.error };
+  const scope = scopeRes.scope;
   const scanAllChars = Boolean(args.allCharacters) || scope === 'characters' || scope === 'character';
   const maxMatches = Math.max(1, Math.min(40, Number(args.maxMatches) || 15));
   const contextChars = Math.max(80, Math.min(800, Number(args.contextChars) || 360));
@@ -2751,11 +2767,38 @@ async function executeReadToolBatch(adapter, calls = [], toolContext = {}) {
     // Skill loads and lore read pins always commit; full-item unlocks ONLY commit when final delivered block was NOT clipped!
     if (run.ok && run._pendingUnlocks) {
       for (const id of run._pendingUnlocks.skillIds || []) unlocks.skillIds.add(id);
-      if (Array.isArray(run._pendingUnlocks.lorePins) && run._pendingUnlocks.lorePins.length > 0) {
-        unlocks.lorePins.push(...run._pendingUnlocks.lorePins);
+      const rawPins = Array.isArray(run._pendingUnlocks.lorePins) ? run._pendingUnlocks.lorePins : [];
+      const finalizedPins = rawPins.map(pin => ({
+        ...pin,
+        isFull: Boolean(pin.isFull && !clipped.truncated),
+      }));
+      if (finalizedPins.length > 0) {
+        // Clear superseded same-batch evidence before committing new full unlocks
+        for (const pin of finalizedPins) {
+          const keys = Array.isArray(pin.unlockKeys) ? pin.unlockKeys : [];
+          if (pin.isFull) {
+            const hadDifferentAtKeys = unlocks.lorePins.some(prev =>
+              prev &&
+              Array.isArray(prev.unlockKeys) &&
+              keys.some(k => prev.unlockKeys.includes(k)) &&
+              !sameLorePinIdentity(prev, pin)
+            );
+            if (hadDifferentAtKeys && unlocks.evidence?.items) {
+              for (const k of keys) delete unlocks.evidence.items[String(k)];
+            }
+          }
+        }
       }
       if (!clipped.truncated) {
         commitPendingUnlocks(run._pendingUnlocks, unlocks);
+      }
+      if (finalizedPins.length > 0) {
+        unlocks.lorePins = applyLoreReadPins(
+          unlocks.lorePins,
+          finalizedPins,
+          unlocks.itemsShownFull,
+          unlocks.evidence
+        );
       }
     }
 
@@ -2777,6 +2820,246 @@ async function executeReadToolBatch(adapter, calls = [], toolContext = {}) {
     loreReadPins: unlocks.lorePins,
     droppedCount: Math.max(0, (Array.isArray(calls) ? calls.length : 0) - limited.length),
   };
+}
+
+const SEARCH_SCOPE_ALIASES = {
+  modules: 'module',
+  personas: 'persona',
+  settings: 'config',
+  skill: 'skills',
+  attachments: 'attachment',
+  file: 'attachment',
+  files: 'attachment',
+};
+const SEARCH_ALLOWED_SCOPES = new Set([
+  'all', 'fields', 'lorebook', 'scripts', 'chat', 'module',
+  'persona', 'attachment', 'character', 'characters', 'config', 'skills', 'dusk',
+]);
+const SEARCH_HOST_INDEPENDENT_SCOPES = new Set([
+  'module', 'persona', 'attachment', 'character', 'characters', 'config', 'skills', 'dusk',
+]);
+const SEARCH_CHAT_SCOPES = new Set(['all', 'chat', 'lorebook', 'fields']);
+
+/**
+ * Shared scope normalization/validation used identically by BOTH `inferReadToolBindingScope`
+ * and every read-tool execution handler so scope inference and execution can never diverge.
+ */
+function normalizeReadToolScope(toolName, kind, rawScope) {
+  const raw = rawScope === undefined || rawScope === null ? '' : String(rawScope).trim().toLowerCase();
+  if (toolName === 'read_item') {
+    if (kind === 'lorebook') {
+      const scope = raw || 'character';
+      if (scope === 'character' || scope === 'chat' || scope === 'module') return { ok: true, scope };
+      return { ok: false, scope: '', error: `read_item(lorebook)에서 지원하지 않는 scope입니다: "${rawScope}" (허용: character, chat, module)` };
+    }
+    if (kind === 'lua' || kind === 'regex') {
+      const scope = raw || 'character';
+      if (scope === 'character' || scope === 'module') return { ok: true, scope };
+      return { ok: false, scope: '', error: `read_item(${kind})에서 지원하지 않는 scope입니다: "${rawScope}" (허용: character, module)` };
+    }
+    return { ok: true, scope: raw || '' };
+  }
+  if (toolName === 'list_items') {
+    if (kind === 'lorebook') {
+      const scope = raw || 'character';
+      if (scope === 'character' || scope === 'chat' || scope === 'module') return { ok: true, scope };
+      return { ok: false, scope: '', error: `list_items(lorebook)에서 지원하지 않는 scope입니다: "${rawScope}" (허용: character, chat, module)` };
+    }
+    if (kind === 'regex') {
+      const scope = raw || 'character';
+      if (scope === 'character' || scope === 'module') return { ok: true, scope };
+      return { ok: false, scope: '', error: `list_items(regex)에서 지원하지 않는 scope입니다: "${rawScope}" (허용: character, module)` };
+    }
+    return { ok: true, scope: raw || '' };
+  }
+  if (toolName === 'audit_workspace') {
+    const scope = raw || 'all';
+    if (scope === 'all' || scope === 'character' || scope === 'chat' || scope === 'module') return { ok: true, scope };
+    return { ok: false, scope: '', error: `audit_workspace에서 지원하지 않는 scope입니다: "${rawScope}" (허용: all, character, chat, module)` };
+  }
+  if (toolName === 'inspect_assets') {
+    const scope = raw || 'character';
+    if (scope === 'character' || scope === 'module') return { ok: true, scope };
+    return { ok: false, scope: '', error: `inspect_assets에서 지원하지 않는 scope입니다: "${rawScope}" (허용: character, module)` };
+  }
+  if (toolName === 'search_workspace') {
+    const mapped = raw ? (SEARCH_SCOPE_ALIASES[raw] || raw) : 'all';
+    if (SEARCH_ALLOWED_SCOPES.has(mapped)) return { ok: true, scope: mapped };
+    return { ok: false, scope: '', error: `search_workspace에서 지원하지 않는 scope입니다: "${rawScope}"` };
+  }
+  return { ok: true, scope: raw || '' };
+}
+
+function cloneUnlockEvidence(ev) {
+  const src = ev && typeof ev === 'object' ? ev : {};
+  const cloneMap = (obj) => {
+    const out = {};
+    if (!obj || typeof obj !== 'object') return out;
+    for (const [k, list] of Object.entries(obj)) {
+      if (Array.isArray(list)) out[k] = list.map(spec => ({ ...spec }));
+    }
+    return out;
+  };
+  return {
+    fields: cloneMap(src.fields),
+    greetings: cloneMap(src.greetings),
+    items: cloneMap(src.items),
+  };
+}
+
+function mergeUnlockEvidence(base, incoming) {
+  const out = cloneUnlockEvidence(base);
+  if (!incoming || typeof incoming !== 'object') return out;
+  for (const bucket of ['fields', 'greetings', 'items']) {
+    const src = incoming[bucket];
+    if (!src || typeof src !== 'object') continue;
+    for (const [k, specs] of Object.entries(src)) {
+      if (!Array.isArray(specs) || specs.length === 0) continue;
+      if (!Array.isArray(out[bucket][k])) out[bucket][k] = [];
+      for (const spec of specs) {
+        if (spec && typeof spec === 'object') out[bucket][k].push({ ...spec });
+      }
+    }
+  }
+  return out;
+}
+
+function sameLorePinIdentity(a, b) {
+  if (!a || !b || a.targetKind !== b.targetKind) return false;
+  if (a.targetKind === 'module_lorebook') {
+    if (a.moduleId && b.moduleId && a.moduleId !== b.moduleId) return false;
+    if ((!a.moduleId || !b.moduleId) && a.moduleIndex !== b.moduleIndex) return false;
+  } else {
+    if (a.charId && b.charId && a.charId !== b.charId) return false;
+    if ((!a.charId || !b.charId) && a.charIndex !== b.charIndex) return false;
+    if (a.targetKind === 'chat_lorebook') {
+      if (a.chatId && b.chatId && a.chatId !== b.chatId) return false;
+      if ((!a.chatId || !b.chatId) && a.chatIndex !== b.chatIndex) return false;
+    }
+  }
+  const pa = a.pinnedLore;
+  const pb = b.pinnedLore;
+  if (!pa || !pb) return false;
+  if (pa.id || pb.id) {
+    if (pa.id !== pb.id) return false;
+  } else {
+    const fa = pa.fingerprint || {};
+    const fb = pb.fingerprint || {};
+    if (
+      fa.mode !== fb.mode ||
+      fa.comment !== fb.comment ||
+      fa.key !== fb.key ||
+      fa.secondkey !== fb.secondkey ||
+      fa.folder !== fb.folder ||
+      fa.contentHash !== fb.contentHash
+    ) {
+      return false;
+    }
+  }
+  return Boolean(a.contentHash && b.contentHash && a.contentHash === b.contentHash);
+}
+
+function applyLoreReadPins(existingPins, incomingPins, itemsShownFullSet, unlockEvidenceObj) {
+  const nextPins = Array.isArray(existingPins) ? [...existingPins] : [];
+  for (const pin of incomingPins || []) {
+    if (!pin || typeof pin !== 'object') continue;
+    const keys = Array.isArray(pin.unlockKeys) ? pin.unlockKeys : [];
+    const keyStillUnlocked = keys.length > 0 && keys.some(k => itemsShownFullSet?.has?.(k));
+    const matchingEarlierFull = keyStillUnlocked &&
+      nextPins.some(prev => prev && prev.isFull && sameLorePinIdentity(prev, pin));
+    if (!pin.isFull) {
+      if (matchingEarlierFull) {
+        nextPins.push({ ...pin, isFull: true });
+      } else {
+        for (const k of keys) {
+          itemsShownFullSet?.delete?.(k);
+          if (unlockEvidenceObj?.items) delete unlockEvidenceObj.items[String(k)];
+        }
+        nextPins.push({ ...pin, isFull: false });
+      }
+    } else {
+      // A fresh full read at this index supersedes any earlier evidence for a different entry/content at the same index.
+      const hadDifferentAtKeys = nextPins.some(prev =>
+        prev &&
+        Array.isArray(prev.unlockKeys) &&
+        keys.some(k => prev.unlockKeys.includes(k)) &&
+        !sameLorePinIdentity(prev, pin)
+      );
+      if (hadDifferentAtKeys && unlockEvidenceObj?.items) {
+        for (const k of keys) {
+          delete unlockEvidenceObj.items[String(k)];
+        }
+      }
+      nextPins.push({ ...pin, isFull: true });
+    }
+  }
+  return nextPins.slice(-32);
+}
+
+/**
+ * Shared read-permission & lore-pin state used by BOTH `runAgentLoop` and `runStagedPipeline`
+ * so full-text unlocks, post-clipping revocations, and in-flight lore pins behave identically everywhere.
+ */
+function createReadTrackingState({
+  pinnedCtx = null,
+  unlockEvidence = null,
+  readLorePins = null,
+  loadedSkillIds = null,
+} = {}) {
+  return {
+    fieldsShownFull: new Set(Array.isArray(pinnedCtx?.fieldsShownFull) ? pinnedCtx.fieldsShownFull : []),
+    greetingsShownFull: new Set(Array.isArray(pinnedCtx?.greetingsShownFull) ? pinnedCtx.greetingsShownFull : []),
+    itemsShownFull: new Set(Array.isArray(pinnedCtx?.itemsShownFull) ? pinnedCtx.itemsShownFull : []),
+    unlockEvidence: cloneUnlockEvidence(unlockEvidence),
+    readLorePins: Array.isArray(readLorePins) ? readLorePins.map(p => ({ ...p })) : [],
+    loadedSkillIds: new Set(Array.isArray(loadedSkillIds) ? loadedSkillIds : []),
+  };
+}
+
+function applyReadBatchToTrackingState(tracking, batch, pinnedCtx = null) {
+  if (!tracking || !batch) return tracking;
+  for (const id of batch.loadedSkillIds || []) {
+    tracking.loadedSkillIds.add(id);
+  }
+  const incomingPins = Array.isArray(batch.loreReadPins) ? batch.loreReadPins : [];
+  // Step 1: If an incoming FULL lore read replaces a different entry/content at overlapping unlockKeys,
+  // clear the old entry's evidence BEFORE merging the batch's new full evidence.
+  for (const pin of incomingPins) {
+    if (!pin || typeof pin !== 'object' || !pin.isFull) continue;
+    const keys = Array.isArray(pin.unlockKeys) ? pin.unlockKeys : [];
+    const hadDifferentAtKeys = tracking.readLorePins.some(prev =>
+      prev &&
+      Array.isArray(prev.unlockKeys) &&
+      keys.some(k => prev.unlockKeys.includes(k)) &&
+      !sameLorePinIdentity(prev, pin)
+    );
+    if (hadDifferentAtKeys && tracking.unlockEvidence?.items) {
+      for (const k of keys) delete tracking.unlockEvidence.items[String(k)];
+    }
+  }
+  // Step 2: Merge batch's committed full-text unlocks and verbatim evidence.
+  for (const f of batch.fieldsShownFull || []) tracking.fieldsShownFull.add(f);
+  for (const g of batch.greetingsShownFull || []) tracking.greetingsShownFull.add(g);
+  for (const k of batch.itemsShownFull || []) tracking.itemsShownFull.add(k);
+  if (batch.unlockEvidence) {
+    tracking.unlockEvidence = mergeUnlockEvidence(tracking.unlockEvidence, batch.unlockEvidence);
+  }
+  // Step 3: Apply finalized lore read pins — any non-full/clipped read at an index revokes
+  // stale full permission and stale evidence for a different entry/content at those keys.
+  if (incomingPins.length > 0) {
+    tracking.readLorePins = applyLoreReadPins(
+      tracking.readLorePins,
+      incomingPins,
+      tracking.itemsShownFull,
+      tracking.unlockEvidence
+    );
+  }
+  if (pinnedCtx && typeof pinnedCtx === 'object') {
+    pinnedCtx.fieldsShownFull = [...tracking.fieldsShownFull];
+    pinnedCtx.greetingsShownFull = [...tracking.greetingsShownFull];
+    pinnedCtx.itemsShownFull = [...tracking.itemsShownFull];
+  }
+  return tracking;
 }
 
 const GLOBAL_INDEPENDENT_READ_TOOLS = new Set([
@@ -2840,7 +3123,6 @@ function inferReadToolBindingScope(toolCalls, requestBinding = null) {
       Number.isInteger(requestBinding.charIndex) &&
       explicitCharIdx !== requestBinding.charIndex;
 
-    const scope = String(args.scope || '').trim().toLowerCase();
     const rawKind = String(args.kind || '').trim();
     let kind = name === 'read_item'
       ? (READ_ITEM_KIND_ALIASES[rawKind.toLowerCase()] || rawKind)
@@ -2851,13 +3133,17 @@ function inferReadToolBindingScope(toolCalls, requestBinding = null) {
       kind = 'authorNote';
     }
 
+    const scopeRes = normalizeReadToolScope(name, kind, args.scope);
+    const scope = scopeRes.ok ? scopeRes.scope : '';
+
     const supportsModuleScope =
       (name === 'read_item' && (kind === 'lorebook' || kind === 'lua' || kind === 'regex')) ||
       (name === 'list_items' && (kind === 'lorebook' || kind === 'regex')) ||
       name === 'audit_workspace' ||
+      name === 'inspect_assets' ||
       name === 'search_workspace';
-    if (supportsModuleScope && (scope === 'module' || scope === 'modules')) continue;
-    if (name === 'search_workspace' && (scope === 'persona' || scope === 'personas' || scope === 'config' || scope === 'characters' || scope === 'character' || scope === 'skills' || scope === 'dusk')) continue;
+    if (scopeRes.ok && supportsModuleScope && scope === 'module') continue;
+    if (scopeRes.ok && name === 'search_workspace' && SEARCH_HOST_INDEPENDENT_SCOPES.has(scope)) continue;
     if (name === 'list_items' && (kind === 'character' || kind === 'persona' || kind === 'module' || kind === 'config' || kind === 'extensions')) continue;
     if (name === 'read_item' && (
       kind === 'persona' ||
@@ -2880,11 +3166,11 @@ function inferReadToolBindingScope(toolCalls, requestBinding = null) {
         kind === 'memory' ||
         kind === 'chat_lorebook' ||
         kind === 'chat_message' ||
-        scope === 'chat'
+        (scopeRes.ok && kind === 'lorebook' && scope === 'chat')
       )) ||
-      (name === 'list_items' && kind === 'lorebook' && scope === 'chat') ||
-      (name === 'search_workspace' && (!scope || scope === 'all' || scope === 'chat' || scope === 'lorebook' || scope === 'fields')) ||
-      (name === 'audit_workspace' && (!scope || scope === 'all' || scope === 'chat'));
+      (name === 'list_items' && kind === 'lorebook' && scopeRes.ok && scope === 'chat') ||
+      (name === 'search_workspace' && (!scopeRes.ok || SEARCH_CHAT_SCOPES.has(scope))) ||
+      (name === 'audit_workspace' && (!scopeRes.ok || scope === 'all' || scope === 'chat'));
 
     if (isChatTool) {
       if (targetsDifferentChar) continue;
@@ -2916,4 +3202,11 @@ export {
   executeReadToolBatch,
   inferSkillsFromToolBatch,
   inferReadToolBindingScope,
+  normalizeReadToolScope,
+  cloneUnlockEvidence,
+  mergeUnlockEvidence,
+  sameLorePinIdentity,
+  applyLoreReadPins,
+  createReadTrackingState,
+  applyReadBatchToTrackingState,
 };

@@ -327,20 +327,33 @@ function loreDeleteFingerprint(entry) {
     secondkey: String(entry.secondkey ?? ''),
     content: String(entry.content ?? ''),
     folder: entry.folder ? String(entry.folder) : '',
+    insertorder: canonicalLoreFieldValue(entry, 'insertorder'),
+    alwaysActive: canonicalLoreFieldValue(entry, 'alwaysActive'),
+    selective: canonicalLoreFieldValue(entry, 'selective'),
+    useRegex: canonicalLoreFieldValue(entry, 'useRegex'),
+    activationPercent: canonicalLoreFieldValue(entry, 'activationPercent'),
   };
 }
 
 function matchesLoreFingerprint(entry, fp) {
   if (!entry || typeof entry !== 'object' || !fp) return false;
   if (fp.id && String(entry.id || '') !== fp.id) return false;
-  return (
-    String(entry.mode || 'normal') === fp.mode &&
-    String(entry.comment ?? '') === fp.comment &&
-    String(entry.key ?? '') === fp.key &&
-    String(entry.secondkey ?? '') === fp.secondkey &&
-    String(entry.content ?? '') === fp.content &&
-    (entry.folder ? String(entry.folder) : '') === fp.folder
-  );
+  if (
+    String(entry.mode || 'normal') !== fp.mode ||
+    String(entry.comment ?? '') !== fp.comment ||
+    String(entry.key ?? '') !== fp.key ||
+    String(entry.secondkey ?? '') !== fp.secondkey ||
+    String(entry.content ?? '') !== fp.content ||
+    (entry.folder ? String(entry.folder) : '') !== fp.folder
+  ) {
+    return false;
+  }
+  if ('insertorder' in fp && canonicalLoreFieldValue(entry, 'insertorder') !== fp.insertorder) return false;
+  if ('alwaysActive' in fp && canonicalLoreFieldValue(entry, 'alwaysActive') !== fp.alwaysActive) return false;
+  if ('selective' in fp && canonicalLoreFieldValue(entry, 'selective') !== fp.selective) return false;
+  if ('useRegex' in fp && canonicalLoreFieldValue(entry, 'useRegex') !== fp.useRegex) return false;
+  if ('activationPercent' in fp && canonicalLoreFieldValue(entry, 'activationPercent') !== fp.activationPercent) return false;
+  return true;
 }
 
 function resolvePinnedLoreDeleteIndex(list, rawIndex, deleteLore, itemLabel) {
@@ -361,6 +374,27 @@ function resolvePinnedLoreDeleteIndex(list, rawIndex, deleteLore, itemLabel) {
       return { ok: false, error: `미리보기 이후 삭제 대상 ${itemLabel} 항목 내용이 변경되어 삭제를 중단했습니다. 다시 확인해 주세요.` };
     }
     return { ok: true, index: idx };
+  }
+  if (deleteLore && typeof deleteLore === 'object') {
+    // Even without an ID, always scan the full list rather than blindly trusting rawIndex
+    // so an identical clone inserted at rawIndex cannot be deleted in place of the original entry.
+    const hits = [];
+    for (let i = 0; i < arr.length; i++) {
+      if (matchesLoreFingerprint(arr[i], deleteLore)) hits.push(i);
+    }
+    if (hits.length === 1) {
+      return { ok: true, index: hits[0] };
+    }
+    if (hits.length > 1) {
+      return {
+        ok: false,
+        error: `삭제 대상과 동일한 ${itemLabel} 항목이 여러 개(${hits.length}건) 존재해 안전하게 특정할 수 없습니다. 다시 확인해 주세요.`,
+      };
+    }
+    return {
+      ok: false,
+      error: `삭제하려는 ${itemLabel} 항목이 이미 수정되었거나 삭제되었습니다. 다시 요청해 주세요.`,
+    };
   }
   return resolvePinnedDeleteIndex(arr, rawIndex, deleteLore, matchesLoreFingerprint, itemLabel);
 }
@@ -3594,7 +3628,7 @@ class HostAdapter {
 
     if (scope === 'module') {
       const { modules, permissionDenied } = await this.readModules();
-      if (permissionDenied) return { ok: false, error: DB_PERMISSION_ERROR };
+      if (permissionDenied) return { ok: false, permissionDenied: true, error: DB_PERMISSION_ERROR };
       const modTarget = {
         ...target,
         targetKind: 'module_lorebook',
@@ -3638,6 +3672,7 @@ class HostAdapter {
           const mod = modIdx !== null ? modules[modIdx] : null;
           return {
             ok: false,
+            moduleUncertain: true,
             error: MODULE_UNCERTAIN_ERROR,
             label: `모듈 로어북 (${mod?.name || '무제'})`,
             target: { ...modTarget, moduleIndex: modIdx, loreScope: 'module' },
@@ -3645,7 +3680,7 @@ class HostAdapter {
         }
       }
       const mod = modIdx !== null ? modules[modIdx] : null;
-      if (!mod) return { ok: false, error: '대상 모듈을 찾을 수 없습니다.' };
+      if (!mod) return { ok: false, code: 'DEPENDENCY_MISSING', repreviewable: true, error: '대상 모듈을 찾을 수 없습니다.' };
       const list = Array.isArray(mod.lorebook) ? mod.lorebook : [];
       return {
         ok: true,
@@ -4245,7 +4280,7 @@ class HostAdapter {
         }
         const truncErr = this._checkReplaceTargetGuard(before, target, '전체 덮어쓰기(replace_text)', replaceKeys);
         if (truncErr) {
-          return { ok: false, error: truncErr, before, label: snap.label, target: this._propagateTargetGuards(snap.target, target) };
+          return { ok: false, code: 'TRUNCATED_OVERWRITE', error: truncErr, before, label: snap.label, target: this._propagateTargetGuards(snap.target, target) };
         }
       }
       try {
@@ -4296,8 +4331,16 @@ class HostAdapter {
         moduleDomHints: proposal.moduleIndex === undefined ? target.moduleDomHints : undefined,
         ...(proposal.targetCharIndex !== undefined ? { targetCharIndex: proposal.targetCharIndex } : {}),
       });
-      if (!snap.ok) return { ok: false, error: snap.reason };
-      if (snap.moduleUncertain) return { ok: false, error: MODULE_UNCERTAIN_ERROR, label: snap.label, target: snap.target };
+      if (!snap.ok) {
+        const isDep = scope === 'module_lua' && !snap.permissionDenied;
+        return {
+          ok: false,
+          ...(isDep ? { code: 'DEPENDENCY_MISSING', repreviewable: true } : {}),
+          error: snap.reason,
+          target: this._propagateTargetGuards(target, target),
+        };
+      }
+      if (snap.moduleUncertain) return { ok: false, error: MODULE_UNCERTAIN_ERROR, label: snap.label, target: this._propagateTargetGuards(snap.target, target) };
       const before = snap.content;
       if (!proposal.edits) {
         const luaScope = scope === 'module_lua' ? 'module' : 'character';
@@ -4307,12 +4350,13 @@ class HostAdapter {
           charIndex: snap.hostBinding?.charIndex,
           crossCharacter: Boolean(snap.hostBinding?.crossCharacter),
         });
-        const isDirectFocus = target.targetKind === scope &&
+        const focus = target?.directFocus || target;
+        const isDirectFocus = focus.targetKind === scope &&
           !snap.hostBinding?.crossCharacter &&
-          (luaScope !== 'module' || target.moduleIndex === snap.target?.moduleIndex);
+          (luaScope !== 'module' || focus.moduleIndex === snap.target?.moduleIndex);
         const truncErr = this._itemOverwriteError(luaKeys, before, target, 'Lua 전체 교체', { isDirectFocus });
         if (truncErr) {
-          return { ok: false, error: truncErr, before, label: snap.label, target: this._propagateTargetGuards(snap.target, target) };
+          return { ok: false, code: 'TRUNCATED_OVERWRITE', error: truncErr, before, label: snap.label, target: this._propagateTargetGuards(snap.target, target) };
         }
       }
       try {
@@ -4369,7 +4413,16 @@ class HostAdapter {
         originalLoreIndex = inFlightLore.originalIndex;
       } else {
         loaded = await this._loadLorebookForPreview(scope, proposal, target);
-        if (!loaded.ok) return { ok: false, error: loaded.error, label: loaded.label, target: loaded.target };
+        if (!loaded.ok) {
+          const isDep = Boolean(loaded.repreviewable) || (scope === 'module' && !loaded.permissionDenied && !loaded.moduleUncertain && loaded.code !== 'TARGET_CHANGED');
+          return {
+            ok: false,
+            ...(loaded.code ? { code: loaded.code } : (isDep ? { code: 'DEPENDENCY_MISSING', repreviewable: true } : {})),
+            error: loaded.error,
+            label: loaded.label,
+            target: this._propagateTargetGuards(loaded.target || target, target),
+          };
+        }
         loreIndex = rawLoreIndex;
         originalLoreIndex = rawLoreIndex;
       }
@@ -4382,7 +4435,15 @@ class HostAdapter {
       const snapLabel = entry
         ? `${loaded.scopeLabel} #${loreIndex + 1} (${entry.comment || '무제'})`
         : `${loaded.scopeLabel} (${loaded.list.length}개)`;
-      if (!entry) return { ok: false, error: `수정할 로어북 항목(#${loreIndex})을 찾을 수 없습니다.` };
+      if (!entry) {
+        return {
+          ok: false,
+          code: 'DEPENDENCY_MISSING',
+          repreviewable: true,
+          error: `수정할 로어북 항목(#${loreIndex})을 찾을 수 없습니다.`,
+          target: this._propagateTargetGuards(snapTarget, target),
+        };
+      }
 
       const before = String(entry[fieldKey] ?? '');
       const originalModuleIndex = inFlightLore.used && Number.isInteger(inFlightLore.originalModuleIndex)
@@ -4402,24 +4463,25 @@ class HostAdapter {
         for (const k of buildLoreKeys(originalLoreIndex, originalModuleIndex)) loreKeysSet.add(k);
       }
       const loreKeys = [...loreKeysSet];
-      const focusedFieldKey = target.fieldKey || 'content';
-      const isDirectFocusFor = (fk) => target.targetKind === targetKind &&
-        (target.loreIndex === loreIndex || target.loreIndex === originalLoreIndex) &&
+      const focus = target?.directFocus || target;
+      const focusedFieldKey = focus.fieldKey || 'content';
+      const isDirectFocusFor = (fk) => focus.targetKind === targetKind &&
+        (focus.loreIndex === loreIndex || focus.loreIndex === originalLoreIndex) &&
         focusedFieldKey === fk &&
         !loaded.hostBinding?.crossCharacter &&
         !loaded.hostBinding?.crossChat &&
-        (scope !== 'module' || target.moduleIndex === snapTarget.moduleIndex);
+        (scope !== 'module' || focus.moduleIndex === snapTarget.moduleIndex || focus.moduleIndex === originalModuleIndex);
       if (!proposal.edits && (proposal[fieldKey] !== undefined || (fieldKey === 'content' && proposal.content !== undefined))) {
         const truncErr = this._itemOverwriteError(loreKeys, before, target, '로어북 본문 전체 덮어쓰기', {
           isDirectFocus: isDirectFocusFor(fieldKey),
         });
-        if (truncErr) return { ok: false, error: truncErr, before, label: snapLabel, target: this._propagateTargetGuards(snapTarget, target) };
+        if (truncErr) return { ok: false, code: 'TRUNCATED_OVERWRITE', error: truncErr, before, label: snapLabel, target: this._propagateTargetGuards(snapTarget, target) };
       }
       if (fieldKey !== 'content' && proposal.content !== undefined) {
         const truncErr = this._itemOverwriteError(loreKeys, String(entry.content ?? ''), target, '로어북 본문 전체 덮어쓰기', {
           isDirectFocus: isDirectFocusFor('content'),
         });
-        if (truncErr) return { ok: false, error: truncErr, before, label: snapLabel, target: this._propagateTargetGuards(snapTarget, target) };
+        if (truncErr) return { ok: false, code: 'TRUNCATED_OVERWRITE', error: truncErr, before, label: snapLabel, target: this._propagateTargetGuards(snapTarget, target) };
       }
       const nextMode = proposal.mode && ['normal', 'constant', 'multiple', 'child', 'folder'].includes(proposal.mode)
         ? proposal.mode
@@ -4433,6 +4495,7 @@ class HostAdapter {
         if (!directFocusFull && String(entry.content ?? '').length > 0) {
           return {
             ok: false,
+            code: 'TRUNCATED_OVERWRITE',
             error: `로어북 본문(${String(entry.content ?? '').length.toLocaleString()}자)은 일부/목차만 조회된 상태라 전체 덮어쓰기를 차단했습니다. 부분 편집(edits)을 쓰거나 read_item으로 전문을 확인한 뒤 제안해 주세요.`,
             before,
             label: snapLabel,
@@ -4456,12 +4519,20 @@ class HostAdapter {
         const truncErr = this._itemOverwriteError(loreKeys, String(entry.content ?? ''), target, '폴더 변환에 따른 로어북 본문 삭제', {
           isDirectFocus: isDirectFocusFor('content'),
         });
-        if (truncErr) return { ok: false, error: truncErr, before, label: snapLabel, target: this._propagateTargetGuards(snapTarget, target) };
+        if (truncErr) return { ok: false, code: 'TRUNCATED_OVERWRITE', error: truncErr, before, label: snapLabel, target: this._propagateTargetGuards(snapTarget, target) };
       }
 
       const folderRes = resolveLorebookFolderProposal(loaded.list, proposal, entry);
       if (!folderRes.ok) {
-        return { ok: false, error: folderRes.error, before, label: snapLabel, target: snapTarget };
+        return {
+          ok: false,
+          code: 'DEPENDENCY_MISSING',
+          repreviewable: true,
+          error: folderRes.error,
+          before,
+          label: snapLabel,
+          target: this._propagateTargetGuards(snapTarget, target),
+        };
       }
 
       const resolvedInput = folderRes.resolvedFolder !== undefined
@@ -4502,11 +4573,25 @@ class HostAdapter {
       const scope = proposal.scope || target.loreScope || (target.targetKind?.startsWith('module_') ? 'module' : target.targetKind === 'chat_lorebook' ? 'chat' : 'character');
       const loaded = await this._loadLorebookForPreview(scope, proposal, target);
       if (!loaded.ok) {
-        return { ok: false, error: loaded.error, label: loaded.label, target: loaded.target };
+        const isDep = Boolean(loaded.repreviewable) || (scope === 'module' && !loaded.permissionDenied && !loaded.moduleUncertain && loaded.code !== 'TARGET_CHANGED');
+        return {
+          ok: false,
+          ...(loaded.code ? { code: loaded.code } : (isDep ? { code: 'DEPENDENCY_MISSING', repreviewable: true } : {})),
+          error: loaded.error,
+          label: loaded.label,
+          target: this._propagateTargetGuards(loaded.target || target, target),
+        };
       }
       const plan = planOrganizeLorebook(loaded.list, proposal);
       if (!plan.ok) {
-        return { ok: false, error: plan.error, label: loaded.scopeLabel, target: loaded.target };
+        return {
+          ok: false,
+          code: 'DEPENDENCY_MISSING',
+          repreviewable: true,
+          error: plan.error,
+          label: loaded.scopeLabel,
+          target: this._propagateTargetGuards(loaded.target, target),
+        };
       }
       const defaultTitle = plan.isRoot
         ? `${loaded.scopeLabel} · ${plan.movableIndices.length}개 항목 최상위로 이동`
@@ -4542,16 +4627,25 @@ class HostAdapter {
       });
       if (!snap.ok) return { ok: false, error: snap.reason };
       if (snap.moduleUncertain) return { ok: false, error: MODULE_UNCERTAIN_ERROR, label: snap.label, target: snap.target };
-      if (!snap.entry) return { ok: false, error: '수정할 페르소나를 찾을 수 없습니다.' };
+      if (!snap.entry) {
+        return {
+          ok: false,
+          code: 'DEPENDENCY_MISSING',
+          repreviewable: true,
+          error: '수정할 페르소나를 찾을 수 없습니다.',
+          target: this._propagateTargetGuards(snap.target || target, target),
+        };
+      }
 
       const before = String(snap.entry[fieldKey] ?? '');
       if (!proposal.edits && !proposal.fieldEdits && proposal[fieldKey] !== undefined) {
         const pIdx = snap.target?.personaIndex;
         const personaKeys = this._candidateItemKeys('persona', { personaIndex: pIdx });
-        const isDirectFocus = target.targetKind === 'persona' &&
-          (target.personaIndex === undefined || target.personaIndex === pIdx);
+        const focus = target?.directFocus || target;
+        const isDirectFocus = focus.targetKind === 'persona' &&
+          (focus.personaIndex === undefined || focus.personaIndex === pIdx);
         const truncErr = this._itemOverwriteError(personaKeys, before, target, '페르소나 전체 덮어쓰기', { isDirectFocus });
-        if (truncErr) return { ok: false, error: truncErr, before, label: snap.label, target: this._propagateTargetGuards(snap.target, target) };
+        if (truncErr) return { ok: false, code: 'TRUNCATED_OVERWRITE', error: truncErr, before, label: snap.label, target: this._propagateTargetGuards(snap.target, target) };
       }
 
       const nextEntry = clone(snap.entry);
@@ -4622,8 +4716,16 @@ class HostAdapter {
         moduleDomHints: proposal.moduleIndex === undefined ? target.moduleDomHints : undefined,
         ...(proposal.targetCharIndex !== undefined ? { targetCharIndex: proposal.targetCharIndex } : {}),
       });
-      if (!snap.ok) return { ok: false, error: snap.reason };
-      if (snap.moduleUncertain) return { ok: false, error: MODULE_UNCERTAIN_ERROR, label: snap.label, target: snap.target };
+      if (!snap.ok) {
+        const isDep = scope === 'module' && !snap.permissionDenied;
+        return {
+          ok: false,
+          ...(isDep ? { code: 'DEPENDENCY_MISSING', repreviewable: true } : {}),
+          error: snap.reason,
+          target: this._propagateTargetGuards(target, target),
+        };
+      }
+      if (snap.moduleUncertain) return { ok: false, error: MODULE_UNCERTAIN_ERROR, label: snap.label, target: this._propagateTargetGuards(snap.target, target) };
       const existing = idx !== null ? snap.entry : null;
       const nextEntry = normalizeRegexEntry(proposal, existing);
 
@@ -4637,13 +4739,14 @@ class HostAdapter {
             charIndex: snap.hostBinding?.charIndex,
             crossCharacter: Boolean(snap.hostBinding?.crossCharacter),
           });
-          const isDirectFocus = target.targetKind === targetKind &&
-            (target.regexIndex === undefined || target.regexIndex === idx) &&
+          const focus = target?.directFocus || target;
+          const isDirectFocus = focus.targetKind === targetKind &&
+            (focus.regexIndex === undefined || focus.regexIndex === idx) &&
             !snap.hostBinding?.crossCharacter &&
-            (scope !== 'module' || target.moduleIndex === snap.target?.moduleIndex);
+            (scope !== 'module' || focus.moduleIndex === snap.target?.moduleIndex);
           const truncErr = this._itemOverwriteError(regexKeys, beforeOut, target, '정규식 출력(out) 전체 덮어쓰기', { isDirectFocus });
           if (truncErr) {
-            return { ok: false, error: truncErr, before: beforeOut, label: snap.label, target: this._propagateTargetGuards(snap.target, target) };
+            return { ok: false, code: 'TRUNCATED_OVERWRITE', error: truncErr, before: beforeOut, label: snap.label, target: this._propagateTargetGuards(snap.target, target) };
           }
         }
       }
@@ -4715,11 +4818,25 @@ class HostAdapter {
       const scope = proposal.scope || target.loreScope || (target.targetKind?.startsWith('module_') ? 'module' : target.targetKind === 'chat_lorebook' ? 'chat' : 'character');
       const loaded = await this._loadLorebookForPreview(scope, proposal, target);
       if (!loaded.ok) {
-        return { ok: false, error: loaded.error, label: loaded.label, target: loaded.target };
+        const isDep = Boolean(loaded.repreviewable) || (scope === 'module' && !loaded.permissionDenied && !loaded.moduleUncertain && loaded.code !== 'TARGET_CHANGED');
+        return {
+          ok: false,
+          ...(loaded.code ? { code: loaded.code } : (isDep ? { code: 'DEPENDENCY_MISSING', repreviewable: true } : {})),
+          error: loaded.error,
+          label: loaded.label,
+          target: this._propagateTargetGuards(loaded.target || target, target),
+        };
       }
       const folderRes = resolveLorebookFolderProposal(loaded.list, proposal, null);
       if (!folderRes.ok) {
-        return { ok: false, error: folderRes.error, label: loaded.scopeLabel, target: loaded.target };
+        return {
+          ok: false,
+          code: 'DEPENDENCY_MISSING',
+          repreviewable: true,
+          error: folderRes.error,
+          label: loaded.scopeLabel,
+          target: this._propagateTargetGuards(loaded.target, target),
+        };
       }
       const resolvedInput = folderRes.resolvedFolder !== undefined
         ? { ...proposal, folder: folderRes.resolvedFolder }
@@ -4774,7 +4891,7 @@ class HostAdapter {
       if (!snap.ok) return { ok: false, error: snap.reason };
       const before = String(snap.content ?? '');
       const guardError = this._fieldOverwriteError(proposal, target, before, snap.hostBinding);
-      if (guardError) return { ok: false, error: guardError, before, label: snap.label };
+      if (guardError) return { ok: false, code: 'TRUNCATED_OVERWRITE', error: guardError, before, label: snap.label, target: this._propagateTargetGuards(snap.target, target) };
       try {
         const after = Array.isArray(proposal.edits) && proposal.edits.length > 0
           ? applyTextEdits(before, proposal.edits, snap.label)
@@ -4802,10 +4919,18 @@ class HostAdapter {
     if (proposal.action === 'update_greeting') {
       const gTarget = this._greetingTarget(proposal);
       const snap = await this.readTargetSnapshot(gTarget);
-      if (!snap.ok) return { ok: false, error: snap.reason };
+      if (!snap.ok) {
+        return {
+          ok: false,
+          code: 'DEPENDENCY_MISSING',
+          repreviewable: true,
+          error: snap.reason,
+          target: this._propagateTargetGuards(gTarget, target),
+        };
+      }
       const before = String(snap.content ?? '');
       const guardError = this._greetingOverwriteError(proposal, target, before, snap.hostBinding);
-      if (guardError) return { ok: false, error: guardError, before, label: snap.label };
+      if (guardError) return { ok: false, code: 'TRUNCATED_OVERWRITE', error: guardError, before, label: snap.label, target: this._propagateTargetGuards(snap.target, target) };
       try {
         const after = Array.isArray(proposal.edits) && proposal.edits.length > 0
           ? applyTextEdits(before, proposal.edits, snap.label)
@@ -6106,6 +6231,20 @@ class HostAdapter {
     for (const k of ['fieldsShownFull', 'greetingsShownFull', 'itemsShownFull', 'verifiedRewriteKeys', 'contentTruncated']) {
       if (sourceTarget[k] !== undefined) out[k] = sourceTarget[k];
     }
+    if (sourceTarget.directFocus && typeof sourceTarget.directFocus === 'object') {
+      out.directFocus = { ...sourceTarget.directFocus };
+    } else if (sourceTarget.targetKind) {
+      out.directFocus = {
+        targetKind: sourceTarget.targetKind,
+        fieldKey: sourceTarget.fieldKey ?? null,
+        loreIndex: sourceTarget.loreIndex ?? null,
+        loreScope: sourceTarget.loreScope ?? null,
+        moduleIndex: sourceTarget.moduleIndex ?? null,
+        regexIndex: sourceTarget.regexIndex ?? null,
+        personaIndex: sourceTarget.personaIndex ?? null,
+        greetingIndex: sourceTarget.greetingIndex ?? null,
+      };
+    }
     return out;
   }
 
@@ -6310,13 +6449,14 @@ class HostAdapter {
         crossChat: opened.crossChat,
       }),
     ])];
-    const focusedFieldKey = target.fieldKey || 'content';
-    const isDirectFocusFor = (fk) => target.targetKind === targetKind &&
-      (target.loreIndex === guardLoreIndex || target.loreIndex === resolvedIndex) &&
+    const focus = target?.directFocus || target;
+    const focusedFieldKey = focus.fieldKey || 'content';
+    const isDirectFocusFor = (fk) => focus.targetKind === targetKind &&
+      (focus.loreIndex === guardLoreIndex || focus.loreIndex === resolvedIndex) &&
       focusedFieldKey === fk &&
       !opened.crossCharacter &&
       !opened.crossChat &&
-      (opened.scope !== 'module' || target.moduleIndex === opened.moduleIndex);
+      (opened.scope !== 'module' || focus.moduleIndex === opened.moduleIndex || focus.moduleIndex === guardModuleIndex);
     if (!proposal.edits && (proposal[fieldKey] !== undefined || (fieldKey === 'content' && proposal.content !== undefined))) {
       const truncErr = this._itemOverwriteError(loreKeys, String(existing[fieldKey] ?? ''), target, '로어북 전체 덮어쓰기', {
         isDirectFocus: isDirectFocusFor(fieldKey),
@@ -6469,9 +6609,10 @@ class HostAdapter {
         charIndex: opened.charIndex,
         crossCharacter: opened.crossCharacter,
       });
-      const isDirectFocus = target.targetKind === targetKind &&
+      const focus = target?.directFocus || target;
+      const isDirectFocus = focus.targetKind === targetKind &&
         !opened.crossCharacter &&
-        (opened.scope !== 'module' || target.moduleIndex === opened.moduleIndex);
+        (opened.scope !== 'module' || focus.moduleIndex === opened.moduleIndex);
       const truncErr = this._itemOverwriteError(luaKeys, luaInfo.code, target, `${opened.name} Lua 전체 교체`, { isDirectFocus });
       if (truncErr) throw new Error(truncErr);
     }
@@ -6505,10 +6646,11 @@ class HostAdapter {
           charIndex: opened.charIndex,
           crossCharacter: opened.crossCharacter,
         });
-        const isDirectFocus = target.targetKind === targetKind &&
-          (target.regexIndex === undefined || target.regexIndex === idx) &&
+        const focus = target?.directFocus || target;
+        const isDirectFocus = focus.targetKind === targetKind &&
+          (focus.regexIndex === undefined || focus.regexIndex === idx) &&
           !opened.crossCharacter &&
-          (opened.scope !== 'module' || target.moduleIndex === opened.moduleIndex);
+          (opened.scope !== 'module' || focus.moduleIndex === opened.moduleIndex);
         const truncErr = this._itemOverwriteError(regexKeys, beforeOut, target, '정규식 출력(out) 전체 덮어쓰기', { isDirectFocus });
         if (truncErr) throw new Error(truncErr);
       }
@@ -6608,8 +6750,9 @@ class HostAdapter {
       const checkKey = proposal.fieldKey || 'personaPrompt';
       if (proposal[checkKey] !== undefined) {
         const personaKeys = this._candidateItemKeys('persona', { personaIndex: idx });
-        const isDirectFocus = target.targetKind === 'persona' &&
-          (target.personaIndex === undefined || target.personaIndex === idx);
+        const focus = target?.directFocus || target;
+        const isDirectFocus = focus.targetKind === 'persona' &&
+          (focus.personaIndex === undefined || focus.personaIndex === idx);
         const truncErr = this._itemOverwriteError(personaKeys, String(cur[checkKey] ?? ''), target, '페르소나 전체 덮어쓰기', { isDirectFocus });
         if (truncErr) throw new Error(truncErr);
       }

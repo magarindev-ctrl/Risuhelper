@@ -135,6 +135,8 @@ function serializeProposalForStorage(item) {
       : afterStr.length;
     storedPreview = {
       ok: Boolean(prev.ok),
+      ...(prev.code ? { code: String(prev.code) } : {}),
+      ...(prev.repreviewable === true ? { repreviewable: true } : {}),
       error: prev.error || undefined,
       label: prev.label || '',
       warning: prev.warning || null,
@@ -227,6 +229,12 @@ function serializeMessageForStorage(msg) {
   if (role === 'assistant' && reqBinding && typeof reqBinding === 'object') {
     out.requestBinding = JSON.parse(JSON.stringify(reqBinding));
   }
+  const readLorePins = Array.isArray(msg._readLorePins)
+    ? msg._readLorePins
+    : (Array.isArray(msg.readLorePins) ? msg.readLorePins : null);
+  if (role === 'assistant' && readLorePins && readLorePins.length > 0) {
+    out.readLorePins = JSON.parse(JSON.stringify(readLorePins.slice(-32)));
+  }
   const reqCtx = msg._requestCtx || msg.requestCtx;
   if (role === 'assistant' && reqCtx && typeof reqCtx === 'object') {
     out.requestCtx = {
@@ -269,6 +277,9 @@ function deserializeMessageFromStorage(raw, nextCardKey) {
   if (raw.groupId) msg.groupId = String(raw.groupId);
   if (role === 'assistant' && raw.requestBinding && typeof raw.requestBinding === 'object') {
     msg._requestBinding = JSON.parse(JSON.stringify(raw.requestBinding));
+  }
+  if (role === 'assistant' && Array.isArray(raw.readLorePins) && raw.readLorePins.length > 0) {
+    msg._readLorePins = JSON.parse(JSON.stringify(raw.readLorePins.slice(-32)));
   }
   if (role === 'assistant' && raw.requestCtx && typeof raw.requestCtx === 'object') {
     msg._requestCtx = JSON.parse(JSON.stringify(raw.requestCtx));

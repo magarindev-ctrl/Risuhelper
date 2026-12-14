@@ -13,13 +13,20 @@ import {
   DEFAULT_MAX_REQUEST_CHARS,
 } from './version.js';
 import { splitTextIntoChunks } from './text-edits.js';
-import { executeReadToolBatch, inferReadToolBindingScope } from './read-tools.js';
+import { hashTextExact } from './host-adapter.js';
+import {
+  executeReadToolBatch,
+  inferReadToolBindingScope,
+  createReadTrackingState,
+  applyReadBatchToTrackingState,
+} from './read-tools.js';
 import { loadSkillPack } from './skills.js';
 import {
   callRisuModel,
   parseAssistantReply,
   parseJsonTolerant,
   enforceRequestCharBudget,
+  reconcileTrackingStateForMessages,
 } from './llm.js';
 
 const MAX_ROLLING_SUMMARY_CHARS = 3000;
@@ -297,12 +304,31 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
         : { action: 'replace_text', title, content: nextText };
     };
 
+    const lorePin = (kindType === 'lorebook' && snap.hostBinding?.pinnedLore)
+      ? {
+          targetKind: snap.target?.targetKind || (meta.scope === 'chat' ? 'chat_lorebook' : meta.scope === 'module' ? 'module_lorebook' : 'char_lorebook'),
+          scope: meta.scope || 'character',
+          charIndex: snap.hostBinding.charIndex,
+          charId: snap.hostBinding.charId ?? null,
+          charName: snap.hostBinding.charName ?? null,
+          chatIndex: snap.hostBinding.chatIndex,
+          chatId: snap.hostBinding.chatId ?? null,
+          moduleIndex: snap.hostBinding.moduleIndex,
+          moduleId: snap.hostBinding.moduleId ?? null,
+          pinnedLore: snap.hostBinding.pinnedLore,
+          contentHash: hashTextExact(beforeText),
+          isFull: true,
+          unlockKeys: itemKeys,
+        }
+      : null;
+
     return {
       ok: true,
       beforeText,
       label: snap.label,
       snapTarget: snap.target,
       itemKeys,
+      lorePin,
       buildProposal,
     };
   };
@@ -462,6 +488,9 @@ async function runStagedPipeline({
   job = null,
   pinnedCtx = {},
   toolContext = {},
+  initialUnlockEvidence = null,
+  initialReadLorePins = null,
+  activeSnapshotText = '',
   maxRequestChars = DEFAULT_MAX_REQUEST_CHARS,
   pipelineLimits = {},
   confirmLargePlan = true,
@@ -474,6 +503,11 @@ async function runStagedPipeline({
   if (!Array.isArray(livePinnedCtx.greetingsShownFull)) livePinnedCtx.greetingsShownFull = [];
   if (!Array.isArray(livePinnedCtx.itemsShownFull)) livePinnedCtx.itemsShownFull = [];
   if (!Array.isArray(livePinnedCtx.verifiedRewriteKeys)) livePinnedCtx.verifiedRewriteKeys = [];
+  const tracking = createReadTrackingState({
+    pinnedCtx: livePinnedCtx,
+    unlockEvidence: initialUnlockEvidence || pinnedCtx?._unlockEvidence || null,
+    readLorePins: initialReadLorePins,
+  });
 
   const steps = [{ call: step1CallCount, phase: 'plan', promptChars: step1PromptChars, mode: plan.mode, goal: plan.goal }];
   const toolRuns = [];
@@ -501,10 +535,11 @@ async function runStagedPipeline({
     toolRuns,
     repairedCount: 0,
     repairHistory: [],
-    loadedSkillIds: [],
+    loadedSkillIds: [...tracking.loadedSkillIds],
     fieldsShownFull: [...livePinnedCtx.fieldsShownFull],
     greetingsShownFull: [...livePinnedCtx.greetingsShownFull],
     itemsShownFull: [...livePinnedCtx.itemsShownFull],
+    readLorePins: [...tracking.readLorePins],
     pipeline: {
       used: true,
       mode: plan.mode,
@@ -554,7 +589,7 @@ async function runStagedPipeline({
 
     try {
       const reply = await callModel(api, budgeted, modelOptions, callJob);
-      return { reply, promptChars };
+      return { reply, promptChars, budgetedMessages: budgeted };
     } finally {
       if (job) {
         if (hasManagedStop) job._activeStop = null;
@@ -589,10 +624,11 @@ async function runStagedPipeline({
       toolRuns,
       repairedCount: 0,
       repairHistory: [],
-      loadedSkillIds: [],
+      loadedSkillIds: [...tracking.loadedSkillIds],
       fieldsShownFull: [...livePinnedCtx.fieldsShownFull],
       greetingsShownFull: [...livePinnedCtx.greetingsShownFull],
       itemsShownFull: [...livePinnedCtx.itemsShownFull],
+      readLorePins: [...tracking.readLorePins],
       pipeline: {
         used: true,
         mode: plan.mode,
@@ -708,17 +744,21 @@ async function runStagedPipeline({
           break;
         }
       }
-      const batch = await executeReadToolBatch(adapter, task.readCalls, {
-        ...(toolContext || {}),
-        requestBinding: livePinnedCtx?.requestBinding || toolContext?.requestBinding || null,
-      });
-      for (const f of batch.fieldsShownFull || []) if (!livePinnedCtx.fieldsShownFull.includes(f)) livePinnedCtx.fieldsShownFull.push(f);
-      for (const g of batch.greetingsShownFull || []) if (!livePinnedCtx.greetingsShownFull.includes(g)) livePinnedCtx.greetingsShownFull.push(g);
-      for (const k of batch.itemsShownFull || []) if (!livePinnedCtx.itemsShownFull.includes(k)) livePinnedCtx.itemsShownFull.push(k);
-      for (const run of batch.runs || []) {
-        toolRuns.push({ call: callsUsed + 1, tool: run.tool, label: run.label, ok: Boolean(run.ok), error: run.ok ? '' : String(run.result?.error || '') });
+      try {
+        const batch = await executeReadToolBatch(adapter, task.readCalls, {
+          ...(toolContext || {}),
+          requestBinding: livePinnedCtx?.requestBinding || toolContext?.requestBinding || null,
+        });
+        applyReadBatchToTrackingState(tracking, batch, livePinnedCtx);
+        for (const run of batch.runs || []) {
+          toolRuns.push({ call: callsUsed + 1, tool: run.tool, label: run.label, ok: Boolean(run.ok), error: run.ok ? '' : String(run.result?.error || '') });
+        }
+        taskDataText = batch.formattedText;
+      } catch (err) {
+        abortedError = err?.message || String(err);
+        partial = true;
+        break;
       }
-      taskDataText = batch.formattedText;
     } else if (targetInfo?.beforeText) {
       const sliceStart = Number.isInteger(task.startChar) ? task.startChar : Math.floor((targetInfo.beforeText.length / Math.max(1, step2Tasks.length)) * i);
       const sliceLen = Number.isInteger(task.maxChars) ? task.maxChars : 6000;
@@ -875,6 +915,13 @@ async function runStagedPipeline({
       }
     }
 
+    const chunkLorePins = targetInfo?.lorePin
+      ? [...tracking.readLorePins, targetInfo.lorePin]
+      : [...tracking.readLorePins];
+    const chunkPreviewOpts = {
+      ...(livePinnedCtx?.requestBinding ? { requestBinding: livePinnedCtx.requestBinding } : {}),
+      ...(chunkLorePins.length > 0 ? { readLorePins: chunkLorePins } : {}),
+    };
     if (completedOutputs.length === chunks.length && chunks.length > 0) {
       // Full 100% coverage verified -> register internal verifiedRewriteKeys and emit 1 atomic full proposal!
       const stitched = stitchChunks(chunks, completedOutputs);
@@ -887,7 +934,7 @@ async function runStagedPipeline({
       const preview = await adapter.previewProposal(
         proposal,
         livePinnedCtx,
-        livePinnedCtx?.requestBinding ? { requestBinding: livePinnedCtx.requestBinding } : {}
+        chunkPreviewOpts
       );
       previewedProposals.push({ proposal, preview });
     } else if (completedOutputs.length > 0) {
@@ -908,7 +955,7 @@ async function runStagedPipeline({
       const preview = await adapter.previewProposal(
         partialProp,
         livePinnedCtx,
-        livePinnedCtx?.requestBinding ? { requestBinding: livePinnedCtx.requestBinding } : {}
+        chunkPreviewOpts
       );
       previewedProposals.push({ proposal: partialProp, preview });
     }
@@ -945,17 +992,21 @@ async function runStagedPipeline({
             break;
           }
         }
-        const batch = await executeReadToolBatch(adapter, task.readCalls, {
-        ...(toolContext || {}),
-        requestBinding: livePinnedCtx?.requestBinding || toolContext?.requestBinding || null,
-      });
-        for (const f of batch.fieldsShownFull || []) if (!livePinnedCtx.fieldsShownFull.includes(f)) livePinnedCtx.fieldsShownFull.push(f);
-        for (const g of batch.greetingsShownFull || []) if (!livePinnedCtx.greetingsShownFull.includes(g)) livePinnedCtx.greetingsShownFull.push(g);
-        for (const k of batch.itemsShownFull || []) if (!livePinnedCtx.itemsShownFull.includes(k)) livePinnedCtx.itemsShownFull.push(k);
-        for (const run of batch.runs || []) {
-          toolRuns.push({ call: callsUsed + 1, tool: run.tool, label: run.label, ok: Boolean(run.ok), error: run.ok ? '' : String(run.result?.error || '') });
+        try {
+          const batch = await executeReadToolBatch(adapter, task.readCalls, {
+            ...(toolContext || {}),
+            requestBinding: livePinnedCtx?.requestBinding || toolContext?.requestBinding || null,
+          });
+          applyReadBatchToTrackingState(tracking, batch, livePinnedCtx);
+          for (const run of batch.runs || []) {
+            toolRuns.push({ call: callsUsed + 1, tool: run.tool, label: run.label, ok: Boolean(run.ok), error: run.ok ? '' : String(run.result?.error || '') });
+          }
+          batchToolText = batch.formattedText;
+        } catch (err) {
+          abortedError = err?.message || String(err);
+          partial = true;
+          break;
         }
-        batchToolText = batch.formattedText;
       }
 
       const skillIds = Array.isArray(task.skillIds) && task.skillIds.length > 0
@@ -979,7 +1030,7 @@ async function runStagedPipeline({
       ].filter(Boolean).join('\n\n');
 
       try {
-        const { reply, promptChars } = await invokeStageModel(
+        const { reply, promptChars, budgetedMessages } = await invokeStageModel(
           [
             { role: 'system', content: batchSystem },
             { role: 'user', content: userPayload },
@@ -1001,11 +1052,21 @@ async function runStagedPipeline({
         const cleanedReply = stripDelimiterSection(reply, 'SUMMARY', ['END_SUMMARY']);
         const parsedBatch = parseAssistantReply(cleanedReply);
         for (const err of parsedBatch.errors || []) parseErrors.push(err);
+        const { effectivePinnedCtx, effectiveReadLorePins } = reconcileTrackingStateForMessages(
+          tracking,
+          livePinnedCtx,
+          budgetedMessages,
+          { activeSnapshotText, mutateTracking: false }
+        );
+        const batchPreviewOpts = {
+          ...(livePinnedCtx?.requestBinding ? { requestBinding: livePinnedCtx.requestBinding } : {}),
+          ...(effectiveReadLorePins.length > 0 ? { readLorePins: effectiveReadLorePins } : {}),
+        };
         for (const prop of parsedBatch.proposals || []) {
           const preview = await adapter.previewProposal(
             prop,
-            livePinnedCtx,
-            livePinnedCtx?.requestBinding ? { requestBinding: livePinnedCtx.requestBinding } : {}
+            effectivePinnedCtx,
+            batchPreviewOpts
           );
           previewedProposals.push({ proposal: prop, preview });
         }
@@ -1082,10 +1143,11 @@ async function runStagedPipeline({
     toolRuns,
     repairedCount: 0,
     repairHistory: [],
-    loadedSkillIds: [],
+    loadedSkillIds: [...tracking.loadedSkillIds],
     fieldsShownFull: [...livePinnedCtx.fieldsShownFull],
     greetingsShownFull: [...livePinnedCtx.greetingsShownFull],
     itemsShownFull: [...livePinnedCtx.itemsShownFull],
+    readLorePins: [...tracking.readLorePins],
     pipeline: {
       used: true,
       mode: plan.mode,

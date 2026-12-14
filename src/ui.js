@@ -3208,11 +3208,28 @@ class RisuHelperApp {
         const sig = this._proposalDedupSignature(prop);
         if (sig && appliedSigs.has(sig)) continue;
       }
+      const resolvedPinnedTarget = preview.target ? JSON.parse(JSON.stringify(preview.target)) : finalPinnedCtx;
+      if (resolvedPinnedTarget && !resolvedPinnedTarget.directFocus && finalPinnedCtx && typeof finalPinnedCtx === 'object') {
+        resolvedPinnedTarget.directFocus = finalPinnedCtx.directFocus
+          ? { ...finalPinnedCtx.directFocus }
+          : (finalPinnedCtx.targetKind
+              ? {
+                  targetKind: finalPinnedCtx.targetKind,
+                  fieldKey: finalPinnedCtx.fieldKey ?? null,
+                  loreIndex: finalPinnedCtx.loreIndex ?? null,
+                  loreScope: finalPinnedCtx.loreScope ?? null,
+                  moduleIndex: finalPinnedCtx.moduleIndex ?? null,
+                  regexIndex: finalPinnedCtx.regexIndex ?? null,
+                  personaIndex: finalPinnedCtx.personaIndex ?? null,
+                  greetingIndex: finalPinnedCtx.greetingIndex ?? null,
+                }
+              : undefined);
+      }
       assistantMsg.proposals.push({
         cardKey: `card-${++this._cardSeq}`,
         proposal: prop,
         preview,
-        pinnedTarget: preview.target ? JSON.parse(JSON.stringify(preview.target)) : finalPinnedCtx,
+        pinnedTarget: resolvedPinnedTarget,
         hostBinding: preview.hostBinding ? JSON.parse(JSON.stringify(preview.hostBinding)) : null,
         applied: false,
         undoId: null,
@@ -3967,13 +3984,15 @@ class RisuHelperApp {
       : null;
     for (const sibling of ownerMsg.proposals) {
       if (sibling === appliedItem || sibling.applied || sibling.preview?.ok) continue;
-      // Never resurrect a sibling proposal that was blocked due to target switch or in-flight content/order change.
-      if (sibling.preview?.code === 'TARGET_CHANGED') continue;
+      // Strictly limit automatic sibling re-preview to prerequisite-missing dependency errors.
+      // Never resurrect TARGET_CHANGED, TRUNCATED_OVERWRITE, conflict, or legacy failed proposals.
+      if (sibling.preview?.repreviewable !== true || sibling.preview?.code !== 'DEPENDENCY_MISSING') continue;
       try {
         const expectedBinding = sibling.hostBinding || ownerMsg._requestBinding || null;
+        const previewTarget = sibling.pinnedTarget || ownerMsg._requestCtx || {};
         const nextPreview = await this.adapter.previewProposal(
           sibling.proposal,
-          sibling.pinnedTarget,
+          previewTarget,
           {
             ...(expectedBinding ? { requestBinding: expectedBinding } : {}),
             ...(readLorePins ? { readLorePins } : {}),

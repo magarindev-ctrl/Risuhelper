@@ -1881,8 +1881,10 @@ class FocusTracker {
   scheduleScan() {
     if (!this.enabled || this._scanPending) return;
     this._scanPending = true;
-    setTimeout(async () => {
+    this._scanTimer = setTimeout(async () => {
+      this._scanTimer = null;
       this._scanPending = false;
+      if (!this.enabled || this._drag?.active || this._widgetDrag || Date.now() < this._suppressScanUntil) return;
       await this.scanNow();
     }, 45);
   }
@@ -2865,7 +2867,7 @@ class FocusTracker {
     if (!ctx) return;
     const text = ctx.labelText ? `⋮⋮ ✨ ${ctx.labelText}` : DEFAULT_CHIP_LABEL;
     this._chipFullLabel = text.slice(0, 36);
-    if (!this.chipEl || this.chipPos?.edge === 'right') return;
+    if (!this.chipEl || this.chipPos?.edge === 'right' || this._drag?.active) return;
     try {
       this._lastAppliedChipText = this._chipFullLabel;
       await this.chipEl.setTextContent(this._chipFullLabel);
@@ -2996,6 +2998,11 @@ class FocusTracker {
 
   async stop() {
     this.enabled = false;
+    if (this._scanTimer) {
+      clearTimeout(this._scanTimer);
+      this._scanTimer = null;
+    }
+    this._scanPending = false;
     this._cancelPendingFreeTalk();
     clearTimeout(this._longPressTimer);
     this._cancelPendingClick();

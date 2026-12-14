@@ -13,13 +13,15 @@ import {
   buildToolResultsFollowUpMessage,
   buildAutoRepairFollowUpMessage,
   enforceRequestCharBudget,
-  reconcileFullTextUnlocks,
+  reconcileTrackingStateForMessages,
 } from './llm.js';
 import {
   executeReadToolBatch,
   describeToolCall,
   inferSkillsFromToolBatch,
   inferReadToolBindingScope,
+  createReadTrackingState,
+  applyReadBatchToTrackingState,
 } from './read-tools.js';
 import {
   getOwnerSkillForAction,
@@ -37,95 +39,6 @@ function normalizeMaxCalls(v) {
   const n = Number(v);
   if (!Number.isFinite(n)) return DEFAULT_AGENT_CALLS;
   return Math.max(1, Math.min(MAX_AGENT_CALLS, Math.round(n)));
-}
-
-function mergeUnlockEvidence(base, incoming) {
-  const out = {
-    fields: { ...(base?.fields || {}) },
-    greetings: { ...(base?.greetings || {}) },
-    items: { ...(base?.items || {}) },
-  };
-  if (!incoming || typeof incoming !== 'object') return out;
-  for (const bucket of ['fields', 'greetings', 'items']) {
-    const src = incoming[bucket];
-    if (!src || typeof src !== 'object') continue;
-    for (const [k, specs] of Object.entries(src)) {
-      if (!Array.isArray(specs) || specs.length === 0) continue;
-      out[bucket][k] = [...(out[bucket][k] || []), ...specs];
-    }
-  }
-  return out;
-}
-
-function sameLorePinIdentity(a, b) {
-  if (!a || !b) return false;
-  if (a.targetKind !== b.targetKind) return false;
-  if (a.targetKind === 'module_lorebook') {
-    if (a.moduleId && b.moduleId && a.moduleId !== b.moduleId) return false;
-    if ((!a.moduleId || !b.moduleId) && a.moduleIndex !== b.moduleIndex) return false;
-  } else {
-    if (a.charId && b.charId && a.charId !== b.charId) return false;
-    if ((!a.charId || !b.charId) && a.charIndex !== b.charIndex) return false;
-    if (a.targetKind === 'chat_lorebook') {
-      if (a.chatId && b.chatId && a.chatId !== b.chatId) return false;
-      if ((!a.chatId || !b.chatId) && a.chatIndex !== b.chatIndex) return false;
-    }
-  }
-  const pa = a.pinnedLore;
-  const pb = b.pinnedLore;
-  if (!pa || !pb) return false;
-  if (pa.id || pb.id) {
-    if (pa.id !== pb.id) return false;
-  } else {
-    const fa = pa.fingerprint || {};
-    const fb = pb.fingerprint || {};
-    if (
-      fa.mode !== fb.mode ||
-      fa.comment !== fb.comment ||
-      fa.key !== fb.key ||
-      fa.secondkey !== fb.secondkey ||
-      fa.folder !== fb.folder ||
-      fa.contentHash !== fb.contentHash
-    ) {
-      return false;
-    }
-  }
-  return Boolean(a.contentHash && b.contentHash && a.contentHash === b.contentHash);
-}
-
-function applyLoreReadPins(existingPins, incomingPins, itemsShownFullSet, unlockEvidenceObj) {
-  const nextPins = Array.isArray(existingPins) ? [...existingPins] : [];
-  for (const pin of incomingPins || []) {
-    if (!pin || typeof pin !== 'object') continue;
-    const keys = Array.isArray(pin.unlockKeys) ? pin.unlockKeys : [];
-    const matchingEarlierFull = nextPins.some(prev => prev && prev.isFull && sameLorePinIdentity(prev, pin));
-    if (!pin.isFull) {
-      if (matchingEarlierFull) {
-        nextPins.push({ ...pin, isFull: true });
-      } else {
-        for (const k of keys) {
-          itemsShownFullSet?.delete?.(k);
-          if (unlockEvidenceObj?.items) delete unlockEvidenceObj.items[String(k)];
-        }
-        nextPins.push(pin);
-      }
-    } else {
-      // A fresh full read at this index supersedes any earlier evidence for a different entry/content at the same index.
-      const hadDifferentAtKeys = nextPins.some(prev =>
-        prev &&
-        Array.isArray(prev.unlockKeys) &&
-        keys.some(k => prev.unlockKeys.includes(k)) &&
-        !sameLorePinIdentity(prev, pin)
-      );
-      if (hadDifferentAtKeys && unlockEvidenceObj?.items) {
-        for (const k of keys) {
-          delete unlockEvidenceObj.items[String(k)];
-        }
-      }
-      nextPins.push(pin);
-    }
-  }
-  return nextPins.slice(-32);
 }
 
 function measureMessagesChars(messages) {
@@ -269,11 +182,12 @@ async function runAgentLoop({
   const loadedSkillIds = new Set(Array.isArray(_resumeMeta?.loadedSkillIds) ? _resumeMeta.loadedSkillIds : []);
   const knownSkillIds = new Set([...initialSkillSet, ...loadedSkillIds]);
   const autoAttachedSkillIds = new Set(Array.isArray(_resumeMeta?.autoAttachedSkillIds) ? _resumeMeta.autoAttachedSkillIds : []);
-  const fieldsShownFull = new Set(Array.isArray(livePinnedCtx.fieldsShownFull) ? livePinnedCtx.fieldsShownFull : []);
-  const greetingsShownFull = new Set(Array.isArray(livePinnedCtx.greetingsShownFull) ? livePinnedCtx.greetingsShownFull : []);
-  const itemsShownFull = new Set(Array.isArray(livePinnedCtx.itemsShownFull) ? livePinnedCtx.itemsShownFull : []);
-  let liveUnlockEvidence = mergeUnlockEvidence(null, unlockEvidence);
-  let liveReadLorePins = Array.isArray(_resumeMeta?.readLorePins) ? [..._resumeMeta.readLorePins] : [];
+  const tracking = createReadTrackingState({
+    pinnedCtx: livePinnedCtx,
+    unlockEvidence,
+    readLorePins: _resumeMeta?.readLorePins,
+    loadedSkillIds: [...loadedSkillIds],
+  });
 
   let totalPromptChars = Number(_resumeMeta?.totalPromptChars) || 0;
   let budgetTrimmedNotes = Array.isArray(_resumeMeta?.budgetTrimmedNotes) ? [..._resumeMeta.budgetTrimmedNotes] : [];
@@ -326,26 +240,11 @@ async function runAgentLoop({
     if (budgeted.trimmed) {
       budgetTrimmedNotes = budgeted.trimmedNotes;
     }
-    if ((budgeted.trimmed || (localCall === 1 && unlockEvidence)) && livePinnedCtx) {
-      const reconciled = reconcileFullTextUnlocks(currentMessages, {
-        fieldsShownFull: [...fieldsShownFull],
-        greetingsShownFull: [...greetingsShownFull],
-        itemsShownFull: [...itemsShownFull],
-        unlockEvidence: liveUnlockEvidence,
+    if ((budgeted.trimmed || (localCall === 1 && (unlockEvidence || tracking.readLorePins.length > 0))) && livePinnedCtx) {
+      reconcileTrackingStateForMessages(tracking, livePinnedCtx, currentMessages, {
         activeSnapshotText: typeof currentSourceExcerpt === 'string' ? currentSourceExcerpt : '',
-        activeUnlock: livePinnedCtx._activeUnlock || null,
-        contentTruncated: Boolean(livePinnedCtx.contentTruncated),
+        mutateTracking: true,
       });
-      fieldsShownFull.clear();
-      for (const f of reconciled.fieldsShownFull) fieldsShownFull.add(f);
-      greetingsShownFull.clear();
-      for (const g of reconciled.greetingsShownFull) greetingsShownFull.add(g);
-      itemsShownFull.clear();
-      for (const it of reconciled.itemsShownFull) itemsShownFull.add(it);
-      livePinnedCtx.fieldsShownFull = [...fieldsShownFull];
-      livePinnedCtx.greetingsShownFull = [...greetingsShownFull];
-      livePinnedCtx.itemsShownFull = [...itemsShownFull];
-      livePinnedCtx.contentTruncated = reconciled.contentTruncated;
     }
 
     const promptChars = measureMessagesChars(currentMessages);
@@ -481,6 +380,9 @@ async function runAgentLoop({
         job,
         pinnedCtx: livePinnedCtx,
         toolContext,
+        initialUnlockEvidence: tracking.unlockEvidence,
+        initialReadLorePins: tracking.readLorePins,
+        activeSnapshotText: typeof currentSourceExcerpt === 'string' ? currentSourceExcerpt : '',
         maxRequestChars,
         pipelineLimits,
         confirmLargePlan,
@@ -539,18 +441,7 @@ async function runAgentLoop({
         knownSkillIds.add(id);
         loadedSkillIds.add(id);
       }
-      if (Array.isArray(batch.loreReadPins) && batch.loreReadPins.length > 0) {
-        liveReadLorePins = applyLoreReadPins(liveReadLorePins, batch.loreReadPins, itemsShownFull, liveUnlockEvidence);
-      }
-      for (const f of batch.fieldsShownFull || []) fieldsShownFull.add(f);
-      for (const g of batch.greetingsShownFull || []) greetingsShownFull.add(g);
-      for (const k of batch.itemsShownFull || []) itemsShownFull.add(k);
-      if (batch.unlockEvidence) {
-        liveUnlockEvidence = mergeUnlockEvidence(liveUnlockEvidence, batch.unlockEvidence);
-      }
-      livePinnedCtx.fieldsShownFull = [...fieldsShownFull];
-      livePinnedCtx.greetingsShownFull = [...greetingsShownFull];
-      livePinnedCtx.itemsShownFull = [...itemsShownFull];
+      applyReadBatchToTrackingState(tracking, batch, livePinnedCtx);
 
       const freshExcerpt = extractReadExcerptFromBatch(batch);
       if (freshExcerpt) lastSourceExcerpt = freshExcerpt;
@@ -613,7 +504,7 @@ async function runAgentLoop({
     const reqBinding = livePinnedCtx?.requestBinding || null;
     const previewOpts = {
       ...(reqBinding ? { requestBinding: reqBinding } : {}),
-      ...(liveReadLorePins.length > 0 ? { readLorePins: liveReadLorePins } : {}),
+      ...(tracking.readLorePins.length > 0 ? { readLorePins: tracking.readLorePins } : {}),
     };
     for (const prop of parsed.proposals) {
       throwIfCancelled(job);
@@ -655,9 +546,10 @@ async function runAgentLoop({
           repairHistory,
           loadedSkillIds: [...loadedSkillIds],
           autoAttachedSkillIds: [...autoAttachedSkillIds],
-          fieldsShownFull: [...fieldsShownFull],
-          greetingsShownFull: [...greetingsShownFull],
-          itemsShownFull: [...itemsShownFull],
+          fieldsShownFull: [...tracking.fieldsShownFull],
+          greetingsShownFull: [...tracking.greetingsShownFull],
+          itemsShownFull: [...tracking.itemsShownFull],
+          readLorePins: [...tracking.readLorePins],
           twoTier: buildTwoTierSummary(),
           canContinue: false,
           continueReason: null,
@@ -749,11 +641,11 @@ async function runAgentLoop({
           initialLoadedSkillIds: [...initialSkillSet],
           loadedSkillIds: [...loadedSkillIds],
           autoAttachedSkillIds: [...autoAttachedSkillIds],
-          fieldsShownFull: [...fieldsShownFull],
-          greetingsShownFull: [...greetingsShownFull],
-          itemsShownFull: [...itemsShownFull],
-          unlockEvidence: liveUnlockEvidence,
-          readLorePins: [...liveReadLorePins],
+          fieldsShownFull: [...tracking.fieldsShownFull],
+          greetingsShownFull: [...tracking.greetingsShownFull],
+          itemsShownFull: [...tracking.itemsShownFull],
+          unlockEvidence: tracking.unlockEvidence,
+          readLorePins: [...tracking.readLorePins],
           lastSourceExcerpt,
           callsUsed: displayCall,
           maxCalls: displayMaxCalls,
@@ -784,10 +676,10 @@ async function runAgentLoop({
       repairHistory,
       loadedSkillIds: [...loadedSkillIds],
       autoAttachedSkillIds: [...autoAttachedSkillIds],
-      fieldsShownFull: [...fieldsShownFull],
-      greetingsShownFull: [...greetingsShownFull],
-      itemsShownFull: [...itemsShownFull],
-      readLorePins: [...liveReadLorePins],
+      fieldsShownFull: [...tracking.fieldsShownFull],
+      greetingsShownFull: [...tracking.greetingsShownFull],
+      itemsShownFull: [...tracking.itemsShownFull],
+      readLorePins: [...tracking.readLorePins],
       twoTier: buildTwoTierSummary(),
       canContinue,
       continueReason,
@@ -834,11 +726,17 @@ async function continueAgentLoop({
   const loadedSkillIds = new Set(Array.isArray(continuation.loadedSkillIds) ? continuation.loadedSkillIds : []);
   const knownSkillIds = new Set([...initialSkillIds, ...loadedSkillIds]);
   const autoAttachedSkillIds = new Set(Array.isArray(continuation.autoAttachedSkillIds) ? continuation.autoAttachedSkillIds : []);
-  const fieldsShownFull = new Set(Array.isArray(continuation.fieldsShownFull) ? continuation.fieldsShownFull : []);
-  const greetingsShownFull = new Set(Array.isArray(continuation.greetingsShownFull) ? continuation.greetingsShownFull : []);
-  const itemsShownFull = new Set(Array.isArray(continuation.itemsShownFull) ? continuation.itemsShownFull : []);
-  let contUnlockEvidence = mergeUnlockEvidence(null, continuation.unlockEvidence);
-  let contReadLorePins = Array.isArray(continuation.readLorePins) ? [...continuation.readLorePins] : [];
+  const contTracking = createReadTrackingState({
+    pinnedCtx: {
+      ...livePinnedCtx,
+      fieldsShownFull: Array.isArray(continuation.fieldsShownFull) ? continuation.fieldsShownFull : livePinnedCtx.fieldsShownFull,
+      greetingsShownFull: Array.isArray(continuation.greetingsShownFull) ? continuation.greetingsShownFull : livePinnedCtx.greetingsShownFull,
+      itemsShownFull: Array.isArray(continuation.itemsShownFull) ? continuation.itemsShownFull : livePinnedCtx.itemsShownFull,
+    },
+    unlockEvidence: continuation.unlockEvidence,
+    readLorePins: continuation.readLorePins,
+    loadedSkillIds: [...loadedSkillIds],
+  });
   const steps = Array.isArray(continuation.steps) ? [...continuation.steps] : [];
   const toolRuns = Array.isArray(continuation.toolRuns) ? [...continuation.toolRuns] : [];
   const repairHistory = Array.isArray(continuation.repairHistory) ? [...continuation.repairHistory] : [];
@@ -880,18 +778,7 @@ async function continueAgentLoop({
       knownSkillIds.add(id);
       loadedSkillIds.add(id);
     }
-    if (Array.isArray(batch.loreReadPins) && batch.loreReadPins.length > 0) {
-      contReadLorePins = applyLoreReadPins(contReadLorePins, batch.loreReadPins, itemsShownFull, contUnlockEvidence);
-    }
-    for (const f of batch.fieldsShownFull || []) fieldsShownFull.add(f);
-    for (const g of batch.greetingsShownFull || []) greetingsShownFull.add(g);
-    for (const k of batch.itemsShownFull || []) itemsShownFull.add(k);
-    if (batch.unlockEvidence) {
-      contUnlockEvidence = mergeUnlockEvidence(contUnlockEvidence, batch.unlockEvidence);
-    }
-    livePinnedCtx.fieldsShownFull = [...fieldsShownFull];
-    livePinnedCtx.greetingsShownFull = [...greetingsShownFull];
-    livePinnedCtx.itemsShownFull = [...itemsShownFull];
+    applyReadBatchToTrackingState(contTracking, batch, livePinnedCtx);
 
     const freshExcerpt = extractReadExcerptFromBatch(batch);
     if (freshExcerpt) lastSourceExcerpt = freshExcerpt;
@@ -967,7 +854,7 @@ async function continueAgentLoop({
     job,
     pinnedCtx: livePinnedCtx,
     currentSourceExcerpt: lastSourceExcerpt,
-    unlockEvidence: contUnlockEvidence,
+    unlockEvidence: contTracking.unlockEvidence,
     maxCalls: extra,
     maxRequestChars,
     initialLoadedSkillIds: initialSkillIds,
@@ -992,7 +879,7 @@ async function continueAgentLoop({
       initialPhase,
       twoTierFallbackReason: continuation.twoTierFallbackReason || '',
       discoveryCallsUsed: Number(continuation.discoveryCallsUsed) || 0,
-      readLorePins: contReadLorePins,
+      readLorePins: contTracking.readLorePins,
     },
   });
 }
