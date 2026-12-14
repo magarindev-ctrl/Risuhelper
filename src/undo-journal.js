@@ -81,6 +81,49 @@ function uniqueIdKey(...lists) {
   return null;
 }
 
+function elementUniqueIdSegment(beforeEl, afterEl, before, after) {
+  if (!isPlainObject(beforeEl) || !isPlainObject(afterEl)) return null;
+  for (const key of ID_KEYS) {
+    const bv = beforeEl[key];
+    const av = afterEl[key];
+    if (typeof bv !== 'string' || !bv || bv !== av) continue;
+    let bCount = 0;
+    for (const el of before) {
+      if (isPlainObject(el) && el[key] === bv) {
+        bCount++;
+        if (bCount > 1) break;
+      }
+    }
+    if (bCount !== 1) continue;
+    let aCount = 0;
+    for (const el of after) {
+      if (isPlainObject(el) && el[key] === av) {
+        aCount++;
+        if (aCount > 1) break;
+      }
+    }
+    if (aCount === 1) return { k: key, v: bv };
+  }
+  return null;
+}
+
+function elementUniqueIdKeyInList(el, list) {
+  if (!isPlainObject(el)) return null;
+  for (const key of ID_KEYS) {
+    const val = el[key];
+    if (typeof val !== 'string' || !val) continue;
+    let count = 0;
+    for (const item of list) {
+      if (isPlainObject(item) && item[key] === val) {
+        count++;
+        if (count > 1) break;
+      }
+    }
+    if (count === 1) return key;
+  }
+  return null;
+}
+
 function anchorOf(element) {
   if (!isPlainObject(element)) return null;
   const anchor = {};
@@ -181,7 +224,9 @@ function diffValues(before, after, path = [], ops = [], opts = null) {
     } else if (after.length >= before.length) {
       const anchorBefore = opts?.anchorFrom === 'before';
       for (let i = 0; i < before.length; i++) {
-        diffValues(before[i], after[i], [...path, indexSegment(i, anchorBefore ? before[i] : after[i])], ops, opts);
+        const idSeg = elementUniqueIdSegment(before[i], after[i], before, after);
+        const seg = idSeg || indexSegment(i, anchorBefore ? before[i] : after[i]);
+        diffValues(before[i], after[i], [...path, seg], ops, opts);
       }
       for (let i = before.length; i < after.length; i++) {
         ops.push({ op: 'insert', path: [...path], index: i, value: cloneJson(after[i]) });
@@ -193,7 +238,14 @@ function diffValues(before, after, path = [], ops = [], opts = null) {
         // Emit in descending order so reverse-order revert restores original positions cleanly.
         for (let i = removedIndices.length - 1; i >= 0; i--) {
           const idx = removedIndices[i];
-          ops.push({ op: 'remove', path: [...path], index: idx, value: cloneJson(before[idx]) });
+          const elIdKey = elementUniqueIdKeyInList(before[idx], before);
+          ops.push({
+            op: 'remove',
+            path: [...path],
+            index: idx,
+            value: cloneJson(before[idx]),
+            ...(elIdKey ? { idKey: elIdKey } : {}),
+          });
         }
         return ops;
       }

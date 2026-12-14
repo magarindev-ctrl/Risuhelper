@@ -557,6 +557,57 @@ function resolveChatBound(adapter, hint, toolContext, verb) {
   return adapter._resolveTargetChat(hint, eff, verb);
 }
 
+function resolveBoundModuleForRead(adapter, modules, args, toolContext) {
+  const list = Array.isArray(modules) ? modules : [];
+  const rawIdx = optionalInt(args?.moduleIndex);
+  const hasExplicitIdx = rawIdx !== undefined;
+  const rb = toolContext?.requestBinding || null;
+  const matchesFocused = Boolean(
+    rb &&
+    (rb.moduleId || rb.pinnedModuleLua) &&
+    (!hasExplicitIdx || (Number.isInteger(rb.moduleIndex) && rawIdx === rb.moduleIndex))
+  );
+  const matchesOpen = Boolean(
+    rb &&
+    (rb.openModuleId || rb.openPinnedModuleLua) &&
+    (!hasExplicitIdx || (Number.isInteger(rb.openModuleIndex) && rawIdx === rb.openModuleIndex))
+  );
+  const pinnedId = matchesFocused && rb.moduleId
+    ? rb.moduleId
+    : (matchesOpen && rb.openModuleId ? rb.openModuleId : null);
+  if (pinnedId) {
+    const hits = [];
+    for (let i = 0; i < list.length; i++) {
+      if (list[i] && list[i].id === pinnedId) hits.push(i);
+    }
+    if (hits.length !== 1) {
+      return {
+        ok: false,
+        code: 'TARGET_CHANGED',
+        error: hits.length > 1
+          ? `동일한 ID를 가진 모듈이 중복되어 조회를 중단했습니다. (중복 ${hits.length}건)`
+          : '요청 처리 중 대상 모듈이 삭제되었거나 변경되어 조회를 중단했습니다. 다시 요청해 주세요.',
+      };
+    }
+    return { ok: true, modIdx: hits[0], mod: list[hits[0]], originalIndex: hasExplicitIdx ? rawIdx : hits[0] };
+  }
+  const pmlEntry = matchesFocused && rb.pinnedModuleLua
+    ? { pml: rb.pinnedModuleLua, idx: rb.moduleIndex }
+    : (matchesOpen && rb.openPinnedModuleLua ? { pml: rb.openPinnedModuleLua, idx: rb.openModuleIndex } : null);
+  const modIdx = hasExplicitIdx ? rawIdx : (Number.isInteger(pmlEntry?.idx) ? pmlEntry.idx : 0);
+  if (pmlEntry && typeof adapter?.verifyPinnedModuleLuaAt === 'function') {
+    const v = adapter.verifyPinnedModuleLuaAt(list, modIdx, pmlEntry.pml, '조회');
+    if (!v.ok) {
+      return { ok: false, code: 'TARGET_CHANGED', error: v.error };
+    }
+  }
+  const mod = list[modIdx];
+  if (!mod) {
+    return { ok: false, error: `모듈 #${modIdx + 1}을(를) 찾을 수 없습니다. (총 ${list.length}개)` };
+  }
+  return { ok: true, modIdx, mod, originalIndex: hasExplicitIdx ? rawIdx : modIdx };
+}
+
 async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
   const rawKind = String(args.kind || '').trim();
   const kind = READ_ITEM_KIND_ALIASES[rawKind.toLowerCase()] || rawKind;
@@ -776,9 +827,9 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     } else if (scope === 'module') {
       const { modules, permissionDenied } = await adapter.readModules();
       if (permissionDenied) return { ok: false, error: 'DB 읽기 권한이 없습니다.' };
-      const modIdx = optionalInt(args.moduleIndex) ?? 0;
-      const mod = modules[modIdx];
-      if (!mod) return { ok: false, error: `모듈 #${modIdx + 1}을(를) 찾을 수 없습니다.` };
+      const boundMod = resolveBoundModuleForRead(adapter, modules, args, toolContext);
+      if (!boundMod.ok) return boundMod;
+      const { modIdx, mod } = boundMod;
       list = Array.isArray(mod.lorebook) ? mod.lorebook : [];
       ownerLabel = `모듈 "${mod.name}"`;
       unlockKeyOpts = { scope: 'module', moduleIndex: modIdx, loreIndex };
@@ -853,9 +904,9 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     if (scope === 'module') {
       const { modules, permissionDenied } = await adapter.readModules();
       if (permissionDenied) return { ok: false, error: 'DB 읽기 권한이 없습니다.' };
-      const modIdx = optionalInt(args.moduleIndex) ?? 0;
-      const mod = modules[modIdx];
-      if (!mod) return { ok: false, error: `모듈 #${modIdx + 1}을(를) 찾을 수 없습니다.` };
+      const boundMod = resolveBoundModuleForRead(adapter, modules, args, toolContext);
+      if (!boundMod.ok) return boundMod;
+      const { modIdx, mod, originalIndex } = boundMod;
       const lua = extractLuaFromTriggers(mod.trigger);
       const win = buildReadWindowPayload(lua.code, args, 'lua', maxChars, 'code');
       const codeHash = hashTextExact(lua.code);
@@ -873,7 +924,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
         pendingUnlocks.itemPins.push({
           kind: 'lua',
           scope: 'module',
-          originalIndex: modIdx,
+          originalIndex,
           moduleIndex: modIdx,
           moduleId: mod.id || null,
           moduleName: mod.name ?? null,
@@ -931,9 +982,9 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     if (scope === 'module') {
       const { modules, permissionDenied } = await adapter.readModules();
       if (permissionDenied) return { ok: false, error: 'DB 읽기 권한이 없습니다.' };
-      const modIdx = optionalInt(args.moduleIndex) ?? 0;
-      const mod = modules[modIdx];
-      if (!mod) return { ok: false, error: `모듈 #${modIdx + 1}을(를) 찾을 수 없습니다.` };
+      const boundMod = resolveBoundModuleForRead(adapter, modules, args, toolContext);
+      if (!boundMod.ok) return boundMod;
+      const { modIdx, mod } = boundMod;
       list = Array.isArray(mod.regex) ? mod.regex : [];
       unlockKeyOpts = { scope: 'module', moduleIndex: modIdx, regexIndex };
       boundOwnerOpts = { scope: 'module', moduleId: mod.id || null, moduleIndex: modIdx, regexIndex };
@@ -1035,9 +1086,9 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
   if (kind === 'module') {
     const { modules, enabledModules, permissionDenied } = await adapter.readModules();
     if (permissionDenied) return { ok: false, error: 'DB 읽기 권한이 없습니다.' };
-    const modIdx = optionalInt(args.moduleIndex) ?? 0;
-    const mod = modules[modIdx];
-    if (!mod) return { ok: false, error: `모듈 #${modIdx + 1}을(를) 찾을 수 없습니다. (총 ${modules.length}개)` };
+    const boundMod = resolveBoundModuleForRead(adapter, modules, args, toolContext);
+    if (!boundMod.ok) return boundMod;
+    const { modIdx, mod } = boundMod;
     const lua = extractLuaFromTriggers(mod.trigger);
     return {
       ok: true,
@@ -3541,7 +3592,14 @@ function hasExplicitIndexArg(args, ...keys) {
 function inferReadToolBindingScope(toolCalls, requestBinding = null) {
   if (!requestBinding || !Array.isArray(toolCalls) || toolCalls.length === 0) return 'none';
   let needsChar = false;
+  let needsModule = false;
   const hasChatPin = Boolean(requestBinding.chatId || Number.isInteger(requestBinding.chatIndex));
+  const hasModulePin = Boolean(
+    requestBinding.moduleId ||
+    requestBinding.pinnedModuleLua ||
+    requestBinding.openModuleId ||
+    requestBinding.openPinnedModuleLua
+  );
   for (const call of toolCalls) {
     if (!call || typeof call !== 'object') continue;
     const name = String(call.tool || call.name || '');
@@ -3596,7 +3654,17 @@ function inferReadToolBindingScope(toolCalls, requestBinding = null) {
       name === 'audit_workspace' ||
       name === 'inspect_assets' ||
       name === 'search_workspace';
-    if (scopeRes.ok && supportsModuleScope && scope === 'module') continue;
+    if (scopeRes.ok && supportsModuleScope && scope === 'module') {
+      if (hasModulePin) {
+        const expModIdx = optionalInt(args.moduleIndex);
+        const matchesBoundModSlot =
+          expModIdx === undefined ||
+          (Number.isInteger(requestBinding.moduleIndex) && expModIdx === requestBinding.moduleIndex) ||
+          (Number.isInteger(requestBinding.openModuleIndex) && expModIdx === requestBinding.openModuleIndex);
+        if (matchesBoundModSlot) needsModule = true;
+      }
+      continue;
+    }
     if (scopeRes.ok && name === 'search_workspace' && SEARCH_HOST_INDEPENDENT_SCOPES.has(scope)) continue;
     if (name === 'list_items' && (kind === 'character' || kind === 'persona' || kind === 'module' || kind === 'config' || kind === 'extensions')) continue;
     if (name === 'read_item' && (
@@ -3609,7 +3677,20 @@ function inferReadToolBindingScope(toolCalls, requestBinding = null) {
       kind === 'theme' ||
       kind === 'extensions' ||
       kind === 'attachment'
-    )) continue;
+    )) {
+      if (
+        hasModulePin &&
+        (kind === 'module' || kind === 'module_lorebook' || kind === 'module_lua' || kind === 'module_regex')
+      ) {
+        const expModIdx = optionalInt(args.moduleIndex);
+        const matchesBoundModSlot =
+          expModIdx === undefined ||
+          (Number.isInteger(requestBinding.moduleIndex) && expModIdx === requestBinding.moduleIndex) ||
+          (Number.isInteger(requestBinding.openModuleIndex) && expModIdx === requestBinding.openModuleIndex);
+        if (matchesBoundModSlot) needsModule = true;
+      }
+      continue;
+    }
 
     const isChatTool =
       name === 'read_chat' ||
@@ -3639,7 +3720,7 @@ function inferReadToolBindingScope(toolCalls, requestBinding = null) {
 
     if (!explicitChar) needsChar = true;
   }
-  return needsChar ? 'character' : 'none';
+  return needsChar ? 'character' : (needsModule ? 'module' : 'none');
 }
 
 export {

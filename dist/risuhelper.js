@@ -6535,6 +6535,49 @@ function uniqueIdKey(...lists) {
   return null;
 }
 
+function elementUniqueIdSegment(beforeEl, afterEl, before, after) {
+  if (!isPlainObject(beforeEl) || !isPlainObject(afterEl)) return null;
+  for (const key of ID_KEYS) {
+    const bv = beforeEl[key];
+    const av = afterEl[key];
+    if (typeof bv !== 'string' || !bv || bv !== av) continue;
+    let bCount = 0;
+    for (const el of before) {
+      if (isPlainObject(el) && el[key] === bv) {
+        bCount++;
+        if (bCount > 1) break;
+      }
+    }
+    if (bCount !== 1) continue;
+    let aCount = 0;
+    for (const el of after) {
+      if (isPlainObject(el) && el[key] === av) {
+        aCount++;
+        if (aCount > 1) break;
+      }
+    }
+    if (aCount === 1) return { k: key, v: bv };
+  }
+  return null;
+}
+
+function elementUniqueIdKeyInList(el, list) {
+  if (!isPlainObject(el)) return null;
+  for (const key of ID_KEYS) {
+    const val = el[key];
+    if (typeof val !== 'string' || !val) continue;
+    let count = 0;
+    for (const item of list) {
+      if (isPlainObject(item) && item[key] === val) {
+        count++;
+        if (count > 1) break;
+      }
+    }
+    if (count === 1) return key;
+  }
+  return null;
+}
+
 function anchorOf(element) {
   if (!isPlainObject(element)) return null;
   const anchor = {};
@@ -6635,7 +6678,9 @@ function diffValues(before, after, path = [], ops = [], opts = null) {
     } else if (after.length >= before.length) {
       const anchorBefore = opts?.anchorFrom === 'before';
       for (let i = 0; i < before.length; i++) {
-        diffValues(before[i], after[i], [...path, indexSegment(i, anchorBefore ? before[i] : after[i])], ops, opts);
+        const idSeg = elementUniqueIdSegment(before[i], after[i], before, after);
+        const seg = idSeg || indexSegment(i, anchorBefore ? before[i] : after[i]);
+        diffValues(before[i], after[i], [...path, seg], ops, opts);
       }
       for (let i = before.length; i < after.length; i++) {
         ops.push({ op: 'insert', path: [...path], index: i, value: cloneJson(after[i]) });
@@ -6647,7 +6692,14 @@ function diffValues(before, after, path = [], ops = [], opts = null) {
         // Emit in descending order so reverse-order revert restores original positions cleanly.
         for (let i = removedIndices.length - 1; i >= 0; i--) {
           const idx = removedIndices[i];
-          ops.push({ op: 'remove', path: [...path], index: idx, value: cloneJson(before[idx]) });
+          const elIdKey = elementUniqueIdKeyInList(before[idx], before);
+          ops.push({
+            op: 'remove',
+            path: [...path],
+            index: idx,
+            value: cloneJson(before[idx]),
+            ...(elIdKey ? { idKey: elIdKey } : {}),
+          });
         }
         return ops;
       }
@@ -11140,11 +11192,18 @@ async function planUpdateMemory(adapter, proposal, binding = null) {
   let before;
   let after;
   let notice = '';
+  let memOp = 'edit';
+  let targetSummaryIndex = null;
+  let pinnedMemory = null;
 
   if (memoryType === 'supa') {
     if (typeof proposal.text !== 'string') {
       return { ok: false, error: 'supa 메모리 수정에는 text 문자열이 필요합니다.' };
     }
+    if (binding?.pinnedMemory) {
+      adapter.verifyMemoryPin(chat, binding.pinnedMemory, '적용');
+    }
+    pinnedMemory = binding?.pinnedMemory || adapter.buildMemoryPin(chat, 'supa');
     before = String(chat.supaMemoryData ?? '');
     after = proposal.text;
     nextChat.supaMemoryData = proposal.text;
@@ -11157,6 +11216,7 @@ async function planUpdateMemory(adapter, proposal, binding = null) {
     if (!Array.isArray(nextChat.hypaV3Data.summaries)) nextChat.hypaV3Data.summaries = [];
     const summaries = nextChat.hypaV3Data.summaries;
     const op = String(proposal.operation || (Number.isInteger(proposal.summaryIndex) ? 'edit' : 'add')).trim();
+    memOp = op;
 
     if (op === 'add') {
       if (typeof proposal.text !== 'string' || !proposal.text.trim()) {
@@ -11177,6 +11237,11 @@ async function planUpdateMemory(adapter, proposal, binding = null) {
       if (!Number.isInteger(idx) || idx < 0 || idx >= summaries.length) {
         return { ok: false, error: `HypaV3 요약 #${Number.isInteger(idx) ? idx + 1 : '?'}을(를) 찾을 수 없습니다(총 ${summaries.length}개).` };
       }
+      targetSummaryIndex = idx;
+      if (binding?.pinnedMemory) {
+        adapter.verifyMemoryPin(chat, binding.pinnedMemory, '적용');
+      }
+      pinnedMemory = binding?.pinnedMemory || adapter.buildMemoryPin(chat, 'hypaV3', idx);
       const cur = summaries[idx];
       before = JSON.stringify(cur, null, 2);
       if (op === 'remove') {
@@ -11205,6 +11270,11 @@ async function planUpdateMemory(adapter, proposal, binding = null) {
     if (typeof proposal.text !== 'string') {
       return { ok: false, error: 'HypaV2 청크 수정에는 text 문자열이 필요합니다.' };
     }
+    targetSummaryIndex = idx;
+    if (binding?.pinnedMemory) {
+      adapter.verifyMemoryPin(chat, binding.pinnedMemory, '적용');
+    }
+    pinnedMemory = binding?.pinnedMemory || adapter.buildMemoryPin(chat, 'hypaV2', idx);
     before = String(chunks[idx]?.text ?? '');
     chunks[idx].text = proposal.text;
     after = `${proposal.text}\n\n${notice}`;
@@ -11213,6 +11283,10 @@ async function planUpdateMemory(adapter, proposal, binding = null) {
 
   return {
     ok: true,
+    memoryType,
+    op: memOp,
+    summaryIndex: targetSummaryIndex,
+    pinnedMemory,
     char,
     charIndex,
     chat,
@@ -11229,6 +11303,7 @@ async function planUpdateMemory(adapter, proposal, binding = null) {
       chatIndex,
       ...adapter.getChatBindingIdentity(chat, chatIndex, char),
       ...adapter.getCharIdentity(char),
+      ...(pinnedMemory ? { pinnedMemory } : {}),
       ...(crossCharacter ? { targetCharIndex: charIndex, crossCharacter: true } : {}),
       ...(crossChat ? { targetChatIndex: chatIndex, crossChat: true } : {}),
     },
@@ -11432,12 +11507,32 @@ async function planOrganizeChatFolders(adapter, proposal, binding = null) {
   if (!Array.isArray(nextChar.chats)) nextChar.chats = [];
 
   const findFolder = () => {
+    if (binding?.pinnedFolderId) {
+      const hits = nextChar.chatFolders.filter(f => f && f.id === binding.pinnedFolderId);
+      if (hits.length !== 1) {
+        throw adapter.targetChangedError(
+          hits.length > 1
+            ? '동일한 ID를 가진 채팅 폴더가 중복되어 중단했습니다.'
+            : '미리보기에서 지정한 대상 채팅 폴더가 삭제되었거나 변경되어 중단했습니다. 다시 요청해 주세요.'
+        );
+      }
+      return hits[0];
+    }
     if (typeof proposal.folderId === 'string' && proposal.folderId.trim()) {
-      return nextChar.chatFolders.find(f => f && f.id === proposal.folderId.trim()) || null;
+      const fid = proposal.folderId.trim();
+      const hits = nextChar.chatFolders.filter(f => f && f.id === fid);
+      if (hits.length > 1) {
+        throw adapter.targetChangedError('동일한 ID를 가진 채팅 폴더가 중복되어 중단했습니다.');
+      }
+      return hits[0] || null;
     }
     if (typeof proposal.folderName === 'string' && proposal.folderName.trim()) {
       const targetName = proposal.folderName.trim();
-      return nextChar.chatFolders.find(f => f && f.name === targetName) || null;
+      const hits = nextChar.chatFolders.filter(f => f && f.name === targetName);
+      if (hits.length > 1) {
+        throw adapter.targetChangedError(`같은 이름("${targetName}")의 채팅 폴더가 여러 개 존재해 folderId를 지정해 주세요.`);
+      }
+      return hits[0] || null;
     }
     return null;
   };
@@ -11447,10 +11542,12 @@ async function planOrganizeChatFolders(adapter, proposal, binding = null) {
   const pinMap = new Map(
     (Array.isArray(binding?.movedChatPins) ? binding.movedChatPins : []).map(p => [p.chatIndex, p])
   );
-  const captureOrVerifyMovedChat = async (idx) => {
+  const verifiedPinIndices = new Set();
+  const captureOrVerifyMovedChat = async (idx, preHydrated = null) => {
     const rawChat = char.chats[idx];
     const existingPin = pinMap.get(idx) || null;
     if (existingPin) {
+      verifiedPinIndices.add(idx);
       if (!rawChat) {
         throw adapter.targetChangedError(`이동할 채팅 #${idx + 1}을(를) 찾을 수 없어 적용을 중단했습니다.`);
       }
@@ -11463,7 +11560,7 @@ async function planOrganizeChatFolders(adapter, proposal, binding = null) {
           throw adapter.targetChangedError(`동일한 ID를 가진 채팅이 중복되어 폴더 이동을 중단했습니다.`);
         }
       } else if (rawChat._placeholder) {
-        const hydrated = await adapter._readChatAt(charIndex, idx, char, { strict: true });
+        const hydrated = preHydrated || await adapter._readChatAt(charIndex, idx, char, { strict: true });
         if (!hydrated) {
           throw adapter.targetChangedError(`미리보기 이후 채팅 #${idx + 1}을(를) 확인할 수 없어 폴더 이동을 중단했습니다.`);
         }
@@ -11479,13 +11576,13 @@ async function planOrganizeChatFolders(adapter, proposal, binding = null) {
       if (rawChat.id) {
         pin = { chatIndex: idx, chatId: rawChat.id, isPlaceholder: true };
       } else {
-        let hydrated = null;
-        try {
-          hydrated = await adapter._readChatAt(charIndex, idx, char);
-        } catch {}
+        const hydrated = preHydrated || await adapter._readChatAt(charIndex, idx, char, { strict: true });
+        if (!hydrated) {
+          throw adapter.targetChangedError(`지연 로드된 채팅 #${idx + 1}의 내용을 확인할 수 없어 중단했습니다.`);
+        }
         pin = {
           chatIndex: idx,
-          ...adapter.getChatBindingIdentity(hydrated || rawChat, idx, char),
+          ...adapter.getChatBindingIdentity(hydrated, idx, char),
           isPlaceholder: true,
         };
       }
@@ -11509,11 +11606,13 @@ async function planOrganizeChatFolders(adapter, proposal, binding = null) {
   };
 
   let label;
+  let pinnedFolderId = null;
   if (op === 'create_folder') {
     const name = String(proposal.folderName || proposal.newName || '').trim();
     if (!name) return { ok: false, error: 'create_folder에는 folderName이 필요합니다.' };
     const existing = nextChar.chatFolders.find(f => f && f.name === name);
     const folder = existing || { id: makeUuid(), name, folded: Boolean(proposal.folded) };
+    if (existing) pinnedFolderId = existing.id;
     if (!existing) nextChar.chatFolders.push(folder);
     if (Array.isArray(proposal.chatIndices)) {
       for (const idx of proposal.chatIndices) {
@@ -11527,6 +11626,7 @@ async function planOrganizeChatFolders(adapter, proposal, binding = null) {
   } else if (op === 'rename_folder') {
     const folder = findFolder();
     if (!folder) return { ok: false, error: '이름을 바꿀 채팅 폴더를 찾을 수 없습니다.' };
+    pinnedFolderId = folder.id;
     const newName = String(proposal.newName || '').trim();
     if (!newName) return { ok: false, error: 'rename_folder에는 newName이 필요합니다.' };
     const oldName = folder.name;
@@ -11535,27 +11635,41 @@ async function planOrganizeChatFolders(adapter, proposal, binding = null) {
   } else if (op === 'delete_folder') {
     const folder = findFolder();
     if (!folder) return { ok: false, error: '삭제할 채팅 폴더를 찾을 수 없습니다.' };
+    pinnedFolderId = folder.id;
     nextChar.chatFolders = nextChar.chatFolders.filter(f => f.id !== folder.id);
-    // Anti-orphan rule: move all chats inside the deleted folder back to root (including lazy placeholders)
+    // Anti-orphan rule: move all chats inside the deleted folder back to root (including lazy placeholders).
+    // Never swallow `_readChatAt` errors on placeholders so deleted folders cannot leave orphan `folderId`s (M2).
     for (let idx = 0; idx < nextChar.chats.length; idx++) {
       const c = nextChar.chats[idx];
       if (!c) continue;
       if (c._placeholder) {
-        try {
-          const hydrated = await adapter._readChatAt(charIndex, idx, char);
-          if (hydrated && hydrated.folderId === folder.id) {
-            const pin = await captureOrVerifyMovedChat(idx);
-            placeholderUpdates.push({ chatIndex: idx, folderId: null, pin });
-          }
-        } catch {}
+        const hydrated = await adapter._readChatAt(charIndex, idx, char, { strict: true });
+        if (!hydrated) {
+          throw adapter.targetChangedError(`폴더 삭제 전 지연 로드된 채팅 #${idx + 1}의 소속 폴더를 확인할 수 없어 중단했습니다.`);
+        }
+        if (c.id && hydrated.id !== c.id) {
+          throw adapter.targetChangedError(`폴더 삭제 전 채팅 #${idx + 1}이(가) 다른 채팅으로 교체되어 중단했습니다.`);
+        }
+        if (hydrated.folderId === folder.id) {
+          const pin = await captureOrVerifyMovedChat(idx, hydrated);
+          placeholderUpdates.push({ chatIndex: idx, folderId: null, pin });
+        }
       } else if (c.folderId === folder.id) {
+        await captureOrVerifyMovedChat(idx);
         c.folderId = null;
+      }
+    }
+    // Re-verify any pinned chats from preview even if their slot changed or no longer matched `folder.id` (M2).
+    for (const [pinIdx] of pinMap) {
+      if (!verifiedPinIndices.has(pinIdx)) {
+        await captureOrVerifyMovedChat(pinIdx);
       }
     }
     label = `${crossPrefix}채팅 폴더 삭제 (내부 채팅 루트 이동): ${folder.name}`;
   } else if (op === 'toggle_fold') {
     const folder = findFolder();
     if (!folder) return { ok: false, error: '접기/펼치기할 채팅 폴더를 찾을 수 없습니다.' };
+    pinnedFolderId = folder.id;
     folder.folded = proposal.folded !== undefined ? Boolean(proposal.folded) : !Boolean(folder.folded);
     label = `${crossPrefix}채팅 폴더 ${folder.folded ? '접기' : '펼치기'}: ${folder.name}`;
   } else if (op === 'move_chats') {
@@ -11566,7 +11680,9 @@ async function planOrganizeChatFolders(adapter, proposal, binding = null) {
     let folderLabel = '루트(폴더 해제)';
     if (proposal.moveToRoot !== true) {
       let folder = findFolder();
-      if (!folder && typeof proposal.folderName === 'string' && proposal.folderName.trim()) {
+      if (folder) {
+        pinnedFolderId = folder.id;
+      } else if (typeof proposal.folderName === 'string' && proposal.folderName.trim()) {
         folder = { id: makeUuid(), name: proposal.folderName.trim(), folded: false };
         nextChar.chatFolders.push(folder);
       }
@@ -11595,6 +11711,8 @@ async function planOrganizeChatFolders(adapter, proposal, binding = null) {
 
   return {
     ok: true,
+    op,
+    pinnedFolderId,
     char,
     charIndex,
     crossCharacter,
@@ -11608,6 +11726,7 @@ async function planOrganizeChatFolders(adapter, proposal, binding = null) {
       charIndex,
       ...adapter.getCharIdentity(char),
       ...(crossCharacter ? { targetCharIndex: charIndex, crossCharacter: true } : {}),
+      ...(pinnedFolderId ? { pinnedFolderId } : {}),
       ...(movedChatPins.length > 0 ? { movedChatPins } : {}),
     },
   };
@@ -12885,7 +13004,7 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
                 return nextLive;
               }
             : null,
-          buildPostMessagePin: plan.op === 'edit' && msgPin && !msgPin.messageId
+          buildPostMessagePin: plan.op === 'edit' && msgPin
             ? (savedChat) => adapter.buildMessagePin(savedChat, plan.msgIdx)
             : null,
         }
@@ -12896,6 +13015,7 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
     case 'update_memory': {
       const plan = await planUpdateMemory(adapter, proposal, binding);
       if (!plan.ok) throw new Error(plan.error);
+      const memPin = plan.pinnedMemory;
       const undoId = await adapter._commitChat(
         plan.chat,
         plan.charIndex,
@@ -12907,6 +13027,18 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
           crossCharacter: plan.crossCharacter,
           crossChat: plan.crossChat,
           expectedChatBinding: plan.hostBinding,
+          verifyLive: memPin ? (liveChat) => adapter.verifyMemoryPin(liveChat, memPin, '저장') : null,
+          rebaseLive: plan.memoryType === 'hypaV3' && plan.op === 'remove' && memPin
+            ? (liveChat) => {
+                adapter.verifyMemoryPin(liveChat, memPin, '삭제');
+                const nextLive = clone(liveChat);
+                nextLive.hypaV3Data.summaries.splice(plan.summaryIndex, 1);
+                return nextLive;
+              }
+            : null,
+          buildPostMemoryPin: memPin && plan.op !== 'remove'
+            ? (savedChat) => adapter.buildMemoryPin(savedChat, plan.memoryType, plan.summaryIndex)
+            : null,
         }
       );
       return { ok: true, message: `${plan.label} 완료`, undoId };
@@ -12942,6 +13074,40 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
       const plan = await planOrganizeChatFolders(adapter, proposal, binding);
       if (!plan.ok) throw new Error(plan.error);
       const movedPins = Array.isArray(plan.movedChatPins) ? plan.movedChatPins : [];
+      const pinnedFolderId = plan.pinnedFolderId || null;
+      const plannedPlaceholderIndices = new Set((plan.placeholderUpdates || []).map(u => u.chatIndex));
+      const verifyFolderAndPins = (liveChar) => {
+        if (pinnedFolderId) {
+          const liveFolders = Array.isArray(liveChar?.chatFolders) ? liveChar.chatFolders : [];
+          const folderHits = liveFolders.filter(f => f && f.id === pinnedFolderId).length;
+          if (folderHits !== 1) {
+            throw adapter.targetChangedError(
+              folderHits > 1
+                ? '저장 직전 동일한 ID를 가진 채팅 폴더가 중복되어 중단했습니다.'
+                : '저장 직전 지정한 대상 채팅 폴더가 삭제되었거나 변경되어 중단했습니다. 다시 시도해 주세요.'
+            );
+          }
+        }
+        if (movedPins.length > 0) {
+          const liveChats = Array.isArray(liveChar?.chats) ? liveChar.chats : [];
+          for (const pin of movedPins) {
+            const lc = liveChats[pin.chatIndex];
+            if (!lc) {
+              throw adapter.targetChangedError(`저장 직전 이동할 채팅 #${pin.chatIndex + 1}이(가) 사라져 중단했습니다.`);
+            }
+            if (pin.chatId) {
+              if (lc.id !== pin.chatId) {
+                throw adapter.targetChangedError(`저장 직전 채팅 #${pin.chatIndex + 1}의 순서가 변경되어 폴더 이동을 중단했습니다.`);
+              }
+              if (liveChats.filter(c => c && c.id === pin.chatId).length !== 1) {
+                throw adapter.targetChangedError('저장 직전 동일한 ID의 채팅이 중복되어 폴더 이동을 중단했습니다.');
+              }
+            } else if (!lc._placeholder) {
+              adapter._verifyPinnedChatIdentity(lc, pin.chatIndex, liveChar, pin, '저장', { allowAppendedMessages: true });
+            }
+          }
+        }
+      };
       let undoId = await adapter._commitCharacterAt(
         plan.char,
         plan.charIndex,
@@ -12949,52 +13115,79 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
         plan.label,
         {
           crossCharacter: plan.crossCharacter,
-          verifyLive: movedPins.length > 0
+          verifyLive: (movedPins.length > 0 || pinnedFolderId) ? verifyFolderAndPins : null,
+          rebaseLive: plan.op === 'delete_folder' && pinnedFolderId
             ? (liveChar) => {
-                const liveChats = Array.isArray(liveChar?.chats) ? liveChar.chats : [];
-                for (const pin of movedPins) {
-                  const lc = liveChats[pin.chatIndex];
-                  if (!lc) {
-                    throw adapter.targetChangedError(`저장 직전 이동할 채팅 #${pin.chatIndex + 1}이(가) 사라져 중단했습니다.`);
-                  }
-                  if (pin.chatId) {
-                    if (lc.id !== pin.chatId) {
-                      throw adapter.targetChangedError(`저장 직전 채팅 #${pin.chatIndex + 1}의 순서가 변경되어 폴더 이동을 중단했습니다.`);
+                verifyFolderAndPins(liveChar);
+                const nextLive = clone(liveChar);
+                if (!Array.isArray(nextLive.chatFolders)) nextLive.chatFolders = [];
+                if (!Array.isArray(nextLive.chats)) nextLive.chats = [];
+                nextLive.chatFolders = nextLive.chatFolders.filter(f => f && f.id !== pinnedFolderId);
+                for (let idx = 0; idx < nextLive.chats.length; idx++) {
+                  const lc = nextLive.chats[idx];
+                  if (!lc) continue;
+                  if (lc._placeholder) {
+                    if (lc.folderId === pinnedFolderId && !plannedPlaceholderIndices.has(idx)) {
+                      throw adapter.targetChangedError(`저장 직전 지연 로드된 채팅 #${idx + 1}이(가) 삭제 대상 폴더에 새로 배치되어 중단했습니다. 다시 시도해 주세요.`);
                     }
-                    if (liveChats.filter(c => c && c.id === pin.chatId).length !== 1) {
-                      throw adapter.targetChangedError('저장 직전 동일한 ID의 채팅이 중복되어 폴더 이동을 중단했습니다.');
-                    }
-                  } else if (!lc._placeholder) {
-                    adapter._verifyPinnedChatIdentity(lc, pin.chatIndex, liveChar, pin, '저장', { allowAppendedMessages: true });
+                  } else if (lc.folderId === pinnedFolderId) {
+                    lc.folderId = null;
                   }
                 }
+                return nextLive;
               }
             : null,
         }
       );
-      for (const upd of plan.placeholderUpdates || []) {
-        const realChat = await adapter._readChatAt(plan.charIndex, upd.chatIndex, plan.char, { strict: true });
-        if (!realChat) throw adapter.targetChangedError(`이동할 채팅 #${upd.chatIndex + 1}을(를) 확인할 수 없어 중단했습니다.`);
-        if (upd.pin) {
-          adapter._verifyPinnedChatIdentity(realChat, upd.chatIndex, plan.char, upd.pin, '적용', { allowAppendedMessages: true });
-        }
-        const nextChat = clone(realChat);
-        nextChat.folderId = upd.folderId;
-        const chatUndoId = await adapter._commitChat(
-          realChat,
-          plan.charIndex,
-          upd.chatIndex,
-          nextChat,
-          plan.label,
-          {
-            char: plan.char,
-            crossCharacter: plan.crossCharacter,
-            crossChat: true,
-            expectedChatBinding: upd.pin || null,
-            appendTo: undoId,
+      try {
+        for (const upd of plan.placeholderUpdates || []) {
+          const realChat = await adapter._readChatAt(plan.charIndex, upd.chatIndex, plan.char, { strict: true });
+          if (!realChat) throw adapter.targetChangedError(`이동할 채팅 #${upd.chatIndex + 1}을(를) 확인할 수 없어 중단했습니다.`);
+          if (upd.pin) {
+            adapter._verifyPinnedChatIdentity(realChat, upd.chatIndex, plan.char, upd.pin, '적용', { allowAppendedMessages: true });
           }
-        );
-        if (!undoId && chatUndoId) undoId = chatUndoId;
+          const nextChat = clone(realChat);
+          nextChat.folderId = upd.folderId;
+          const chatUndoId = await adapter._commitChat(
+            realChat,
+            plan.charIndex,
+            upd.chatIndex,
+            nextChat,
+            plan.label,
+            {
+              char: plan.char,
+              crossCharacter: plan.crossCharacter,
+              crossChat: true,
+              expectedChatBinding: upd.pin || null,
+              appendTo: undoId,
+            }
+          );
+          if (!undoId && chatUndoId) undoId = chatUndoId;
+        }
+      } catch (err) {
+        if (undoId) {
+          try {
+            const rb = await adapter.undo(undoId);
+            if (rb?.ok && (!rb.conflicts || rb.conflicts.length === 0)) {
+              throw err;
+            }
+            const partialErr = new Error(
+              `${err?.message || '채팅 폴더 저장 실패'} (선행 변경이 먼저 적용되었으나 자동 롤백에 충돌이 발생했습니다. Undo ID: ${undoId})`
+            );
+            partialErr.undoId = undoId;
+            partialErr.partialApplied = true;
+            throw partialErr;
+          } catch (rbErr) {
+            if (rbErr === err || rbErr?.partialApplied) throw rbErr;
+            const partialErr = new Error(
+              `${err?.message || '채팅 폴더 저장 실패'} (선행 변경 자동 롤백 실패: ${rbErr?.message || rbErr}. Undo ID: ${undoId})`
+            );
+            partialErr.undoId = undoId;
+            partialErr.partialApplied = true;
+            throw partialErr;
+          }
+        }
+        throw err;
       }
       return { ok: true, message: `${plan.label} 완료`, undoId };
     }
@@ -13858,26 +14051,35 @@ function buildMessagePin(chat, msgIdx) {
   const messages = Array.isArray(chat?.message) ? chat.message : [];
   const msg = Number.isInteger(msgIdx) && msgIdx >= 0 ? messages[msgIdx] : null;
   if (!msg) return null;
+  const role = String(msg.role ?? '');
+  const dataHash = hashTextExact(String(msg.data ?? ''));
+  const time = msg.time !== undefined && msg.time !== null ? msg.time : null;
   if (msg.chatId) {
     const idHits = messages.filter(m => m && m.chatId === msg.chatId).length;
     return {
       messageIndex: msgIdx,
       messageId: msg.chatId,
+      role,
+      dataHash,
+      time,
       exactUniqueAtCapture: idHits === 1,
       messageCount: messages.length,
     };
   }
-  const role = String(msg.role ?? '');
-  const dataHash = hashTextExact(String(msg.data ?? ''));
-  const sameCount = messages.filter(
+  const sameRoleData = messages.filter(
     m => m && !m.chatId && String(m.role ?? '') === role && hashTextExact(String(m.data ?? '')) === dataHash
-  ).length;
+  );
+  const timeUniqueAtCapture = time !== null
+    ? sameRoleData.filter(m => m.time === time).length === 1
+    : false;
   return {
     messageIndex: msgIdx,
     messageId: null,
     role,
     dataHash,
-    exactUniqueAtCapture: sameCount === 1,
+    time,
+    exactUniqueAtCapture: sameRoleData.length === 1,
+    timeUniqueAtCapture,
     messageCount: messages.length,
   };
 }
@@ -13890,26 +14092,44 @@ function verifyMessagePin(chat, msgIdx, pin, actionVerb = '적용', { forUndo = 
   if (!msg) {
     throw targetChangedError(`대상 채팅 메시지 #${Number(checkIdx) + 1}을(를) 찾을 수 없어 ${actionVerb}을(를) 중단했습니다.`);
   }
+  const liveRole = String(msg.role ?? '');
+  const liveHash = hashTextExact(String(msg.data ?? ''));
   if (pin.messageId) {
     if (pin.exactUniqueAtCapture === false) {
       throw targetChangedError(`동일한 ID를 가진 채팅 메시지가 중복되어 있어 ${actionVerb}을(를) 중단했습니다.`);
     }
-    if (msg.chatId !== pin.messageId) {
+    const idIndices = [];
+    for (let i = 0; i < messages.length; i++) {
+      if (messages[i] && messages[i].chatId === pin.messageId) idIndices.push(i);
+    }
+    if (idIndices.length === 0) {
+      throw targetChangedError(`대상 채팅 메시지가 삭제되었거나 변경되어 ${actionVerb}을(를) 중단했습니다.`);
+    }
+    if (idIndices.length !== 1) {
+      throw targetChangedError(`동일한 ID를 가진 채팅 메시지가 중복되어 ${actionVerb}을(를) 중단했습니다.`);
+    }
+    if (!forUndo && idIndices[0] !== checkIdx) {
       throw targetChangedError(`대상 채팅 메시지가 변경되거나 순서가 바뀌어 ${actionVerb}을(를) 중단했습니다.`);
     }
-    const idHits = messages.filter(m => m && m.chatId === pin.messageId).length;
-    if (idHits !== 1) {
-      throw targetChangedError(`동일한 ID를 가진 채팅 메시지가 중복되어 ${actionVerb}을(를) 중단했습니다.`);
+    const targetById = messages[idIndices[0]];
+    const targetRole = String(targetById.role ?? '');
+    const targetHash = hashTextExact(String(targetById.data ?? ''));
+    if (pin.role !== undefined && targetRole !== String(pin.role ?? '')) {
+      throw targetChangedError(`대상 채팅 메시지의 화자(role)가 변경되어 ${actionVerb}을(를) 중단했습니다.`);
+    }
+    if (pin.dataHash && targetHash !== pin.dataHash) {
+      throw targetChangedError(`대상 채팅 메시지의 내용이 변경되어 ${actionVerb}을(를) 중단했습니다.`);
     }
     return;
   }
   if (msg.chatId) {
     throw targetChangedError(`ID 없는 대상 채팅 메시지가 다른 메시지로 교체되어 ${actionVerb}을(를) 중단했습니다.`);
   }
-  const liveRole = String(msg.role ?? '');
-  const liveHash = hashTextExact(String(msg.data ?? ''));
   if (liveRole !== String(pin.role ?? '') || liveHash !== pin.dataHash) {
     throw targetChangedError(`대상 채팅 메시지의 화자나 내용이 변경되어 ${actionVerb}을(를) 중단했습니다.`);
+  }
+  if (pin.time !== undefined && pin.time !== null && msg.time !== pin.time) {
+    throw targetChangedError(`대상 채팅 메시지의 시각/순서가 변경되어 ${actionVerb}을(를) 중단했습니다.`);
   }
   const sameHits = [];
   for (let i = 0; i < messages.length; i++) {
@@ -13919,22 +14139,148 @@ function verifyMessagePin(chat, msgIdx, pin, actionVerb = '적용', { forUndo = 
     }
   }
   if (forUndo) {
-    if (pin.exactUniqueAtCapture === false) {
-      if (Number.isInteger(pin.messageCount) && messages.length !== pin.messageCount) {
-        throw targetChangedError(`되돌릴 ID 없는 채팅 메시지 목록이 변경되어 중복 위험으로 ${actionVerb}을(를) 중단했습니다.`);
-      }
-      return;
+    if (sameHits.length === 1 && sameHits[0] === checkIdx) return;
+    if (
+      sameHits.length > 1 &&
+      pin.time !== undefined &&
+      pin.time !== null &&
+      pin.timeUniqueAtCapture === true
+    ) {
+      const timeHits = sameHits.filter(i => messages[i]?.time === pin.time);
+      if (timeHits.length === 1 && timeHits[0] === checkIdx) return;
     }
-    if (sameHits.length !== 1 || sameHits[0] !== checkIdx) {
-      throw targetChangedError(`되돌릴 ID 없는 채팅 메시지가 중복되거나 위치가 변경되어 ${actionVerb}을(를) 중단했습니다.`);
-    }
-    return;
+    throw targetChangedError(`되돌릴 ID 없는 채팅 메시지가 중복되거나 위치가 변경되어 안전하게 특정할 수 없어 ${actionVerb}을(를) 중단했습니다.`);
   }
   if (pin.exactUniqueAtCapture === false) {
     throw targetChangedError(`미리보기 시점부터 동일한 ID 없는 채팅 메시지가 여러 개 존재해 안전하게 특정할 수 없어 ${actionVerb}을(를) 중단했습니다.`);
   }
   if (sameHits.length !== 1 || sameHits[0] !== checkIdx) {
     throw targetChangedError(`동일한 ID 없는 채팅 메시지가 중복되거나 위치가 변경되어 ${actionVerb}을(를) 중단했습니다.`);
+  }
+}
+
+function buildMemoryPin(chat, memoryType, summaryIndex = null) {
+  if (!chat || typeof chat !== 'object') return null;
+  if (memoryType === 'supa') {
+    return {
+      memoryType: 'supa',
+      textHash: hashTextExact(String(chat.supaMemoryData ?? '')),
+    };
+  }
+  if (memoryType === 'hypaV3' && Number.isInteger(summaryIndex) && summaryIndex >= 0) {
+    const list = Array.isArray(chat.hypaV3Data?.summaries) ? chat.hypaV3Data.summaries : [];
+    const item = list[summaryIndex];
+    if (!item) return null;
+    const textHash = hashTextExact(String(item.text ?? ''));
+    const chatMemos = Array.isArray(item.chatMemos) ? item.chatMemos.map(String) : [];
+    const memosKey = JSON.stringify(chatMemos);
+    const isImportant = Boolean(item.isImportant);
+    const exactMatches = list.filter(
+      s =>
+        s &&
+        hashTextExact(String(s.text ?? '')) === textHash &&
+        JSON.stringify(Array.isArray(s.chatMemos) ? s.chatMemos.map(String) : []) === memosKey &&
+        Boolean(s.isImportant) === isImportant
+    ).length;
+    return {
+      memoryType: 'hypaV3',
+      summaryIndex,
+      textHash,
+      chatMemos,
+      isImportant,
+      exactUniqueAtCapture: exactMatches === 1,
+      summaryCount: list.length,
+    };
+  }
+  if (memoryType === 'hypaV2' && Number.isInteger(summaryIndex) && summaryIndex >= 0) {
+    const list = Array.isArray(chat.hypaV2Data?.chunks) ? chat.hypaV2Data.chunks : [];
+    const item = list[summaryIndex];
+    if (!item) return null;
+    const textHash = hashTextExact(String(item.text ?? ''));
+    const chunkId = item.id !== undefined && item.id !== null ? item.id : null;
+    const exactMatches = list.filter(
+      c => c && (chunkId !== null ? c.id === chunkId : true) && hashTextExact(String(c.text ?? '')) === textHash
+    ).length;
+    return {
+      memoryType: 'hypaV2',
+      summaryIndex,
+      chunkId,
+      textHash,
+      exactUniqueAtCapture: exactMatches === 1,
+      chunkCount: list.length,
+    };
+  }
+  return null;
+}
+
+function verifyMemoryPin(chat, pin, actionVerb = '적용', { forUndo = false } = {}) {
+  if (!pin || typeof pin !== 'object') return;
+  if (pin.memoryType === 'supa') {
+    const liveHash = hashTextExact(String(chat?.supaMemoryData ?? ''));
+    if (liveHash !== pin.textHash) {
+      throw targetChangedError(`Supa 메모리 원문이 직접 변경되어 ${actionVerb}을(를) 중단했습니다. 변경된 내용을 확인한 뒤 다시 시도해 주세요.`);
+    }
+    return;
+  }
+  if (pin.memoryType === 'hypaV3') {
+    const list = Array.isArray(chat?.hypaV3Data?.summaries) ? chat.hypaV3Data.summaries : [];
+    const idx = pin.summaryIndex;
+    const item = Number.isInteger(idx) && idx >= 0 ? list[idx] : null;
+    if (!item) {
+      throw targetChangedError(`대상 HypaV3 요약 #${Number(idx) + 1}을(를) 찾을 수 없어 ${actionVerb}을(를) 중단했습니다.`);
+    }
+    const memosKey = JSON.stringify(Array.isArray(pin.chatMemos) ? pin.chatMemos.map(String) : []);
+    const liveMemosKey = JSON.stringify(Array.isArray(item.chatMemos) ? item.chatMemos.map(String) : []);
+    const liveHash = hashTextExact(String(item.text ?? ''));
+    const liveImp = Boolean(item.isImportant);
+    if (liveHash !== pin.textHash || liveMemosKey !== memosKey || liveImp !== Boolean(pin.isImportant)) {
+      throw targetChangedError(`대상 HypaV3 요약의 순서나 내용이 변경되어 ${actionVerb}을(를) 중단했습니다.`);
+    }
+    const hits = [];
+    for (let i = 0; i < list.length; i++) {
+      const s = list[i];
+      if (
+        s &&
+        hashTextExact(String(s.text ?? '')) === pin.textHash &&
+        JSON.stringify(Array.isArray(s.chatMemos) ? s.chatMemos.map(String) : []) === memosKey &&
+        Boolean(s.isImportant) === Boolean(pin.isImportant)
+      ) {
+        hits.push(i);
+      }
+    }
+    if (!forUndo && pin.exactUniqueAtCapture === false) {
+      throw targetChangedError(`미리보기 시점부터 동일한 HypaV3 요약이 여러 개 존재해 안전하게 특정할 수 없어 ${actionVerb}을(를) 중단했습니다.`);
+    }
+    if (hits.length !== 1 || hits[0] !== idx) {
+      throw targetChangedError(`대상 HypaV3 요약이 중복되거나 위치가 변경되어 ${actionVerb}을(를) 중단했습니다.`);
+    }
+    return;
+  }
+  if (pin.memoryType === 'hypaV2') {
+    const list = Array.isArray(chat?.hypaV2Data?.chunks) ? chat.hypaV2Data.chunks : [];
+    const idx = pin.summaryIndex;
+    const item = Number.isInteger(idx) && idx >= 0 ? list[idx] : null;
+    if (!item) {
+      throw targetChangedError(`대상 HypaV2 청크 #${Number(idx) + 1}을(를) 찾을 수 없어 ${actionVerb}을(를) 중단했습니다.`);
+    }
+    const liveHash = hashTextExact(String(item.text ?? ''));
+    const liveId = item.id !== undefined && item.id !== null ? item.id : null;
+    if ((pin.chunkId !== null && liveId !== pin.chunkId) || liveHash !== pin.textHash) {
+      throw targetChangedError(`대상 HypaV2 청크의 순서나 내용이 변경되어 ${actionVerb}을(를) 중단했습니다.`);
+    }
+    const hits = [];
+    for (let i = 0; i < list.length; i++) {
+      const c = list[i];
+      if (c && (pin.chunkId !== null ? c.id === pin.chunkId : true) && hashTextExact(String(c.text ?? '')) === pin.textHash) {
+        hits.push(i);
+      }
+    }
+    if (!forUndo && pin.exactUniqueAtCapture === false) {
+      throw targetChangedError(`미리보기 시점부터 동일한 HypaV2 청크가 여러 개 존재해 안전하게 특정할 수 없어 ${actionVerb}을(를) 중단했습니다.`);
+    }
+    if (hits.length !== 1 || hits[0] !== idx) {
+      throw targetChangedError(`대상 HypaV2 청크가 중복되거나 위치가 변경되어 ${actionVerb}을(를) 중단했습니다.`);
+    }
   }
 }
 
@@ -15622,6 +15968,18 @@ class HostAdapter {
     return verifyMessagePin(chat, msgIdx, pin, actionVerb, opts);
   }
 
+  buildMemoryPin(chat, memoryType, summaryIndex = null) {
+    return buildMemoryPin(chat, memoryType, summaryIndex);
+  }
+
+  verifyMemoryPin(chat, pin, actionVerb = '적용', opts = {}) {
+    return verifyMemoryPin(chat, pin, actionVerb, opts);
+  }
+
+  verifyPinnedModuleLuaAt(modules, modIdx, pml, actionVerb = '적용') {
+    return verifyPinnedModuleLuaAt(modules, modIdx, pml, actionVerb);
+  }
+
   targetChangedError(message) {
     return targetChangedError(message);
   }
@@ -16502,16 +16860,19 @@ class HostAdapter {
       return { ok: true };
     }
     if (scope === 'module') {
-      if (!binding.moduleId && !binding.pinnedModuleLua && !binding.openPinnedModuleLua) return { ok: true };
+      const pinnedId = binding.moduleId || binding.openModuleId || null;
+      if (!pinnedId && !binding.pinnedModuleLua && !binding.openPinnedModuleLua) return { ok: true };
       const { modules, permissionDenied } = await this.readModules();
       if (permissionDenied) return { ok: true };
-      if (binding.moduleId) {
-        const exists = Array.isArray(modules) && modules.some(m => m && m.id === binding.moduleId);
-        if (!exists) {
+      if (pinnedId) {
+        const hits = Array.isArray(modules) ? modules.filter(m => m && m.id === pinnedId).length : 0;
+        if (hits !== 1) {
           return {
             ok: false,
             code: 'TARGET_CHANGED',
-            error: `대상 모듈이 변경되거나 삭제되어 ${actionVerb}을(를) 중단했습니다. 다시 요청해 주세요.`,
+            error: hits > 1
+              ? `동일한 ID를 가진 모듈이 중복되어 ${actionVerb}을(를) 중단했습니다. (중복 ${hits}건)`
+              : `대상 모듈이 변경되거나 삭제되어 ${actionVerb}을(를) 중단했습니다. 다시 요청해 주세요.`,
           };
         }
         return { ok: true };
@@ -16899,13 +17260,16 @@ class HostAdapter {
       !binding?.chatId &&
       !binding?.chatFingerprint &&
       chats[chatIndex] &&
-      !chats[chatIndex]._placeholder &&
       !isColdStoredChat(chats[chatIndex])
     ) {
       const slotEntry = chats[chatIndex];
       if (slotEntry.id) {
         if (chat.id !== slotEntry.id) {
           throw targetChangedError(`채팅 조회 중 대상 채팅이 변경되어 ${actionVerb}을(를) 중단했습니다. 다시 시도해 주세요.`);
+        }
+      } else if (slotEntry._placeholder) {
+        if (chat.id || (slotEntry.name && chat.name !== slotEntry.name)) {
+          throw targetChangedError(`채팅 조회 중 ID 없는 대상 채팅이 변경되어 ${actionVerb}을(를) 중단했습니다. 다시 시도해 주세요.`);
         }
       } else if (chat.id || !matchesChatFingerprint(chat, buildChatFingerprint(slotEntry, chatIndex), chatIndex)) {
         throw targetChangedError(`채팅 조회 중 ID 없는 대상 채팅이 변경되어 ${actionVerb}을(를) 중단했습니다. 다시 시도해 주세요.`);
@@ -18185,36 +18549,41 @@ class HostAdapter {
         }
       }
     }
-    let charToWrite = nextChar;
-    if (liveChar) {
+    const applyRebaseOnLive = (targetLive) => {
       if (typeof opts.verifyLive === 'function') {
-        opts.verifyLive(liveChar);
+        opts.verifyLive(targetLive);
       }
       if (typeof opts.rebaseLive === 'function') {
-        charToWrite = opts.rebaseLive(liveChar);
-        ops = diffValues(liveChar, charToWrite);
-        if (ops.length === 0) return null;
-      } else if (ops.length > 0) {
+        const nextRebased = opts.rebaseLive(targetLive);
+        return { value: nextRebased, ops: diffValues(targetLive, nextRebased) };
+      }
+      if (ops.length > 0) {
         const forwardOps = diffValues(char, nextChar, [], [], { anchorFrom: 'before' });
-        const rebased = applyOps(liveChar, forwardOps);
+        const rebased = applyOps(targetLive, forwardOps);
         if (!rebased.ok) {
           throw targetChangedError('저장 직전 대상 캐릭터 내용이 동시에 변경되어 저장을 중단했습니다. 변경된 내용을 확인한 뒤 다시 시도해 주세요.');
         }
-        charToWrite = rebased.value;
+        return { value: rebased.value, ops: diffValues(targetLive, rebased.value) };
       }
-    }
-    if (ops.length === 0) return null;
-    if (
+      return { value: nextChar, ops };
+    };
+    let charToWrite = nextChar;
+    const useIndexWrite =
       verifiedWriteIndex !== null &&
       this.hasCapability('setCharacterToIndex') &&
-      typeof this.api.setCharacterToIndex === 'function'
-    ) {
-      await this._setCharacterAt(verifiedWriteIndex, charToWrite);
-    } else if (isCross) {
-      await this._setCharacterAt(charIndex, charToWrite);
+      typeof this.api.setCharacterToIndex === 'function';
+    if (useIndexWrite || isCross) {
+      if (liveChar) {
+        const rebased = applyRebaseOnLive(liveChar);
+        charToWrite = rebased.value;
+        ops = rebased.ops;
+        if (ops.length === 0) return null;
+      }
+      if (ops.length === 0) return null;
+      await this._setCharacterAt(useIndexWrite ? verifiedWriteIndex : charIndex, charToWrite);
     } else {
-      // Re-verify active character & slot right before `_setCharacter()` fallback so an async
-      // character switch during `getCharacterFromIndex` never overwrites the new active character (H1).
+      // Re-verify active character & slot right before `_setCharacter()` fallback AND rebase onto
+      // this final snapshot so concurrent edits during `getCharacterFromIndex` are preserved (H1).
       const preWriteActive = await this.readActiveCharacter();
       if (
         !preWriteActive.char ||
@@ -18223,6 +18592,10 @@ class HostAdapter {
       ) {
         throw targetChangedError('저장 직전 활성 캐릭터가 변경되어 저장을 중단했습니다. 원래 캐릭터로 돌아온 뒤 다시 시도해 주세요.');
       }
+      const rebased = applyRebaseOnLive(preWriteActive.char);
+      charToWrite = rebased.value;
+      ops = rebased.ops;
+      if (ops.length === 0) return null;
       await this._setCharacter(charToWrite);
     }
     return this._recordChange(
@@ -18319,9 +18692,31 @@ class HostAdapter {
           throw targetChangedError('저장 직전 대상 채팅을 확인할 수 없거나(삭제·미로드·재정렬) 변경되어 저장을 중단했습니다. 다시 시도해 주세요.');
         }
         // Re-verify owning character AFTER `getChatFromIndex` returns so a character swap during
-        // chat fetch cannot silently write into another character's same-ID/same-content chat (H2).
+        // chat fetch cannot silently write into another character's same-ID/same-content chat (H2),
+        // and adopt the fresher `postOwner.chats[chatIndex]` when non-placeholder so concurrent
+        // appends/edits/ID-less swaps during `verifyLiveOwner` are never lost or corrupted (H1).
         const postOwner = await verifyLiveOwner();
-        if (postOwner) ownerChar = postOwner;
+        if (postOwner) {
+          ownerChar = postOwner;
+          const postSlot = postOwner.chats?.[chatIndex];
+          if (postSlot && !postSlot._placeholder && !isColdStoredChat(postSlot) && Array.isArray(postSlot.message)) {
+            liveChat = postSlot;
+          } else if (postSlot && postSlot._placeholder) {
+            if (
+              postSlot.id &&
+              ((liveVerifyBinding?.chatId && postSlot.id !== liveVerifyBinding.chatId) ||
+                (liveChat?.id && postSlot.id !== liveChat.id))
+            ) {
+              throw targetChangedError('저장 직전 대상 채팅 슬롯이 변경되어 저장을 중단했습니다. 다시 시도해 주세요.');
+            }
+            if (
+              !postSlot.id &&
+              (liveChat?.id || (postSlot.name && liveChat?.name && postSlot.name !== liveChat.name))
+            ) {
+              throw targetChangedError('저장 직전 대상 채팅 슬롯이 변경되어 저장을 중단했습니다. 다시 시도해 주세요.');
+            }
+          }
+        }
       } else {
         // Host lacks `getChatFromIndex`: use the freshly read `ownerChar.chats[chatIndex]` with
         // the exact same identity verification, `verifyLive`, `rebaseLive`, and `applyOps` (H3).
@@ -18358,6 +18753,9 @@ class HostAdapter {
     const postMessagePin = typeof opts.buildPostMessagePin === 'function'
       ? opts.buildPostMessagePin(chatToWrite)
       : null;
+    const postMemoryPin = typeof opts.buildPostMemoryPin === 'function'
+      ? opts.buildPostMemoryPin(chatToWrite)
+      : null;
     let postChatIdentity;
     if (chatToWrite?.id || chat?.id) {
       postChatIdentity = { chatId: chatToWrite?.id || chat?.id };
@@ -18387,6 +18785,7 @@ class HostAdapter {
           ...postChatIdentity,
           ...identity,
           ...(postMessagePin ? { postMessagePin } : {}),
+          ...(postMemoryPin ? { postMemoryPin } : {}),
           ...(isCrossChar ? { targetCharIndex: charIndex, crossCharacter: true } : {}),
           ...(isCrossChat ? { targetChatIndex: chatIndex, crossChat: true } : {}),
         },
@@ -18401,6 +18800,61 @@ class HostAdapter {
     const ops = diffValues(before, next);
     await this.writeDbSubset(next);
     return this._recordChange({ type: 'db', keys: Object.keys(next) }, ops, label, opts);
+  }
+
+  async _commitModuleAt(prevModules, modIdx, nextMod, label, opts = {}) {
+    const prevMod = Array.isArray(prevModules) ? prevModules[modIdx] : null;
+    if (!prevMod) throw new Error('대상 모듈을 찾을 수 없습니다.');
+    let ops = diffValues(prevMod, nextMod);
+    if (ops.length === 0 && typeof opts.rebaseLive !== 'function') {
+      return null;
+    }
+    const { modules: liveModules, permissionDenied } = await this.readModules();
+    if (permissionDenied) throw new Error(DB_PERMISSION_ERROR);
+    const liveMod = Array.isArray(liveModules) ? liveModules[modIdx] : null;
+    if (!liveMod) {
+      throw targetChangedError('저장 직전 대상 모듈이 삭제되었거나 순서가 변경되어 저장을 중단했습니다. 다시 시도해 주세요.');
+    }
+    if (prevMod.id) {
+      if (liveMod.id !== prevMod.id) {
+        throw targetChangedError('저장 직전 대상 모듈의 순서가 변경되어 저장을 중단했습니다. 다시 시도해 주세요.');
+      }
+      const idHits = liveModules.filter(m => m && m.id === prevMod.id).length;
+      if (idHits !== 1) {
+        throw targetChangedError(`저장 직전 동일한 ID를 가진 모듈이 중복되어 저장을 중단했습니다. (중복 ${idHits}건)`);
+      }
+    } else {
+      if (liveMod.id) {
+        throw targetChangedError('저장 직전 ID 없는 대상 모듈이 다른 모듈로 교체되어 저장을 중단했습니다. 다시 시도해 주세요.');
+      }
+      if (opts.pinnedModuleLua) {
+        const v = verifyPinnedModuleLuaAt(liveModules, modIdx, opts.pinnedModuleLua, '저장');
+        if (!v.ok) throw targetChangedError(v.error);
+      } else if (String(liveMod.name ?? '') !== String(prevMod.name ?? '')) {
+        throw targetChangedError('저장 직전 ID 없는 대상 모듈의 순서나 이름이 변경되어 저장을 중단했습니다. 다시 시도해 주세요.');
+      }
+    }
+    if (typeof opts.verifyLive === 'function') {
+      opts.verifyLive(liveMod);
+    }
+    let modToWrite = nextMod;
+    if (typeof opts.rebaseLive === 'function') {
+      modToWrite = opts.rebaseLive(liveMod);
+      ops = diffValues(liveMod, modToWrite);
+      if (ops.length === 0) return null;
+    } else {
+      const forwardOps = diffValues(prevMod, nextMod, [], [], { anchorFrom: 'before' });
+      const rebased = applyOps(liveMod, forwardOps);
+      if (!rebased.ok) {
+        throw targetChangedError('저장 직전 대상 모듈 내용이 동시에 변경되어 저장을 중단했습니다. 변경된 내용을 확인한 뒤 다시 시도해 주세요.');
+      }
+      modToWrite = rebased.value;
+      ops = diffValues(liveMod, modToWrite);
+      if (ops.length === 0) return null;
+    }
+    const updatedModules = clone(liveModules);
+    updatedModules[modIdx] = modToWrite;
+    return this._commitDb({ modules: liveModules }, { modules: updatedModules }, label, opts);
   }
 
   /** Applies several proposals as one undo unit. */
@@ -18510,26 +18964,28 @@ class HostAdapter {
             latest = liveSlot;
           }
         }
-        const res = revertOps(latest, ops);
-        if (res.reverted > 0) {
+        const useIndexUndo =
+          verifiedUndoIdx !== null &&
+          this.hasCapability('setCharacterToIndex') &&
+          typeof this.api.setCharacterToIndex === 'function';
+        let res;
+        if (useIndexUndo || saveCrossIndex !== null) {
+          res = revertOps(latest, ops);
+          if (res.reverted > 0) {
+            await this._setCharacterAt(useIndexUndo ? verifiedUndoIdx : saveCrossIndex, res.value);
+          }
+        } else {
+          const preUndoActive = await this.readActiveCharacter();
           if (
-            verifiedUndoIdx !== null &&
-            this.hasCapability('setCharacterToIndex') &&
-            typeof this.api.setCharacterToIndex === 'function'
+            !preUndoActive.char ||
+            (entity.binding && !isSameCharacter(preUndoActive.char, preUndoActive.charIndex, entity.binding)) ||
+            (entity.binding?.charId && (preUndoActive.char.chaId ?? preUndoActive.char.id ?? null) !== entity.binding.charId) ||
+            (verifiedUndoIdx !== null && Number.isInteger(preUndoActive.charIndex) && preUndoActive.charIndex !== verifiedUndoIdx)
           ) {
-            await this._setCharacterAt(verifiedUndoIdx, res.value);
-          } else if (saveCrossIndex !== null) {
-            await this._setCharacterAt(saveCrossIndex, res.value);
-          } else {
-            const preUndoActive = await this.readActiveCharacter();
-            if (
-              !preUndoActive.char ||
-              (entity.binding && !isSameCharacter(preUndoActive.char, preUndoActive.charIndex, entity.binding)) ||
-              (entity.binding?.charId && (preUndoActive.char.chaId ?? preUndoActive.char.id ?? null) !== entity.binding.charId) ||
-              (verifiedUndoIdx !== null && Number.isInteger(preUndoActive.charIndex) && preUndoActive.charIndex !== verifiedUndoIdx)
-            ) {
-              throw targetChangedError('되돌리기 직전 활성 캐릭터가 변경되어 중단했습니다.');
-            }
+            throw targetChangedError('되돌리기 직전 활성 캐릭터가 변경되어 중단했습니다.');
+          }
+          res = revertOps(preUndoActive.char, ops);
+          if (res.reverted > 0) {
             await this._setCharacter(res.value);
           }
         }
@@ -18539,6 +18995,7 @@ class HostAdapter {
         let targetCharIndex;
         let targetChatIndex = entity.chatIndex;
         let latestChat = null;
+        let ownerChar = null;
         if (entity.binding?.crossCharacter || entity.binding?.crossChat) {
           const resolved = await this._resolveTargetChat(
             { targetCharIndex: entity.binding.charIndex, targetChatIndex: entity.chatIndex },
@@ -18548,8 +19005,8 @@ class HostAdapter {
           targetCharIndex = resolved.charIndex;
           targetChatIndex = resolved.chatIndex;
           latestChat = resolved.chat;
+          ownerChar = resolved.char;
         } else {
-          let ownerChar = null;
           const { char: activeChar, charIndex: activeIdx } = await this.readActiveCharacter();
           if (activeChar && (!entity.binding || isSameCharacter(activeChar, activeIdx, entity.binding))) {
             targetCharIndex = activeIdx;
@@ -18596,36 +19053,79 @@ class HostAdapter {
               `되돌릴 채팅 #${targetChatIndex + 1}("${chatName(latestChat, targetChatIndex)}")은(는) 콜드 스토리지에 보관 중이라 되돌릴 수 없습니다. 먼저 채팅을 열어 복원해 주세요.`
             );
           }
-          if (
-            Number.isInteger(targetCharIndex) &&
-            targetCharIndex >= 0 &&
-            this.hasCapability('getCharacterFromIndex') &&
-            typeof this.api.getCharacterFromIndex === 'function'
-          ) {
-            let liveOwner;
-            let hasGetAt = true;
-            try {
-              liveOwner = await this.api.getCharacterFromIndex(targetCharIndex);
-            } catch (err) {
-              if (isMissingMethodError(err)) hasGetAt = false;
-              else throw err;
-            }
-            if (hasGetAt) {
-              if (!liveOwner || (entity.binding && !isSameCharacter(liveOwner, targetCharIndex, entity.binding))) {
-                throw targetChangedError('되돌리기 직전 대상 채팅의 소유 캐릭터가 변경되어 중단했습니다.');
-              }
-              ownerChar = liveOwner;
-            }
-          }
-          this._verifyPinnedChatIdentity(latestChat, targetChatIndex, ownerChar, entity.binding, '되돌리기', {
-            allowAppendedMessages: true,
-          });
         }
         if (!latestChat) throw new Error('되돌릴 채팅을 찾을 수 없습니다.');
+        // Re-verify owning character AFTER chat fetch for BOTH normal and cross-chat Undo (H2),
+        // falling back to `readActiveCharacter()` when `getCharacterFromIndex` is absent, and
+        // adopt the fresher non-placeholder chat slot so concurrent appends/swaps are never lost (H1).
+        let liveOwner = null;
+        let hasGetAt = false;
+        if (
+          Number.isInteger(targetCharIndex) &&
+          targetCharIndex >= 0 &&
+          this.hasCapability('getCharacterFromIndex') &&
+          typeof this.api.getCharacterFromIndex === 'function'
+        ) {
+          hasGetAt = true;
+          try {
+            liveOwner = await this.api.getCharacterFromIndex(targetCharIndex);
+          } catch (err) {
+            if (isMissingMethodError(err)) hasGetAt = false;
+            else throw err;
+          }
+        }
+        if (hasGetAt) {
+          if (
+            !liveOwner ||
+            (entity.binding && !isSameCharacter(liveOwner, targetCharIndex, entity.binding)) ||
+            (entity.binding?.charId && (liveOwner.chaId ?? liveOwner.id ?? null) !== entity.binding.charId)
+          ) {
+            throw targetChangedError('되돌리기 직전 대상 채팅의 소유 캐릭터가 변경되어 중단했습니다.');
+          }
+          ownerChar = liveOwner;
+        } else if (!entity.binding?.crossCharacter) {
+          const liveAct = await this.readActiveCharacter();
+          if (
+            !liveAct.char ||
+            (Number.isInteger(targetCharIndex) && Number.isInteger(liveAct.charIndex) && liveAct.charIndex !== targetCharIndex) ||
+            (entity.binding && !isSameCharacter(liveAct.char, liveAct.charIndex, entity.binding)) ||
+            (entity.binding?.charId && (liveAct.char.chaId ?? liveAct.char.id ?? null) !== entity.binding.charId)
+          ) {
+            throw targetChangedError('되돌리기 직전 대상 채팅의 소유 캐릭터가 변경되어 중단했습니다.');
+          }
+          ownerChar = liveAct.char;
+          liveOwner = liveAct.char;
+        }
+        if (liveOwner) {
+          const postSlot = liveOwner.chats?.[targetChatIndex];
+          if (postSlot && !postSlot._placeholder && !isColdStoredChat(postSlot) && Array.isArray(postSlot.message)) {
+            latestChat = postSlot;
+          } else if (postSlot && postSlot._placeholder) {
+            if (
+              postSlot.id &&
+              ((entity.binding?.chatId && postSlot.id !== entity.binding.chatId) ||
+                (latestChat?.id && postSlot.id !== latestChat.id))
+            ) {
+              throw targetChangedError('되돌리기 직전 대상 채팅 ID가 일치하지 않아(슬롯 변경) 중단했습니다.');
+            }
+            if (
+              !postSlot.id &&
+              (latestChat?.id || (postSlot.name && latestChat?.name && postSlot.name !== latestChat.name))
+            ) {
+              throw targetChangedError('되돌리기 직전 대상 채팅 슬롯이 변경되어 중단했습니다.');
+            }
+          }
+        }
+        this._verifyPinnedChatIdentity(latestChat, targetChatIndex, ownerChar, entity.binding, '되돌리기', {
+          allowAppendedMessages: true,
+        });
         if (entity.binding?.postMessagePin) {
           verifyMessagePin(latestChat, entity.binding.postMessagePin.messageIndex, entity.binding.postMessagePin, '되돌리기', {
             forUndo: true,
           });
+        }
+        if (entity.binding?.postMemoryPin) {
+          verifyMemoryPin(latestChat, entity.binding.postMemoryPin, '되돌리기', { forUndo: true });
         }
         const res = revertOps(latestChat, ops);
         if (res.reverted > 0) {
@@ -19656,6 +20156,8 @@ class HostAdapter {
         let maxSeenIdx = -1;
         let lastRequestedLimit = PAGE;
         let prevRawPageSig = null;
+        let anyIndexless = false;
+        let pagesFetched = 0;
         const seenQueryIndices = new Set();
         const buildRawPageSig = (items) =>
           items
@@ -19675,6 +20177,7 @@ class HostAdapter {
             const item = items[k];
             const hasExp = Number.isInteger(item?.index) || Number.isInteger(item?.charIndex);
             if (hasExp) explicitIndexCount++;
+            else anyIndexless = true;
             const ci = Number.isInteger(item?.index)
               ? item.index
               : (Number.isInteger(item?.charIndex) ? item.charIndex : baseOffset + k);
@@ -19691,6 +20194,12 @@ class HostAdapter {
           }
           return { newCount, hasExplicitIndex: explicitIndexCount === items.length && items.length > 0 };
         };
+        const isCrossWriteLookupNow = () =>
+          !isReadOnlyVerb &&
+          (
+            (Number.isInteger(knownIndex) && knownIndex !== activeRes?.charIndex) ||
+            (matches.length === 1 && Number.isInteger(activeRes?.charIndex) && matches[0].charIndex !== activeRes.charIndex)
+          );
 
         let stalled = false;
         for (let pageGuard = 0; pageGuard < 500; pageGuard++) {
@@ -19700,7 +20209,13 @@ class HostAdapter {
           if (!items) break;
           if (Number.isInteger(res?.total) && res.total >= 0) total = res.total;
           if (items.length === 0) {
-            queryOk = total !== null ? seenQueryIndices.size >= total : true;
+            if (matches.length > 1) {
+              queryOk = true;
+            } else if (anyIndexless && pagesFetched > 1 && isCrossWriteLookupNow()) {
+              queryOk = false;
+            } else {
+              queryOk = total !== null ? seenQueryIndices.size >= total : true;
+            }
             break;
           }
           const rawPageSig = buildRawPageSig(items);
@@ -19709,13 +20224,23 @@ class HostAdapter {
             break;
           }
           prevRawPageSig = rawPageSig;
-          const { newCount, hasExplicitIndex } = ingestQueryItems(items, offset);
+          pagesFetched++;
+          const { newCount } = ingestQueryItems(items, offset);
+          if (matches.length > 1) {
+            // Already observed a duplicate ID; report duplicate immediately.
+            queryOk = true;
+            break;
+          }
           if (newCount === 0) {
             stalled = true;
             break;
           }
-          offset = hasExplicitIndex ? Math.max(offset + items.length, maxSeenIdx + 1) : offset + items.length;
-          if (total !== null && seenQueryIndices.size >= total) {
+          // Always advance page cursor by `items.length` (never jump to `maxSeenIdx + 1` which skips
+          // ordinal entries on sparse `[null, ...]` lists — H7).
+          offset += items.length;
+          // Synthetic indices on multi-page indexless catalogs can inflate `seenQueryIndices` on
+          // overlapping pages, so only stop early on `total` when indices are explicit or single-page (H7).
+          if (total !== null && (!anyIndexless || pagesFetched === 1) && seenQueryIndices.size >= total) {
             queryOk = true;
             break;
           }
@@ -19731,18 +20256,12 @@ class HostAdapter {
               ingestQueryItems(bumpItems, 0);
             }
           }
-          if (total !== null) {
-            queryOk = seenQueryIndices.size >= total;
-          } else if (matches.length > 1) {
-            // Already observed a duplicate ID; safe to report duplicate immediately.
+          if (matches.length > 1) {
             queryOk = true;
+          } else if (total !== null) {
+            queryOk = (!anyIndexless || pagesFetched <= 1 || !isCrossWriteLookupNow()) && seenQueryIndices.size >= total;
           } else if (seenQueryIndices.size < lastRequestedLimit) {
-            const isCrossWriteLookup =
-              !isReadOnlyVerb &&
-              (
-                (Number.isInteger(knownIndex) && knownIndex !== activeRes?.charIndex) ||
-                (matches.length === 1 && Number.isInteger(activeRes?.charIndex) && matches[0].charIndex !== activeRes.charIndex)
-              );
+            const isCrossWriteLookup = isCrossWriteLookupNow();
             if (!isCrossWriteLookup) {
               let clamped = false;
               if (typeof this.api.getCharacterFromIndex === 'function') {
@@ -20188,8 +20707,9 @@ class HostAdapter {
       } catch (err) {
         return { used: true, ok: false, code: err?.code || 'TARGET_CHANGED', error: err.message };
       }
-    } else if (expectedSlotEntry && !expectedSlotEntry._placeholder && !isColdStoredChat(expectedSlotEntry)) {
-      // Even with owner-only pin (no chat pin), compare fetched chat against pre-read list slot (H9).
+    } else if (expectedSlotEntry && !isColdStoredChat(expectedSlotEntry)) {
+      // Even with owner-only pin (no chat pin) and even on `_placeholder` stubs with `.id`,
+      // compare fetched chat against pre-read list slot (H8/H9).
       if (expectedSlotEntry.id) {
         if (chat.id !== expectedSlotEntry.id) {
           return {
@@ -20197,6 +20717,15 @@ class HostAdapter {
             ok: false,
             code: 'TARGET_CHANGED',
             error: `채팅 조회 도중 대상 채팅 순서가 변경되어 ${actionVerb}을(를) 중단했습니다. 다시 시도해 주세요.`,
+          };
+        }
+      } else if (expectedSlotEntry._placeholder) {
+        if (chat.id || (expectedSlotEntry.name && chat.name !== expectedSlotEntry.name)) {
+          return {
+            used: true,
+            ok: false,
+            code: 'TARGET_CHANGED',
+            error: `채팅 조회 도중 ID 없는 대상 채팅이 변경되어 ${actionVerb}을(를) 중단했습니다. 다시 시도해 주세요.`,
           };
         }
       } else if (chat.id || !matchesChatFingerprint(chat, buildChatFingerprint(expectedSlotEntry, resolvedChatIdx), resolvedChatIdx)) {
@@ -21870,6 +22399,11 @@ class HostAdapter {
         : proposal;
       const nextEntry = normalizeLorebookEntry(resolvedInput);
       const folderNameMap = buildFolderNameMap(loaded.list);
+      const hasFolderArg =
+        proposal.folder !== undefined ||
+        proposal.folderIndex !== undefined ||
+        proposal.folderName !== undefined;
+      const pinnedFolderKey = hasFolderArg ? (folderRes.resolvedFolder ?? '') : undefined;
       const metaChanges = LORE_META_SPECS
         .filter(([k]) => {
           if (nextEntry.mode === 'folder' && k === 'key') return false;
@@ -21884,6 +22418,12 @@ class HostAdapter {
       const defaultLabel = nextEntry.mode === 'folder'
         ? `새 로어북 폴더 (${nextEntry.comment})`
         : `새 로어북 (${nextEntry.comment})`;
+      const createHostBinding = loaded.hostBinding || pinnedFolderKey !== undefined
+        ? {
+            ...(loaded.hostBinding || {}),
+            ...(pinnedFolderKey !== undefined ? { pinnedFolderKey } : {}),
+          }
+        : null;
       return {
         ok: true,
         before: '',
@@ -21891,7 +22431,7 @@ class HostAdapter {
         metaChanges,
         label: `${loaded.scopeLabel} · ${defaultLabel}`,
         target: loaded.target,
-        hostBinding: loaded.hostBinding || null,
+        hostBinding: createHostBinding,
       };
     }
 
@@ -23123,22 +23663,25 @@ class HostAdapter {
           if (options.hostBinding && Object.hasOwn(options.hostBinding, 'messageId') && options.hostBinding.messageId === null && message.chatId) {
             throw targetChangedError('ID 없는 대상 채팅 메시지가 다른 메시지로 교체되어 적용을 중단했습니다. 다시 제안받아 주세요.');
           }
+          if (
+            options.hostBinding?.messageRole !== undefined &&
+            options.hostBinding.messageRole !== null &&
+            String(message.role ?? '') !== String(options.hostBinding.messageRole)
+          ) {
+            throw targetChangedError('미리보기 이후 대상 채팅 메시지의 화자(role)가 변경되어 적용을 중단했습니다. 다시 제안받아 주세요.');
+          }
+          if (options.hostBinding?.messageContentHash) {
+            const liveMsgHash = hashTextExact(String(message.data ?? ''));
+            if (liveMsgHash !== options.hostBinding.messageContentHash) {
+              throw targetChangedError('미리보기 이후 대상 채팅 메시지가 변경되거나 순서가 바뀌어 적용을 중단했습니다. 변경된 메시지를 다시 확인한 뒤 요청해 주세요.');
+            }
+          }
           if (!pinnedMessageId) {
             if (options.hostBinding?.messageExactUniqueAtCapture === false) {
               throw targetChangedError('미리보기 시점부터 동일한 ID 없는 채팅 메시지가 여러 개 존재해 안전하게 특정할 수 없어 적용을 중단했습니다.');
             }
-            if (
-              options.hostBinding?.messageRole !== undefined &&
-              options.hostBinding.messageRole !== null &&
-              String(message.role ?? '') !== String(options.hostBinding.messageRole)
-            ) {
-              throw targetChangedError('미리보기 이후 대상 채팅 메시지의 화자(role)가 변경되어 적용을 중단했습니다. 다시 제안받아 주세요.');
-            }
             if (options.hostBinding?.messageContentHash) {
               const liveMsgHash = hashTextExact(String(message.data ?? ''));
-              if (liveMsgHash !== options.hostBinding.messageContentHash) {
-                throw targetChangedError('미리보기 이후 대상 채팅 메시지가 변경되거나 순서가 바뀌어 적용을 중단했습니다. 변경된 메시지를 다시 확인한 뒤 요청해 주세요.');
-              }
               const liveMsgRole = String(message.role ?? '');
               const msgList = Array.isArray(r.message) ? r.message : [];
               const sameMsgCount = msgList.filter(
@@ -23160,7 +23703,7 @@ class HostAdapter {
           summary: `채팅 메시지 #${idx + 1}에 적용했습니다.`,
           after: (text) => { if (hasSwipe) message.swipes[message.swipeId] = text; },
           verifyLive: validateLiveMessage,
-          buildPostMessagePin: !message.chatId ? (savedChat) => buildMessagePin(savedChat, idx) : null,
+          buildPostMessagePin: (savedChat) => buildMessagePin(savedChat, idx),
         };
       });
     }
@@ -23834,6 +24377,11 @@ class HostAdapter {
       const modIdx = this._resolveWriteModuleIndex(modules, proposal, target, options);
       if (!modules[modIdx]) throw new Error('대상 모듈을 찾을 수 없습니다.');
       const nextModules = clone(modules);
+      const reqB = options?.requestBinding || target?.requestBinding || null;
+      const pinnedModLua = options?.hostBinding?.pinnedModuleLua
+        || ((reqB?.pinnedModuleLua && (target?.moduleIndex === undefined || target?.moduleIndex === reqB.moduleIndex))
+            ? reqB.pinnedModuleLua
+            : (target?.moduleIndex === undefined ? (reqB?.openPinnedModuleLua || null) : null));
       return {
         scope: 'module',
         name: `모듈 "${modules[modIdx].name}"`,
@@ -23842,7 +24390,11 @@ class HostAdapter {
         crossChat: false,
         root: nextModules[modIdx],
         listKeys: { lore: 'lorebook', regex: 'regex', trigger: 'trigger' },
-        commit: (label) => this._commitDb({ modules }, { modules: nextModules }, label),
+        commit: (label, commitOpts = {}) =>
+          this._commitModuleAt(modules, modIdx, nextModules[modIdx], label, {
+            ...(pinnedModLua ? { pinnedModuleLua: pinnedModLua } : {}),
+            ...commitOpts,
+          }),
       };
     }
     const { char, charIndex, crossCharacter } = await this._resolveTargetCharacter(crossHint, options.hostBinding, verb);
@@ -24140,7 +24692,32 @@ class HostAdapter {
     const opened = await this._openScope(this._loreScopeOf(proposal, target), proposal, target, options);
     const list = this._scopeList(opened, 'lore');
 
-    const folderRes = resolveLorebookFolderProposal(list, proposal, null);
+    let folderRes;
+    if (options.hostBinding?.pinnedFolderKey !== undefined) {
+      const pinnedKey = options.hostBinding.pinnedFolderKey;
+      if (pinnedKey === '') {
+        folderRes = resolveLorebookFolderProposal(
+          list,
+          { ...proposal, folder: '', folderIndex: undefined, folderName: undefined },
+          null
+        );
+      } else {
+        const folderMatches = list.filter(e => e && e.mode === 'folder' && e.key === pinnedKey);
+        if (folderMatches.length === 0) {
+          throw targetChangedError('미리보기에서 지정한 대상 폴더가 삭제되었거나 변경되어 생성할 수 없습니다. 다시 요청해 주세요.');
+        }
+        if (folderMatches.length > 1) {
+          throw targetChangedError('동일한 키를 가진 대상 폴더가 중복되어 생성할 수 없습니다. 다시 요청해 주세요.');
+        }
+        folderRes = resolveLorebookFolderProposal(
+          list,
+          { ...proposal, folder: pinnedKey, folderIndex: undefined, folderName: undefined },
+          null
+        );
+      }
+    } else {
+      folderRes = resolveLorebookFolderProposal(list, proposal, null);
+    }
     if (!folderRes.ok) throw new Error(folderRes.error);
     const entry = normalizeLorebookEntry(
       folderRes.resolvedFolder !== undefined ? { ...proposal, folder: folderRes.resolvedFolder } : proposal
@@ -27186,6 +27763,57 @@ function resolveChatBound(adapter, hint, toolContext, verb) {
   return adapter._resolveTargetChat(hint, eff, verb);
 }
 
+function resolveBoundModuleForRead(adapter, modules, args, toolContext) {
+  const list = Array.isArray(modules) ? modules : [];
+  const rawIdx = optionalInt(args?.moduleIndex);
+  const hasExplicitIdx = rawIdx !== undefined;
+  const rb = toolContext?.requestBinding || null;
+  const matchesFocused = Boolean(
+    rb &&
+    (rb.moduleId || rb.pinnedModuleLua) &&
+    (!hasExplicitIdx || (Number.isInteger(rb.moduleIndex) && rawIdx === rb.moduleIndex))
+  );
+  const matchesOpen = Boolean(
+    rb &&
+    (rb.openModuleId || rb.openPinnedModuleLua) &&
+    (!hasExplicitIdx || (Number.isInteger(rb.openModuleIndex) && rawIdx === rb.openModuleIndex))
+  );
+  const pinnedId = matchesFocused && rb.moduleId
+    ? rb.moduleId
+    : (matchesOpen && rb.openModuleId ? rb.openModuleId : null);
+  if (pinnedId) {
+    const hits = [];
+    for (let i = 0; i < list.length; i++) {
+      if (list[i] && list[i].id === pinnedId) hits.push(i);
+    }
+    if (hits.length !== 1) {
+      return {
+        ok: false,
+        code: 'TARGET_CHANGED',
+        error: hits.length > 1
+          ? `동일한 ID를 가진 모듈이 중복되어 조회를 중단했습니다. (중복 ${hits.length}건)`
+          : '요청 처리 중 대상 모듈이 삭제되었거나 변경되어 조회를 중단했습니다. 다시 요청해 주세요.',
+      };
+    }
+    return { ok: true, modIdx: hits[0], mod: list[hits[0]], originalIndex: hasExplicitIdx ? rawIdx : hits[0] };
+  }
+  const pmlEntry = matchesFocused && rb.pinnedModuleLua
+    ? { pml: rb.pinnedModuleLua, idx: rb.moduleIndex }
+    : (matchesOpen && rb.openPinnedModuleLua ? { pml: rb.openPinnedModuleLua, idx: rb.openModuleIndex } : null);
+  const modIdx = hasExplicitIdx ? rawIdx : (Number.isInteger(pmlEntry?.idx) ? pmlEntry.idx : 0);
+  if (pmlEntry && typeof adapter?.verifyPinnedModuleLuaAt === 'function') {
+    const v = adapter.verifyPinnedModuleLuaAt(list, modIdx, pmlEntry.pml, '조회');
+    if (!v.ok) {
+      return { ok: false, code: 'TARGET_CHANGED', error: v.error };
+    }
+  }
+  const mod = list[modIdx];
+  if (!mod) {
+    return { ok: false, error: `모듈 #${modIdx + 1}을(를) 찾을 수 없습니다. (총 ${list.length}개)` };
+  }
+  return { ok: true, modIdx, mod, originalIndex: hasExplicitIdx ? rawIdx : modIdx };
+}
+
 async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
   const rawKind = String(args.kind || '').trim();
   const kind = READ_ITEM_KIND_ALIASES[rawKind.toLowerCase()] || rawKind;
@@ -27405,9 +28033,9 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     } else if (scope === 'module') {
       const { modules, permissionDenied } = await adapter.readModules();
       if (permissionDenied) return { ok: false, error: 'DB 읽기 권한이 없습니다.' };
-      const modIdx = optionalInt(args.moduleIndex) ?? 0;
-      const mod = modules[modIdx];
-      if (!mod) return { ok: false, error: `모듈 #${modIdx + 1}을(를) 찾을 수 없습니다.` };
+      const boundMod = resolveBoundModuleForRead(adapter, modules, args, toolContext);
+      if (!boundMod.ok) return boundMod;
+      const { modIdx, mod } = boundMod;
       list = Array.isArray(mod.lorebook) ? mod.lorebook : [];
       ownerLabel = `모듈 "${mod.name}"`;
       unlockKeyOpts = { scope: 'module', moduleIndex: modIdx, loreIndex };
@@ -27482,9 +28110,9 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     if (scope === 'module') {
       const { modules, permissionDenied } = await adapter.readModules();
       if (permissionDenied) return { ok: false, error: 'DB 읽기 권한이 없습니다.' };
-      const modIdx = optionalInt(args.moduleIndex) ?? 0;
-      const mod = modules[modIdx];
-      if (!mod) return { ok: false, error: `모듈 #${modIdx + 1}을(를) 찾을 수 없습니다.` };
+      const boundMod = resolveBoundModuleForRead(adapter, modules, args, toolContext);
+      if (!boundMod.ok) return boundMod;
+      const { modIdx, mod, originalIndex } = boundMod;
       const lua = extractLuaFromTriggers(mod.trigger);
       const win = buildReadWindowPayload(lua.code, args, 'lua', maxChars, 'code');
       const codeHash = hashTextExact(lua.code);
@@ -27502,7 +28130,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
         pendingUnlocks.itemPins.push({
           kind: 'lua',
           scope: 'module',
-          originalIndex: modIdx,
+          originalIndex,
           moduleIndex: modIdx,
           moduleId: mod.id || null,
           moduleName: mod.name ?? null,
@@ -27560,9 +28188,9 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     if (scope === 'module') {
       const { modules, permissionDenied } = await adapter.readModules();
       if (permissionDenied) return { ok: false, error: 'DB 읽기 권한이 없습니다.' };
-      const modIdx = optionalInt(args.moduleIndex) ?? 0;
-      const mod = modules[modIdx];
-      if (!mod) return { ok: false, error: `모듈 #${modIdx + 1}을(를) 찾을 수 없습니다.` };
+      const boundMod = resolveBoundModuleForRead(adapter, modules, args, toolContext);
+      if (!boundMod.ok) return boundMod;
+      const { modIdx, mod } = boundMod;
       list = Array.isArray(mod.regex) ? mod.regex : [];
       unlockKeyOpts = { scope: 'module', moduleIndex: modIdx, regexIndex };
       boundOwnerOpts = { scope: 'module', moduleId: mod.id || null, moduleIndex: modIdx, regexIndex };
@@ -27664,9 +28292,9 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
   if (kind === 'module') {
     const { modules, enabledModules, permissionDenied } = await adapter.readModules();
     if (permissionDenied) return { ok: false, error: 'DB 읽기 권한이 없습니다.' };
-    const modIdx = optionalInt(args.moduleIndex) ?? 0;
-    const mod = modules[modIdx];
-    if (!mod) return { ok: false, error: `모듈 #${modIdx + 1}을(를) 찾을 수 없습니다. (총 ${modules.length}개)` };
+    const boundMod = resolveBoundModuleForRead(adapter, modules, args, toolContext);
+    if (!boundMod.ok) return boundMod;
+    const { modIdx, mod } = boundMod;
     const lua = extractLuaFromTriggers(mod.trigger);
     return {
       ok: true,
@@ -30170,7 +30798,14 @@ function hasExplicitIndexArg(args, ...keys) {
 function inferReadToolBindingScope(toolCalls, requestBinding = null) {
   if (!requestBinding || !Array.isArray(toolCalls) || toolCalls.length === 0) return 'none';
   let needsChar = false;
+  let needsModule = false;
   const hasChatPin = Boolean(requestBinding.chatId || Number.isInteger(requestBinding.chatIndex));
+  const hasModulePin = Boolean(
+    requestBinding.moduleId ||
+    requestBinding.pinnedModuleLua ||
+    requestBinding.openModuleId ||
+    requestBinding.openPinnedModuleLua
+  );
   for (const call of toolCalls) {
     if (!call || typeof call !== 'object') continue;
     const name = String(call.tool || call.name || '');
@@ -30225,7 +30860,17 @@ function inferReadToolBindingScope(toolCalls, requestBinding = null) {
       name === 'audit_workspace' ||
       name === 'inspect_assets' ||
       name === 'search_workspace';
-    if (scopeRes.ok && supportsModuleScope && scope === 'module') continue;
+    if (scopeRes.ok && supportsModuleScope && scope === 'module') {
+      if (hasModulePin) {
+        const expModIdx = optionalInt(args.moduleIndex);
+        const matchesBoundModSlot =
+          expModIdx === undefined ||
+          (Number.isInteger(requestBinding.moduleIndex) && expModIdx === requestBinding.moduleIndex) ||
+          (Number.isInteger(requestBinding.openModuleIndex) && expModIdx === requestBinding.openModuleIndex);
+        if (matchesBoundModSlot) needsModule = true;
+      }
+      continue;
+    }
     if (scopeRes.ok && name === 'search_workspace' && SEARCH_HOST_INDEPENDENT_SCOPES.has(scope)) continue;
     if (name === 'list_items' && (kind === 'character' || kind === 'persona' || kind === 'module' || kind === 'config' || kind === 'extensions')) continue;
     if (name === 'read_item' && (
@@ -30238,7 +30883,20 @@ function inferReadToolBindingScope(toolCalls, requestBinding = null) {
       kind === 'theme' ||
       kind === 'extensions' ||
       kind === 'attachment'
-    )) continue;
+    )) {
+      if (
+        hasModulePin &&
+        (kind === 'module' || kind === 'module_lorebook' || kind === 'module_lua' || kind === 'module_regex')
+      ) {
+        const expModIdx = optionalInt(args.moduleIndex);
+        const matchesBoundModSlot =
+          expModIdx === undefined ||
+          (Number.isInteger(requestBinding.moduleIndex) && expModIdx === requestBinding.moduleIndex) ||
+          (Number.isInteger(requestBinding.openModuleIndex) && expModIdx === requestBinding.openModuleIndex);
+        if (matchesBoundModSlot) needsModule = true;
+      }
+      continue;
+    }
 
     const isChatTool =
       name === 'read_chat' ||
@@ -30268,7 +30926,7 @@ function inferReadToolBindingScope(toolCalls, requestBinding = null) {
 
     if (!explicitChar) needsChar = true;
   }
-  return needsChar ? 'character' : 'none';
+  return needsChar ? 'character' : (needsModule ? 'module' : 'none');
 }
 
   __exports.READ_TOOL_DEFS = READ_TOOL_DEFS;

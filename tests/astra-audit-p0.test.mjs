@@ -7302,3 +7302,519 @@ test('P0 audit #23: Review #19 fixes — setCharacter fallback switch, _commitCh
     await app.destroy();
   }
 });
+
+test('24) Review #20: last-read live rebase, cross/noIndex Undo owner check, mixed-ID undo, duplicate ID-less undo, ID message content/role guard, memory pins, indexless+overlap/sparse catalog, placeholder ID check, module Lua binding, _commitModuleAt, create_lorebook folder pin, and chat-folder M2/M3', async () => {
+  const toolBlock = (tool, args = {}) =>
+    '```risuhelper-tool\n' + JSON.stringify([{ tool, args }]) + '\n```';
+
+  function makeHost({ includeDbChars = true } = {}) {
+    const state = {
+      ci: 0,
+      ti: 0,
+      modules: [
+        {
+          id: 'MOD_0',
+          name: 'ModZero',
+          description: 'DESC_M0',
+          lorebook: [{ id: 'ML0', comment: 'ML0', key: 'mk0', content: 'MLORE_0_ORIG', insertorder: 100 }],
+          regex: [],
+          trigger: [{ type: 'start', effect: [{ type: 'triggerlua', code: 'print("COMMON_LUA_0")' }] }],
+        },
+        {
+          id: 'MOD_1',
+          name: 'ModOne',
+          description: 'DESC_M1',
+          lorebook: [{ id: 'ML1', comment: 'ML1', key: 'mk1', content: 'MLORE_1_ORIG', insertorder: 100 }],
+          regex: [],
+          trigger: [{ type: 'start', effect: [{ type: 'triggerlua', code: 'print("COMMON_LUA_1")' }] }],
+        },
+      ],
+      personas: [{ id: 'P0', name: 'P0', note: '', personaPrompt: 'P0', largePortrait: false }],
+      selectedPersona: 0,
+      chars: ['A', 'B'].map(c => ({
+        chaId: c,
+        name: `Char${c}`,
+        desc: `DESC_${c}_ORIG`,
+        firstMessage: `FM_${c}_ORIG`,
+        alternateGreetings: [`ALT_${c}_0`, `ALT_${c}_1`],
+        triggerscript: [{ type: 'start', effect: [{ type: 'triggerlua', code: `print("CHAR_LUA_${c}")` }] }],
+        customscript: [],
+        chatFolders: [{ id: `cf_${c}`, name: 'FolderOne', folded: false }],
+        chatPage: 0,
+        globalLore: [
+          { id: `L0_${c}`, comment: `L0_${c}`, key: 'k0', content: `LORE_${c}_ORIG`, insertorder: 100, alwaysActive: true },
+          { id: `F0_${c}`, comment: `Folder0_${c}`, key: `folder0_${c}`, mode: 'folder', content: '', secondkey: '', insertorder: 100 },
+          { id: `F1_${c}`, comment: `Folder1_${c}`, key: `folder1_${c}`, mode: 'folder', content: '', secondkey: '', insertorder: 100 },
+        ],
+        chats: [
+          {
+            id: `${c}_chat0`,
+            name: `Chat${c}0`,
+            note: `NOTE_${c}_0`,
+            fmIndex: -1,
+            localLore: [],
+            scriptstate: {},
+            supaMemoryData: `SUPA_${c}_0`,
+            message: [{ role: 'user', data: `MSG_${c}_0`, chatId: `m_${c}_0` }],
+          },
+          {
+            id: `${c}_chat1`,
+            name: `Chat${c}1`,
+            note: `NOTE_${c}_1`,
+            fmIndex: -1,
+            localLore: [],
+            scriptstate: {},
+            supaMemoryData: `SUPA_${c}_1`,
+            message: [{ role: 'user', data: `MSG_${c}_1`, chatId: `m_${c}_1` }],
+          },
+        ],
+      })),
+    };
+    const api = {
+      pluginStorage: createMemoryStorage(),
+      getCurrentCharacterIndex: async () => state.ci,
+      getCurrentChatIndex: async () => state.ti,
+      getCharacter: async () => structuredClone(state.chars[state.ci]),
+      getCharacterFromIndex: async i => (state.chars[i] ? structuredClone(state.chars[i]) : null),
+      setCharacter: async c => { state.chars[state.ci] = structuredClone(c); },
+      setCharacterToIndex: async (i, c) => { state.chars[i] = structuredClone(c); },
+      getChatFromIndex: async (i, j) => (state.chars[i]?.chats?.[j] ? structuredClone(state.chars[i].chats[j]) : null),
+      setChatToIndex: async (i, j, chat) => { state.chars[i].chats[j] = structuredClone(chat); },
+      getDatabase: async () => ({
+        ...(includeDbChars ? { characters: structuredClone(state.chars) } : {}),
+        modules: structuredClone(state.modules),
+        personas: structuredClone(state.personas),
+        selectedPersona: state.selectedPersona,
+        enabledModules: [],
+      }),
+      setDatabase: async (p) => {
+        if (p?.modules) state.modules = structuredClone(p.modules);
+        if (p?.personas) state.personas = structuredClone(p.personas);
+      },
+    };
+    const app = new RisuHelperApp(api, createMockDocument());
+    app.settings.confirmLargePlan = false;
+    app.manualTarget = { targetKind: 'general', freeTalk: true };
+    return { state, api, app, ad: app.adapter };
+  }
+
+  // 24a) H1: Last-read live object is used as rebase base on apply & undo (postOwner & !setCharacterToIndex fallback)
+  for (const mode of ['applyAppend', 'undoAppend', 'applyIdlessSwap', 'undoIdlessSwap', 'applyNoteConflict', 'undoNoteConflict', 'applyCharFallback', 'undoCharFallback']) {
+    const { state, api, app, ad } = makeHost();
+    const isUndo = mode.startsWith('undo');
+    const isChar = mode.includes('CharFallback');
+    const isIdless = mode.includes('Idless');
+    if (isIdless) state.chars[0].chats.forEach(c => delete c.id);
+    if (isChar) delete api.setCharacterToIndex;
+    const p = isChar
+      ? { action: 'update_field', field: 'desc', edits: [{ before: 'ORIG', after: 'EDIT' }] }
+      : { action: 'update_field', field: 'authorNote', edits: [{ before: 'NOTE', after: 'EDIT' }] };
+    const pr = await ad.previewProposal(p, { targetKind: 'general' });
+    assert.equal(pr.ok, true);
+    let appliedRes = null;
+    if (isUndo) {
+      appliedRes = await ad.applyProposal(p, pr.target, { hostBinding: pr.hostBinding });
+      assert.equal(appliedRes.ok, true);
+    }
+    let ready = false;
+    let injected = false;
+    const origGetChat = api.getChatFromIndex;
+    const origGetCharAt = api.getCharacterFromIndex;
+    const origGetChar = api.getCharacter;
+    const inject = () => {
+      const a = state.chars[0];
+      if (isIdless) a.chats.reverse();
+      else if (mode.includes('NoteConflict')) a.chats[0].note = 'MANUAL_NOTE';
+      else a.chats[0].message.push({ role: 'user', data: 'CONCURRENT_MSG', chatId: 'later' });
+    };
+    api.getChatFromIndex = async (...args) => {
+      const v = await origGetChat(...args);
+      if (new Error().stack.includes(isUndo ? '_revertRecord' : '_commitChat')) ready = true;
+      return v;
+    };
+    api.getCharacterFromIndex = async (...args) => {
+      const st = new Error().stack;
+      if (isChar && st.includes(isUndo ? '_revertRecord' : '_commitCharacterAt')) ready = true;
+      else if (!isChar && ready && !injected) { injected = true; inject(); }
+      return origGetCharAt(...args);
+    };
+    api.getCharacter = async () => {
+      if (isChar && ready && !injected) { injected = true; inject(); }
+      return origGetChar();
+    };
+    if (isIdless || mode.includes('NoteConflict')) {
+      if (isUndo && mode.includes('NoteConflict')) {
+        await assert.rejects(() => ad.undo(appliedRes.undoId), /변경|덮어쓰지/);
+        assert.equal(state.chars[0].chats[0].note, 'MANUAL_NOTE');
+      } else if (isUndo) {
+        await assert.rejects(() => ad.undo(appliedRes.undoId), /중단|변경/);
+        assert.deepEqual(state.chars[0].chats.map(x => x.name), ['ChatA1', 'ChatA0'], `${mode}: must NOT corrupt [A1,A0] into [A0,A0]`);
+      } else {
+        await assert.rejects(() => ad.applyProposal(p, pr.target, { hostBinding: pr.hostBinding }), /중단|변경/);
+        if (isIdless) assert.deepEqual(state.chars[0].chats.map(x => x.name), ['ChatA1', 'ChatA0']);
+        else assert.equal(state.chars[0].chats[0].note, 'MANUAL_NOTE');
+      }
+    } else {
+      const res = isUndo
+        ? await ad.undo(appliedRes.undoId)
+        : await ad.applyProposal(p, pr.target, { hostBinding: pr.hostBinding });
+      assert.equal(res.ok, true, `${mode}: should rebase cleanly`);
+      assert.equal(state.chars[0].chats[0].message.length, 2, `${mode}: concurrent message MUST be preserved`);
+      assert.equal(state.chars[0].chats[0].message[1].data, 'CONCURRENT_MSG');
+      if (isChar) assert.equal(state.chars[0].desc, isUndo ? 'DESC_A_ORIG' : 'DESC_A_EDIT');
+      else assert.equal(state.chars[0].chats[0].note, isUndo ? 'NOTE_A_0' : 'EDIT_A_0');
+    }
+    await app.destroy();
+  }
+
+  // 24b) H2: Cross-chat Undo and no-getCharacterFromIndex Undo both verify live owner after chat read
+  for (const mode of ['crossSwap', 'noIndexSwap']) {
+    const { state, api, app, ad } = makeHost();
+    const isCross = mode === 'crossSwap';
+    if (!isCross) delete api.getCharacterFromIndex;
+    const k = isCross ? 1 : 0;
+    const p = { action: 'update_field', field: 'authorNote', edits: [{ before: 'NOTE', after: 'EDIT' }], ...(isCross ? { targetChatIndex: 1 } : {}) };
+    const pr = await ad.previewProposal(p, { targetKind: 'general' });
+    const applied = await ad.applyProposal(p, pr.target, { hostBinding: pr.hostBinding });
+    assert.equal(applied.ok, true);
+    let swapped = false;
+    const origGetChat = api.getChatFromIndex;
+    api.getChatFromIndex = async (i, j) => {
+      if (!swapped && new Error().stack.includes('_revertRecord')) {
+        swapped = true;
+        // Make B's chat k share identical chatId & edited note, then swap [A, B] -> [B, A]
+        state.chars[1].chats[k].id = state.chars[0].chats[k].id;
+        state.chars[1].chats[k].note = state.chars[0].chats[k].note;
+        state.chars.reverse();
+      }
+      return origGetChat(i, j);
+    };
+    await assert.rejects(() => ad.undo(applied.undoId), /중단|변경/);
+    assert.equal(state.chars[0].name, 'CharB');
+    assert.equal(state.chars[0].chats[k].note, `EDIT_A_${k}`, `${mode}: B must NOT be reverted`);
+    assert.equal(state.chars[1].chats[k].note, `EDIT_A_${k}`, `${mode}: A remains unchanged when blocked`);
+    await app.destroy();
+  }
+
+  // 24c) H3: Mixed ID / ID-less message and lorebook arrays still record per-element ID paths on Undo
+  {
+    // Mixed messages: M0 has chatId, M1 has no chatId; unshift intruder with same role & edited text -> Undo reverts M0 only!
+    const { state, app, ad } = makeHost();
+    state.chars[0].chats[0].message.push({ role: 'char', data: 'IDLESS_MSG' });
+    const p = { action: 'patch_text', edits: [{ before: 'MSG_A_0', after: 'EDITED' }] };
+    const t = { targetKind: 'chat_message', messageIndex: 0, fieldKey: 'data' };
+    const pr = await ad.previewProposal(p, t);
+    const applied = await ad.applyProposal(p, pr.target, { hostBinding: pr.hostBinding });
+    state.chars[0].chats[0].message.unshift({ role: 'user', data: 'EDITED', chatId: 'intruder_id' });
+    const uRes = await ad.undo(applied.undoId);
+    assert.equal(uRes.ok, true);
+    assert.equal(state.chars[0].chats[0].message[0].data, 'EDITED', 'intruder at index 0 must NOT be reverted');
+    assert.equal(state.chars[0].chats[0].message[1].data, 'MSG_A_0', 'real M0 at index 1 MUST be reverted');
+    await app.destroy();
+  }
+  {
+    // Mixed lorebook: L0 has id, F0 has no id; unshift duplicate-ID intruder -> Undo must conflict, NOT revert intruder!
+    const { state, app, ad } = makeHost();
+    delete state.chars[0].globalLore[1].id;
+    const p = { action: 'update_lorebook', scope: 'character', loreIndex: 0, edits: [{ before: 'ORIG', after: 'EDITED' }] };
+    const pr = await ad.previewProposal(p, { targetKind: 'general' });
+    const applied = await ad.applyProposal(p, pr.target, { hostBinding: pr.hostBinding });
+    state.chars[0].globalLore.unshift({ ...structuredClone(state.chars[0].globalLore[0]), other: 'INTRUDER' });
+    await assert.rejects(() => ad.undo(applied.undoId), /찾을 수 없|변경|덮어쓰지/);
+    assert.equal(state.chars[0].globalLore[0].content, 'LORE_A_EDITED');
+    assert.equal(state.chars[0].globalLore[1].content, 'LORE_A_EDITED');
+    await app.destroy();
+  }
+
+  // 24d) H4: ID-less message edited to duplicate another ID-less message and swapped fails closed on Undo
+  for (const direct of [false, true]) {
+    const { state, app, ad } = makeHost();
+    const msgs = state.chars[0].chats[0].message;
+    delete msgs[0].chatId;
+    msgs[0].time = 10;
+    msgs.push({ role: 'user', data: 'EDITED', time: 20 });
+    const p = direct
+      ? { action: 'patch_text', edits: [{ before: 'MSG_A_0', after: 'EDITED' }] }
+      : { action: 'manage_chat_messages', operation: 'edit', messageIndex: 0, content: 'EDITED' };
+    const t = direct ? { targetKind: 'chat_message', messageIndex: 0, fieldKey: 'data' } : { targetKind: 'general' };
+    const pr = await ad.previewProposal(p, t);
+    const applied = await ad.applyProposal(p, pr.target, { hostBinding: pr.hostBinding });
+    state.chars[0].chats[0].message.reverse();
+    await assert.rejects(() => ad.undo(applied.undoId), /중단|변경/);
+    assert.equal(state.chars[0].chats[0].message[0].time, 20);
+    assert.equal(state.chars[0].chats[0].message[0].data, 'EDITED', 'swapped time:20 message must NOT be reverted');
+    await app.destroy();
+  }
+
+  // 24e) H5: ID-bearing message content/role edits after preview block manage_chat_messages & direct chat_message
+  for (const mode of ['deleteManualEdit', 'editManualEdit', 'directRoleChange']) {
+    const { state, app, ad } = makeHost();
+    const p = mode === 'directRoleChange'
+      ? { action: 'patch_text', edits: [{ before: 'MSG_A_0', after: 'EDITED' }] }
+      : { action: 'manage_chat_messages', operation: mode.startsWith('delete') ? 'delete' : 'edit', messageIndex: 0, content: 'EDITED' };
+    const t = mode === 'directRoleChange' ? { targetKind: 'chat_message', messageIndex: 0, fieldKey: 'data' } : { targetKind: 'general' };
+    const pr = await ad.previewProposal(p, t);
+    assert.equal(pr.ok, true);
+    if (mode === 'directRoleChange') state.chars[0].chats[0].message[0].role = 'char';
+    else state.chars[0].chats[0].message[0].data = 'USER_MANUAL_EDIT';
+    await assert.rejects(() => ad.applyProposal(p, pr.target, { hostBinding: pr.hostBinding }), /중단|변경/);
+    assert.equal(state.chars[0].chats[0].message.length, 1);
+    assert.equal(state.chars[0].chats[0].message[0].data, mode === 'directRoleChange' ? 'MSG_A_0' : 'USER_MANUAL_EDIT');
+    await app.destroy();
+  }
+
+  // 24f) H6: update_memory pins Supa hash, HypaV3 summary identity/Undo, and HypaV2 chunk identity
+  for (const mode of ['supaEdit', 'hypaV3RemoveReorder', 'hypaV3UndoShift', 'hypaV2EditReorder']) {
+    const { state, app, ad } = makeHost();
+    const chat = state.chars[0].chats[0];
+    chat.hypaV3Data = {
+      summaries: [
+        { text: 'FIRST', chatMemos: ['m0'], isImportant: false },
+        { text: 'SECOND', chatMemos: ['m1'], isImportant: false },
+      ],
+      metrics: {},
+    };
+    chat.hypaV2Data = {
+      chunks: [{ text: 'CHUNK_0' }, { text: 'CHUNK_1' }],
+      mainChunks: [],
+      lastMainChunkID: 0,
+    };
+    const p = mode === 'supaEdit'
+      ? { action: 'update_memory', memoryType: 'supa', text: 'NEW_SUPA' }
+      : mode === 'hypaV2EditReorder'
+        ? { action: 'update_memory', memoryType: 'hypaV2', summaryIndex: 0, text: 'EDITED_CHUNK' }
+        : { action: 'update_memory', memoryType: 'hypaV3', operation: mode === 'hypaV3RemoveReorder' ? 'remove' : 'edit', summaryIndex: 0, text: 'EDITED_SUM' };
+    const pr = await ad.previewProposal(p, { targetKind: 'general' });
+    assert.equal(pr.ok, true);
+    if (mode === 'supaEdit') {
+      chat.supaMemoryData = 'MANUAL_SUPA';
+      await assert.rejects(() => ad.applyProposal(p, pr.target, { hostBinding: pr.hostBinding }), /중단|변경/);
+      assert.equal(chat.supaMemoryData, 'MANUAL_SUPA');
+    } else if (mode === 'hypaV3RemoveReorder') {
+      chat.hypaV3Data.summaries.reverse();
+      await assert.rejects(() => ad.applyProposal(p, pr.target, { hostBinding: pr.hostBinding }), /중단|변경/);
+      assert.equal(chat.hypaV3Data.summaries.length, 2);
+      assert.equal(chat.hypaV3Data.summaries[0].text, 'SECOND');
+    } else if (mode === 'hypaV2EditReorder') {
+      chat.hypaV2Data.chunks.reverse();
+      await assert.rejects(() => ad.applyProposal(p, pr.target, { hostBinding: pr.hostBinding }), /중단|변경/);
+      assert.equal(chat.hypaV2Data.chunks[0].text, 'CHUNK_1');
+    } else {
+      const applied = await ad.applyProposal(p, pr.target, { hostBinding: pr.hostBinding });
+      assert.equal(applied.ok, true);
+      state.chars[0].chats[0].hypaV3Data.summaries.unshift({ text: 'EDITED_SUM', chatMemos: ['NEW'], isImportant: false });
+      await assert.rejects(() => ad.undo(applied.undoId), /중단|변경/);
+      assert.equal(state.chars[0].chats[0].hypaV3Data.summaries[0].text, 'EDITED_SUM', 'newly inserted summary must NOT be reverted');
+    }
+    await app.destroy();
+  }
+
+  // 24g) H7: indexless+overlap (total:52) and sparse ordinal pagination detect duplicate B and block cross delete
+  for (const mode of ['indexlessOverlap', 'sparseOrdinal']) {
+    const { state, api, app } = makeHost({ includeDbChars: false });
+    api.queryCharacters = async ({ limit = 50, offset = 0 } = {}) => {
+      const nonNull = state.chars
+        .map((x, i) => (x ? { ...(mode === 'indexlessOverlap' ? {} : { index: i }), chaId: x.chaId, name: x.name } : null))
+        .filter(Boolean);
+      const st = mode === 'sparseOrdinal' ? offset : (offset ? offset - 1 : 0);
+      const pageSize = mode === 'sparseOrdinal' ? 2 : 26;
+      return {
+        items: nonNull.slice(st, st + pageSize),
+        ...(mode === 'indexlessOverlap' ? { total: nonNull.length } : {}),
+      };
+    };
+    let n = 0;
+    const bOrig = structuredClone(state.chars[1]);
+    const aOrig = structuredClone(state.chars[0]);
+    api.runLLMModel = async () => {
+      if (++n === 1) return toolBlock('read_item', { kind: 'greeting', targetCharIndex: 1, greetingIndex: 0 });
+      if (mode === 'sparseOrdinal') {
+        state.chars = [null, { ...structuredClone(bOrig), name: 'CopyB' }, null, aOrig, bOrig];
+        state.ci = 3;
+      } else {
+        state.chars.splice(
+          1,
+          0,
+          { ...structuredClone(bOrig), name: 'CopyB' },
+          ...Array.from({ length: 49 }, (_, i) => ({ ...structuredClone(bOrig), chaId: `F${i}` }))
+        );
+      }
+      return proposalBlock({ action: 'delete_greeting', targetCharIndex: 1, greetingIndex: 0 });
+    };
+    await app.sendMessage('인사말 삭제');
+    const item = app.messages.at(-1).proposals[0];
+    assert.equal(item.preview.ok, false, `${mode}: duplicate B must be detected and cross delete blocked`);
+    assert.equal(state.chars[1].alternateGreetings.length, 2);
+    assert.equal(state.chars.at(-1).alternateGreetings.length, 2);
+    await app.destroy();
+  }
+
+  // 24h) H8: `_placeholder` stub carrying `.id` still blocks mid-read swap on AuthorNote, chunked_rewrite, and manage_chat_messages
+  for (const mode of ['authorNote', 'manageDelete']) {
+    const { state, api, app } = makeHost();
+    const wrapPh = (ch) => ch ? { ...ch, chats: ch.chats.map((x, j) => j === 1 ? { id: x.id, name: x.name, _placeholder: true, message: [] } : x) } : null;
+    api.getCharacterFromIndex = async i => wrapPh(structuredClone(state.chars[i]));
+    api.getCharacter = async () => wrapPh(structuredClone(state.chars[state.ci]));
+    let n = 0;
+    let swapped = false;
+    const origGetChat = api.getChatFromIndex;
+    api.getChatFromIndex = async (i, j) => {
+      if (i === 1 && j === 1 && !swapped && n >= 2) {
+        swapped = true;
+        state.chars[1].chats.reverse();
+      }
+      return origGetChat(i, j);
+    };
+    api.runLLMModel = async () => {
+      if (++n === 1) return toolBlock('read_item', { kind: 'authorNote', targetCharIndex: 1, targetChatIndex: 0 });
+      return proposalBlock(mode === 'authorNote'
+        ? { action: 'update_field', field: 'authorNote', targetCharIndex: 1, targetChatIndex: 1, edits: [{ before: 'NOTE', after: 'EDIT' }] }
+        : { action: 'manage_chat_messages', operation: 'delete', targetCharIndex: 1, targetChatIndex: 1, messageIndex: 0 });
+    };
+    await app.sendMessage('수정해줘');
+    const item = app.messages.at(-1).proposals[0];
+    assert.equal(item.preview.ok, false, `${mode}: _placeholder stub with .id must block mid-read swap`);
+    assert.equal(state.chars[1].chats[0].note, 'NOTE_B_1');
+    assert.equal(state.chars[1].chats[1].note, 'NOTE_B_0');
+    assert.equal(state.chars[1].chats[1].message.length, 1);
+    await app.destroy();
+  }
+
+  // 24i) H9: read_item(lua, scope:'module') honors requestBinding.moduleId / pinnedModuleLua and never leaks swapped M1
+  for (const idless of [false, true]) {
+    const { state, api, app } = makeHost();
+    if (idless) state.modules.forEach(m => delete m.id);
+    app.manualTarget = { targetKind: 'module_lua', moduleIndex: 0 };
+    const seenRequests = [];
+    let n = 0;
+    api.runLLMModel = async (req) => {
+      seenRequests.push(JSON.stringify(req));
+      if (++n === 1) {
+        state.modules.reverse();
+        return toolBlock('read_item', { kind: 'lua', scope: 'module', moduleIndex: 0 });
+      }
+      return proposalBlock({ action: 'update_lua', scope: 'module', moduleIndex: 0, edits: [{ before: 'COMMON_LUA_0', after: 'UPDATED_LUA_0' }] });
+    };
+    await app.sendMessage('모듈 Lua 수정해줘');
+    assert.equal(
+      seenRequests.some(r => r.includes('COMMON_LUA_1')),
+      false,
+      `idless=${idless}: M1 Lua code MUST NEVER leak into follow-up LLM request`
+    );
+    await app.destroy();
+  }
+
+  // 24j) H10: _commitModuleAt re-reads live modules, preserves other-module edits, blocks target conflict & module reorder
+  for (const mode of ['otherModEdit', 'targetLoreEdit', 'moduleSwap']) {
+    const { state, api, app, ad } = makeHost();
+    const p = { action: 'update_lorebook', scope: 'module', moduleIndex: 0, loreIndex: 0, edits: [{ before: 'ORIG', after: 'EDITED' }] };
+    const pr = await ad.previewProposal(p, { targetKind: 'general' });
+    assert.equal(pr.ok, true);
+    let injected = false;
+    const origDb = api.getDatabase;
+    api.getDatabase = async (keys) => {
+      const db = await origDb(keys);
+      if (!injected && new Error().stack.includes('_commitModuleAt')) {
+        injected = true;
+        if (mode === 'otherModEdit') state.modules[1].description = 'CONCURRENT_M1_DESC';
+        if (mode === 'targetLoreEdit') state.modules[0].lorebook[0].content = 'CONCURRENT_LORE';
+        if (mode === 'moduleSwap') state.modules.reverse();
+        return await origDb(keys);
+      }
+      return db;
+    };
+    if (mode === 'otherModEdit') {
+      const res = await ad.applyProposal(p, pr.target, { hostBinding: pr.hostBinding });
+      assert.equal(res.ok, true);
+      assert.equal(state.modules[0].lorebook[0].content, 'MLORE_0_EDITED');
+      assert.equal(state.modules[1].description, 'CONCURRENT_M1_DESC', 'other module concurrent edit MUST be preserved');
+    } else {
+      await assert.rejects(() => ad.applyProposal(p, pr.target, { hostBinding: pr.hostBinding }), /중단|변경/);
+      if (mode === 'targetLoreEdit') assert.equal(state.modules[0].lorebook[0].content, 'CONCURRENT_LORE');
+      if (mode === 'moduleSwap') assert.equal(state.modules[0].id, 'MOD_1', 'swapped module order must NOT be overwritten');
+    }
+    await app.destroy();
+  }
+
+  // 24k) M1: create_lorebook(folderIndex: 1) pins folder key so deleting/reordering folders fails closed
+  for (const mode of ['reorder', 'delete']) {
+    const { state, app, ad } = makeHost();
+    const p = { action: 'create_lorebook', scope: 'character', comment: 'NewInF1', key: 'nk', content: 'body', folderIndex: 1 };
+    const pr = await ad.previewProposal(p, { targetKind: 'general' });
+    assert.equal(pr.ok, true);
+    assert.equal(pr.hostBinding.pinnedFolderKey, 'folder0_A');
+    if (mode === 'reorder') {
+      const f0 = state.chars[0].globalLore[1];
+      state.chars[0].globalLore[1] = state.chars[0].globalLore[2];
+      state.chars[0].globalLore[2] = f0;
+      const res = await ad.applyProposal(p, pr.target, { hostBinding: pr.hostBinding });
+      assert.equal(res.ok, true);
+      assert.equal(state.chars[0].globalLore.at(-1).folder, 'folder0_A', 'must create inside pinned folder0_A even after reorder');
+    } else {
+      state.chars[0].globalLore.splice(1, 1);
+      await assert.rejects(() => ad.applyProposal(p, pr.target, { hostBinding: pr.hostBinding }), /중단|변경|삭제/);
+      assert.equal(state.chars[0].globalLore.length, 2, 'must NOT create lorebook into shifted folder1_A');
+    }
+    await app.destroy();
+  }
+
+  // 24l & 24m) M2 & M3: organize_chat_folders live folder check, newly assigned chat on delete, strict placeholder read, and rollback on partial failure
+  for (const mode of ['moveNameChanged', 'moveLateDeleted', 'delLateAssigned', 'delPhReadError', 'movePhFailRollback']) {
+    const { state, api, app, ad } = makeHost();
+    const usePh = mode === 'delPhReadError' || mode === 'movePhFailRollback';
+    if (usePh) {
+      const wrap = ch => ch ? { ...ch, chats: ch.chats.map((x, j) => j === 1 ? { id: x.id, name: x.name, _placeholder: true, message: [] } : x) } : null;
+      api.getCharacterFromIndex = async i => wrap(structuredClone(state.chars[i]));
+      api.getCharacter = async () => wrap(structuredClone(state.chars[state.ci]));
+      api.setCharacterToIndex = async (i, x) => {
+        state.chars[i] = { ...structuredClone(x), chats: x.chats.map((cc, j) => cc?._placeholder ? state.chars[i].chats[j] : cc) };
+      };
+    }
+    if (mode.startsWith('del')) state.chars[0].chats[1].folderId = 'cf_A';
+    const p = mode.startsWith('del')
+      ? { action: 'organize_chat_folders', operation: 'delete_folder', folderId: 'cf_A' }
+      : {
+          action: 'organize_chat_folders',
+          operation: 'move_chats',
+          ...(mode === 'moveNameChanged' ? { folderName: 'FolderOne' } : { folderId: 'cf_A' }),
+          chatIndices: mode === 'movePhFailRollback' ? [0, 1] : [1],
+        };
+    const pr = await ad.previewProposal(p, { targetKind: 'general' });
+    assert.equal(pr.ok, true);
+    if (mode === 'moveNameChanged') {
+      state.chars[0].chatFolders = [{ id: 'cf_DIFFERENT', name: 'FolderOne', folded: false }];
+      await assert.rejects(() => ad.applyProposal(p, pr.target, { hostBinding: pr.hostBinding }), /중단|변경/);
+      assert.ok(!state.chars[0].chats[1].folderId);
+    } else if (mode === 'delPhReadError') {
+      api.getChatFromIndex = async () => null;
+      await assert.rejects(() => ad.applyProposal(p, pr.target, { hostBinding: pr.hostBinding }), /중단|확인/);
+      assert.equal(state.chars[0].chatFolders.length, 1, 'folder must NOT be deleted when placeholder lookup fails');
+    } else if (mode === 'movePhFailRollback') {
+      api.setChatToIndex = async () => { throw new Error('disk_write_fail'); };
+      await assert.rejects(() => ad.applyProposal(p, pr.target, { hostBinding: pr.hostBinding }), /disk_write_fail/);
+      assert.ok(!state.chars[0].chats[0].folderId, 'chat 0 move MUST be rolled back atomically on placeholder failure');
+      assert.equal(ad.undoStack.length, 0, 'rolled-back partial move must leave empty undoStack');
+    } else {
+      let hooked = false;
+      const origGetAt = api.getCharacterFromIndex;
+      api.getCharacterFromIndex = async (i) => {
+        if (!hooked && new Error().stack.includes('_commitCharacterAt')) {
+          hooked = true;
+          if (mode === 'moveLateDeleted') state.chars[0].chatFolders = [];
+          if (mode === 'delLateAssigned') state.chars[0].chats[0].folderId = 'cf_A';
+        }
+        return origGetAt(i);
+      };
+      if (mode === 'moveLateDeleted') {
+        await assert.rejects(() => ad.applyProposal(p, pr.target, { hostBinding: pr.hostBinding }), /중단|변경/);
+        assert.ok(!state.chars[0].chats[1].folderId);
+      } else {
+        const res = await ad.applyProposal(p, pr.target, { hostBinding: pr.hostBinding });
+        assert.equal(res.ok, true);
+        assert.equal(state.chars[0].chatFolders.length, 0);
+        assert.equal(state.chars[0].chats[0].folderId, null, 'newly assigned chat 0 MUST be cleared to null (zero orphan folderId)');
+      }
+    }
+    await app.destroy();
+  }
+});
