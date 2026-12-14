@@ -168,8 +168,11 @@ function escapePathSegment(seg) {
  * array matching). Indexes nested scalar paths inside plain objects AND arrays of objects so
  * nested-object / array-of-object lists avoid O(N^2) candidate scans (M2).
  */
-function collectStructuralTokens(val, prefix, out, depth = 0) {
-  if (out.length >= MAX_STRUCT_INDEX_TOKENS) return;
+function collectStructuralTokens(val, prefix, out, depth = 0, state = null) {
+  if (out.length >= MAX_STRUCT_INDEX_TOKENS) {
+    if (state) state.truncated = true;
+    return;
+  }
   if (hasNoPlainObject(val)) {
     out.push(`${prefix}\0eq:${canonicalValueKey(val)}`);
     return;
@@ -181,19 +184,27 @@ function collectStructuralTokens(val, prefix, out, depth = 0) {
   }
   if (Array.isArray(val)) {
     out.push(`${prefix}\0arr:${val.length}`);
-    for (let i = 0; i < val.length && out.length < MAX_STRUCT_INDEX_TOKENS; i++) {
-      collectStructuralTokens(val[i], `${prefix}/a${val.length}[${i}]`, out, depth + 1);
+    for (let i = 0; i < val.length; i++) {
+      if (out.length >= MAX_STRUCT_INDEX_TOKENS) {
+        if (state) state.truncated = true;
+        return;
+      }
+      collectStructuralTokens(val[i], `${prefix}/a${val.length}[${i}]`, out, depth + 1, state);
     }
     return;
   }
   if (isPlainObject(val)) {
     out.push(`${prefix}\0obj`);
     const keys = Object.keys(val);
-    for (let i = 0; i < keys.length && out.length < MAX_STRUCT_INDEX_TOKENS; i++) {
+    for (let i = 0; i < keys.length; i++) {
       const k = keys[i];
       const v = val[k];
       if (v === undefined) continue;
-      collectStructuralTokens(v, `${prefix}/.${escapePathSegment(k)}`, out, depth + 1);
+      if (out.length >= MAX_STRUCT_INDEX_TOKENS) {
+        if (state) state.truncated = true;
+        return;
+      }
+      collectStructuralTokens(v, `${prefix}/.${escapePathSegment(k)}`, out, depth + 1, state);
     }
   }
 }
@@ -203,20 +214,25 @@ function collectStructuralTokens(val, prefix, out, depth = 0) {
  * large arrays:
  * - Object-free values (`hasNoPlainObject`) require exact equality under `matchesWritten` -> O(1).
  * - Plain objects and arrays containing objects extract necessary nested scalar/structure tokens
- *   and scan ONLY the smallest inverted posting list.
- * - A bounded candidate check budget (`MAX_STRUCT_CANDIDATE_CHECKS`) guarantees worst-case O(N)
- *   behavior even on adversarial inputs by conservatively returning `false` (strict conflict guard).
+ *   and scan ONLY the smallest inverted posting list PLUS any elements whose own token collection
+ *   was truncated by `MAX_STRUCT_INDEX_TOKENS` (deduplicated by array index, preserving 100%
+ *   soundness under superset matching even when an element has >63 preceding properties, H1).
+ * - A bounded combined candidate check budget (`MAX_STRUCT_CANDIDATE_CHECKS`) guarantees
+ *   worst-case O(N) behavior even on adversarial inputs by conservatively returning `false`
+ *   (strict conflict guard on Undo).
  */
 function buildInsertUniquenessIndex(list) {
   const exactCount = new Map();
   const tokenIndex = new Map();
+  const truncatedIndices = [];
   for (let idx = 0; idx < list.length; idx++) {
     const el = list[idx];
     const ck = canonicalValueKey(el);
     exactCount.set(ck, (exactCount.get(ck) || 0) + 1);
     if (!hasNoPlainObject(el)) {
       const tokens = [];
-      collectStructuralTokens(el, '', tokens, 0);
+      const state = { truncated: false };
+      collectStructuralTokens(el, '', tokens, 0, state);
       for (let j = 0; j < tokens.length; j++) {
         const tok = tokens[j];
         let arr = tokenIndex.get(tok);
@@ -224,7 +240,10 @@ function buildInsertUniquenessIndex(list) {
           arr = [];
           tokenIndex.set(tok, arr);
         }
-        arr.push(el);
+        arr.push(idx);
+      }
+      if (state.truncated) {
+        truncatedIndices.push(idx);
       }
     }
   }
@@ -234,35 +253,47 @@ function buildInsertUniquenessIndex(list) {
       if ((exactCount.get(ck) || 0) > 1) return false;
       if (hasNoPlainObject(inserted)) return true;
       const tokens = [];
-      collectStructuralTokens(inserted, '', tokens, 0);
+      collectStructuralTokens(inserted, '', tokens, 0, null);
       let smallest = null;
       for (let i = 0; i < tokens.length; i++) {
         const cand = tokenIndex.get(tokens[i]) || [];
         if (!smallest || cand.length < smallest.length) {
           smallest = cand;
-          if (smallest.length <= 1) break;
+          if (smallest.length === 0) break;
         }
       }
-      if (!smallest || smallest.length <= 1) return true;
-      if (smallest.length > MAX_STRUCT_CANDIDATE_CHECKS) {
+      if (!smallest) {
+        if (list.length > MAX_STRUCT_CANDIDATE_CHECKS) return false;
         let matches = 0;
-        for (let i = 0; i < MAX_STRUCT_CANDIDATE_CHECKS; i++) {
-          if (matchesWritten(smallest[i], inserted)) {
+        for (let i = 0; i < list.length; i++) {
+          if (matchesWritten(list[i], inserted)) {
             matches++;
             if (matches > 1) return false;
           }
         }
-        // Conservative fallback for pathological >512-way identical-prefix collisions:
-        // avoid quadratic DoS by marking non-unique at insert time (safe conflict on Undo).
-        return false;
+        return true;
       }
+      const seen = new Set();
+      let checks = 0;
       let matches = 0;
-      for (let i = 0; i < smallest.length; i++) {
-        if (matchesWritten(smallest[i], inserted)) {
-          matches++;
-          if (matches > 1) return false;
+      const scanIndices = (arr) => {
+        for (let i = 0; i < arr.length; i++) {
+          const candIdx = arr[i];
+          if (seen.has(candIdx)) continue;
+          seen.add(candIdx);
+          if (checks >= MAX_STRUCT_CANDIDATE_CHECKS) {
+            return 'budget_exceeded';
+          }
+          checks++;
+          if (matchesWritten(list[candIdx], inserted)) {
+            matches++;
+            if (matches > 1) return 'duplicate';
+          }
         }
-      }
+        return 'ok';
+      };
+      if (scanIndices(smallest) !== 'ok') return false;
+      if (truncatedIndices.length > 0 && scanIndices(truncatedIndices) !== 'ok') return false;
       return true;
     },
   };

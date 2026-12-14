@@ -5,6 +5,7 @@ import { createMockDocument } from './helpers/mock-document.mjs';
 import { RisuHelperApp } from '../src/ui.js';
 import { executeReadTool } from '../src/read-tools.js';
 import { diffValues, revertOps } from '../src/undo-journal.js';
+import { runStagedPipeline } from '../src/staged-pipeline.js';
 import { newPresetState } from '../src/preset-engine.js';
 import { normalizePreset } from '../src/preset-format.js';
 import {
@@ -9023,6 +9024,242 @@ test('27) Review #23: target-only moduleIndex parity, versioned legacy owner pin
     } else {
       assert.deepEqual(state.chars[0].chats[0].hypaV3Data, ['ARRAY_ROOT_DO_NOT_WIPE']);
     }
+    await app.destroy();
+  }
+});
+
+test('28) Review #24: truncated structural-index soundness, legacy absent ID-less pins, relocated staged source binding, and open-only staged plan scope', async () => {
+  const makeHost = (modules = []) => {
+    const state = {
+      chars: [{
+        chaId: 'c1',
+        name: 'Char1',
+        desc: 'desc',
+        firstMessage: 'hi',
+        globalLore: [],
+        customscript: [],
+        chatPage: 0,
+        chats: [{ id: 'ch1', name: 'Chat 1', note: '', message: [], hypaV3Data: { summaries: [], metrics: {} } }],
+      }],
+      selectedChar: 0,
+      selectedChat: 0,
+      modules: structuredClone(modules),
+    };
+    const api = {
+      getDatabase: async () => ({ characters: structuredClone(state.chars), modules: structuredClone(state.modules), enabledModules: [] }),
+      setDatabaseLite: async (patch) => {
+        if (patch.modules) state.modules = structuredClone(patch.modules);
+        if (patch.characters) state.chars = structuredClone(patch.characters);
+      },
+      setDatabase: async (patch) => {
+        if (patch.modules) state.modules = structuredClone(patch.modules);
+        if (patch.characters) state.chars = structuredClone(patch.characters);
+      },
+      getCharacter: async () => structuredClone(state.chars[state.selectedChar]),
+      getCharacterFromIndex: async (i) => (state.chars[i] ? structuredClone(state.chars[i]) : null),
+      setCharacter: async (c) => { state.chars[state.selectedChar] = structuredClone(c); },
+      setCharacterToIndex: async (i, c) => { state.chars[i] = structuredClone(c); },
+      getCharacterIndex: async () => state.selectedChar,
+      getChatIndex: async () => state.selectedChat,
+      getChatFromIndex: async (ci, ch) => (state.chars[ci]?.chats[ch] ? structuredClone(state.chars[ci].chats[ch]) : null),
+      setChatToIndex: async (ci, ch, chat) => { state.chars[ci].chats[ch] = structuredClone(chat); },
+      pluginStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    };
+    const app = new RisuHelperApp(api, createMockDocument());
+    app.askConfirm = async () => true;
+    return { state, api, ad: app.adapter, app };
+  };
+
+  // 28a & 28b) H1: A superset element with 63 preceding properties (truncating `text` past
+  // MAX_STRUCT_INDEX_TOKENS=64) MUST still be detected as matching inserted `{ text: 'X' }`
+  // (`exactUniqueAtInsert === false`), and Undo MUST preserve `original` if `{ text: 'X' }` was deleted!
+  {
+    const original = {
+      ...Object.fromEntries(Array.from({ length: 63 }, (_, i) => [`k${i}`, i])),
+      text: 'X',
+    };
+    const before = [original];
+    const after = [
+      original,
+      ...Array.from({ length: 63 }, (_, i) => ({ text: String(i) })),
+      { text: 'X' },
+    ];
+    const ops = diffValues(before, after);
+    const xInsertOp = ops.find((op) => op.op === 'insert' && op.value && op.value.text === 'X');
+    assert.ok(xInsertOp, '28a: insert op for { text: "X" } must exist');
+    assert.equal(
+      xInsertOp.exactUniqueAtInsert,
+      false,
+      '28a: truncated 64-key superset MUST NOT disappear from insert uniqueness detection'
+    );
+
+    // 28b: Manually delete inserted `{ text: 'X' }` leaving only `original` + 63 others -> Undo MUST preserve `original`!
+    const liveAfterManualDelete = structuredClone(after.slice(0, -1)); // [original, ...63 others]
+    const undoRes = revertOps(liveAfterManualDelete, [xInsertOp]);
+    assert.equal(undoRes.reverted, 0, '28b: Undo must refuse to delete pre-existing superset original');
+    assert.ok(undoRes.conflicts.length >= 1, '28b: Undo must record a conflict');
+    assert.equal(
+      undoRes.value.some((el) => el && el.k0 === 0 && el.k62 === 62 && el.text === 'X'),
+      true,
+      '28b: original 64-key superset element must be preserved intact'
+    );
+  }
+
+  // 28c) H2: Persisted legacy `{ moduleIndex: 0, moduleId: null }` binding MUST reject replacement module,
+  // while a normal first-time genuinely unbound target selection still works cleanly.
+  {
+    const modA = { name: 'ModA', namespace: 'nsA', description: 'orig', lorebook: [{ key: 'k', content: 'old', comment: 'c' }], regex: [], trigger: [], assets: [] };
+    const modB = { name: 'ModB', namespace: 'nsB', description: 'replacement', lorebook: [{ key: 'k', content: 'old', comment: 'c' }], regex: [], trigger: [], assets: [] };
+    const { state, ad, app } = makeHost([modB]);
+
+    // Legacy persisted proposal with `{ moduleIndex: 0, moduleId: null }` (no V2 owner pin!)
+    const legacyProposal = { action: 'update_lorebook', scope: 'module', moduleIndex: 0, loreIndex: 0, content: 'HIJACKED' };
+    const legacyHostBinding = { moduleIndex: 0, moduleId: null };
+    await assert.rejects(
+      () => ad.applyProposal(legacyProposal, { targetKind: 'module_lorebook', moduleIndex: 0 }, { hostBinding: legacyHostBinding }),
+      (err) => err?.code === 'TARGET_CHANGED',
+      '28c: persisted legacy { moduleIndex: 0, moduleId: null } binding must fail closed with TARGET_CHANGED'
+    );
+    assert.equal(state.modules[0].lorebook[0].content, 'old', '28c: replacement module must NOT be overwritten');
+
+    // Legacy binding on validateRequestBinding and previewProposal also fails closed
+    const vReq = await ad.validateRequestBinding({ moduleIndex: 0, moduleId: null }, 'module', '검증');
+    assert.equal(vReq.ok, false);
+    assert.equal(vReq.code, 'TARGET_CHANGED');
+
+    // Normal first-time genuinely unbound selection (character-only requestBinding, no module binding) still works!
+    const freshPreview = await ad.previewProposal(
+      { action: 'update_lorebook', scope: 'module', moduleIndex: 0, loreIndex: 0, content: 'LEGIT' },
+      { targetKind: 'general' },
+      { requestBinding: { charIndex: 0, charId: 'c1' } }
+    );
+    assert.equal(freshPreview.ok, true, '28c: genuinely unbound first-time module target must still preview cleanly');
+    assert.equal(freshPreview.hostBinding.pinnedModuleOwner.pinVersion, 2);
+    await ad.applyProposal(
+      { action: 'update_lorebook', scope: 'module', moduleIndex: 0, loreIndex: 0, content: 'LEGIT' },
+      freshPreview.target,
+      { hostBinding: freshPreview.hostBinding }
+    );
+    assert.equal(state.modules[0].lorebook[0].content, 'LEGIT');
+    await app.destroy();
+  }
+
+  // 28d) H2: Malformed supplied pins and missing actual owner pins fail closed
+  {
+    const modA = { name: 'ModA', namespace: 'nsA', description: 'a', lorebook: [], regex: [], trigger: [], assets: [] };
+    const { state, ad, app } = makeHost([modA]);
+    const validPin = ad.buildPinnedModuleOwner(state.modules, 0);
+
+    for (const badPin of [null, undefined, 'bad', 123, {}, { ...validPin, pinVersion: 1 }, { ...validPin, assetsHash: undefined }]) {
+      const res = ad.verifyPinnedModuleOwnerAt(state.modules, 0, badPin, '적용');
+      assert.equal(res.ok, false, `28d: verifyPinnedModuleOwnerAt must fail closed on malformed pin ${JSON.stringify(badPin)}`);
+    }
+
+    assert.equal(
+      ad.doesHostBindingMatch(
+        { moduleIndex: 0, moduleId: null, pinnedModuleOwner: validPin },
+        { moduleIndex: 0, moduleId: null },
+        'module'
+      ),
+      false,
+      '28d: missing actual owner pin must fail closed when comparing against an expected ID-less owner'
+    );
+    assert.equal(
+      ad.doesHostBindingMatch(
+        { moduleIndex: 0, moduleId: null },
+        { moduleIndex: 0, moduleId: null, pinnedModuleOwner: validPin },
+        'module'
+      ),
+      false,
+      '28d: legacy absent expected owner pin must fail closed in doesHostBindingMatch'
+    );
+    await app.destroy();
+  }
+
+  // 28e) H3: Relocated concrete staged source A (`{ moduleIndex: 1, moduleId: 'A' }`) MUST NOT match
+  // live module B (`{ moduleIndex: 0, moduleId: 'B' }`) even when original `{ moduleIndex: 0 }` is supplied!
+  {
+    const modB = { id: 'B', name: 'ModB', namespace: 'nsB', description: 'SAME_TEXT', lorebook: [], regex: [], trigger: [{ type: 'start', effect: [{ type: 'triggerlua', code: 'SAME_LUA' }] }], assets: [] };
+    const modA = { id: 'A', name: 'ModA', namespace: 'nsA', description: 'SAME_TEXT', lorebook: [], regex: [], trigger: [{ type: 'start', effect: [{ type: 'triggerlua', code: 'SAME_LUA' }] }], assets: [] };
+    const { state, ad, app } = makeHost([modB, modA]);
+
+    assert.equal(
+      ad.doesHostBindingMatch(
+        { moduleIndex: 1, moduleId: 'A' },
+        { moduleIndex: 0, moduleId: 'B' },
+        'module',
+        { moduleIndex: 0 }
+      ),
+      false,
+      '28e: concrete resolved source binding A at index 1 must NOT match B at index 0 via stale moduleIndex: 0'
+    );
+    assert.equal(
+      ad.doesHostBindingMatch(
+        { moduleIndex: 1, moduleId: 'A' },
+        { moduleIndex: 0, moduleId: 'A' },
+        'module',
+        { moduleIndex: 0 }
+      ),
+      true,
+      '28e: concrete resolved source binding A still matches A after relocating back to index 0'
+    );
+
+    // End-to-end `_checkExpectedChunkSource` guard with identical text in A and B
+    const snapB = await ad.readTargetSnapshot({ targetKind: 'module_lua', moduleIndex: 0 });
+    assert.equal(snapB.ok, true);
+    const err = ad._checkExpectedChunkSource(
+      {
+        sourceScope: 'module',
+        sourceModuleIndex: 0,
+        sourceHostBinding: { moduleIndex: 1, moduleId: 'A' },
+      },
+      snapB,
+      { targetKind: 'module_lua', moduleIndex: 0 },
+      '모듈 Lua'
+    );
+    assert.ok(err && err.code === 'TARGET_CHANGED', '28e: _checkExpectedChunkSource must reject B against relocated source A');
+    await app.destroy();
+  }
+
+  // 28f) M1: Open-only module-context staged plan (`target: { kind: 'current' }` with `targetKind: 'module_lua'`
+  // and ONLY `openPinnedModuleOwner` in requestBinding) MUST validate its open owner before preparation!
+  {
+    const modOrig = { name: 'OpenMod', namespace: 'ns', description: 'orig', lorebook: [], regex: [], trigger: [{ type: 'start', effect: [{ type: 'triggerlua', code: 'return 1' }] }], assets: [] };
+    const modReplaced = { name: 'OpenMod', namespace: 'ns', description: 'REPLACED', lorebook: [], regex: [], trigger: [{ type: 'start', effect: [{ type: 'triggerlua', code: 'return 2' }] }], assets: [] };
+    const { state, ad, app } = makeHost([modOrig]);
+    const openPin = ad.buildPinnedModuleOwner(state.modules, 0);
+
+    // Replace the ID-less open module BEFORE staged preparation runs
+    state.modules[0] = modReplaced;
+
+    let llmCalled = false;
+    const res = await runStagedPipeline({
+      plan: {
+        mode: 'chunked_rewrite',
+        goal: '모듈 Lua 분할 개편',
+        target: { kind: 'current' },
+        step2Tasks: [],
+        step3Estimate: 1,
+      },
+      adapter: ad,
+      llmCall: async () => { llmCalled = true; return { text: '' }; },
+      pinnedCtx: {
+        targetKind: 'module_lua',
+        moduleIndex: 0,
+        requestBinding: {
+          charIndex: 0,
+          charId: 'c1',
+          openModuleIndex: 0,
+          openPinnedModuleOwner: openPin,
+        },
+        fieldsShownFull: [],
+        greetingsShownFull: [],
+        itemsShownFull: [],
+      },
+      userInput: '이 모듈 Lua 개편해줘',
+    });
+    assert.equal(llmCalled, false, '28f: staged pipeline must abort BEFORE any LLM step when open module owner changed');
+    assert.equal(res.pipeline?.cancelled, true, '28f: open-only module_lua staged plan must be cancelled on owner replacement');
     await app.destroy();
   }
 });

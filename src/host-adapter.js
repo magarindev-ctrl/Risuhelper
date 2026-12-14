@@ -426,17 +426,59 @@ function resolveEffectiveExplicitModuleIndex(proposal = null, target = null) {
 }
 
 /**
+ * Detects a previously captured legacy ID-less module binding that explicitly identified a module
+ * slot (`moduleIndex` / `moduleId: null` / explicit pin key) while lacking a valid owner pin (R24 H2).
+ * Returns `false` for genuinely unbound bindings (e.g. `{}` or character-only bindings).
+ */
+function isLegacyMissingModuleOwnerPin(binding, source = 'focused') {
+  if (!binding || typeof binding !== 'object') return false;
+  if (source === 'open') {
+    if (binding.openModuleId) return false;
+    if (binding.openPinnedModuleOwner || binding.openPinnedModuleLua) return false;
+    const hasIdx = Number.isInteger(binding.openModuleIndex) && binding.openModuleIndex >= 0;
+    const hasExplicitNullId = Object.hasOwn(binding, 'openModuleId') && binding.openModuleId === null;
+    const hasPinProp = Object.hasOwn(binding, 'openPinnedModuleOwner') || Object.hasOwn(binding, 'openPinnedModuleLua');
+    return Boolean(hasIdx || hasExplicitNullId || hasPinProp);
+  }
+  if (binding.moduleId) return false;
+  if (binding.pinnedModuleOwner || binding.pinnedModuleLua) return false;
+  const hasIdx = Number.isInteger(binding.moduleIndex) && binding.moduleIndex >= 0;
+  const hasExplicitNullId = Object.hasOwn(binding, 'moduleId') && binding.moduleId === null;
+  const hasPinProp = Object.hasOwn(binding, 'pinnedModuleOwner') || Object.hasOwn(binding, 'pinnedModuleLua');
+  return Boolean(hasIdx || hasExplicitNullId || hasPinProp);
+}
+
+function isMultiContextRequestBinding(binding) {
+  if (!binding || typeof binding !== 'object') return false;
+  return Boolean(
+    binding.bindingKind === 'request' ||
+    Object.hasOwn(binding, 'openModuleId') ||
+    Object.hasOwn(binding, 'openModuleIndex') ||
+    Object.hasOwn(binding, 'openPinnedModuleOwner') ||
+    Object.hasOwn(binding, 'openPinnedModuleLua') ||
+    Object.hasOwn(binding, 'charIndex') ||
+    Object.hasOwn(binding, 'charId') ||
+    Object.hasOwn(binding, 'charName') ||
+    Object.hasOwn(binding, 'chatIndex') ||
+    Object.hasOwn(binding, 'chatId')
+  );
+}
+
+/**
  * Canonical focused-vs-open module binding selector shared across preview, read-tools,
  * validation, binding comparison, and writes (H2, M3, M4).
  * Never mixes focused `moduleId` with open `openPinnedModuleOwner`, never drops open-module
- * pins when an explicit `moduleIndex` matches `openModuleIndex`, and never leaks a focused/open
- * pin onto a different explicit module index.
+ * pins when an explicit `moduleIndex` matches `openModuleIndex`, never leaks a focused/open
+ * pin onto a different explicit module index, and preserves legacy absent-pin ID-less bindings
+ * so callers fail closed instead of falling through to unverified replacement modules (R24 H2).
  */
 function selectEffectiveModuleBinding(binding, explicitModIdx = null) {
   if (!binding || typeof binding !== 'object') return null;
   const hasExplicit = Number.isInteger(explicitModIdx) && explicitModIdx >= 0;
-  const hasFocused = Boolean(binding.moduleId || binding.pinnedModuleOwner || binding.pinnedModuleLua);
-  const hasOpen = Boolean(binding.openModuleId || binding.openPinnedModuleOwner || binding.openPinnedModuleLua);
+  const hasFocusedLegacy = isLegacyMissingModuleOwnerPin(binding, 'focused');
+  const hasOpenLegacy = isLegacyMissingModuleOwnerPin(binding, 'open');
+  const hasFocused = Boolean(binding.moduleId || binding.pinnedModuleOwner || binding.pinnedModuleLua || hasFocusedLegacy);
+  const hasOpen = Boolean(binding.openModuleId || binding.openPinnedModuleOwner || binding.openPinnedModuleLua || hasOpenLegacy);
   const focusedIdx = Number.isInteger(binding.moduleIndex)
     ? binding.moduleIndex
     : (Number.isInteger(binding.pinnedModuleOwner?.moduleIndex)
@@ -450,10 +492,22 @@ function selectEffectiveModuleBinding(binding, explicitModIdx = null) {
   const makeEntry = (source) => {
     if (source === 'focused') {
       const ownerPin = !binding.moduleId ? (binding.pinnedModuleOwner || binding.pinnedModuleLua || null) : null;
-      return { source: 'focused', moduleId: binding.moduleId || null, ownerPin, index: focusedIdx };
+      return {
+        source: 'focused',
+        moduleId: binding.moduleId || null,
+        ownerPin,
+        index: focusedIdx,
+        legacyMissingOwnerPin: hasFocusedLegacy,
+      };
     }
     const ownerPin = !binding.openModuleId ? (binding.openPinnedModuleOwner || binding.openPinnedModuleLua || null) : null;
-    return { source: 'open', moduleId: binding.openModuleId || null, ownerPin, index: openIdx };
+    return {
+      source: 'open',
+      moduleId: binding.openModuleId || null,
+      ownerPin,
+      index: openIdx,
+      legacyMissingOwnerPin: hasOpenLegacy,
+    };
   };
   if (hasExplicit) {
     if (hasFocused && focusedIdx === explicitModIdx) return makeEntry('focused');
@@ -480,7 +534,6 @@ function buildPinnedModuleOwner(modules, modIdx) {
 }
 
 function verifyPinnedModuleOwnerAt(modules, modIdx, pin, actionVerb = '적용') {
-  if (!pin || typeof pin !== 'object') return { ok: true };
   if (!isCompleteModuleOwnerPin(pin)) {
     return {
       ok: false,
@@ -2566,6 +2619,10 @@ class HostAdapter {
     }
     const ownerPin = activeSel?.ownerPin || null;
     const ownerPinIdx = activeSel?.index ?? null;
+    if (activeSel?.legacyMissingOwnerPin) {
+      const v = verifyPinnedModuleOwnerAt(modules, ownerPinIdx, ownerPin, '적용');
+      if (!v.ok) throw targetChangedError(v.error);
+    }
     if (hasExplicitProposalMod) {
       if (!Number.isInteger(proposal.moduleIndex) || proposal.moduleIndex < 0 || !modules[proposal.moduleIndex]) {
         throw new Error(`대상 모듈 #${Number(proposal.moduleIndex) + 1}을(를) 찾을 수 없습니다. (설치된 모듈 ${modules.length}개)`);
@@ -3361,32 +3418,35 @@ class HostAdapter {
     return 'character';
   }
 
-  doesHostBindingMatch(expected, actual, scope = 'character', { checkMessageId = false, moduleIndex = null } = {}) {
+  doesHostBindingMatch(expected, actual, scope = 'character', { checkMessageId = false, moduleIndex = null, concreteExpected = false } = {}) {
     if (!expected || typeof expected !== 'object' || scope === 'none') return true;
     if (!actual || typeof actual !== 'object') return true;
     if (scope === 'module') {
-      // Select expected owner using ONLY the originally requested `moduleIndex` (or focused->open default),
-      // NEVER the live post-relocation `actual.moduleIndex`, so ID-bearing modules swapping indices stay valid (M1).
+      // Distinguish concrete resolved source bindings (e.g. `{ moduleIndex: 1, moduleId: 'A' }`
+      // after ID-based relocation) from multi-owner request bindings: concrete source bindings
+      // MUST always enforce their captured identity directly rather than dropping it when a stale
+      // pre-relocation `moduleIndex` is supplied (R24 H3).
       const reqModIdx = Number.isInteger(moduleIndex) && moduleIndex >= 0 ? moduleIndex : null;
-      const expSel = selectEffectiveModuleBinding(expected, reqModIdx);
+      const useConcrete = Boolean(concreteExpected || !isMultiContextRequestBinding(expected));
+      const expSel = useConcrete
+        ? selectEffectiveModuleBinding(expected, null)
+        : selectEffectiveModuleBinding(expected, reqModIdx);
       if (!expSel) return true;
+      if (expSel.legacyMissingOwnerPin) return false;
       if (expSel.moduleId) {
         if (Object.hasOwn(actual, 'moduleId')) return expSel.moduleId === actual.moduleId;
         if (actual.moduleId) return expSel.moduleId === actual.moduleId;
+        if (actual.pinnedModuleOwner || actual.pinnedModuleLua) return false;
         return true;
       }
       if (actual.moduleId) return false;
       const actIdx = Number.isInteger(actual.moduleIndex) && actual.moduleIndex >= 0 ? actual.moduleIndex : null;
       if (expSel.index !== null && actIdx !== null && expSel.index !== actIdx) return false;
       const actPin = actual.pinnedModuleOwner || actual.pinnedModuleLua || null;
-      if (expSel.ownerPin) {
-        if (!isCompleteModuleOwnerPin(expSel.ownerPin)) return false;
-        if (actPin) {
-          if (!isCompleteModuleOwnerPin(actPin)) return false;
-          for (const k of REQUIRED_MODULE_OWNER_PIN_FIELDS) {
-            if (expSel.ownerPin[k] !== actPin[k]) return false;
-          }
-        }
+      if (!isCompleteModuleOwnerPin(expSel.ownerPin)) return false;
+      if (!actPin || !isCompleteModuleOwnerPin(actPin)) return false;
+      for (const k of REQUIRED_MODULE_OWNER_PIN_FIELDS) {
+        if (expSel.ownerPin[k] !== actPin[k]) return false;
       }
       return true;
     }
@@ -3454,7 +3514,7 @@ class HostAdapter {
         }
         return { ok: true };
       }
-      if (sel.ownerPin) {
+      if (sel.ownerPin || sel.legacyMissingOwnerPin) {
         const v = verifyPinnedModuleOwnerAt(modules, sel.index, sel.ownerPin, actionVerb);
         if (!v.ok) {
           return { ok: false, code: 'TARGET_CHANGED', error: v.error };
@@ -4746,7 +4806,7 @@ class HostAdapter {
           };
         }
         resolvedMod = { index: hits[0], matchedBy: 'pinned' };
-      } else if (reqModSel?.ownerPin) {
+      } else if (reqModSel?.ownerPin || reqModSel?.legacyMissingOwnerPin) {
         const checkIdx = Number.isInteger(reqModSel.index)
           ? reqModSel.index
           : (effMod.hasExplicit ? effMod.index : null);
@@ -5904,7 +5964,7 @@ class HostAdapter {
             target: modTarget,
           };
         }
-      } else if (modSel?.ownerPin) {
+      } else if (modSel?.ownerPin || modSel?.legacyMissingOwnerPin) {
         const checkIdx = effMod.hasExplicit ? effMod.index : modSel.index;
         const v = verifyPinnedModuleOwnerAt(modules, checkIdx, modSel.ownerPin, '미리보기');
         if (!v.ok) {
@@ -6263,8 +6323,8 @@ class HostAdapter {
           const reqSel = !hbSel ? selectEffectiveModuleBinding(options?.requestBinding || target?.requestBinding || null, effMod.index) : null;
           const activeSel = hbSel || reqSel;
           const strictModId = activeSel?.moduleId || null;
-          const ownerPinInfo = !strictModId && activeSel?.ownerPin
-            ? { pin: activeSel.ownerPin, index: activeSel.index }
+          const ownerPinInfo = !strictModId && (activeSel?.ownerPin || activeSel?.legacyMissingOwnerPin)
+            ? { pin: activeSel.ownerPin, index: activeSel.index, legacyMissingOwnerPin: Boolean(activeSel.legacyMissingOwnerPin) }
             : null;
           if (strictModId) {
             const hits = [];
@@ -6273,7 +6333,7 @@ class HostAdapter {
             }
             if (hits.length === 1) modIdx = hits[0];
             else return { code: 'TARGET_CHANGED', error: '대상 모듈이 삭제되었거나 중복되어 작업을 중단했습니다. 다시 요청해 주세요.' };
-          } else if (ownerPinInfo?.pin) {
+          } else if (ownerPinInfo?.pin || ownerPinInfo?.legacyMissingOwnerPin) {
             const checkIdx = effMod.hasExplicit ? effMod.index : ownerPinInfo.index;
             const v = verifyPinnedModuleOwnerAt(modules, checkIdx, ownerPinInfo.pin, '적용');
             if (!v.ok) return { code: 'TARGET_CHANGED', error: v.error };
@@ -7380,8 +7440,8 @@ class HostAdapter {
         ? effMod.index
         : (Number.isInteger(reqModSel?.index) ? reqModSel.index : undefined);
       const lookupModId = reqModSel?.moduleId || null;
-      const lookupPinnedModOwner = reqModSel?.ownerPin
-        ? { pin: reqModSel.ownerPin, modIdx: reqModSel.index }
+      const lookupPinnedModOwner = (reqModSel?.ownerPin || reqModSel?.legacyMissingOwnerPin)
+        ? { pin: reqModSel.ownerPin, modIdx: reqModSel.index, legacyMissingOwnerPin: Boolean(reqModSel.legacyMissingOwnerPin) }
         : null;
 
       const pin = this._findInFlightItemPin(
@@ -7409,7 +7469,8 @@ class HostAdapter {
       }
       const pinnedModId = pin?.moduleId || lookupModId || null;
       const activeOwnerPin = !pinnedModId ? (pin?.pinnedModuleOwner || pin?.pinnedModuleLua || lookupPinnedModOwner?.pin || null) : null;
-      if (!pin && !pinnedModId && !activeOwnerPin) return { used: false };
+      const missingLegacyOwnerPin = Boolean(!pinnedModId && !activeOwnerPin && lookupPinnedModOwner?.legacyMissingOwnerPin);
+      if (!pin && !pinnedModId && !activeOwnerPin && !missingLegacyOwnerPin) return { used: false };
 
       const { modules, permissionDenied } = await this.readModules();
       if (permissionDenied) return { used: true, ok: false, permissionDenied: true, error: DB_PERMISSION_ERROR };
@@ -7439,7 +7500,7 @@ class HostAdapter {
         if (!Number.isInteger(effModIdx) || !modules[effModIdx]) {
           return { used: true, ok: false, code: 'TARGET_CHANGED', error: `대상 모듈을 찾을 수 없어 ${actionVerb}을(를) 중단했습니다.` };
         }
-        if (activeOwnerPin) {
+        if (activeOwnerPin || missingLegacyOwnerPin) {
           const v = verifyPinnedModuleOwnerAt(modules, effModIdx, activeOwnerPin, actionVerb);
           if (!v.ok) return { used: true, ok: false, code: 'TARGET_CHANGED', error: v.error };
         } else if (pin) {
@@ -7591,6 +7652,10 @@ class HostAdapter {
         : (Number.isInteger(reqModSel?.index) ? reqModSel.index : undefined);
       let lookupModId = reqModSel?.moduleId || null;
 
+      if (reqModSel?.legacyMissingOwnerPin) {
+        const v = verifyPinnedModuleOwnerAt(modules, reqModSel.index, reqModSel.ownerPin, actionVerb);
+        if (!v.ok) return { ok: false, code: 'TARGET_CHANGED', error: v.error };
+      }
       if (!effMod.hasExplicit && !lookupModId && !reqModSel?.ownerPin) {
         // Determine the intended request-time module (e.g., open module editor in free-talk mode)
         // BEFORE looking up regex pins so reading another module's regex #0 never hijacks it!
@@ -11118,10 +11183,7 @@ class HostAdapter {
         };
       }
     } else if (exp.sourceHostBinding && exp.sourceScope && exp.sourceScope !== 'none') {
-      const chunkModIdx = exp.sourceScope === 'module'
-        ? (Number.isInteger(exp.sourceModuleIndex) ? exp.sourceModuleIndex : resolveEffectiveExplicitModuleIndex(null, target).index)
-        : null;
-      if (!this.doesHostBindingMatch(exp.sourceHostBinding, snap?.hostBinding, exp.sourceScope, { moduleIndex: chunkModIdx })) {
+      if (!this.doesHostBindingMatch(exp.sourceHostBinding, snap?.hostBinding, exp.sourceScope, { concreteExpected: true })) {
         return {
           ok: false,
           code: 'TARGET_CHANGED',

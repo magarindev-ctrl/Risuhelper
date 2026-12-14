@@ -227,6 +227,41 @@ function stitchChunks(originalChunks, transformedTexts) {
  * required before executing a staged plan (especially `chunked_rewrite` plan.target) so an
  * in-flight character/chat/module switch aborts BEFORE reading the switched target's content.
  */
+function hasEffectivePlanModuleBinding(binding, explicitModIdx = null) {
+  if (!binding || typeof binding !== 'object') return false;
+  const hasExplicit = Number.isInteger(explicitModIdx) && explicitModIdx >= 0;
+  const hasFocused = Boolean(
+    binding.moduleId ||
+    binding.pinnedModuleOwner ||
+    binding.pinnedModuleLua ||
+    (Number.isInteger(binding.moduleIndex) && binding.moduleIndex >= 0) ||
+    (Object.hasOwn(binding, 'moduleId') && binding.moduleId === null)
+  );
+  const hasOpen = Boolean(
+    binding.openModuleId ||
+    binding.openPinnedModuleOwner ||
+    binding.openPinnedModuleLua ||
+    (Number.isInteger(binding.openModuleIndex) && binding.openModuleIndex >= 0) ||
+    (Object.hasOwn(binding, 'openModuleId') && binding.openModuleId === null)
+  );
+  const focusedIdx = Number.isInteger(binding.moduleIndex)
+    ? binding.moduleIndex
+    : (Number.isInteger(binding.pinnedModuleOwner?.moduleIndex)
+        ? binding.pinnedModuleOwner.moduleIndex
+        : (Number.isInteger(binding.pinnedModuleLua?.moduleIndex) ? binding.pinnedModuleLua.moduleIndex : null));
+  const openIdx = Number.isInteger(binding.openModuleIndex)
+    ? binding.openModuleIndex
+    : (Number.isInteger(binding.openPinnedModuleOwner?.moduleIndex)
+        ? binding.openPinnedModuleOwner.moduleIndex
+        : (Number.isInteger(binding.openPinnedModuleLua?.moduleIndex) ? binding.openPinnedModuleLua.moduleIndex : null));
+  if (hasExplicit) {
+    if (hasFocused && focusedIdx === explicitModIdx) return true;
+    if (hasOpen && openIdx === explicitModIdx) return true;
+    return false;
+  }
+  return hasFocused || hasOpen;
+}
+
 function inferPlanBindingScope(plan, pinnedCtx = {}) {
   const binding = pinnedCtx?.requestBinding || null;
   if (!binding || !plan || typeof plan !== 'object') return 'none';
@@ -253,7 +288,10 @@ function inferPlanBindingScope(plan, pinnedCtx = {}) {
     const pk = String(pinnedCtx?.targetKind || '');
     if (pk === 'config' || pk === 'persona' || pk === 'general' || !pk) return 'none';
     if (pk.startsWith('module_')) {
-      return (binding.moduleId || binding.pinnedModuleOwner || binding.pinnedModuleLua) ? 'module' : 'none';
+      const ctxModIdx = Number.isInteger(pinnedCtx?.moduleIndex) && pinnedCtx.moduleIndex >= 0
+        ? pinnedCtx.moduleIndex
+        : null;
+      return hasEffectivePlanModuleBinding(binding, ctxModIdx) ? 'module' : 'none';
     }
     if (pk === 'chat_note' || pk === 'chat_input' || pk === 'chat_message' || pk === 'chat_lorebook') {
       const diffPinnedChat = binding.crossChat ||
@@ -266,21 +304,8 @@ function inferPlanBindingScope(plan, pinnedCtx = {}) {
   }
   if (kind === 'persona') return 'none';
   if ((kind === 'lorebook' || kind === 'lua') && t.scope === 'module') {
-    const hasModPin = Boolean(
-      binding.moduleId ||
-      binding.pinnedModuleOwner ||
-      binding.pinnedModuleLua ||
-      binding.openModuleId ||
-      binding.openPinnedModuleOwner ||
-      binding.openPinnedModuleLua
-    );
-    if (!hasModPin) return 'none';
-    const expModIdx = Number.isInteger(t.moduleIndex) && t.moduleIndex >= 0 ? t.moduleIndex : undefined;
-    const matchesBoundSlot =
-      expModIdx === undefined ||
-      (Number.isInteger(binding.moduleIndex) && expModIdx === binding.moduleIndex) ||
-      (Number.isInteger(binding.openModuleIndex) && expModIdx === binding.openModuleIndex);
-    return matchesBoundSlot ? 'module' : 'none';
+    const expModIdx = Number.isInteger(t.moduleIndex) && t.moduleIndex >= 0 ? t.moduleIndex : null;
+    return hasEffectivePlanModuleBinding(binding, expModIdx) ? 'module' : 'none';
   }
   if (kind === 'authorNote' || kind === 'chat_note' || (kind === 'lorebook' && t.scope === 'chat')) {
     if (targetsDifferentChar) return 'none';
@@ -1495,7 +1520,7 @@ async function runStagedPipeline({
             targetInfo.sourceHostBinding,
             liveSnap.hostBinding,
             targetInfo.sourceScope,
-            { moduleIndex: Number.isInteger(plan?.target?.moduleIndex) ? plan.target.moduleIndex : (Number.isInteger(livePinnedCtx?.moduleIndex) ? livePinnedCtx.moduleIndex : null) }
+            { concreteExpected: true }
           )
         ) {
           verifiedChunkSourceOk = false;

@@ -830,7 +830,11 @@ async function planUpdateMemory(adapter, proposal, binding = null) {
     notice = '⚠️ HypaV3 임베딩 안내: 요약 본문·중요도만 수정되며 기존 검색 임베딩 벡터는 플러그인이 재계산하지 않아 일시적으로 어긋날 수 있습니다.';
     if (nextChat.hypaV3Data === undefined || nextChat.hypaV3Data === null) {
       nextChat.hypaV3Data = { summaries: [], metrics: {} };
-    } else if (typeof nextChat.hypaV3Data !== 'object' || Array.isArray(nextChat.hypaV3Data)) {
+    } else if (
+      typeof nextChat.hypaV3Data !== 'object' ||
+      Array.isArray(nextChat.hypaV3Data) ||
+      (Object.getPrototypeOf(nextChat.hypaV3Data) !== Object.prototype && Object.getPrototypeOf(nextChat.hypaV3Data) !== null)
+    ) {
       throw adapter.targetChangedError('HypaV3 메모리 데이터 형식이 호환되지 않아 작업을 중단했습니다.');
     }
     if (nextChat.hypaV3Data.summaries === undefined || nextChat.hypaV3Data.summaries === null) {
@@ -2708,7 +2712,11 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
                     const nextLive = clone(liveChat);
                     if (nextLive.hypaV3Data === undefined || nextLive.hypaV3Data === null) {
                       nextLive.hypaV3Data = { summaries: [], metrics: {} };
-                    } else if (typeof nextLive.hypaV3Data !== 'object' || Array.isArray(nextLive.hypaV3Data)) {
+                    } else if (
+                      typeof nextLive.hypaV3Data !== 'object' ||
+                      Array.isArray(nextLive.hypaV3Data) ||
+                      (Object.getPrototypeOf(nextLive.hypaV3Data) !== Object.prototype && Object.getPrototypeOf(nextLive.hypaV3Data) !== null)
+                    ) {
                       throw adapter.targetChangedError('저장 직전 HypaV3 메모리 데이터 형식이 변경되어 추가를 중단했습니다. 다시 시도해 주세요.');
                     }
                     if (nextLive.hypaV3Data.summaries === undefined || nextLive.hypaV3Data.summaries === null) {
