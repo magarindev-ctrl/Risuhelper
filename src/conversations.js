@@ -223,6 +223,27 @@ function serializeMessageForStorage(msg) {
   if (Array.isArray(msg.proposals) && msg.proposals.length > 0) {
     out.proposals = msg.proposals.map(serializeProposalForStorage).filter(Boolean);
   }
+  const reqBinding = msg._requestBinding || msg.requestBinding;
+  if (role === 'assistant' && reqBinding && typeof reqBinding === 'object') {
+    out.requestBinding = JSON.parse(JSON.stringify(reqBinding));
+  }
+  const reqCtx = msg._requestCtx || msg.requestCtx;
+  if (role === 'assistant' && reqCtx && typeof reqCtx === 'object') {
+    out.requestCtx = {
+      screen: reqCtx.screen || undefined,
+      targetKind: reqCtx.targetKind || undefined,
+      fieldKey: reqCtx.fieldKey || undefined,
+      loreIndex: Number.isInteger(reqCtx.loreIndex) ? reqCtx.loreIndex : undefined,
+      regexIndex: Number.isInteger(reqCtx.regexIndex) ? reqCtx.regexIndex : undefined,
+      greetingIndex: Number.isInteger(reqCtx.greetingIndex) ? reqCtx.greetingIndex : undefined,
+      personaIndex: Number.isInteger(reqCtx.personaIndex) ? reqCtx.personaIndex : undefined,
+      moduleIndex: Number.isInteger(reqCtx.moduleIndex) ? reqCtx.moduleIndex : undefined,
+      messageIndex: Number.isInteger(reqCtx.messageIndex) ? reqCtx.messageIndex : undefined,
+      targetCharIndex: Number.isInteger(reqCtx.targetCharIndex) ? reqCtx.targetCharIndex : undefined,
+      targetChatIndex: Number.isInteger(reqCtx.targetChatIndex) ? reqCtx.targetChatIndex : undefined,
+      freeTalk: reqCtx.freeTalk ? true : undefined,
+    };
+  }
   return out;
 }
 
@@ -246,6 +267,12 @@ function deserializeMessageFromStorage(raw, nextCardKey) {
   }
   if (raw.error) msg.error = String(raw.error);
   if (raw.groupId) msg.groupId = String(raw.groupId);
+  if (role === 'assistant' && raw.requestBinding && typeof raw.requestBinding === 'object') {
+    msg._requestBinding = JSON.parse(JSON.stringify(raw.requestBinding));
+  }
+  if (role === 'assistant' && raw.requestCtx && typeof raw.requestCtx === 'object') {
+    msg._requestCtx = JSON.parse(JSON.stringify(raw.requestCtx));
+  }
   return msg;
 }
 

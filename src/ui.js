@@ -2133,7 +2133,8 @@ class RisuHelperApp {
     return out;
   }
 
-  async gatherExtraContext(ctx, userInput = '', historyMessages = [], userAttachments = []) {
+  async gatherExtraContext(ctx, userInput = '', historyMessages = [], userAttachments = [], snapshotOverride = null) {
+    const snap = snapshotOverride ?? this.activeSnapshot;
     const extra = {};
     const attachHints = Array.isArray(userAttachments) && userAttachments.length > 0
       ? extractAttachmentRoutingHints(userAttachments)
@@ -2270,12 +2271,12 @@ class RisuHelperApp {
       ? Math.min(this.settings.maxContentChars, LARGE_TARGET_OUTLINE_THRESHOLD)
       : this.settings.maxContentChars;
 
-    if (this.activeSnapshot?.ok) {
-      const snapText = String(this.activeSnapshot.content ?? '');
+    if (snap?.ok) {
+      const snapText = String(snap.content ?? '');
       if (snapText.length > effectiveInlineLimit) {
         extra.contentTruncated = true;
       } else {
-        const st = this.activeSnapshot.target;
+        const st = snap.target;
         const addFullField = (field) => {
           if (!Array.isArray(extra.fieldsShownFull)) extra.fieldsShownFull = [];
           if (!extra.fieldsShownFull.includes(field)) extra.fieldsShownFull.push(field);
@@ -2481,12 +2482,13 @@ class RisuHelperApp {
   }
 
   async assembleRequestPayload(ctx, historyMessages, userInput, opts = {}) {
+    const snap = opts.snapshot ?? this.activeSnapshot;
     const compactedOffset = this.conversationSummary && this.conversationCompactedCount > 0
       ? Math.min((historyMessages || []).length, this.conversationCompactedCount)
       : 0;
     const effectiveHistory = compactedOffset > 0 ? historyMessages.slice(compactedOffset) : historyMessages;
     const userAttachments = Array.isArray(opts.userAttachments) ? opts.userAttachments : [];
-    const extraContext = await this.gatherExtraContext(ctx, userInput, effectiveHistory, userAttachments);
+    const extraContext = await this.gatherExtraContext(ctx, userInput, effectiveHistory, userAttachments, snap);
     const maxCalls = this.getEffectiveMaxCalls();
     const enableTools = opts.enableTools !== undefined ? Boolean(opts.enableTools) : maxCalls > 1;
     const allowFetchLog = Boolean(opts.allowFetchLog ?? this.attachedFetchLog);
@@ -2512,7 +2514,7 @@ class RisuHelperApp {
     const routingInput = attachHints ? `${String(userInput ?? '')}\n${attachHints}`.trim() : userInput;
     const initialSkillIds = selectSkills({
       context: ctx,
-      snapshot: this.activeSnapshot,
+      snapshot: snap,
       userInput: routingInput,
       history: effectiveHistory,
       extraContext,
@@ -2522,7 +2524,7 @@ class RisuHelperApp {
 
     const directMessages = buildConversationMessages({
       context: ctx,
-      snapshot: this.activeSnapshot,
+      snapshot: snap,
       extraContext,
       history: effectiveHistory,
       userInput,
@@ -2594,11 +2596,11 @@ class RisuHelperApp {
 
     const activeUnlock = extraContext._activeUnlock || { fields: [], greetings: [], items: [] };
     let contentTruncated = Boolean(extraContext.contentTruncated);
-    const snapText = String(this.activeSnapshot?.content ?? '');
+    const snapText = String(snap?.content ?? '');
     const snapSearchHaystack = assembled.mode === 'preset'
       ? finalPromptText
       : String(finalOutgoingMessages?.[0]?.content ?? '');
-    if (this.activeSnapshot?.ok && snapText && !snapSearchHaystack.includes(snapText)) {
+    if (snap?.ok && snapText && !snapSearchHaystack.includes(snapText)) {
       contentTruncated = true;
       for (const f of activeUnlock.fields || []) verifiedFieldsFull.delete(f);
       for (const g of activeUnlock.greetings || []) verifiedGreetingsFull.delete(g);
@@ -2817,16 +2819,41 @@ class RisuHelperApp {
       return;
     }
     this._unlockNotificationAudio();
+    this.busy = true;
     if (!opts.attachments) this.pendingAttachments = [];
     // Sending a new or resent message finalizes any pending tail deletions and closes edit mode.
     this._clearTailRecoveryState({ restore: false });
 
-    await this.refreshContextSnapshot({ forceChatList: true });
-    // A chat named in the request ("2번 채팅", its exact name) becomes the reference chat and
-    // stays attached for follow-ups until the picker is cleared.
-    const namedChat = trimmed ? mentionedChatIndex(trimmed, this.chatList) : null;
-    if (namedChat !== null && namedChat !== this.referenceChat?.index) this.setReferenceChat(namedChat);
-    const ctx = this.getEffectiveContext();
+    let ctx;
+    let targetSnapshot;
+    let requestBinding = null;
+    try {
+      await this.refreshContextSnapshot({ forceChatList: true });
+      // A chat named in the request ("2번 채팅", its exact name) becomes the reference chat and
+      // stays attached for follow-ups until the picker is cleared.
+      const namedChat = trimmed ? mentionedChatIndex(trimmed, this.chatList) : null;
+      if (namedChat !== null && namedChat !== this.referenceChat?.index) this.setReferenceChat(namedChat);
+      ctx = JSON.parse(JSON.stringify(this.getEffectiveContext()));
+      targetSnapshot = this.activeSnapshot
+        ? JSON.parse(JSON.stringify(this.activeSnapshot))
+        : await this.adapter.readTargetSnapshot(ctx);
+      requestBinding = targetSnapshot?.hostBinding
+        ? JSON.parse(JSON.stringify(targetSnapshot.hostBinding))
+        : null;
+      const activeIdentity = await this.adapter.captureActiveRequestBinding();
+      if (!requestBinding) {
+        requestBinding = activeIdentity;
+      } else if (activeIdentity && !requestBinding.crossCharacter && !requestBinding.crossChat) {
+        if (!requestBinding.chatId && activeIdentity.chatId) requestBinding.chatId = activeIdentity.chatId;
+        if (!Number.isInteger(requestBinding.chatIndex) && Number.isInteger(activeIdentity.chatIndex)) {
+          requestBinding.chatIndex = activeIdentity.chatIndex;
+        }
+      }
+    } catch (initErr) {
+      this.busy = false;
+      throw initErr;
+    }
+
     const maxCalls = this.getEffectiveMaxCalls();
     const promptHead = trimmed || buildDefaultUserPromptForAttachments(turnAttachments);
     const historyAttachText = turnAttachments.length > 0
@@ -2850,10 +2877,11 @@ class RisuHelperApp {
       streaming: true,
       progressLabel: maxCalls > 1 ? `1/${maxCalls} · 요청 분석 및 응답 생성 중...` : '응답 생성 중...',
       loopMeta: null,
+      _requestBinding: requestBinding ? JSON.parse(JSON.stringify(requestBinding)) : null,
+      _requestCtx: JSON.parse(JSON.stringify(ctx)),
     };
 
     this.messages.push(userMsg, assistantMsg);
-    this.busy = true;
     this.render();
     this.scrollChatToBottom();
 
@@ -2946,6 +2974,7 @@ class RisuHelperApp {
         enableTools: maxCalls > 1,
         allowFetchLog: hadOptInFetchLog,
         userAttachments: turnAttachments,
+        snapshot: targetSnapshot,
       });
       this.lastPresetPreview = assembled;
       if (assembled.issues && assembled.issues.length > 0) {
@@ -2956,13 +2985,16 @@ class RisuHelperApp {
         this.attachedFetchLog = null;
       }
 
-      // Pin the target + full-text visibility flags at generation time; read_item may unlock more in-loop
-      const pinnedCtx = JSON.parse(JSON.stringify(ctx));
+      // Pin the target + requestBinding + full-text visibility flags at generation time; read_item may unlock more in-loop
+      const pinnedCtx = JSON.parse(JSON.stringify(targetSnapshot?.target ? { ...ctx, ...targetSnapshot.target } : ctx));
       pinnedCtx.greetingsShownFull = assembled.greetingsShownFull || [];
       pinnedCtx.fieldsShownFull = assembled.fieldsShownFull || [];
       pinnedCtx.itemsShownFull = assembled.itemsShownFull || [];
       pinnedCtx.contentTruncated = Boolean(assembled.contentTruncated);
       pinnedCtx._activeUnlock = assembled._activeUnlock || { fields: [], greetings: [], items: [] };
+      if (requestBinding) {
+        pinnedCtx.requestBinding = JSON.parse(JSON.stringify(requestBinding));
+      }
       const attachedTextFiles = this.collectRecentAttachedTextFiles(priorMessages, turnAttachments);
       this._closeAutocomplete({ syncSize: false });
 
@@ -2975,7 +3007,7 @@ class RisuHelperApp {
         discoveryModelOptions: this._getDiscoveryModelOptions(),
         job,
         pinnedCtx,
-        currentSourceExcerpt: this.activeSnapshot?.content || '',
+        currentSourceExcerpt: targetSnapshot?.content || '',
         maxCalls,
         maxRequestChars: this.settings.maxRequestChars,
         initialLoadedSkillIds: assembled.initialSkillIds || [],
@@ -3360,8 +3392,35 @@ class RisuHelperApp {
     this.currentJob = job;
 
     try {
-      await this.refreshContextSnapshot({ forceChatList: false });
-      const ctx = this.getEffectiveContext();
+      const savedBinding = msg._requestBinding || msg.proposals?.[0]?.hostBinding || null;
+      const savedCtx = msg._requestCtx ? JSON.parse(JSON.stringify(msg._requestCtx)) : null;
+      let ctx;
+      let targetSnapshot;
+      if (savedBinding && savedCtx) {
+        const contKind = String(savedCtx.targetKind || '');
+        const contScope = (contKind === 'chat_note' || contKind === 'chat_input' || contKind === 'chat_message' || contKind === 'chat_lorebook')
+          ? 'chat'
+          : contKind.startsWith('module_')
+            ? (savedBinding.moduleId ? 'module' : 'none')
+            : (contKind === 'config' || contKind === 'persona' || contKind === 'general' || !contKind)
+              ? 'none'
+              : 'character';
+        if (contScope !== 'none') {
+          const check = await this.adapter.validateRequestBinding(savedBinding, contScope, '이어서 출력');
+          if (!check.ok) throw new Error(check.error);
+        }
+        ctx = savedCtx;
+        targetSnapshot = await this.adapter.readTargetSnapshot(ctx);
+      } else {
+        await this.refreshContextSnapshot({ forceChatList: false });
+        ctx = JSON.parse(JSON.stringify(this.getEffectiveContext()));
+        targetSnapshot = this.activeSnapshot
+          ? JSON.parse(JSON.stringify(this.activeSnapshot))
+          : await this.adapter.readTargetSnapshot(ctx);
+      }
+      const effectiveBinding = savedBinding
+        || (targetSnapshot?.hostBinding ? JSON.parse(JSON.stringify(targetSnapshot.hostBinding)) : null)
+        || await this.adapter.captureActiveRequestBinding();
       const budget = Math.max(Number(this.settings.maxRequestChars) || DEFAULT_MAX_REQUEST_CHARS, 48000);
       const tailBudget = Math.min(24000, Math.floor(budget * 0.35));
       const assistantTail = baseRaw.length > tailBudget
@@ -3383,6 +3442,7 @@ class RisuHelperApp {
         enableTools: false,
         allowFetchLog: false,
         userAttachments: [],
+        snapshot: targetSnapshot,
       });
       if (assembled.issues && assembled.issues.length > 0) {
         throw new Error('프리셋 요청 점검에서 중단되었습니다:\n- ' + assembled.issues.join('\n- '));
@@ -3394,10 +3454,12 @@ class RisuHelperApp {
         { role: 'user', content: contInstruction },
       ];
       const measureMsgs = (arr) => arr.reduce((sum, m) => sum + String(m?.content || '').length, 0);
+      let contTrimmed = false;
       while (measureMsgs(contMessages) > budget && contMessages.length > 4) {
         const dropAt = contMessages[0]?.role === 'system' ? 1 : 0;
         if (dropAt >= contMessages.length - 3) break;
         contMessages.splice(dropAt, 1);
+        contTrimmed = true;
       }
 
       const addition = await callRisuModel(
@@ -3424,17 +3486,40 @@ class RisuHelperApp {
 
       const combinedRaw = baseRaw + addStr;
       const parsed = parseAssistantReply(combinedRaw);
-      const pinnedCtx = JSON.parse(JSON.stringify(ctx));
-      pinnedCtx.greetingsShownFull = assembled.greetingsShownFull || [];
-      pinnedCtx.fieldsShownFull = assembled.fieldsShownFull || [];
-      pinnedCtx.itemsShownFull = assembled.itemsShownFull || [];
+      const pinnedCtx = JSON.parse(JSON.stringify(targetSnapshot?.target ? { ...ctx, ...targetSnapshot.target } : ctx));
+      pinnedCtx.greetingsShownFull = [...(assembled.greetingsShownFull || [])];
+      pinnedCtx.fieldsShownFull = [...(assembled.fieldsShownFull || [])];
+      pinnedCtx.itemsShownFull = [...(assembled.itemsShownFull || [])];
       pinnedCtx.contentTruncated = Boolean(assembled.contentTruncated);
+      pinnedCtx._activeUnlock = assembled._activeUnlock || { fields: [], greetings: [], items: [] };
+      const contSnapText = String(targetSnapshot?.content ?? '');
+      if (contTrimmed && contSnapText) {
+        const survivedCont = contMessages.some(
+          m => m && (m.role === 'system' || m.role === 'user') && String(m.content ?? '').includes(contSnapText)
+        );
+        if (!survivedCont) {
+          pinnedCtx.contentTruncated = true;
+          const unlock = pinnedCtx._activeUnlock;
+          if (unlock) {
+            pinnedCtx.fieldsShownFull = pinnedCtx.fieldsShownFull.filter(f => !(unlock.fields || []).includes(f));
+            pinnedCtx.greetingsShownFull = pinnedCtx.greetingsShownFull.filter(g => !(unlock.greetings || []).includes(g));
+            pinnedCtx.itemsShownFull = pinnedCtx.itemsShownFull.filter(it => !(unlock.items || []).includes(it));
+          }
+        }
+      }
+      if (effectiveBinding) {
+        pinnedCtx.requestBinding = JSON.parse(JSON.stringify(effectiveBinding));
+      }
 
       const previewedProposals = [];
       for (const prop of parsed.proposals) {
         let preview;
         try {
-          preview = await this.adapter.previewProposal(prop, pinnedCtx);
+          preview = await this.adapter.previewProposal(
+            prop,
+            pinnedCtx,
+            effectiveBinding ? { requestBinding: effectiveBinding } : {}
+          );
         } catch (err) {
           preview = { ok: false, error: err?.message || String(err), target: pinnedCtx };
         }
@@ -3814,12 +3899,20 @@ class RisuHelperApp {
     for (const sibling of ownerMsg.proposals) {
       if (sibling === appliedItem || sibling.applied || sibling.preview?.ok) continue;
       try {
-        const nextPreview = await this.adapter.previewProposal(sibling.proposal, sibling.pinnedTarget);
+        const expectedBinding = sibling.hostBinding || ownerMsg._requestBinding || null;
+        const nextPreview = await this.adapter.previewProposal(
+          sibling.proposal,
+          sibling.pinnedTarget,
+          expectedBinding ? { requestBinding: expectedBinding } : {}
+        );
+        if (nextPreview?.code === 'TARGET_CHANGED' || (expectedBinding && nextPreview?.hostBinding && !this._isSameHostBinding(expectedBinding, nextPreview.hostBinding))) {
+          continue;
+        }
         sibling.preview = nextPreview;
         if (nextPreview.target) {
           sibling.pinnedTarget = JSON.parse(JSON.stringify(nextPreview.target));
         }
-        if (nextPreview.hostBinding) {
+        if (nextPreview.hostBinding && !expectedBinding) {
           sibling.hostBinding = JSON.parse(JSON.stringify(nextPreview.hostBinding));
         }
       } catch {}
@@ -3950,6 +4043,7 @@ class RisuHelperApp {
     }
     if (expected.chatId && actual.chatId && expected.chatId !== actual.chatId) return false;
     if (expected.moduleId && actual.moduleId && expected.moduleId !== actual.moduleId) return false;
+    if (expected.messageId && actual.messageId !== expected.messageId) return false;
     return true;
   }
 
@@ -3981,8 +4075,12 @@ class RisuHelperApp {
     if (allowLivePreview && prop) {
       try {
         const expectedBinding = item.hostBinding || preview?.hostBinding || null;
-        const fresh = await this.adapter.previewProposal(prop, item.pinnedTarget);
-        if (expectedBinding && fresh?.hostBinding && !this._isSameHostBinding(expectedBinding, fresh.hostBinding)) {
+        const fresh = await this.adapter.previewProposal(
+          prop,
+          item.pinnedTarget,
+          expectedBinding ? { requestBinding: expectedBinding } : {}
+        );
+        if (fresh?.code === 'TARGET_CHANGED' || (expectedBinding && fresh?.hostBinding && !this._isSameHostBinding(expectedBinding, fresh.hostBinding))) {
           return {
             ok: false,
             text: '',
@@ -4251,8 +4349,12 @@ class RisuHelperApp {
               onclick: async () => {
                 try {
                   const expectedBinding = item.hostBinding || item.preview?.hostBinding || null;
-                  const fresh = await this.adapter.previewProposal(item.proposal, item.pinnedTarget);
-                  if (expectedBinding && fresh?.hostBinding && !this._isSameHostBinding(expectedBinding, fresh.hostBinding)) {
+                  const fresh = await this.adapter.previewProposal(
+                    item.proposal,
+                    item.pinnedTarget,
+                    expectedBinding ? { requestBinding: expectedBinding } : {}
+                  );
+                  if (fresh?.code === 'TARGET_CHANGED' || (expectedBinding && fresh?.hostBinding && !this._isSameHostBinding(expectedBinding, fresh.hostBinding))) {
                     this.showToast('미리보기 새로고침 중단: 다른 대상으로 전환되었습니다. 원래 대상으로 돌아온 뒤 다시 시도해 주세요.');
                     return;
                   }

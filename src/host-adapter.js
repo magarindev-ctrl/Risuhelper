@@ -1635,6 +1635,199 @@ class HostAdapter {
     await this._setCharacter(nextChar);
   }
 
+  async captureActiveRequestBinding() {
+    try {
+      const { char, charIndex, chatIndex } = await this.readActiveCharacter();
+      if (!char) return null;
+      let chatId = null;
+      try {
+        const chatRes = await this.readActiveChat();
+        if (chatRes?.chat?.id) chatId = chatRes.chat.id;
+      } catch {}
+      return {
+        charIndex,
+        ...(Number.isInteger(chatIndex) ? { chatIndex } : {}),
+        ...(chatId ? { chatId } : {}),
+        ...getCharIdentity(char),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  getProposalBindingScope(proposal, target, requestBinding = null) {
+    const action = String(proposal?.action || '');
+    const kind = String(target?.targetKind || '');
+    const isDirectTextAction = action === 'patch_text' || action === 'replace_text';
+    const hasExplicitChar =
+      (Number.isInteger(proposal?.targetCharIndex) && proposal.targetCharIndex >= 0) ||
+      (Number.isInteger(target?.targetCharIndex) && target.targetCharIndex >= 0) ||
+      Boolean(requestBinding?.crossCharacter);
+    if (hasExplicitChar) return 'none';
+
+    const globalActions = new Set([
+      'update_config',
+      'create_character',
+      'create_module',
+      'create_persona',
+      'update_persona',
+      'delete_persona',
+      'update_theme',
+      'set_chat_panel',
+      'repair_workspace',
+      'manage_extensions',
+      'manage_bard_wiki',
+      'control_dusk',
+    ]);
+    if (globalActions.has(action)) return 'none';
+
+    const hasExplicitChat =
+      (Number.isInteger(proposal?.targetChatIndex) && proposal.targetChatIndex >= 0) ||
+      (Number.isInteger(target?.targetChatIndex) && target.targetChatIndex >= 0) ||
+      Boolean(requestBinding?.crossChat);
+
+    // Lorebook actions resolve effective scope via _loreScopeOf (so omitted scope on chat_lorebook => 'chat')
+    if (
+      action === 'create_lorebook' ||
+      action === 'update_lorebook' ||
+      action === 'organize_lorebook' ||
+      action === 'delete_lorebook'
+    ) {
+      const loreScope = this._loreScopeOf(proposal, target);
+      if (loreScope === 'module') return requestBinding?.moduleId ? 'module' : 'none';
+      if (loreScope === 'chat') return hasExplicitChat ? 'character' : 'chat';
+      return 'character';
+    }
+
+    // Script actions resolve effective scope from proposal.scope or focused module target
+    if (action === 'update_lua' || action === 'upsert_regex' || action === 'delete_regex') {
+      const scriptScope = proposal?.scope || (kind.startsWith('module_') ? 'module' : 'character');
+      if (scriptScope === 'module') return requestBinding?.moduleId ? 'module' : 'none';
+      return 'character';
+    }
+
+    // Only treat config/persona/module/general targetKind as non-character scope for direct text edits!
+    // Explicit actions like update_field invoked while focused on config/persona still target the active character.
+    if (isDirectTextAction) {
+      if (kind.startsWith('module_')) return requestBinding?.moduleId ? 'module' : 'none';
+      if (kind === 'config' || kind === 'persona' || kind === 'general' || !kind) return 'none';
+      if (kind === 'chat_note' || kind === 'chat_input' || kind === 'chat_message' || kind === 'chat_lorebook') {
+        return hasExplicitChat ? 'character' : 'chat';
+      }
+      return 'character';
+    }
+
+    const chatActions = new Set([
+      'update_chat_vars',
+      'import_chat',
+      'manage_chat_messages',
+      'update_memory',
+      'patch_risunest_conversation',
+    ]);
+    const isChatScoped =
+      chatActions.has(action) ||
+      (action === 'update_field' && proposal?.field === AUTHOR_NOTE_FIELD) ||
+      proposal?.scope === 'chat';
+
+    if (isChatScoped) {
+      return hasExplicitChat ? 'character' : 'chat';
+    }
+    if (proposal?.scope === 'module') {
+      return requestBinding?.moduleId ? 'module' : 'none';
+    }
+    return 'character';
+  }
+
+  doesHostBindingMatch(expected, actual, scope = 'character') {
+    if (!expected || typeof expected !== 'object' || scope === 'none') return true;
+    if (!actual || typeof actual !== 'object') return true;
+    if (scope === 'module') {
+      if (expected.moduleId && actual.moduleId && expected.moduleId !== actual.moduleId) return false;
+      return true;
+    }
+    if (expected.charId && actual.charId) {
+      if (expected.charId !== actual.charId) return false;
+    } else if (expected.charName && actual.charName) {
+      if (expected.charName !== actual.charName) return false;
+    } else if (Number.isInteger(expected.charIndex) && Number.isInteger(actual.charIndex)) {
+      if (expected.charIndex !== actual.charIndex) return false;
+    }
+    if (scope === 'chat') {
+      if (expected.chatId) {
+        if (actual.chatId && actual.chatId !== expected.chatId) return false;
+      } else if (Number.isInteger(expected.chatIndex) && Number.isInteger(actual.chatIndex)) {
+        if (expected.chatIndex !== actual.chatIndex) return false;
+      }
+    }
+    if (expected.messageId && actual.messageId !== expected.messageId) {
+      return false;
+    }
+    return true;
+  }
+
+  async validateRequestBinding(binding, scope = 'character', actionVerb = '작업') {
+    if (!binding || typeof binding !== 'object' || scope === 'none') {
+      return { ok: true };
+    }
+    if (scope === 'module') {
+      if (!binding.moduleId) return { ok: true };
+      const { modules, permissionDenied } = await this.readModules();
+      if (permissionDenied) return { ok: true };
+      const exists = Array.isArray(modules) && modules.some(m => m && m.id === binding.moduleId);
+      if (!exists) {
+        return {
+          ok: false,
+          code: 'TARGET_CHANGED',
+          error: `대상 모듈이 변경되거나 삭제되어 ${actionVerb}을(를) 중단했습니다. 다시 요청해 주세요.`,
+        };
+      }
+      return { ok: true };
+    }
+    if (scope === 'chat') {
+      const { chat, char, charIndex, chatIndex } = await this.readActiveChat();
+      if (!char || !isSameCharacter(char, charIndex, binding)) {
+        return {
+          ok: false,
+          code: 'TARGET_CHANGED',
+          error: `요청 처리 중 다른 캐릭터로 전환되어 ${actionVerb}을(를) 중단했습니다. 원래 캐릭터로 돌아온 뒤 다시 시도해 주세요.`,
+        };
+      }
+      if (!chat) {
+        return {
+          ok: false,
+          code: 'TARGET_CHANGED',
+          error: `활성 채팅을 찾을 수 없어 ${actionVerb}을(를) 중단했습니다.`,
+        };
+      }
+      if (binding.chatId) {
+        if (chat.id !== binding.chatId) {
+          return {
+            ok: false,
+            code: 'TARGET_CHANGED',
+            error: `요청 처리 중 다른 채팅으로 전환되어 ${actionVerb}을(를) 중단했습니다. 원래 채팅으로 돌아온 뒤 다시 시도해 주세요.`,
+          };
+        }
+      } else if (Number.isInteger(binding.chatIndex) && binding.chatIndex !== chatIndex) {
+        return {
+          ok: false,
+          code: 'TARGET_CHANGED',
+          error: `요청 처리 중 다른 채팅으로 전환되어 ${actionVerb}을(를) 중단했습니다. 원래 채팅으로 돌아온 뒤 다시 시도해 주세요.`,
+        };
+      }
+      return { ok: true };
+    }
+    // Default: 'character'
+    const { char, charIndex } = await this.readActiveCharacter();
+    if (!char || !isSameCharacter(char, charIndex, binding)) {
+      return {
+        ok: false,
+        code: 'TARGET_CHANGED',
+        error: `요청 처리 중 다른 캐릭터로 전환되어 ${actionVerb}을(를) 중단했습니다. 원래 캐릭터로 돌아온 뒤 다시 시도해 주세요.`,
+      };
+    }
+    return { ok: true };
+  }
+
   async _requireSameActiveCharacter(binding, actionVerb = '적용') {
     const { char, charIndex, chatIndex } = await this.readActiveCharacter();
     if (!char) throw new Error('선택된 캐릭터가 없습니다.');
@@ -2246,7 +2439,7 @@ class HostAdapter {
       return {
         ok: true,
         target: { ...t, targetKind: 'chat_input', fieldKey: 'input' },
-        hostBinding: { charIndex, chatIndex, ...getCharIdentity(char) },
+        hostBinding: { charIndex, chatIndex, chatId: chat.id || null, ...getCharIdentity(char) },
         label: `채팅 입력창 (${ref.name})`,
         content: '',
         charName: char?.name || '(이름 없음)',
@@ -2301,7 +2494,7 @@ class HostAdapter {
       return {
         ok: true,
         target: { ...t, fieldKey: 'data', messageIndex: idx },
-        hostBinding: { charIndex, chatIndex, messageIndex: idx, chatId: msg?.chatId || null, ...getCharIdentity(char) },
+        hostBinding: { charIndex, chatIndex, chatId: chat.id || null, messageIndex: idx, messageId: msg?.chatId || null, ...getCharIdentity(char) },
         label: msg ? `채팅 메시지 #${idx + 1} (${roleLabel})` : '채팅 메시지 (없음)',
         content: msg ? String(msg.data ?? '') : '',
         messageCount: list.length,
@@ -3303,8 +3496,26 @@ class HostAdapter {
    * passes back to applyProposal, so it must describe the item the proposal changes — not carry
    * over the field of whatever was under the cursor (e.g. `fieldKey: 'desc'` on a lorebook target).
    */
-  async previewProposal(proposal, activeTarget) {
-    const res = await this._previewProposalInner(proposal, activeTarget);
+  async previewProposal(proposal, activeTarget, options = {}) {
+    const res = await this._previewProposalInner(proposal, activeTarget, options);
+    const requestBinding = options?.requestBinding || activeTarget?.requestBinding || null;
+    if (res?.ok && requestBinding && res.hostBinding) {
+      const effectiveTarget = res.target || activeTarget;
+      const scope = this.getProposalBindingScope(proposal, effectiveTarget, requestBinding);
+      if (scope !== 'none' && !this.doesHostBindingMatch(requestBinding, res.hostBinding, scope)) {
+        return {
+          ok: false,
+          code: 'TARGET_CHANGED',
+          error: scope === 'chat'
+            ? '요청 처리 중 다른 채팅으로 전환되어 미리보기를 중단했습니다. 원래 채팅으로 돌아온 뒤 다시 시도해 주세요.'
+            : scope === 'module'
+              ? '요청 처리 중 대상 모듈이 변경되어 미리보기를 중단했습니다. 다시 요청해 주세요.'
+              : '요청 처리 중 다른 캐릭터로 전환되어 미리보기를 중단했습니다. 원래 캐릭터로 돌아온 뒤 다시 시도해 주세요.',
+          target: effectiveTarget,
+          hostBinding: requestBinding,
+        };
+      }
+    }
     if (res && res.target && validateAllowedFieldKey(res.target.targetKind, res.target.fieldKey)) {
       const { fieldKey: _stale, ...rest } = res.target;
       res.target = rest;
@@ -3326,14 +3537,30 @@ class HostAdapter {
     return res;
   }
 
-  async _previewProposalInner(proposal, activeTarget) {
+  async _previewProposalInner(proposal, activeTarget, options = {}) {
     let target;
     try {
       target = this._resolveSafeTarget(proposal, activeTarget);
     } catch (err) {
       return { ok: false, error: err.message };
     }
-    const referenceError = await this._findReferenceError(proposal, target);
+    const requestBinding = options?.requestBinding || activeTarget?.requestBinding || null;
+    if (requestBinding) {
+      const bindingScope = this.getProposalBindingScope(proposal, target, requestBinding);
+      if (bindingScope !== 'none') {
+        const bindingCheck = await this.validateRequestBinding(requestBinding, bindingScope, '미리보기');
+        if (!bindingCheck.ok) {
+          return {
+            ok: false,
+            code: bindingCheck.code || 'TARGET_CHANGED',
+            error: bindingCheck.error,
+            target,
+            hostBinding: requestBinding,
+          };
+        }
+      }
+    }
+    const referenceError = await this._findReferenceError(proposal, target, options);
     if (referenceError) return { ok: false, error: referenceError };
 
     if (proposal.action === 'patch_text' || proposal.action === 'replace_text') {
@@ -4617,8 +4844,10 @@ class HostAdapter {
         const idx = target.messageIndex;
         const message = Number.isInteger(idx) && idx >= 0 ? root.message?.[idx] : null;
         if (!message) throw new Error('수정할 채팅 메시지 인덱스가 올바르지 않습니다.');
-        const pinnedChatId = options.hostBinding?.chatId || null;
-        if (pinnedChatId && message.chatId && message.chatId !== pinnedChatId) {
+        const pinnedMessageId = options.hostBinding?.messageId !== undefined
+          ? options.hostBinding.messageId
+          : (options.hostBinding?.chatId && options.hostBinding.chatId !== root.id ? options.hostBinding.chatId : null);
+        if (pinnedMessageId && message.chatId !== pinnedMessageId) {
           throw new Error('대상 채팅 메시지가 변경되어 적용을 중단했습니다. 다시 제안받아 주세요.');
         }
         const hasSwipe = Array.isArray(message.swipes) && Number.isInteger(message.swipeId);

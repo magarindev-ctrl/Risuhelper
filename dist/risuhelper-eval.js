@@ -10730,6 +10730,199 @@ class HostAdapter {
     await this._setCharacter(nextChar);
   }
 
+  async captureActiveRequestBinding() {
+    try {
+      const { char, charIndex, chatIndex } = await this.readActiveCharacter();
+      if (!char) return null;
+      let chatId = null;
+      try {
+        const chatRes = await this.readActiveChat();
+        if (chatRes?.chat?.id) chatId = chatRes.chat.id;
+      } catch {}
+      return {
+        charIndex,
+        ...(Number.isInteger(chatIndex) ? { chatIndex } : {}),
+        ...(chatId ? { chatId } : {}),
+        ...getCharIdentity(char),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  getProposalBindingScope(proposal, target, requestBinding = null) {
+    const action = String(proposal?.action || '');
+    const kind = String(target?.targetKind || '');
+    const isDirectTextAction = action === 'patch_text' || action === 'replace_text';
+    const hasExplicitChar =
+      (Number.isInteger(proposal?.targetCharIndex) && proposal.targetCharIndex >= 0) ||
+      (Number.isInteger(target?.targetCharIndex) && target.targetCharIndex >= 0) ||
+      Boolean(requestBinding?.crossCharacter);
+    if (hasExplicitChar) return 'none';
+
+    const globalActions = new Set([
+      'update_config',
+      'create_character',
+      'create_module',
+      'create_persona',
+      'update_persona',
+      'delete_persona',
+      'update_theme',
+      'set_chat_panel',
+      'repair_workspace',
+      'manage_extensions',
+      'manage_bard_wiki',
+      'control_dusk',
+    ]);
+    if (globalActions.has(action)) return 'none';
+
+    const hasExplicitChat =
+      (Number.isInteger(proposal?.targetChatIndex) && proposal.targetChatIndex >= 0) ||
+      (Number.isInteger(target?.targetChatIndex) && target.targetChatIndex >= 0) ||
+      Boolean(requestBinding?.crossChat);
+
+    // Lorebook actions resolve effective scope via _loreScopeOf (so omitted scope on chat_lorebook => 'chat')
+    if (
+      action === 'create_lorebook' ||
+      action === 'update_lorebook' ||
+      action === 'organize_lorebook' ||
+      action === 'delete_lorebook'
+    ) {
+      const loreScope = this._loreScopeOf(proposal, target);
+      if (loreScope === 'module') return requestBinding?.moduleId ? 'module' : 'none';
+      if (loreScope === 'chat') return hasExplicitChat ? 'character' : 'chat';
+      return 'character';
+    }
+
+    // Script actions resolve effective scope from proposal.scope or focused module target
+    if (action === 'update_lua' || action === 'upsert_regex' || action === 'delete_regex') {
+      const scriptScope = proposal?.scope || (kind.startsWith('module_') ? 'module' : 'character');
+      if (scriptScope === 'module') return requestBinding?.moduleId ? 'module' : 'none';
+      return 'character';
+    }
+
+    // Only treat config/persona/module/general targetKind as non-character scope for direct text edits!
+    // Explicit actions like update_field invoked while focused on config/persona still target the active character.
+    if (isDirectTextAction) {
+      if (kind.startsWith('module_')) return requestBinding?.moduleId ? 'module' : 'none';
+      if (kind === 'config' || kind === 'persona' || kind === 'general' || !kind) return 'none';
+      if (kind === 'chat_note' || kind === 'chat_input' || kind === 'chat_message' || kind === 'chat_lorebook') {
+        return hasExplicitChat ? 'character' : 'chat';
+      }
+      return 'character';
+    }
+
+    const chatActions = new Set([
+      'update_chat_vars',
+      'import_chat',
+      'manage_chat_messages',
+      'update_memory',
+      'patch_risunest_conversation',
+    ]);
+    const isChatScoped =
+      chatActions.has(action) ||
+      (action === 'update_field' && proposal?.field === AUTHOR_NOTE_FIELD) ||
+      proposal?.scope === 'chat';
+
+    if (isChatScoped) {
+      return hasExplicitChat ? 'character' : 'chat';
+    }
+    if (proposal?.scope === 'module') {
+      return requestBinding?.moduleId ? 'module' : 'none';
+    }
+    return 'character';
+  }
+
+  doesHostBindingMatch(expected, actual, scope = 'character') {
+    if (!expected || typeof expected !== 'object' || scope === 'none') return true;
+    if (!actual || typeof actual !== 'object') return true;
+    if (scope === 'module') {
+      if (expected.moduleId && actual.moduleId && expected.moduleId !== actual.moduleId) return false;
+      return true;
+    }
+    if (expected.charId && actual.charId) {
+      if (expected.charId !== actual.charId) return false;
+    } else if (expected.charName && actual.charName) {
+      if (expected.charName !== actual.charName) return false;
+    } else if (Number.isInteger(expected.charIndex) && Number.isInteger(actual.charIndex)) {
+      if (expected.charIndex !== actual.charIndex) return false;
+    }
+    if (scope === 'chat') {
+      if (expected.chatId) {
+        if (actual.chatId && actual.chatId !== expected.chatId) return false;
+      } else if (Number.isInteger(expected.chatIndex) && Number.isInteger(actual.chatIndex)) {
+        if (expected.chatIndex !== actual.chatIndex) return false;
+      }
+    }
+    if (expected.messageId && actual.messageId !== expected.messageId) {
+      return false;
+    }
+    return true;
+  }
+
+  async validateRequestBinding(binding, scope = 'character', actionVerb = '작업') {
+    if (!binding || typeof binding !== 'object' || scope === 'none') {
+      return { ok: true };
+    }
+    if (scope === 'module') {
+      if (!binding.moduleId) return { ok: true };
+      const { modules, permissionDenied } = await this.readModules();
+      if (permissionDenied) return { ok: true };
+      const exists = Array.isArray(modules) && modules.some(m => m && m.id === binding.moduleId);
+      if (!exists) {
+        return {
+          ok: false,
+          code: 'TARGET_CHANGED',
+          error: `대상 모듈이 변경되거나 삭제되어 ${actionVerb}을(를) 중단했습니다. 다시 요청해 주세요.`,
+        };
+      }
+      return { ok: true };
+    }
+    if (scope === 'chat') {
+      const { chat, char, charIndex, chatIndex } = await this.readActiveChat();
+      if (!char || !isSameCharacter(char, charIndex, binding)) {
+        return {
+          ok: false,
+          code: 'TARGET_CHANGED',
+          error: `요청 처리 중 다른 캐릭터로 전환되어 ${actionVerb}을(를) 중단했습니다. 원래 캐릭터로 돌아온 뒤 다시 시도해 주세요.`,
+        };
+      }
+      if (!chat) {
+        return {
+          ok: false,
+          code: 'TARGET_CHANGED',
+          error: `활성 채팅을 찾을 수 없어 ${actionVerb}을(를) 중단했습니다.`,
+        };
+      }
+      if (binding.chatId) {
+        if (chat.id !== binding.chatId) {
+          return {
+            ok: false,
+            code: 'TARGET_CHANGED',
+            error: `요청 처리 중 다른 채팅으로 전환되어 ${actionVerb}을(를) 중단했습니다. 원래 채팅으로 돌아온 뒤 다시 시도해 주세요.`,
+          };
+        }
+      } else if (Number.isInteger(binding.chatIndex) && binding.chatIndex !== chatIndex) {
+        return {
+          ok: false,
+          code: 'TARGET_CHANGED',
+          error: `요청 처리 중 다른 채팅으로 전환되어 ${actionVerb}을(를) 중단했습니다. 원래 채팅으로 돌아온 뒤 다시 시도해 주세요.`,
+        };
+      }
+      return { ok: true };
+    }
+    // Default: 'character'
+    const { char, charIndex } = await this.readActiveCharacter();
+    if (!char || !isSameCharacter(char, charIndex, binding)) {
+      return {
+        ok: false,
+        code: 'TARGET_CHANGED',
+        error: `요청 처리 중 다른 캐릭터로 전환되어 ${actionVerb}을(를) 중단했습니다. 원래 캐릭터로 돌아온 뒤 다시 시도해 주세요.`,
+      };
+    }
+    return { ok: true };
+  }
+
   async _requireSameActiveCharacter(binding, actionVerb = '적용') {
     const { char, charIndex, chatIndex } = await this.readActiveCharacter();
     if (!char) throw new Error('선택된 캐릭터가 없습니다.');
@@ -11341,7 +11534,7 @@ class HostAdapter {
       return {
         ok: true,
         target: { ...t, targetKind: 'chat_input', fieldKey: 'input' },
-        hostBinding: { charIndex, chatIndex, ...getCharIdentity(char) },
+        hostBinding: { charIndex, chatIndex, chatId: chat.id || null, ...getCharIdentity(char) },
         label: `채팅 입력창 (${ref.name})`,
         content: '',
         charName: char?.name || '(이름 없음)',
@@ -11396,7 +11589,7 @@ class HostAdapter {
       return {
         ok: true,
         target: { ...t, fieldKey: 'data', messageIndex: idx },
-        hostBinding: { charIndex, chatIndex, messageIndex: idx, chatId: msg?.chatId || null, ...getCharIdentity(char) },
+        hostBinding: { charIndex, chatIndex, chatId: chat.id || null, messageIndex: idx, messageId: msg?.chatId || null, ...getCharIdentity(char) },
         label: msg ? `채팅 메시지 #${idx + 1} (${roleLabel})` : '채팅 메시지 (없음)',
         content: msg ? String(msg.data ?? '') : '',
         messageCount: list.length,
@@ -12398,8 +12591,26 @@ class HostAdapter {
    * passes back to applyProposal, so it must describe the item the proposal changes — not carry
    * over the field of whatever was under the cursor (e.g. `fieldKey: 'desc'` on a lorebook target).
    */
-  async previewProposal(proposal, activeTarget) {
-    const res = await this._previewProposalInner(proposal, activeTarget);
+  async previewProposal(proposal, activeTarget, options = {}) {
+    const res = await this._previewProposalInner(proposal, activeTarget, options);
+    const requestBinding = options?.requestBinding || activeTarget?.requestBinding || null;
+    if (res?.ok && requestBinding && res.hostBinding) {
+      const effectiveTarget = res.target || activeTarget;
+      const scope = this.getProposalBindingScope(proposal, effectiveTarget, requestBinding);
+      if (scope !== 'none' && !this.doesHostBindingMatch(requestBinding, res.hostBinding, scope)) {
+        return {
+          ok: false,
+          code: 'TARGET_CHANGED',
+          error: scope === 'chat'
+            ? '요청 처리 중 다른 채팅으로 전환되어 미리보기를 중단했습니다. 원래 채팅으로 돌아온 뒤 다시 시도해 주세요.'
+            : scope === 'module'
+              ? '요청 처리 중 대상 모듈이 변경되어 미리보기를 중단했습니다. 다시 요청해 주세요.'
+              : '요청 처리 중 다른 캐릭터로 전환되어 미리보기를 중단했습니다. 원래 캐릭터로 돌아온 뒤 다시 시도해 주세요.',
+          target: effectiveTarget,
+          hostBinding: requestBinding,
+        };
+      }
+    }
     if (res && res.target && validateAllowedFieldKey(res.target.targetKind, res.target.fieldKey)) {
       const { fieldKey: _stale, ...rest } = res.target;
       res.target = rest;
@@ -12421,14 +12632,30 @@ class HostAdapter {
     return res;
   }
 
-  async _previewProposalInner(proposal, activeTarget) {
+  async _previewProposalInner(proposal, activeTarget, options = {}) {
     let target;
     try {
       target = this._resolveSafeTarget(proposal, activeTarget);
     } catch (err) {
       return { ok: false, error: err.message };
     }
-    const referenceError = await this._findReferenceError(proposal, target);
+    const requestBinding = options?.requestBinding || activeTarget?.requestBinding || null;
+    if (requestBinding) {
+      const bindingScope = this.getProposalBindingScope(proposal, target, requestBinding);
+      if (bindingScope !== 'none') {
+        const bindingCheck = await this.validateRequestBinding(requestBinding, bindingScope, '미리보기');
+        if (!bindingCheck.ok) {
+          return {
+            ok: false,
+            code: bindingCheck.code || 'TARGET_CHANGED',
+            error: bindingCheck.error,
+            target,
+            hostBinding: requestBinding,
+          };
+        }
+      }
+    }
+    const referenceError = await this._findReferenceError(proposal, target, options);
     if (referenceError) return { ok: false, error: referenceError };
 
     if (proposal.action === 'patch_text' || proposal.action === 'replace_text') {
@@ -13712,8 +13939,10 @@ class HostAdapter {
         const idx = target.messageIndex;
         const message = Number.isInteger(idx) && idx >= 0 ? root.message?.[idx] : null;
         if (!message) throw new Error('수정할 채팅 메시지 인덱스가 올바르지 않습니다.');
-        const pinnedChatId = options.hostBinding?.chatId || null;
-        if (pinnedChatId && message.chatId && message.chatId !== pinnedChatId) {
+        const pinnedMessageId = options.hostBinding?.messageId !== undefined
+          ? options.hostBinding.messageId
+          : (options.hostBinding?.chatId && options.hostBinding.chatId !== root.id ? options.hostBinding.chatId : null);
+        if (pinnedMessageId && message.chatId !== pinnedMessageId) {
           throw new Error('대상 채팅 메시지가 변경되어 적용을 중단했습니다. 다시 제안받아 주세요.');
         }
         const hasSwipe = Array.isArray(message.swipes) && Number.isInteger(message.swipeId);
@@ -17664,6 +17893,79 @@ async function executeReadToolBatch(adapter, calls = [], toolContext = {}) {
   };
 }
 
+const GLOBAL_INDEPENDENT_READ_TOOLS = new Set([
+  'load_skill',
+  'test_regex_cbs',
+  'read_fetch_log',
+  'host_info',
+  'search_translation',
+  'read_bard_wiki',
+  'inspect_host_tools',
+  'read_dusk',
+]);
+
+function hasExplicitIndexArg(args, ...keys) {
+  for (const k of keys) {
+    const v = args?.[k];
+    if (Number.isInteger(v) && v >= 0) return true;
+  }
+  return false;
+}
+
+/**
+ * Infers the strictest active-host binding scope ('none' | 'character' | 'chat') required
+ * before executing a batch of read tools against the host so an in-flight character/chat
+ * switch cannot leak another target's data into the ongoing LLM session.
+ */
+function inferReadToolBindingScope(toolCalls, requestBinding = null) {
+  if (!requestBinding || !Array.isArray(toolCalls) || toolCalls.length === 0) return 'none';
+  let needsChar = false;
+  const hasChatPin = Boolean(requestBinding.chatId || Number.isInteger(requestBinding.chatIndex));
+  for (const call of toolCalls) {
+    if (!call || typeof call !== 'object') continue;
+    const name = String(call.tool || call.name || '');
+    if (GLOBAL_INDEPENDENT_READ_TOOLS.has(name)) continue;
+    const args = call.args && typeof call.args === 'object' ? call.args : call;
+    const explicitChar = hasExplicitIndexArg(args, 'targetCharIndex', 'charIndex');
+    if (explicitChar) continue;
+
+    const explicitChat = hasExplicitIndexArg(args, 'targetChatIndex', 'chatIndex');
+    const scope = String(args.scope || '');
+    const kind = String(args.kind || '');
+
+    if (scope === 'module' || scope === 'persona' || scope === 'config') continue;
+    if (name === 'list_items' && (kind === 'character' || kind === 'persona' || kind === 'module' || kind === 'config')) continue;
+    if (name === 'read_item' && (kind === 'persona' || kind === 'module' || kind === 'module_lorebook' || kind === 'module_lua' || kind === 'module_regex' || kind === 'config')) continue;
+
+    const isChatTool =
+      name === 'active_lorebook' ||
+      name === 'read_chat' ||
+      name === 'read_vars' ||
+      (name === 'read_item' && (
+        kind === 'authorNote' ||
+        kind === 'chat_note' ||
+        kind === 'chat_lorebook' ||
+        kind === 'chat_message' ||
+        scope === 'chat'
+      )) ||
+      (name === 'list_items' && kind === 'lorebook' && scope === 'chat') ||
+      (name === 'search_workspace' && scope === 'chat');
+
+    if (isChatTool) {
+      if (explicitChat) {
+        needsChar = true;
+        continue;
+      }
+      if (hasChatPin) return 'chat';
+      needsChar = true;
+      continue;
+    }
+
+    needsChar = true;
+  }
+  return needsChar ? 'character' : 'none';
+}
+
   __exports.READ_TOOL_DEFS = READ_TOOL_DEFS;
   __exports.VALID_READ_TOOL_IDS = VALID_READ_TOOL_IDS;
   __exports.MAX_TOOLS_PER_CALL = MAX_TOOLS_PER_CALL;
@@ -17676,6 +17978,7 @@ async function executeReadToolBatch(adapter, calls = [], toolContext = {}) {
   __exports.executeReadTool = executeReadTool;
   __exports.executeReadToolBatch = executeReadToolBatch;
   __exports.inferSkillsFromToolBatch = inferSkillsFromToolBatch;
+  __exports.inferReadToolBindingScope = inferReadToolBindingScope;
 
   },
   "src/attachments.js"(__require, __exports) {
@@ -26264,7 +26567,7 @@ async function syncModuleEditorDom(rootDoc, { targetKind, fieldKey, loreIndex, r
 
 const { DEFAULT_PIPELINE_LIMITS, DEFAULT_MAX_REQUEST_CHARS } = __require("src/version.js");
 const { splitTextIntoChunks } = __require("src/text-edits.js");
-const { executeReadToolBatch } = __require("src/read-tools.js");
+const { executeReadToolBatch, inferReadToolBindingScope } = __require("src/read-tools.js");
 const { loadSkillPack } = __require("src/skills.js");
 const { callRisuModel, parseAssistantReply, parseJsonTolerant, enforceRequestCharBudget } = __require("src/llm.js");
 
@@ -26945,6 +27248,15 @@ async function runStagedPipeline({
         phase: 'step2',
         label: `Step 2 (${i + 1}/${step2Tasks.length}) · ${taskLabel} 조회 중...`,
       });
+      const readScope = inferReadToolBindingScope(task.readCalls, livePinnedCtx?.requestBinding);
+      if (readScope !== 'none' && typeof adapter?.validateRequestBinding === 'function') {
+        const check = await adapter.validateRequestBinding(livePinnedCtx.requestBinding, readScope, '다단계 조회');
+        if (!check?.ok) {
+          abortedError = check?.error || '요청 처리 중 대상이 변경되어 다단계 조회를 중단했습니다.';
+          partial = true;
+          break;
+        }
+      }
       const batch = await executeReadToolBatch(adapter, task.readCalls, toolContext);
       for (const f of batch.fieldsShownFull || []) if (!livePinnedCtx.fieldsShownFull.includes(f)) livePinnedCtx.fieldsShownFull.push(f);
       for (const g of batch.greetingsShownFull || []) if (!livePinnedCtx.greetingsShownFull.includes(g)) livePinnedCtx.greetingsShownFull.push(g);
@@ -27118,7 +27430,11 @@ async function runStagedPipeline({
         }
       }
       const proposal = targetInfo.buildProposal(stitched);
-      const preview = await adapter.previewProposal(proposal, livePinnedCtx);
+      const preview = await adapter.previewProposal(
+        proposal,
+        livePinnedCtx,
+        livePinnedCtx?.requestBinding ? { requestBinding: livePinnedCtx.requestBinding } : {}
+      );
       previewedProposals.push({ proposal, preview });
     } else if (completedOutputs.length > 0) {
       // Partial checkpoint preservation: emit a safe lineRange-scoped partial edit for ONLY completed chunks 1..k!
@@ -27135,7 +27451,11 @@ async function runStagedPipeline({
         }],
         titleSuffix: ` (부분 완료 ${completedOutputs.length}/${chunks.length}구간)`,
       });
-      const preview = await adapter.previewProposal(partialProp, livePinnedCtx);
+      const preview = await adapter.previewProposal(
+        partialProp,
+        livePinnedCtx,
+        livePinnedCtx?.requestBinding ? { requestBinding: livePinnedCtx.requestBinding } : {}
+      );
       previewedProposals.push({ proposal: partialProp, preview });
     }
   } else if (!abortedError && plan.mode === 'batch_proposals') {
@@ -27162,6 +27482,15 @@ async function runStagedPipeline({
           phase: 'step3',
           label: `Step 3 (${j + 1}/${step3Tasks.length}) · ${taskLabel} 항목 읽는 중...`,
         });
+        const readScope = inferReadToolBindingScope(task.readCalls, livePinnedCtx?.requestBinding);
+        if (readScope !== 'none' && typeof adapter?.validateRequestBinding === 'function') {
+          const check = await adapter.validateRequestBinding(livePinnedCtx.requestBinding, readScope, '다단계 조회');
+          if (!check?.ok) {
+            abortedError = check?.error || '요청 처리 중 대상이 변경되어 다단계 조회를 중단했습니다.';
+            partial = true;
+            break;
+          }
+        }
         const batch = await executeReadToolBatch(adapter, task.readCalls, toolContext);
         for (const f of batch.fieldsShownFull || []) if (!livePinnedCtx.fieldsShownFull.includes(f)) livePinnedCtx.fieldsShownFull.push(f);
         for (const g of batch.greetingsShownFull || []) if (!livePinnedCtx.greetingsShownFull.includes(g)) livePinnedCtx.greetingsShownFull.push(g);
@@ -27216,7 +27545,11 @@ async function runStagedPipeline({
         const parsedBatch = parseAssistantReply(cleanedReply);
         for (const err of parsedBatch.errors || []) parseErrors.push(err);
         for (const prop of parsedBatch.proposals || []) {
-          const preview = await adapter.previewProposal(prop, livePinnedCtx);
+          const preview = await adapter.previewProposal(
+            prop,
+            livePinnedCtx,
+            livePinnedCtx?.requestBinding ? { requestBinding: livePinnedCtx.requestBinding } : {}
+          );
           previewedProposals.push({ proposal: prop, preview });
         }
         steps.push({
@@ -27332,7 +27665,7 @@ async function runStagedPipeline({
 
 const { DEFAULT_MAX_REQUEST_CHARS } = __require("src/version.js");
 const { callRisuModel, parseAssistantReply, buildToolResultsFollowUpMessage, buildAutoRepairFollowUpMessage, enforceRequestCharBudget } = __require("src/llm.js");
-const { executeReadToolBatch, describeToolCall, inferSkillsFromToolBatch } = __require("src/read-tools.js");
+const { executeReadToolBatch, describeToolCall, inferSkillsFromToolBatch, inferReadToolBindingScope } = __require("src/read-tools.js");
 const { getOwnerSkillForAction, loadSkillPack, formatCompactSkillAttachment } = __require("src/skills.js");
 const { runStagedPipeline } = __require("src/staged-pipeline.js");
 
@@ -27351,6 +27684,34 @@ function measureMessagesChars(messages) {
     total += String(m?.content ?? '').length;
   }
   return total;
+}
+
+function inferPinnedTargetBindingScope(pinnedCtx) {
+  const binding = pinnedCtx?.requestBinding;
+  if (!binding) return 'none';
+  if (binding.crossCharacter || (Number.isInteger(pinnedCtx?.targetCharIndex) && pinnedCtx.targetCharIndex >= 0)) {
+    return 'none';
+  }
+  const kind = String(pinnedCtx?.targetKind || '');
+  if (kind === 'config' || kind === 'persona' || kind === 'general' || !kind) return 'none';
+  if (kind.startsWith('module_')) return binding.moduleId ? 'module' : 'none';
+  if (kind === 'chat_note' || kind === 'chat_input' || kind === 'chat_message' || kind === 'chat_lorebook') {
+    return (binding.crossChat || (Number.isInteger(pinnedCtx?.targetChatIndex) && pinnedCtx.targetChatIndex >= 0))
+      ? 'character'
+      : 'chat';
+  }
+  return 'character';
+}
+
+async function assertInFlightBinding(adapter, pinnedCtx, scope, actionVerb) {
+  const binding = pinnedCtx?.requestBinding || null;
+  if (!binding || scope === 'none' || typeof adapter?.validateRequestBinding !== 'function') return;
+  const check = await adapter.validateRequestBinding(binding, scope, actionVerb);
+  if (!check?.ok) {
+    const err = new Error(check?.error || `요청 처리 중 대상이 변경되어 ${actionVerb}을(를) 중단했습니다.`);
+    err.code = check?.code || 'TARGET_CHANGED';
+    throw err;
+  }
 }
 
 function throwIfCancelled(job) {
@@ -27518,15 +27879,12 @@ async function runAgentLoop({
           livePinnedCtx.contentTruncated = true;
           const unlock = livePinnedCtx._activeUnlock;
           if (unlock) {
-            if (Array.isArray(livePinnedCtx.fieldsShownFull) && Array.isArray(unlock.fields)) {
-              livePinnedCtx.fieldsShownFull = livePinnedCtx.fieldsShownFull.filter(f => !unlock.fields.includes(f));
-            }
-            if (Array.isArray(livePinnedCtx.greetingsShownFull) && Array.isArray(unlock.greetings)) {
-              livePinnedCtx.greetingsShownFull = livePinnedCtx.greetingsShownFull.filter(g => !unlock.greetings.includes(g));
-            }
-            if (Array.isArray(livePinnedCtx.itemsShownFull) && Array.isArray(unlock.items)) {
-              livePinnedCtx.itemsShownFull = livePinnedCtx.itemsShownFull.filter(it => !unlock.items.includes(it));
-            }
+            for (const f of unlock.fields || []) fieldsShownFull.delete(f);
+            for (const g of unlock.greetings || []) greetingsShownFull.delete(g);
+            for (const it of unlock.items || []) itemsShownFull.delete(it);
+            livePinnedCtx.fieldsShownFull = [...fieldsShownFull];
+            livePinnedCtx.greetingsShownFull = [...greetingsShownFull];
+            livePinnedCtx.itemsShownFull = [...itemsShownFull];
           }
         }
       }
@@ -27653,6 +28011,7 @@ async function runAgentLoop({
 
     // Branch P: Dynamic 3-Stage Planned Pipeline (`risuhelper-plan`)
     if (enablePipeline && displayMaxCalls > 1 && parsed.plan) {
+      await assertInFlightBinding(adapter, livePinnedCtx, inferPinnedTargetBindingScope(livePinnedCtx), '다단계 계획 실행');
       const pipeRes = await runStagedPipeline({
         api,
         adapter,
@@ -27709,6 +28068,12 @@ async function runAgentLoop({
         label: `${displayCall + 1}/${displayMaxCalls} · ${summaryLabel} 조회 중...`,
       });
 
+      await assertInFlightBinding(
+        adapter,
+        livePinnedCtx,
+        inferReadToolBindingScope(parsed.toolCalls, livePinnedCtx?.requestBinding),
+        '읽기 도구 조회'
+      );
       const batch = await executeReadToolBatch(adapter, parsed.toolCalls, loopToolContext);
       throwIfCancelled(job);
 
@@ -27781,15 +28146,17 @@ async function runAgentLoop({
 
     // Dry-run preview every parsed proposal (strictly Read-Only)
     const previewedProposals = [];
+    const reqBinding = livePinnedCtx?.requestBinding || null;
     for (const prop of parsed.proposals) {
       throwIfCancelled(job);
-      const preview = await adapter.previewProposal(prop, livePinnedCtx);
+      const preview = await adapter.previewProposal(prop, livePinnedCtx, reqBinding ? { requestBinding: reqBinding } : {});
       previewedProposals.push({ proposal: prop, preview });
     }
 
     const failedProposals = previewedProposals.filter(item => !item.preview?.ok);
+    const repairableFailedProposals = failedProposals.filter(item => item.preview?.code !== 'TARGET_CHANGED');
     const hasParseErrors = parsed.errors.length > 0 || (parsed.planErrors?.length > 0 && parsed.proposals.length === 0);
-    const hasPreviewFailures = failedProposals.length > 0;
+    const hasPreviewFailures = repairableFailedProposals.length > 0;
     const hasBlockingToolErrors = parsed.toolErrors.length > 0 && parsed.proposals.length === 0 && !parsed.prose;
     const needsRepair = hasParseErrors || hasPreviewFailures || hasBlockingToolErrors;
 
@@ -27836,7 +28203,7 @@ async function runAgentLoop({
         ...(parsed.errors || []).map(e => `파싱 실패: ${e?.error || String(e)}`),
         ...(parsed.planErrors || []).map(e => `계획 블록 오류: ${e?.error || String(e)}`),
         ...(parsed.toolErrors || []).map(e => `도구 오류: ${e?.error || String(e)}`),
-        ...failedProposals.map(item => {
+        ...repairableFailedProposals.map(item => {
           const act = item?.proposal?.action || 'unknown';
           const ttl = item?.proposal?.title ? ` (${item.proposal.title})` : '';
           return `${act}${ttl}: ${item?.preview?.error || '미리보기 실패'}`;
@@ -27860,14 +28227,14 @@ async function runAgentLoop({
         label: `${displayCall + 1}/${displayMaxCalls} · 제안 오류 자동 수정 중...`,
       });
 
-      const skillHintText = collectMissingRepairSkillHint(adapter, failedProposals, parsed.errors, knownSkillIds, loadedSkillIds);
+      const skillHintText = collectMissingRepairSkillHint(adapter, repairableFailedProposals, parsed.errors, knownSkillIds, loadedSkillIds);
 
       currentMessages.push({ role: 'assistant', content: rawReply });
       currentMessages.push({
         role: 'user',
         content: buildAutoRepairFollowUpMessage({
           parseErrors: [...parsed.errors, ...(parsed.planErrors || []), ...parsed.toolErrors],
-          failedProposals,
+          failedProposals: repairableFailedProposals,
           currentSourceExcerpt: lastSourceExcerpt,
           skillHintText,
           callNumber: displayCall + 1,
@@ -27907,7 +28274,7 @@ async function runAgentLoop({
           pendingRepair: hasUnresolvedRepair
             ? {
                 parseErrors: [...parsed.errors, ...(parsed.planErrors || []), ...parsed.toolErrors],
-                failedProposals,
+                failedProposals: repairableFailedProposals,
               }
             : null,
           pinnedCtx: JSON.parse(JSON.stringify(livePinnedCtx)),
@@ -28026,6 +28393,12 @@ async function continueAgentLoop({
       label: `${callOffset + 1}/${nextDisplayMax} · ${summaryLabel} 이어서 조회 중...`,
     });
 
+    await assertInFlightBinding(
+      adapter,
+      livePinnedCtx,
+      inferReadToolBindingScope(continuation.pendingToolCalls, livePinnedCtx?.requestBinding),
+      '이어서 조회'
+    );
     const batch = await executeReadToolBatch(adapter, continuation.pendingToolCalls, contToolContext);
     throwIfCancelled(job);
 
@@ -32117,6 +32490,27 @@ function serializeMessageForStorage(msg) {
   if (Array.isArray(msg.proposals) && msg.proposals.length > 0) {
     out.proposals = msg.proposals.map(serializeProposalForStorage).filter(Boolean);
   }
+  const reqBinding = msg._requestBinding || msg.requestBinding;
+  if (role === 'assistant' && reqBinding && typeof reqBinding === 'object') {
+    out.requestBinding = JSON.parse(JSON.stringify(reqBinding));
+  }
+  const reqCtx = msg._requestCtx || msg.requestCtx;
+  if (role === 'assistant' && reqCtx && typeof reqCtx === 'object') {
+    out.requestCtx = {
+      screen: reqCtx.screen || undefined,
+      targetKind: reqCtx.targetKind || undefined,
+      fieldKey: reqCtx.fieldKey || undefined,
+      loreIndex: Number.isInteger(reqCtx.loreIndex) ? reqCtx.loreIndex : undefined,
+      regexIndex: Number.isInteger(reqCtx.regexIndex) ? reqCtx.regexIndex : undefined,
+      greetingIndex: Number.isInteger(reqCtx.greetingIndex) ? reqCtx.greetingIndex : undefined,
+      personaIndex: Number.isInteger(reqCtx.personaIndex) ? reqCtx.personaIndex : undefined,
+      moduleIndex: Number.isInteger(reqCtx.moduleIndex) ? reqCtx.moduleIndex : undefined,
+      messageIndex: Number.isInteger(reqCtx.messageIndex) ? reqCtx.messageIndex : undefined,
+      targetCharIndex: Number.isInteger(reqCtx.targetCharIndex) ? reqCtx.targetCharIndex : undefined,
+      targetChatIndex: Number.isInteger(reqCtx.targetChatIndex) ? reqCtx.targetChatIndex : undefined,
+      freeTalk: reqCtx.freeTalk ? true : undefined,
+    };
+  }
   return out;
 }
 
@@ -32140,6 +32534,12 @@ function deserializeMessageFromStorage(raw, nextCardKey) {
   }
   if (raw.error) msg.error = String(raw.error);
   if (raw.groupId) msg.groupId = String(raw.groupId);
+  if (role === 'assistant' && raw.requestBinding && typeof raw.requestBinding === 'object') {
+    msg._requestBinding = JSON.parse(JSON.stringify(raw.requestBinding));
+  }
+  if (role === 'assistant' && raw.requestCtx && typeof raw.requestCtx === 'object') {
+    msg._requestCtx = JSON.parse(JSON.stringify(raw.requestCtx));
+  }
   return msg;
 }
 
@@ -34975,7 +35375,8 @@ class RisuHelperApp {
     return out;
   }
 
-  async gatherExtraContext(ctx, userInput = '', historyMessages = [], userAttachments = []) {
+  async gatherExtraContext(ctx, userInput = '', historyMessages = [], userAttachments = [], snapshotOverride = null) {
+    const snap = snapshotOverride ?? this.activeSnapshot;
     const extra = {};
     const attachHints = Array.isArray(userAttachments) && userAttachments.length > 0
       ? extractAttachmentRoutingHints(userAttachments)
@@ -35112,12 +35513,12 @@ class RisuHelperApp {
       ? Math.min(this.settings.maxContentChars, LARGE_TARGET_OUTLINE_THRESHOLD)
       : this.settings.maxContentChars;
 
-    if (this.activeSnapshot?.ok) {
-      const snapText = String(this.activeSnapshot.content ?? '');
+    if (snap?.ok) {
+      const snapText = String(snap.content ?? '');
       if (snapText.length > effectiveInlineLimit) {
         extra.contentTruncated = true;
       } else {
-        const st = this.activeSnapshot.target;
+        const st = snap.target;
         const addFullField = (field) => {
           if (!Array.isArray(extra.fieldsShownFull)) extra.fieldsShownFull = [];
           if (!extra.fieldsShownFull.includes(field)) extra.fieldsShownFull.push(field);
@@ -35323,12 +35724,13 @@ class RisuHelperApp {
   }
 
   async assembleRequestPayload(ctx, historyMessages, userInput, opts = {}) {
+    const snap = opts.snapshot ?? this.activeSnapshot;
     const compactedOffset = this.conversationSummary && this.conversationCompactedCount > 0
       ? Math.min((historyMessages || []).length, this.conversationCompactedCount)
       : 0;
     const effectiveHistory = compactedOffset > 0 ? historyMessages.slice(compactedOffset) : historyMessages;
     const userAttachments = Array.isArray(opts.userAttachments) ? opts.userAttachments : [];
-    const extraContext = await this.gatherExtraContext(ctx, userInput, effectiveHistory, userAttachments);
+    const extraContext = await this.gatherExtraContext(ctx, userInput, effectiveHistory, userAttachments, snap);
     const maxCalls = this.getEffectiveMaxCalls();
     const enableTools = opts.enableTools !== undefined ? Boolean(opts.enableTools) : maxCalls > 1;
     const allowFetchLog = Boolean(opts.allowFetchLog ?? this.attachedFetchLog);
@@ -35354,7 +35756,7 @@ class RisuHelperApp {
     const routingInput = attachHints ? `${String(userInput ?? '')}\n${attachHints}`.trim() : userInput;
     const initialSkillIds = selectSkills({
       context: ctx,
-      snapshot: this.activeSnapshot,
+      snapshot: snap,
       userInput: routingInput,
       history: effectiveHistory,
       extraContext,
@@ -35364,7 +35766,7 @@ class RisuHelperApp {
 
     const directMessages = buildConversationMessages({
       context: ctx,
-      snapshot: this.activeSnapshot,
+      snapshot: snap,
       extraContext,
       history: effectiveHistory,
       userInput,
@@ -35436,11 +35838,11 @@ class RisuHelperApp {
 
     const activeUnlock = extraContext._activeUnlock || { fields: [], greetings: [], items: [] };
     let contentTruncated = Boolean(extraContext.contentTruncated);
-    const snapText = String(this.activeSnapshot?.content ?? '');
+    const snapText = String(snap?.content ?? '');
     const snapSearchHaystack = assembled.mode === 'preset'
       ? finalPromptText
       : String(finalOutgoingMessages?.[0]?.content ?? '');
-    if (this.activeSnapshot?.ok && snapText && !snapSearchHaystack.includes(snapText)) {
+    if (snap?.ok && snapText && !snapSearchHaystack.includes(snapText)) {
       contentTruncated = true;
       for (const f of activeUnlock.fields || []) verifiedFieldsFull.delete(f);
       for (const g of activeUnlock.greetings || []) verifiedGreetingsFull.delete(g);
@@ -35659,16 +36061,41 @@ class RisuHelperApp {
       return;
     }
     this._unlockNotificationAudio();
+    this.busy = true;
     if (!opts.attachments) this.pendingAttachments = [];
     // Sending a new or resent message finalizes any pending tail deletions and closes edit mode.
     this._clearTailRecoveryState({ restore: false });
 
-    await this.refreshContextSnapshot({ forceChatList: true });
-    // A chat named in the request ("2번 채팅", its exact name) becomes the reference chat and
-    // stays attached for follow-ups until the picker is cleared.
-    const namedChat = trimmed ? mentionedChatIndex(trimmed, this.chatList) : null;
-    if (namedChat !== null && namedChat !== this.referenceChat?.index) this.setReferenceChat(namedChat);
-    const ctx = this.getEffectiveContext();
+    let ctx;
+    let targetSnapshot;
+    let requestBinding = null;
+    try {
+      await this.refreshContextSnapshot({ forceChatList: true });
+      // A chat named in the request ("2번 채팅", its exact name) becomes the reference chat and
+      // stays attached for follow-ups until the picker is cleared.
+      const namedChat = trimmed ? mentionedChatIndex(trimmed, this.chatList) : null;
+      if (namedChat !== null && namedChat !== this.referenceChat?.index) this.setReferenceChat(namedChat);
+      ctx = JSON.parse(JSON.stringify(this.getEffectiveContext()));
+      targetSnapshot = this.activeSnapshot
+        ? JSON.parse(JSON.stringify(this.activeSnapshot))
+        : await this.adapter.readTargetSnapshot(ctx);
+      requestBinding = targetSnapshot?.hostBinding
+        ? JSON.parse(JSON.stringify(targetSnapshot.hostBinding))
+        : null;
+      const activeIdentity = await this.adapter.captureActiveRequestBinding();
+      if (!requestBinding) {
+        requestBinding = activeIdentity;
+      } else if (activeIdentity && !requestBinding.crossCharacter && !requestBinding.crossChat) {
+        if (!requestBinding.chatId && activeIdentity.chatId) requestBinding.chatId = activeIdentity.chatId;
+        if (!Number.isInteger(requestBinding.chatIndex) && Number.isInteger(activeIdentity.chatIndex)) {
+          requestBinding.chatIndex = activeIdentity.chatIndex;
+        }
+      }
+    } catch (initErr) {
+      this.busy = false;
+      throw initErr;
+    }
+
     const maxCalls = this.getEffectiveMaxCalls();
     const promptHead = trimmed || buildDefaultUserPromptForAttachments(turnAttachments);
     const historyAttachText = turnAttachments.length > 0
@@ -35692,10 +36119,11 @@ class RisuHelperApp {
       streaming: true,
       progressLabel: maxCalls > 1 ? `1/${maxCalls} · 요청 분석 및 응답 생성 중...` : '응답 생성 중...',
       loopMeta: null,
+      _requestBinding: requestBinding ? JSON.parse(JSON.stringify(requestBinding)) : null,
+      _requestCtx: JSON.parse(JSON.stringify(ctx)),
     };
 
     this.messages.push(userMsg, assistantMsg);
-    this.busy = true;
     this.render();
     this.scrollChatToBottom();
 
@@ -35788,6 +36216,7 @@ class RisuHelperApp {
         enableTools: maxCalls > 1,
         allowFetchLog: hadOptInFetchLog,
         userAttachments: turnAttachments,
+        snapshot: targetSnapshot,
       });
       this.lastPresetPreview = assembled;
       if (assembled.issues && assembled.issues.length > 0) {
@@ -35798,13 +36227,16 @@ class RisuHelperApp {
         this.attachedFetchLog = null;
       }
 
-      // Pin the target + full-text visibility flags at generation time; read_item may unlock more in-loop
-      const pinnedCtx = JSON.parse(JSON.stringify(ctx));
+      // Pin the target + requestBinding + full-text visibility flags at generation time; read_item may unlock more in-loop
+      const pinnedCtx = JSON.parse(JSON.stringify(targetSnapshot?.target ? { ...ctx, ...targetSnapshot.target } : ctx));
       pinnedCtx.greetingsShownFull = assembled.greetingsShownFull || [];
       pinnedCtx.fieldsShownFull = assembled.fieldsShownFull || [];
       pinnedCtx.itemsShownFull = assembled.itemsShownFull || [];
       pinnedCtx.contentTruncated = Boolean(assembled.contentTruncated);
       pinnedCtx._activeUnlock = assembled._activeUnlock || { fields: [], greetings: [], items: [] };
+      if (requestBinding) {
+        pinnedCtx.requestBinding = JSON.parse(JSON.stringify(requestBinding));
+      }
       const attachedTextFiles = this.collectRecentAttachedTextFiles(priorMessages, turnAttachments);
       this._closeAutocomplete({ syncSize: false });
 
@@ -35817,7 +36249,7 @@ class RisuHelperApp {
         discoveryModelOptions: this._getDiscoveryModelOptions(),
         job,
         pinnedCtx,
-        currentSourceExcerpt: this.activeSnapshot?.content || '',
+        currentSourceExcerpt: targetSnapshot?.content || '',
         maxCalls,
         maxRequestChars: this.settings.maxRequestChars,
         initialLoadedSkillIds: assembled.initialSkillIds || [],
@@ -36202,8 +36634,35 @@ class RisuHelperApp {
     this.currentJob = job;
 
     try {
-      await this.refreshContextSnapshot({ forceChatList: false });
-      const ctx = this.getEffectiveContext();
+      const savedBinding = msg._requestBinding || msg.proposals?.[0]?.hostBinding || null;
+      const savedCtx = msg._requestCtx ? JSON.parse(JSON.stringify(msg._requestCtx)) : null;
+      let ctx;
+      let targetSnapshot;
+      if (savedBinding && savedCtx) {
+        const contKind = String(savedCtx.targetKind || '');
+        const contScope = (contKind === 'chat_note' || contKind === 'chat_input' || contKind === 'chat_message' || contKind === 'chat_lorebook')
+          ? 'chat'
+          : contKind.startsWith('module_')
+            ? (savedBinding.moduleId ? 'module' : 'none')
+            : (contKind === 'config' || contKind === 'persona' || contKind === 'general' || !contKind)
+              ? 'none'
+              : 'character';
+        if (contScope !== 'none') {
+          const check = await this.adapter.validateRequestBinding(savedBinding, contScope, '이어서 출력');
+          if (!check.ok) throw new Error(check.error);
+        }
+        ctx = savedCtx;
+        targetSnapshot = await this.adapter.readTargetSnapshot(ctx);
+      } else {
+        await this.refreshContextSnapshot({ forceChatList: false });
+        ctx = JSON.parse(JSON.stringify(this.getEffectiveContext()));
+        targetSnapshot = this.activeSnapshot
+          ? JSON.parse(JSON.stringify(this.activeSnapshot))
+          : await this.adapter.readTargetSnapshot(ctx);
+      }
+      const effectiveBinding = savedBinding
+        || (targetSnapshot?.hostBinding ? JSON.parse(JSON.stringify(targetSnapshot.hostBinding)) : null)
+        || await this.adapter.captureActiveRequestBinding();
       const budget = Math.max(Number(this.settings.maxRequestChars) || DEFAULT_MAX_REQUEST_CHARS, 48000);
       const tailBudget = Math.min(24000, Math.floor(budget * 0.35));
       const assistantTail = baseRaw.length > tailBudget
@@ -36225,6 +36684,7 @@ class RisuHelperApp {
         enableTools: false,
         allowFetchLog: false,
         userAttachments: [],
+        snapshot: targetSnapshot,
       });
       if (assembled.issues && assembled.issues.length > 0) {
         throw new Error('프리셋 요청 점검에서 중단되었습니다:\n- ' + assembled.issues.join('\n- '));
@@ -36236,10 +36696,12 @@ class RisuHelperApp {
         { role: 'user', content: contInstruction },
       ];
       const measureMsgs = (arr) => arr.reduce((sum, m) => sum + String(m?.content || '').length, 0);
+      let contTrimmed = false;
       while (measureMsgs(contMessages) > budget && contMessages.length > 4) {
         const dropAt = contMessages[0]?.role === 'system' ? 1 : 0;
         if (dropAt >= contMessages.length - 3) break;
         contMessages.splice(dropAt, 1);
+        contTrimmed = true;
       }
 
       const addition = await callRisuModel(
@@ -36266,17 +36728,40 @@ class RisuHelperApp {
 
       const combinedRaw = baseRaw + addStr;
       const parsed = parseAssistantReply(combinedRaw);
-      const pinnedCtx = JSON.parse(JSON.stringify(ctx));
-      pinnedCtx.greetingsShownFull = assembled.greetingsShownFull || [];
-      pinnedCtx.fieldsShownFull = assembled.fieldsShownFull || [];
-      pinnedCtx.itemsShownFull = assembled.itemsShownFull || [];
+      const pinnedCtx = JSON.parse(JSON.stringify(targetSnapshot?.target ? { ...ctx, ...targetSnapshot.target } : ctx));
+      pinnedCtx.greetingsShownFull = [...(assembled.greetingsShownFull || [])];
+      pinnedCtx.fieldsShownFull = [...(assembled.fieldsShownFull || [])];
+      pinnedCtx.itemsShownFull = [...(assembled.itemsShownFull || [])];
       pinnedCtx.contentTruncated = Boolean(assembled.contentTruncated);
+      pinnedCtx._activeUnlock = assembled._activeUnlock || { fields: [], greetings: [], items: [] };
+      const contSnapText = String(targetSnapshot?.content ?? '');
+      if (contTrimmed && contSnapText) {
+        const survivedCont = contMessages.some(
+          m => m && (m.role === 'system' || m.role === 'user') && String(m.content ?? '').includes(contSnapText)
+        );
+        if (!survivedCont) {
+          pinnedCtx.contentTruncated = true;
+          const unlock = pinnedCtx._activeUnlock;
+          if (unlock) {
+            pinnedCtx.fieldsShownFull = pinnedCtx.fieldsShownFull.filter(f => !(unlock.fields || []).includes(f));
+            pinnedCtx.greetingsShownFull = pinnedCtx.greetingsShownFull.filter(g => !(unlock.greetings || []).includes(g));
+            pinnedCtx.itemsShownFull = pinnedCtx.itemsShownFull.filter(it => !(unlock.items || []).includes(it));
+          }
+        }
+      }
+      if (effectiveBinding) {
+        pinnedCtx.requestBinding = JSON.parse(JSON.stringify(effectiveBinding));
+      }
 
       const previewedProposals = [];
       for (const prop of parsed.proposals) {
         let preview;
         try {
-          preview = await this.adapter.previewProposal(prop, pinnedCtx);
+          preview = await this.adapter.previewProposal(
+            prop,
+            pinnedCtx,
+            effectiveBinding ? { requestBinding: effectiveBinding } : {}
+          );
         } catch (err) {
           preview = { ok: false, error: err?.message || String(err), target: pinnedCtx };
         }
@@ -36656,12 +37141,20 @@ class RisuHelperApp {
     for (const sibling of ownerMsg.proposals) {
       if (sibling === appliedItem || sibling.applied || sibling.preview?.ok) continue;
       try {
-        const nextPreview = await this.adapter.previewProposal(sibling.proposal, sibling.pinnedTarget);
+        const expectedBinding = sibling.hostBinding || ownerMsg._requestBinding || null;
+        const nextPreview = await this.adapter.previewProposal(
+          sibling.proposal,
+          sibling.pinnedTarget,
+          expectedBinding ? { requestBinding: expectedBinding } : {}
+        );
+        if (nextPreview?.code === 'TARGET_CHANGED' || (expectedBinding && nextPreview?.hostBinding && !this._isSameHostBinding(expectedBinding, nextPreview.hostBinding))) {
+          continue;
+        }
         sibling.preview = nextPreview;
         if (nextPreview.target) {
           sibling.pinnedTarget = JSON.parse(JSON.stringify(nextPreview.target));
         }
-        if (nextPreview.hostBinding) {
+        if (nextPreview.hostBinding && !expectedBinding) {
           sibling.hostBinding = JSON.parse(JSON.stringify(nextPreview.hostBinding));
         }
       } catch {}
@@ -36792,6 +37285,7 @@ class RisuHelperApp {
     }
     if (expected.chatId && actual.chatId && expected.chatId !== actual.chatId) return false;
     if (expected.moduleId && actual.moduleId && expected.moduleId !== actual.moduleId) return false;
+    if (expected.messageId && actual.messageId !== expected.messageId) return false;
     return true;
   }
 
@@ -36823,8 +37317,12 @@ class RisuHelperApp {
     if (allowLivePreview && prop) {
       try {
         const expectedBinding = item.hostBinding || preview?.hostBinding || null;
-        const fresh = await this.adapter.previewProposal(prop, item.pinnedTarget);
-        if (expectedBinding && fresh?.hostBinding && !this._isSameHostBinding(expectedBinding, fresh.hostBinding)) {
+        const fresh = await this.adapter.previewProposal(
+          prop,
+          item.pinnedTarget,
+          expectedBinding ? { requestBinding: expectedBinding } : {}
+        );
+        if (fresh?.code === 'TARGET_CHANGED' || (expectedBinding && fresh?.hostBinding && !this._isSameHostBinding(expectedBinding, fresh.hostBinding))) {
           return {
             ok: false,
             text: '',
@@ -37093,8 +37591,12 @@ class RisuHelperApp {
               onclick: async () => {
                 try {
                   const expectedBinding = item.hostBinding || item.preview?.hostBinding || null;
-                  const fresh = await this.adapter.previewProposal(item.proposal, item.pinnedTarget);
-                  if (expectedBinding && fresh?.hostBinding && !this._isSameHostBinding(expectedBinding, fresh.hostBinding)) {
+                  const fresh = await this.adapter.previewProposal(
+                    item.proposal,
+                    item.pinnedTarget,
+                    expectedBinding ? { requestBinding: expectedBinding } : {}
+                  );
+                  if (fresh?.code === 'TARGET_CHANGED' || (expectedBinding && fresh?.hostBinding && !this._isSameHostBinding(expectedBinding, fresh.hostBinding))) {
                     this.showToast('미리보기 새로고침 중단: 다른 대상으로 전환되었습니다. 원래 대상으로 돌아온 뒤 다시 시도해 주세요.');
                     return;
                   }

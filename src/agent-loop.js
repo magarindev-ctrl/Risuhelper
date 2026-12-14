@@ -18,6 +18,7 @@ import {
   executeReadToolBatch,
   describeToolCall,
   inferSkillsFromToolBatch,
+  inferReadToolBindingScope,
 } from './read-tools.js';
 import {
   getOwnerSkillForAction,
@@ -43,6 +44,34 @@ function measureMessagesChars(messages) {
     total += String(m?.content ?? '').length;
   }
   return total;
+}
+
+function inferPinnedTargetBindingScope(pinnedCtx) {
+  const binding = pinnedCtx?.requestBinding;
+  if (!binding) return 'none';
+  if (binding.crossCharacter || (Number.isInteger(pinnedCtx?.targetCharIndex) && pinnedCtx.targetCharIndex >= 0)) {
+    return 'none';
+  }
+  const kind = String(pinnedCtx?.targetKind || '');
+  if (kind === 'config' || kind === 'persona' || kind === 'general' || !kind) return 'none';
+  if (kind.startsWith('module_')) return binding.moduleId ? 'module' : 'none';
+  if (kind === 'chat_note' || kind === 'chat_input' || kind === 'chat_message' || kind === 'chat_lorebook') {
+    return (binding.crossChat || (Number.isInteger(pinnedCtx?.targetChatIndex) && pinnedCtx.targetChatIndex >= 0))
+      ? 'character'
+      : 'chat';
+  }
+  return 'character';
+}
+
+async function assertInFlightBinding(adapter, pinnedCtx, scope, actionVerb) {
+  const binding = pinnedCtx?.requestBinding || null;
+  if (!binding || scope === 'none' || typeof adapter?.validateRequestBinding !== 'function') return;
+  const check = await adapter.validateRequestBinding(binding, scope, actionVerb);
+  if (!check?.ok) {
+    const err = new Error(check?.error || `요청 처리 중 대상이 변경되어 ${actionVerb}을(를) 중단했습니다.`);
+    err.code = check?.code || 'TARGET_CHANGED';
+    throw err;
+  }
 }
 
 function throwIfCancelled(job) {
@@ -210,15 +239,12 @@ async function runAgentLoop({
           livePinnedCtx.contentTruncated = true;
           const unlock = livePinnedCtx._activeUnlock;
           if (unlock) {
-            if (Array.isArray(livePinnedCtx.fieldsShownFull) && Array.isArray(unlock.fields)) {
-              livePinnedCtx.fieldsShownFull = livePinnedCtx.fieldsShownFull.filter(f => !unlock.fields.includes(f));
-            }
-            if (Array.isArray(livePinnedCtx.greetingsShownFull) && Array.isArray(unlock.greetings)) {
-              livePinnedCtx.greetingsShownFull = livePinnedCtx.greetingsShownFull.filter(g => !unlock.greetings.includes(g));
-            }
-            if (Array.isArray(livePinnedCtx.itemsShownFull) && Array.isArray(unlock.items)) {
-              livePinnedCtx.itemsShownFull = livePinnedCtx.itemsShownFull.filter(it => !unlock.items.includes(it));
-            }
+            for (const f of unlock.fields || []) fieldsShownFull.delete(f);
+            for (const g of unlock.greetings || []) greetingsShownFull.delete(g);
+            for (const it of unlock.items || []) itemsShownFull.delete(it);
+            livePinnedCtx.fieldsShownFull = [...fieldsShownFull];
+            livePinnedCtx.greetingsShownFull = [...greetingsShownFull];
+            livePinnedCtx.itemsShownFull = [...itemsShownFull];
           }
         }
       }
@@ -345,6 +371,7 @@ async function runAgentLoop({
 
     // Branch P: Dynamic 3-Stage Planned Pipeline (`risuhelper-plan`)
     if (enablePipeline && displayMaxCalls > 1 && parsed.plan) {
+      await assertInFlightBinding(adapter, livePinnedCtx, inferPinnedTargetBindingScope(livePinnedCtx), '다단계 계획 실행');
       const pipeRes = await runStagedPipeline({
         api,
         adapter,
@@ -401,6 +428,12 @@ async function runAgentLoop({
         label: `${displayCall + 1}/${displayMaxCalls} · ${summaryLabel} 조회 중...`,
       });
 
+      await assertInFlightBinding(
+        adapter,
+        livePinnedCtx,
+        inferReadToolBindingScope(parsed.toolCalls, livePinnedCtx?.requestBinding),
+        '읽기 도구 조회'
+      );
       const batch = await executeReadToolBatch(adapter, parsed.toolCalls, loopToolContext);
       throwIfCancelled(job);
 
@@ -473,15 +506,17 @@ async function runAgentLoop({
 
     // Dry-run preview every parsed proposal (strictly Read-Only)
     const previewedProposals = [];
+    const reqBinding = livePinnedCtx?.requestBinding || null;
     for (const prop of parsed.proposals) {
       throwIfCancelled(job);
-      const preview = await adapter.previewProposal(prop, livePinnedCtx);
+      const preview = await adapter.previewProposal(prop, livePinnedCtx, reqBinding ? { requestBinding: reqBinding } : {});
       previewedProposals.push({ proposal: prop, preview });
     }
 
     const failedProposals = previewedProposals.filter(item => !item.preview?.ok);
+    const repairableFailedProposals = failedProposals.filter(item => item.preview?.code !== 'TARGET_CHANGED');
     const hasParseErrors = parsed.errors.length > 0 || (parsed.planErrors?.length > 0 && parsed.proposals.length === 0);
-    const hasPreviewFailures = failedProposals.length > 0;
+    const hasPreviewFailures = repairableFailedProposals.length > 0;
     const hasBlockingToolErrors = parsed.toolErrors.length > 0 && parsed.proposals.length === 0 && !parsed.prose;
     const needsRepair = hasParseErrors || hasPreviewFailures || hasBlockingToolErrors;
 
@@ -528,7 +563,7 @@ async function runAgentLoop({
         ...(parsed.errors || []).map(e => `파싱 실패: ${e?.error || String(e)}`),
         ...(parsed.planErrors || []).map(e => `계획 블록 오류: ${e?.error || String(e)}`),
         ...(parsed.toolErrors || []).map(e => `도구 오류: ${e?.error || String(e)}`),
-        ...failedProposals.map(item => {
+        ...repairableFailedProposals.map(item => {
           const act = item?.proposal?.action || 'unknown';
           const ttl = item?.proposal?.title ? ` (${item.proposal.title})` : '';
           return `${act}${ttl}: ${item?.preview?.error || '미리보기 실패'}`;
@@ -552,14 +587,14 @@ async function runAgentLoop({
         label: `${displayCall + 1}/${displayMaxCalls} · 제안 오류 자동 수정 중...`,
       });
 
-      const skillHintText = collectMissingRepairSkillHint(adapter, failedProposals, parsed.errors, knownSkillIds, loadedSkillIds);
+      const skillHintText = collectMissingRepairSkillHint(adapter, repairableFailedProposals, parsed.errors, knownSkillIds, loadedSkillIds);
 
       currentMessages.push({ role: 'assistant', content: rawReply });
       currentMessages.push({
         role: 'user',
         content: buildAutoRepairFollowUpMessage({
           parseErrors: [...parsed.errors, ...(parsed.planErrors || []), ...parsed.toolErrors],
-          failedProposals,
+          failedProposals: repairableFailedProposals,
           currentSourceExcerpt: lastSourceExcerpt,
           skillHintText,
           callNumber: displayCall + 1,
@@ -599,7 +634,7 @@ async function runAgentLoop({
           pendingRepair: hasUnresolvedRepair
             ? {
                 parseErrors: [...parsed.errors, ...(parsed.planErrors || []), ...parsed.toolErrors],
-                failedProposals,
+                failedProposals: repairableFailedProposals,
               }
             : null,
           pinnedCtx: JSON.parse(JSON.stringify(livePinnedCtx)),
@@ -718,6 +753,12 @@ async function continueAgentLoop({
       label: `${callOffset + 1}/${nextDisplayMax} · ${summaryLabel} 이어서 조회 중...`,
     });
 
+    await assertInFlightBinding(
+      adapter,
+      livePinnedCtx,
+      inferReadToolBindingScope(continuation.pendingToolCalls, livePinnedCtx?.requestBinding),
+      '이어서 조회'
+    );
     const batch = await executeReadToolBatch(adapter, continuation.pendingToolCalls, contToolContext);
     throwIfCancelled(job);
 

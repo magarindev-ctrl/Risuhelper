@@ -13,7 +13,7 @@ import {
   DEFAULT_MAX_REQUEST_CHARS,
 } from './version.js';
 import { splitTextIntoChunks } from './text-edits.js';
-import { executeReadToolBatch } from './read-tools.js';
+import { executeReadToolBatch, inferReadToolBindingScope } from './read-tools.js';
 import { loadSkillPack } from './skills.js';
 import {
   callRisuModel,
@@ -699,6 +699,15 @@ async function runStagedPipeline({
         phase: 'step2',
         label: `Step 2 (${i + 1}/${step2Tasks.length}) · ${taskLabel} 조회 중...`,
       });
+      const readScope = inferReadToolBindingScope(task.readCalls, livePinnedCtx?.requestBinding);
+      if (readScope !== 'none' && typeof adapter?.validateRequestBinding === 'function') {
+        const check = await adapter.validateRequestBinding(livePinnedCtx.requestBinding, readScope, '다단계 조회');
+        if (!check?.ok) {
+          abortedError = check?.error || '요청 처리 중 대상이 변경되어 다단계 조회를 중단했습니다.';
+          partial = true;
+          break;
+        }
+      }
       const batch = await executeReadToolBatch(adapter, task.readCalls, toolContext);
       for (const f of batch.fieldsShownFull || []) if (!livePinnedCtx.fieldsShownFull.includes(f)) livePinnedCtx.fieldsShownFull.push(f);
       for (const g of batch.greetingsShownFull || []) if (!livePinnedCtx.greetingsShownFull.includes(g)) livePinnedCtx.greetingsShownFull.push(g);
@@ -872,7 +881,11 @@ async function runStagedPipeline({
         }
       }
       const proposal = targetInfo.buildProposal(stitched);
-      const preview = await adapter.previewProposal(proposal, livePinnedCtx);
+      const preview = await adapter.previewProposal(
+        proposal,
+        livePinnedCtx,
+        livePinnedCtx?.requestBinding ? { requestBinding: livePinnedCtx.requestBinding } : {}
+      );
       previewedProposals.push({ proposal, preview });
     } else if (completedOutputs.length > 0) {
       // Partial checkpoint preservation: emit a safe lineRange-scoped partial edit for ONLY completed chunks 1..k!
@@ -889,7 +902,11 @@ async function runStagedPipeline({
         }],
         titleSuffix: ` (부분 완료 ${completedOutputs.length}/${chunks.length}구간)`,
       });
-      const preview = await adapter.previewProposal(partialProp, livePinnedCtx);
+      const preview = await adapter.previewProposal(
+        partialProp,
+        livePinnedCtx,
+        livePinnedCtx?.requestBinding ? { requestBinding: livePinnedCtx.requestBinding } : {}
+      );
       previewedProposals.push({ proposal: partialProp, preview });
     }
   } else if (!abortedError && plan.mode === 'batch_proposals') {
@@ -916,6 +933,15 @@ async function runStagedPipeline({
           phase: 'step3',
           label: `Step 3 (${j + 1}/${step3Tasks.length}) · ${taskLabel} 항목 읽는 중...`,
         });
+        const readScope = inferReadToolBindingScope(task.readCalls, livePinnedCtx?.requestBinding);
+        if (readScope !== 'none' && typeof adapter?.validateRequestBinding === 'function') {
+          const check = await adapter.validateRequestBinding(livePinnedCtx.requestBinding, readScope, '다단계 조회');
+          if (!check?.ok) {
+            abortedError = check?.error || '요청 처리 중 대상이 변경되어 다단계 조회를 중단했습니다.';
+            partial = true;
+            break;
+          }
+        }
         const batch = await executeReadToolBatch(adapter, task.readCalls, toolContext);
         for (const f of batch.fieldsShownFull || []) if (!livePinnedCtx.fieldsShownFull.includes(f)) livePinnedCtx.fieldsShownFull.push(f);
         for (const g of batch.greetingsShownFull || []) if (!livePinnedCtx.greetingsShownFull.includes(g)) livePinnedCtx.greetingsShownFull.push(g);
@@ -970,7 +996,11 @@ async function runStagedPipeline({
         const parsedBatch = parseAssistantReply(cleanedReply);
         for (const err of parsedBatch.errors || []) parseErrors.push(err);
         for (const prop of parsedBatch.proposals || []) {
-          const preview = await adapter.previewProposal(prop, livePinnedCtx);
+          const preview = await adapter.previewProposal(
+            prop,
+            livePinnedCtx,
+            livePinnedCtx?.requestBinding ? { requestBinding: livePinnedCtx.requestBinding } : {}
+          );
           previewedProposals.push({ proposal: prop, preview });
         }
         steps.push({

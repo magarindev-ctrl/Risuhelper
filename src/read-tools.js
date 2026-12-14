@@ -2692,6 +2692,79 @@ async function executeReadToolBatch(adapter, calls = [], toolContext = {}) {
   };
 }
 
+const GLOBAL_INDEPENDENT_READ_TOOLS = new Set([
+  'load_skill',
+  'test_regex_cbs',
+  'read_fetch_log',
+  'host_info',
+  'search_translation',
+  'read_bard_wiki',
+  'inspect_host_tools',
+  'read_dusk',
+]);
+
+function hasExplicitIndexArg(args, ...keys) {
+  for (const k of keys) {
+    const v = args?.[k];
+    if (Number.isInteger(v) && v >= 0) return true;
+  }
+  return false;
+}
+
+/**
+ * Infers the strictest active-host binding scope ('none' | 'character' | 'chat') required
+ * before executing a batch of read tools against the host so an in-flight character/chat
+ * switch cannot leak another target's data into the ongoing LLM session.
+ */
+function inferReadToolBindingScope(toolCalls, requestBinding = null) {
+  if (!requestBinding || !Array.isArray(toolCalls) || toolCalls.length === 0) return 'none';
+  let needsChar = false;
+  const hasChatPin = Boolean(requestBinding.chatId || Number.isInteger(requestBinding.chatIndex));
+  for (const call of toolCalls) {
+    if (!call || typeof call !== 'object') continue;
+    const name = String(call.tool || call.name || '');
+    if (GLOBAL_INDEPENDENT_READ_TOOLS.has(name)) continue;
+    const args = call.args && typeof call.args === 'object' ? call.args : call;
+    const explicitChar = hasExplicitIndexArg(args, 'targetCharIndex', 'charIndex');
+    if (explicitChar) continue;
+
+    const explicitChat = hasExplicitIndexArg(args, 'targetChatIndex', 'chatIndex');
+    const scope = String(args.scope || '');
+    const kind = String(args.kind || '');
+
+    if (scope === 'module' || scope === 'persona' || scope === 'config') continue;
+    if (name === 'list_items' && (kind === 'character' || kind === 'persona' || kind === 'module' || kind === 'config')) continue;
+    if (name === 'read_item' && (kind === 'persona' || kind === 'module' || kind === 'module_lorebook' || kind === 'module_lua' || kind === 'module_regex' || kind === 'config')) continue;
+
+    const isChatTool =
+      name === 'active_lorebook' ||
+      name === 'read_chat' ||
+      name === 'read_vars' ||
+      (name === 'read_item' && (
+        kind === 'authorNote' ||
+        kind === 'chat_note' ||
+        kind === 'chat_lorebook' ||
+        kind === 'chat_message' ||
+        scope === 'chat'
+      )) ||
+      (name === 'list_items' && kind === 'lorebook' && scope === 'chat') ||
+      (name === 'search_workspace' && scope === 'chat');
+
+    if (isChatTool) {
+      if (explicitChat) {
+        needsChar = true;
+        continue;
+      }
+      if (hasChatPin) return 'chat';
+      needsChar = true;
+      continue;
+    }
+
+    needsChar = true;
+  }
+  return needsChar ? 'character' : 'none';
+}
+
 export {
   READ_TOOL_DEFS,
   VALID_READ_TOOL_IDS,
@@ -2705,4 +2778,5 @@ export {
   executeReadTool,
   executeReadToolBatch,
   inferSkillsFromToolBatch,
+  inferReadToolBindingScope,
 };

@@ -255,3 +255,383 @@ test('H-05: resolving deferred patch_text full text after switching character re
   assert.equal(item.preview.previewDeferred, true, 'item.preview must not be mutated');
   await app.destroy();
 });
+
+test('H-01: switching character while LLM is in-flight blocks proposal with TARGET_CHANGED without extra repair call', async () => {
+  const charA = { name: 'Alpha', chaId: 'char-a', desc: 'ORIGINAL_A', globalLore: [], chatPage: 0, chats: [{ id: 'a-0', note: 'note-a', message: [] }] };
+  const charB = { name: 'Beta', chaId: 'char-b', desc: 'ORIGINAL_B', globalLore: [], chatPage: 0, chats: [{ id: 'b-0', note: 'note-b', message: [] }] };
+  const state = { character: structuredClone(charA), charIndex: 0, chatIndex: 0 };
+  const storage = createMemoryStorage();
+
+  let resolveModel;
+  let modelCalls = 0;
+  const inFlight = new Promise(r => { resolveModel = r; });
+
+  const ui = await bootBundle({
+    state,
+    storage,
+    runLLMModel: async () => {
+      modelCalls++;
+      if (modelCalls === 1) return inFlight;
+      return proposalBlock({ action: 'replace_text', title: 'unexpected repair', content: 'REPAIR_B' });
+    },
+  });
+
+  await ui.selectTarget('char_field:desc');
+  const sendPromise = ui.send('Revise Alpha description');
+  await ui.waitFor(() => modelCalls === 1, 'first model call');
+
+  // Switch active character to Beta while response is in flight
+  state.character = structuredClone(charB);
+  state.charIndex = 1;
+  resolveModel(proposalBlock({ action: 'replace_text', title: 'for Alpha', content: 'WRITTEN_FOR_A' }));
+  await sendPromise;
+  await ui.waitFor(() => Boolean(storage.data.risuhelper_conversations_v1), 'conversation persisted');
+  await ui.tick(100);
+
+  assert.equal(modelCalls, 1, 'TARGET_CHANGED must NOT trigger wasted auto-repair LLM calls');
+  assert.equal(ui.buttons('적용').length, 0, 'Apply button must not appear when target switched');
+  const stored = JSON.parse(storage.data.risuhelper_conversations_v1);
+  const item = stored.conversations[0].messages.at(-1).proposals[0];
+  assert.equal(item.preview.ok, false);
+  assert.match(item.preview.error, /다른 캐릭터로 전환/);
+  assert.equal(state.character.desc, 'ORIGINAL_B', 'Beta must remain completely untouched');
+  await ui.unload();
+});
+
+test('H-01: switching chat during chat_note request blocks proposal, while switching chat during char_field allows it', async () => {
+  const charA = {
+    name: 'Alpha',
+    chaId: 'char-a',
+    desc: 'ORIGINAL_A',
+    globalLore: [],
+    chatPage: 0,
+    chats: [
+      { id: 'chat-a', name: 'Chat A', note: 'NOTE_A', message: [] },
+      { id: 'chat-b', name: 'Chat B', note: 'NOTE_B', message: [] },
+    ],
+  };
+
+  // Case 1: chat_note request, switch chat A -> B in-flight => blocked
+  {
+    const state = { character: structuredClone(charA), charIndex: 0, chatIndex: 0 };
+    let resolveModel;
+    const p = new Promise(r => { resolveModel = r; });
+    const api = {
+      getCharacter: async () => structuredClone(state.character),
+      setCharacter: async (c) => { state.character = structuredClone(c); },
+      getCurrentCharacterIndex: async () => state.charIndex,
+      getCurrentChatIndex: async () => state.chatIndex,
+      runLLMModel: async () => p,
+    };
+    const app = new RisuHelperApp(api, createMockDocument());
+    app.manualTarget = { targetKind: 'chat_note', fieldKey: 'note' };
+    const reqPromise = app.sendMessage('Update author note');
+    await new Promise(r => setTimeout(r, 30));
+    state.chatIndex = 1;
+    state.character.chatPage = 1;
+    resolveModel(proposalBlock({ action: 'replace_text', title: 'note update', content: 'NEW_NOTE_A' }));
+    await reqPromise;
+    const item = app.messages.at(-1).proposals[0];
+    assert.equal(item.preview.ok, false, 'chat-scoped request must block when active chat switched');
+    assert.equal(item.preview.code, 'TARGET_CHANGED');
+    await app.destroy();
+  }
+
+  // Case 2: char_field request, switch chat A -> B of SAME character => still allowed
+  {
+    const state = { character: structuredClone(charA), charIndex: 0, chatIndex: 0 };
+    let resolveModel;
+    const p = new Promise(r => { resolveModel = r; });
+    const api = {
+      getCharacter: async () => structuredClone(state.character),
+      setCharacter: async (c) => { state.character = structuredClone(c); },
+      getCurrentCharacterIndex: async () => state.charIndex,
+      getCurrentChatIndex: async () => state.chatIndex,
+      runLLMModel: async () => p,
+    };
+    const app = new RisuHelperApp(api, createMockDocument());
+    app.manualTarget = { targetKind: 'char_field', fieldKey: 'desc' };
+    const reqPromise = app.sendMessage('Update character desc');
+    await new Promise(r => setTimeout(r, 30));
+    state.chatIndex = 1;
+    state.character.chatPage = 1;
+    resolveModel(proposalBlock({ action: 'replace_text', title: 'desc update', content: 'NEW_DESC_A' }));
+    await reqPromise;
+    const item = app.messages.at(-1).proposals[0];
+    assert.equal(item.preview.ok, true, 'character-scoped request must survive same-character chat switch');
+    await app.destroy();
+  }
+});
+
+test('H-01: global update_config and explicit cross-character edits still succeed after character switch', async () => {
+  const charA = { name: 'Alpha', chaId: 'char-a', desc: 'ORIGINAL_A', globalLore: [], chatPage: 0, chats: [{ id: 'a-0', message: [] }] };
+  const charB = { name: 'Beta', chaId: 'char-b', desc: 'ORIGINAL_B', globalLore: [], chatPage: 0, chats: [{ id: 'b-0', message: [] }] };
+  const chars = [structuredClone(charA), structuredClone(charB)];
+  const state = { charIndex: 0, chatIndex: 0, db: { temperature: 50 } };
+
+  let resolveModel;
+  const p = new Promise(r => { resolveModel = r; });
+  const api = {
+    getCharacter: async () => structuredClone(chars[state.charIndex]),
+    getCharacterFromIndex: async (i) => structuredClone(chars[i]),
+    getCharCount: async () => chars.length,
+    getCurrentCharacterIndex: async () => state.charIndex,
+    getCurrentChatIndex: async () => state.chatIndex,
+    getDatabase: async () => structuredClone(state.db),
+    setDatabase: async (patch) => { Object.assign(state.db, structuredClone(patch)); },
+    runLLMModel: async () => p,
+  };
+
+  const app = new RisuHelperApp(api, createMockDocument());
+  app.manualTarget = { targetKind: 'general', freeTalk: true };
+  const reqPromise = app.sendMessage('Change temperature and edit Beta');
+  await new Promise(r => setTimeout(r, 30));
+
+  // Switch active character A -> B in-flight
+  state.charIndex = 1;
+  resolveModel(
+    proposalBlock({ action: 'update_config', title: 'set temp', changes: { temperature: 80 } }) +
+    '\n' +
+    proposalBlock({ action: 'update_field', title: 'edit Beta', targetCharIndex: 1, field: 'desc', edits: [{ before: 'ORIGINAL_B', after: 'UPDATED_B' }] })
+  );
+  await reqPromise;
+
+  const proposals = app.messages.at(-1).proposals;
+  assert.equal(proposals.length, 2);
+  assert.equal(proposals[0].preview.ok, true, 'global update_config must succeed after character switch');
+  assert.equal(proposals[1].preview.ok, true, 'explicit targetCharIndex edit must succeed after character switch');
+  await app.destroy();
+});
+
+test('H-01: continueLastTurn and continueAssistantOutput abort cleanly when character switched', async () => {
+  const charA = { name: 'Alpha', chaId: 'char-a', desc: 'ORIGINAL_A', globalLore: [], chatPage: 0, chats: [{ id: 'a-0', message: [] }] };
+  const charB = { name: 'Beta', chaId: 'char-b', desc: 'ORIGINAL_B', globalLore: [], chatPage: 0, chats: [{ id: 'b-0', message: [] }] };
+  const state = { character: structuredClone(charA), charIndex: 0, chatIndex: 0 };
+
+  let llmCalls = 0;
+  const api = {
+    getCharacter: async () => structuredClone(state.character),
+    setCharacter: async (c) => { state.character = structuredClone(c); },
+    getCurrentCharacterIndex: async () => state.charIndex,
+    getCurrentChatIndex: async () => state.chatIndex,
+    runLLMModel: async () => {
+      llmCalls++;
+      return 'PARTIAL_RESPONSE_FOR_A';
+    },
+  };
+
+  const app = new RisuHelperApp(api, createMockDocument());
+  app.manualTarget = { targetKind: 'char_field', fieldKey: 'desc' };
+  await app.sendMessage('Write long description for Alpha');
+  const msg = app.messages.at(-1);
+  assert.equal(msg.content, 'PARTIAL_RESPONSE_FOR_A');
+
+  // Switch to Beta before continueAssistantOutput -> must abort BEFORE calling LLM and keep prior content
+  state.character = structuredClone(charB);
+  state.charIndex = 1;
+  const callsBeforeCont = llmCalls;
+  await app.continueAssistantOutput(msg);
+  assert.equal(llmCalls, callsBeforeCont, 'continueAssistantOutput must abort before LLM call when target switched');
+  assert.equal(msg.content, 'PARTIAL_RESPONSE_FOR_A', 'prior content must be preserved');
+  assert.match(msg.continueError, /다른 캐릭터로 전환/);
+
+  // Simulate pending continuation tool call (continueLastTurn) while switched to Beta -> must abort & preserve
+  msg._continuation = {
+    callsUsed: 2,
+    messages: [{ role: 'user', content: 'hi' }],
+    pinnedCtx: { targetKind: 'char_field', fieldKey: 'desc', requestBinding: msg._requestBinding },
+    pendingToolCalls: [{ tool: 'read_item', scope: 'character', kind: 'field', field: 'desc' }],
+    initialLoadedSkillIds: [],
+    loadedSkillIds: [],
+    autoAttachedSkillIds: [],
+    fieldsShownFull: [],
+    greetingsShownFull: [],
+    itemsShownFull: [],
+    steps: [],
+    toolRuns: [],
+    repairHistory: [],
+  };
+  await app.continueLastTurn(msg, { extraCalls: 1 });
+  assert.equal(llmCalls, callsBeforeCont, 'continueLastTurn must abort before pending tool runs on switched character');
+  assert.equal(msg.content, 'PARTIAL_RESPONSE_FOR_A', 'prior content preserved after continueLastTurn abort');
+  assert.match(msg.continueError, /다른 캐릭터로 전환/);
+  await app.destroy();
+});
+
+test('H-01/H-04 edge cases: chat_lorebook omitted scope, TOCTOU switch, read_vars/authorNote, reloaded plain continue, Set rehydration, continue splice', async () => {
+  const { serializeMessageForStorage, deserializeMessageFromStorage } = await import('../src/conversations.js');
+  const toolBlock = (tool, args = {}) => '```risuhelper-tool\n' + JSON.stringify([{ tool, args }]) + '\n```';
+
+  function makeDualHost() {
+    const state = {
+      ci: 0,
+      ti: 0,
+      chars: ['A', 'B'].map(c => ({
+        chaId: c,
+        name: c,
+        desc: 'desc' + c,
+        chatPage: 0,
+        globalLore: [{ id: 'L1', comment: 'lore1', content: 't1' }],
+        chats: [0, 1].map(i => ({
+          id: c + i,
+          name: 'Chat' + c + i,
+          note: 'note' + c + i,
+          localLore: [{ id: 'local' + i, comment: 'lore' + i, content: 'text' + i }],
+          scriptstate: { $var: 'VAR_' + c + i },
+          message: [{ chatId: 'msg' + c + i, role: 'user', data: 'msgdata' + i }],
+        })),
+      })),
+    };
+    const api = {
+      getCurrentCharacterIndex: async () => state.ci,
+      getCurrentChatIndex: async () => state.ti,
+      getCharacter: async () => structuredClone(state.chars[state.ci]),
+      getCharacterFromIndex: async i => structuredClone(state.chars[i]),
+      setCharacter: async c => { state.chars[state.ci] = structuredClone(c); },
+      getChatFromIndex: async (i, j) => structuredClone(state.chars[i].chats[j]),
+      setChatToIndex: async (i, j, chat) => { state.chars[i].chats[j] = structuredClone(chat); },
+      getDatabase: async () => ({ temperature: 50 }),
+      setDatabase: async () => {},
+    };
+    const app = new RisuHelperApp(api, createMockDocument());
+    return { state, api, app, ad: app.adapter };
+  }
+
+  // 1) chat_lorebook + update_lorebook with omitted scope blocks on chat switch
+  {
+    const { state, api, app } = makeDualHost();
+    app.manualTarget = { targetKind: 'chat_lorebook', loreIndex: 0, fieldKey: 'content' };
+    api.runLLMModel = async () => {
+      state.ti = 1;
+      state.chars[0].chatPage = 1;
+      return proposalBlock({ action: 'update_lorebook', loreIndex: 0, title: 'edit lore', edits: [{ before: 'text', after: 'NEW' }] });
+    };
+    await app.sendMessage('edit chat lorebook');
+    const p = app.messages.at(-1).proposals[0];
+    assert.equal(p.preview.ok, false, 'omitted scope update_lorebook on chat_lorebook must enforce chat binding');
+    assert.equal(p.preview.code, 'TARGET_CHANGED');
+    await app.destroy();
+  }
+
+  // 2) config focus + update_field still enforces character binding
+  {
+    const { state, api, app } = makeDualHost();
+    app.manualTarget = { targetKind: 'config', fieldKey: 'temperature' };
+    api.runLLMModel = async () => {
+      state.ci = 1;
+      return proposalBlock({ action: 'update_field', field: 'desc', title: 'edit desc', edits: [{ before: 'desc', after: 'X' }] });
+    };
+    await app.sendMessage('edit desc while on config');
+    const p = app.messages.at(-1).proposals[0];
+    assert.equal(p.preview.ok, false, 'update_field while focused on config must still validate active character');
+    assert.equal(p.preview.code, 'TARGET_CHANGED');
+    await app.destroy();
+  }
+
+  // 3) TOCTOU switch between validateRequestBinding and readTargetSnapshot
+  {
+    const { state, api, ad, app } = makeDualHost();
+    const descTarget = { targetKind: 'char_field', fieldKey: 'desc' };
+    const binding = (await ad.readTargetSnapshot(descTarget)).hostBinding;
+    let calls = 0;
+    api.getCharacter = async () => structuredClone(state.chars[state.ci = (++calls === 1 ? 0 : 1)]);
+    const p = await ad.previewProposal({ action: 'replace_text', title: 't', content: 'NEW' }, descTarget, { requestBinding: binding });
+    assert.equal(p.ok, false, 'post-preview binding comparison must catch TOCTOU character switch');
+    assert.equal(p.code, 'TARGET_CHANGED');
+    await app.destroy();
+  }
+
+  // 4) read_vars and read_item(authorNote) abort on chat switch without leaking chat B data
+  for (const [tool, args] of [['read_vars', {}], ['read_item', { kind: 'authorNote' }]]) {
+    const { state, api, app } = makeDualHost();
+    app.manualTarget = { targetKind: 'chat_note', fieldKey: 'note' };
+    let n = 0;
+    api.runLLMModel = async () => {
+      n++;
+      if (n === 1) {
+        state.ti = 1;
+        state.chars[0].chatPage = 1;
+        return toolBlock(tool, args);
+      }
+      throw new Error('Second model call should not run after chat switch!');
+    };
+    await app.sendMessage('check chat data');
+    assert.equal(n, 1, `${tool} must abort before leaking switched chat data to second call`);
+    assert.match(app.messages.at(-1).error, /다른 채팅으로 전환/);
+    await app.destroy();
+  }
+
+  // 5) Reloaded plain-text assistant reply remembers _requestBinding and blocks continueAssistantOutput after character switch
+  {
+    const { state, api, app } = makeDualHost();
+    app.manualTarget = { targetKind: 'char_field', fieldKey: 'desc' };
+    let n = 0;
+    api.runLLMModel = async () => (++n === 1 ? 'PARTIAL_TEXT' : proposalBlock({ action: 'replace_text', title: 't', content: 'NEW' }));
+    await app.sendMessage('revise description');
+    const reloaded = app.messages.map(m => deserializeMessageFromStorage(serializeMessageForStorage(m), () => 'c1'));
+    state.ci = 1;
+    app.messages = reloaded;
+    await app.continueAssistantOutput(reloaded.at(-1));
+    assert.equal(n, 1, 'reloaded plain message must abort continueAssistantOutput when switched to char B');
+    assert.match(reloaded.at(-1).continueError, /다른 캐릭터로 전환/);
+    await app.destroy();
+  }
+
+  // 6) H-04 Set re-hydration: preset budget trim + list_items tool call must NOT re-unlock truncated lorebook
+  {
+    const { state, api, app } = makeDualHost();
+    state.chars[0].globalLore[0].content = 'LORE-BEGIN-' + 'f'.repeat(9000) + '-LORE-END';
+    app.manualTarget = { targetKind: 'char_lorebook', loreIndex: 0, fieldKey: 'content' };
+    app.settings.maxRequestChars = 48000;
+    app.presetState = {
+      ...newPresetState(),
+      mode: 'preset',
+      preset: normalizePreset({
+        name: 'TrailingSystemPreset',
+        promptTemplate: [
+          { type: 'plain', name: 'system', role: 'system', text: 'a'.repeat(40000) },
+          { type: 'chat', rangeStart: 0, rangeEnd: 'end' },
+          { type: 'plain', name: 'end', role: 'system', text: 'END' },
+        ],
+      }),
+    };
+    let n = 0;
+    api.runLLMModel = async () => {
+      n++;
+      if (n === 1) return toolBlock('list_items', { kind: 'chat' });
+      return proposalBlock({ action: 'update_lorebook', scope: 'character', loreIndex: 0, content: 'WIPED', title: 'wipe' });
+    };
+    await app.sendMessage('Revise lorebook');
+    const p = app.messages.at(-1).proposals[0];
+    assert.equal(p.preview.ok, false, 'Set rehydration must NOT re-unlock truncated lorebook after list_items');
+    await app.destroy();
+  }
+
+  // 7) H-04 continueAssistantOutput splice truncation blocks full replace_text
+  {
+    const { state, api, app } = makeDualHost();
+    state.chars[0].desc = 'DESC-BEGIN-' + 'f'.repeat(9000) + '-DESC-END';
+    app.manualTarget = { targetKind: 'char_field', fieldKey: 'desc' };
+    app.settings.maxRequestChars = 48000;
+    app.presetState = {
+      ...newPresetState(),
+      mode: 'preset',
+      preset: normalizePreset({
+        name: 'TrailingSystemPreset',
+        promptTemplate: [
+          { type: 'plain', name: 'system', role: 'system', text: 'a'.repeat(40000) },
+          { type: 'chat', rangeStart: 0, rangeEnd: 'end' },
+          { type: 'plain', name: 'end', role: 'system', text: 'END' },
+        ],
+      }),
+    };
+    let n = 0;
+    api.runLLMModel = async () => (++n === 1 ? 'PARTIAL' : '\n' + proposalBlock({ action: 'replace_text', title: 'wipe', content: 'WIPED' }));
+    await app.sendMessage('Revise desc');
+    await app.continueAssistantOutput(app.messages.at(-1));
+    const p = app.messages.at(-1).proposals[0];
+    assert.equal(p.pinnedTarget.contentTruncated, true, 'continueAssistantOutput splice must flag contentTruncated');
+    assert.equal(p.preview.ok, false, 'continueAssistantOutput must block full overwrite when source was spliced out');
+    await app.destroy();
+  }
+});
