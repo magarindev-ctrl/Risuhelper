@@ -3,9 +3,15 @@ import assert from 'node:assert/strict';
 import { bootBundle, createMemoryStorage, proposalBlock } from './helpers/boot-bundle.mjs';
 import { createMockDocument } from './helpers/mock-document.mjs';
 import { RisuHelperApp } from '../src/ui.js';
-import { executeReadTool } from '../src/read-tools.js';
+import {
+  executeReadTool,
+  executeReadToolBatch,
+  inferReadToolBindingScope,
+  inferReadToolBindingChecks,
+} from '../src/read-tools.js';
 import { diffValues, revertOps } from '../src/undo-journal.js';
 import { runStagedPipeline } from '../src/staged-pipeline.js';
+import { runAgentLoop, continueAgentLoop } from '../src/agent-loop.js';
 import { newPresetState } from '../src/preset-engine.js';
 import { normalizePreset } from '../src/preset-format.js';
 import {
@@ -9242,7 +9248,7 @@ test('28) Review #24: truncated structural-index soundness, legacy absent ID-les
         step3Estimate: 1,
       },
       adapter: ad,
-      llmCall: async () => { llmCalled = true; return { text: '' }; },
+      callModel: async () => { llmCalled = true; return '<<<CHUNK>>>\nreturn 3\n<<<END_CHUNK>>>'; },
       pinnedCtx: {
         targetKind: 'module_lua',
         moduleIndex: 0,
@@ -9260,6 +9266,363 @@ test('28) Review #24: truncated structural-index soundness, legacy absent ID-les
     });
     assert.equal(llmCalled, false, '28f: staged pipeline must abort BEFORE any LLM step when open module owner changed');
     assert.equal(res.pipeline?.cancelled, true, '28f: open-only module_lua staged plan must be cancelled on owner replacement');
+    await app.destroy();
+  }
+});
+
+test('29) Review #25: legacy item pins, legacy read bindings, HypaV3 Map guard, open-module lore pins, relocated staged Lua, and agent-loop open-module preflight', async () => {
+  const makeHost = (modules = []) => {
+    const state = {
+      chars: [{
+        chaId: 'c1',
+        name: 'Char1',
+        desc: 'desc',
+        firstMessage: 'hi',
+        globalLore: [],
+        customscript: [],
+        chatPage: 0,
+        chats: [{ id: 'ch1', name: 'Chat 1', note: '', message: [], hypaV3Data: { summaries: [], metrics: {} } }],
+      }],
+      selectedChar: 0,
+      selectedChat: 0,
+      modules: structuredClone(modules),
+    };
+    const api = {
+      getDatabase: async () => ({ characters: structuredClone(state.chars), modules: structuredClone(state.modules), enabledModules: [] }),
+      setDatabaseLite: async (patch) => {
+        if (patch.modules) state.modules = structuredClone(patch.modules);
+        if (patch.characters) state.chars = structuredClone(patch.characters);
+      },
+      setDatabase: async (patch) => {
+        if (patch.modules) state.modules = structuredClone(patch.modules);
+        if (patch.characters) state.chars = structuredClone(patch.characters);
+      },
+      getCharacter: async () => structuredClone(state.chars[state.selectedChar]),
+      getCharacterFromIndex: async (i) => (state.chars[i] ? structuredClone(state.chars[i]) : null),
+      setCharacter: async (c) => { state.chars[state.selectedChar] = structuredClone(c); },
+      setCharacterToIndex: async (i, c) => { state.chars[i] = structuredClone(c); },
+      getCharacterIndex: async () => state.selectedChar,
+      getChatIndex: async () => state.selectedChat,
+      getChatFromIndex: async (ci, ch) => (state.chars[ci]?.chats[ch] ? structuredClone(state.chars[ci].chats[ch]) : null),
+      setChatToIndex: async (ci, ch, chat) => { state.chars[ci].chats[ch] = structuredClone(chat); },
+      pluginStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    };
+    const app = new RisuHelperApp(api, createMockDocument());
+    app.askConfirm = async () => true;
+    return { state, api, ad: app.adapter, app };
+  };
+
+  const mkMod = (name, id) => ({
+    name,
+    ...(id ? { id } : {}),
+    namespace: 'ns',
+    description: `${name} desc`,
+    lorebook: [{ key: 'k', content: `${name} lore`, comment: 'c' }],
+    regex: [{ comment: 'reg', in: 'x', out: `${name} regex`, type: 'editdisplay' }],
+    trigger: [{ type: 'start', effect: [{ type: 'triggerlua', code: 'return 1' }] }],
+    assets: [['file', 'path', 'jpg']],
+  });
+
+  // 29a) H1: Legacy ID-less regex and Lua item pins (without pinnedModuleOwner/pinnedModuleLua)
+  // MUST NOT authorize ID-less or ID-bearing replacement modules.
+  for (const kind of ['regex', 'lua']) {
+    for (const replacementMode of ['idless', 'id-bearing']) {
+      const { state, ad, app } = makeHost([mkMod('Alpha')]);
+      const rb = { charIndex: 0, charId: 'c1' };
+      const batch = await executeReadToolBatch(
+        ad,
+        [{ tool: 'read_item', args: { kind, scope: 'module', moduleIndex: 0, ...(kind === 'regex' ? { regexIndex: 0 } : {}) } }],
+        { requestBinding: rb }
+      );
+      const legacyPins = structuredClone(batch.itemReadPins);
+      for (const item of legacyPins) {
+        delete item.pinnedModuleOwner;
+        delete item.pinnedModuleLua;
+      }
+
+      if (replacementMode === 'idless') {
+        state.modules[0].description = 'REPLACEMENT_DESC';
+        state.modules[0].assets = [['different', 'path', 'jpg']];
+      } else {
+        state.modules[0] = {
+          ...mkMod('Alpha', 'mod-replacement-id'),
+          description: 'REPLACEMENT_ID_DESC',
+        };
+      }
+
+      const prop = kind === 'regex'
+        ? { action: 'upsert_regex', scope: 'module', moduleIndex: 0, regexIndex: 0, in: 'x', out: 'HIJACKED', type: 'editdisplay', comment: 'reg' }
+        : { action: 'update_lua', scope: 'module', moduleIndex: 0, edits: [{ before: 'return 1', after: 'return 999' }] };
+      const target = { targetKind: 'general', requestBinding: rb, strictEntryBoundLore: true, itemsShownFull: batch.itemsShownFull };
+      const pre = await ad.previewProposal(prop, target, { requestBinding: rb, readItemPins: legacyPins });
+      assert.equal(pre.ok, false, `29a (${kind}/${replacementMode}): legacy item pin without owner fingerprint must be rejected`);
+      assert.equal(pre.code, 'TARGET_CHANGED', `29a (${kind}/${replacementMode}): must fail with TARGET_CHANGED`);
+      if (kind === 'regex') {
+        assert.equal(state.modules[0].regex[0].out, 'Alpha regex', `29a (${kind}/${replacementMode}): replacement regex must remain untouched`);
+      } else {
+        assert.equal(state.modules[0].trigger[0].effect[0].code, 'return 1', `29a (${kind}/${replacementMode}): replacement Lua must remain untouched`);
+      }
+      await app.destroy();
+    }
+  }
+
+  // 29b) H2: Legacy focused/open ID-less read bindings (`{ moduleIndex: 0, moduleId: null }` and
+  // `{ openModuleIndex: 0, openModuleId: null }`) MUST infer `'module'` scope, reject in
+  // executeReadTool (read_item/search_workspace/audit_workspace), and abort runAgentLoop BEFORE
+  // returning replacement content or invoking a second model call.
+  for (const rb of [{ moduleIndex: 0, moduleId: null }, { openModuleIndex: 0, openModuleId: null }]) {
+    const { ad, app } = makeHost([mkMod('Replacement')]);
+    const readCall = { tool: 'read_item', args: { kind: 'lorebook', scope: 'module', moduleIndex: 0, loreIndex: 0 } };
+    const searchCall = { tool: 'search_workspace', args: { scope: 'module', query: 'Replacement' } };
+    const auditCall = { tool: 'audit_workspace', args: { scope: 'module' } };
+
+    assert.equal(inferReadToolBindingScope([readCall], rb), 'module', `29b: legacy binding ${JSON.stringify(rb)} must infer module scope for read_item`);
+    assert.equal(inferReadToolBindingScope([searchCall], rb), 'module', `29b: legacy binding ${JSON.stringify(rb)} must infer module scope for search_workspace`);
+    assert.equal(inferReadToolBindingScope([auditCall], rb), 'module', `29b: legacy binding ${JSON.stringify(rb)} must infer module scope for audit_workspace`);
+
+    await assert.rejects(
+      () => executeReadTool(ad, readCall, { requestBinding: rb }),
+      (err) => err && err.code === 'TARGET_CHANGED',
+      `29b: read_item must reject legacy binding ${JSON.stringify(rb)} with TARGET_CHANGED`
+    );
+
+    await assert.rejects(
+      () => executeReadTool(ad, searchCall, { requestBinding: rb }),
+      (err) => err && err.code === 'TARGET_CHANGED',
+      `29b: search_workspace(module) must reject legacy binding ${JSON.stringify(rb)} with TARGET_CHANGED`
+    );
+
+    await assert.rejects(
+      () => executeReadTool(ad, auditCall, { requestBinding: rb }),
+      (err) => err && err.code === 'TARGET_CHANGED',
+      `29b: audit_workspace(module) must reject legacy binding ${JSON.stringify(rb)} with TARGET_CHANGED`
+    );
+
+    let modelCalls = 0;
+    let leakedReplacement = false;
+    await assert.rejects(
+      () => runAgentLoop({
+        adapter: ad,
+        initialMessages: [{ role: 'user', content: 'read module lore' }],
+        pinnedCtx: { targetKind: 'general', requestBinding: rb },
+        maxCalls: 2,
+        callModel: async (_api, messages) => {
+          modelCalls++;
+          if (modelCalls === 1) {
+            return '```risuhelper-tool\n' + JSON.stringify([readCall]) + '\n```';
+          }
+          leakedReplacement = JSON.stringify(messages).includes('Replacement lore');
+          return 'done';
+        },
+      }),
+      (err) => err && err.code === 'TARGET_CHANGED',
+      `29b: runAgentLoop must abort with TARGET_CHANGED on legacy binding ${JSON.stringify(rb)}`
+    );
+    assert.equal(modelCalls, 1, '29b: runAgentLoop must NOT invoke a second model call after legacy module binding rejection');
+    assert.equal(leakedReplacement, false, '29b: replacement module content must never reach the model');
+    await app.destroy();
+  }
+
+  // 29c) H3: HypaV3 `Map` rejection MUST preserve original `Map` data during BOTH ordinary planning
+  // (`previewProposal`) AND live rebasing (`applyProposal`).
+  {
+    const { state, ad, app } = makeHost([]);
+    const prop = { action: 'update_memory', memoryType: 'hypaV3', operation: 'add', text: 'new summary' };
+
+    // Part 1: planning phase sees Map -> rejects & preserves Map intact
+    state.chars[0].chats[0].hypaV3Data = new Map([['existing', 42]]);
+    await assert.rejects(
+      () => ad.previewProposal(prop, { targetKind: 'general' }),
+      (err) => err && err.code === 'TARGET_CHANGED',
+      '29c (plan): HypaV3 Map container must be rejected with TARGET_CHANGED during planning'
+    );
+    assert.ok(state.chars[0].chats[0].hypaV3Data instanceof Map, '29c (plan): original Map must be preserved');
+    assert.equal(state.chars[0].chats[0].hypaV3Data.get('existing'), 42, '29c (plan): Map entry must remain intact');
+
+    // Part 2: valid plain object during planning, replaced with Map before live rebasing -> rejects & preserves Map intact
+    state.chars[0].chats[0].hypaV3Data = { summaries: [], metrics: {} };
+    const preOk = await ad.previewProposal(prop, { targetKind: 'general' });
+    assert.equal(preOk.ok, true, '29c (rebase): valid plain HypaV3 object should preview cleanly');
+
+    const origCommit = ad._commitChat.bind(ad);
+    ad._commitChat = async (...args) => {
+      state.chars[0].chats[0].hypaV3Data = new Map([['existing', 42]]);
+      return origCommit(...args);
+    };
+    await assert.rejects(
+      () => ad.applyProposal(prop, { targetKind: 'general' }, { hostBinding: preOk.hostBinding }),
+      (err) => err && err.code === 'TARGET_CHANGED',
+      '29c (rebase): HypaV3 Map introduced before live rebase must fail with TARGET_CHANGED'
+    );
+    assert.ok(state.chars[0].chats[0].hypaV3Data instanceof Map, '29c (rebase): live Map must be preserved');
+    assert.equal(state.chars[0].chats[0].hypaV3Data.get('existing'), 42, '29c (rebase): live Map entry must remain intact');
+    await app.destroy();
+  }
+
+  // 29d) M1: Fresh free-talk ID-less open-module lorebook & regex previews via actual
+  // `gatherExtraContext()` output MUST succeed (V2 pinnedModuleOwner attached to initial pins).
+  {
+    const { ad, app } = makeHost([mkMod('Alpha')]);
+    const loreCtx = {
+      freeTalk: true,
+      targetKind: 'general',
+      moduleDomHints: { tab: 'lorebook', openIdx: 0, totalIdxCount: 1, items: [{ idx: 0, title: 'c' }], textPreview: 'Alpha lore' },
+    };
+    const extraLore = await app.gatherExtraContext(loreCtx, 'edit module lorebook');
+    const rbLore = { charIndex: 0, charId: 'c1', ...extraLore.openModuleBinding };
+    assert.ok(extraLore.initialReadLorePins?.[0]?.pinnedModuleOwner, '29d: open-module lore pin must include V2 pinnedModuleOwner');
+    const lorePre = await ad.previewProposal(
+      { action: 'update_lorebook', scope: 'module', moduleIndex: 0, loreIndex: 0, content: 'Updated lore' },
+      { ...loreCtx, itemsShownFull: extraLore.itemsShownFull, requestBinding: rbLore },
+      { requestBinding: rbLore, readLorePins: extraLore.initialReadLorePins }
+    );
+    assert.equal(lorePre.ok, true, `29d: fresh free-talk ID-less open-module lorebook preview must succeed (got: ${lorePre.error})`);
+
+    const regexCtx = {
+      freeTalk: true,
+      targetKind: 'general',
+      moduleDomHints: { tab: 'regex', openIdx: 0, totalIdxCount: 1, items: [{ idx: 0, title: 'reg' }], textPreview: 'Alpha regex' },
+    };
+    const extraRegex = await app.gatherExtraContext(regexCtx, 'edit module regex');
+    const rbRegex = { charIndex: 0, charId: 'c1', ...extraRegex.openModuleBinding };
+    assert.ok(
+      extraRegex.initialReadItemPins?.some(p => p.kind === 'regex' && p.scope === 'module' && p.pinnedModuleOwner),
+      '29d: open-module regex pins must include V2 pinnedModuleOwner'
+    );
+    const regexPre = await ad.previewProposal(
+      { action: 'upsert_regex', scope: 'module', moduleIndex: 0, regexIndex: 0, in: 'x', out: 'Updated regex', type: 'editdisplay', comment: 'reg' },
+      { ...regexCtx, itemsShownFull: extraRegex.itemsShownFull, requestBinding: rbRegex },
+      { requestBinding: rbRegex, readItemPins: extraRegex.initialReadItemPins }
+    );
+    assert.equal(regexPre.ok, true, `29d: fresh free-talk ID-less open-module regex preview must succeed (got: ${regexPre.error})`);
+    await app.destroy();
+  }
+
+  // 29e) M2: Staged Lua rewrite MUST survive valid ID-based focused/open module relocation
+  // (`[A, B]` -> `[B, A]` before prep, AND `[B, A]` -> `[A, B]` mid-rewrite), while still
+  // aborting when A is actually replaced by C!
+  for (const scenario of ['relocated', 'relocated-then-moved-back', 'replaced']) {
+    const { state, ad, app } = makeHost([mkMod('B', 'B'), mkMod('A', 'A')]);
+    const rb = { moduleIndex: 0, moduleId: 'A', openModuleIndex: 1, openModuleId: 'B' };
+    const res = await runStagedPipeline({
+      plan: { mode: 'chunked_rewrite', goal: 'lua refactor', target: { kind: 'current' }, step2Tasks: [], step3Estimate: 1 },
+      adapter: ad,
+      callModel: async () => {
+        if (scenario === 'relocated-then-moved-back') state.modules.reverse();
+        if (scenario === 'replaced') state.modules[1] = mkMod('C', 'C');
+        return '<<<CHUNK>>>\nreturn 2\n<<<END_CHUNK>>>';
+      },
+      pinnedCtx: { targetKind: 'module_lua', moduleIndex: 0, requestBinding: rb },
+    });
+    if (scenario === 'replaced') {
+      assert.equal(res.previewedProposals.length, 0, '29e (replaced): must not emit proposal when A is replaced by C');
+      assert.ok(res.pipeline?.abortedError, '29e (replaced): must abort with error');
+    } else {
+      assert.equal(res.pipeline?.abortedError || null, null, `29e (${scenario}): valid ID relocation must not abort (got: ${res.pipeline?.abortedError})`);
+      assert.equal(res.previewedProposals.length, 1, `29e (${scenario}): must emit 1 proposal`);
+      assert.equal(res.previewedProposals[0].preview.ok, true, `29e (${scenario}): preview must succeed (got: ${res.previewedProposals[0].preview.error})`);
+      assert.equal(res.previewedProposals[0].preview.hostBinding?.moduleId, 'A', `29e (${scenario}): preview hostBinding must remain bound to module A`);
+      // Verify original multi-context requestBinding was preserved untouched
+      assert.equal(rb.openModuleId, 'B', `29e (${scenario}): original requestBinding must stay intact`);
+    }
+    await app.destroy();
+  }
+
+  // 29f) M3: Explicit open-module read in `runAgentLoop()` & `continueAgentLoop()` MUST survive
+  // deletion of an unrelated focused module A, while multi-owner batches targeting BOTH deleted A
+  // and valid open B MUST fail closed with `TARGET_CHANGED`.
+  {
+    const rb = { moduleIndex: 0, moduleId: 'A', openModuleIndex: 1, openModuleId: 'B' };
+    // Focused A deleted, replaced by C at index 0; open B remains valid at index 1!
+    const { ad, app } = makeHost([mkMod('C', 'C'), mkMod('B', 'B')]);
+    const openRead = { tool: 'read_item', args: { kind: 'lorebook', scope: 'module', moduleIndex: 1, loreIndex: 0 } };
+    const focusRead = { tool: 'read_item', args: { kind: 'lorebook', scope: 'module', moduleIndex: 0, loreIndex: 0 } };
+
+    assert.deepEqual(
+      inferReadToolBindingChecks([openRead], rb),
+      [{ scope: 'module', moduleIndex: 1 }],
+      '29f: single open-module read must validate only moduleIndex 1'
+    );
+    assert.deepEqual(
+      inferReadToolBindingChecks([focusRead, openRead], rb),
+      [{ scope: 'module', moduleIndex: 0 }, { scope: 'module', moduleIndex: 1 }],
+      '29f: multi-owner batch must validate both moduleIndex 0 and moduleIndex 1'
+    );
+
+    let loopCalls = 0;
+    let sawBLore = false;
+    const okRes = await runAgentLoop({
+      adapter: ad,
+      initialMessages: [{ role: 'user', content: 'read open module B lore' }],
+      pinnedCtx: { targetKind: 'general', requestBinding: rb },
+      maxCalls: 2,
+      callModel: async (_api, messages) => {
+        loopCalls++;
+        if (loopCalls === 1) return '```risuhelper-tool\n' + JSON.stringify([openRead]) + '\n```';
+        sawBLore = JSON.stringify(messages).includes('B lore');
+        return 'read B successfully';
+      },
+    });
+    assert.equal(loopCalls, 2, '29f: explicit open-module read must survive deletion of unrelated focused module A');
+    assert.equal(sawBLore, true, '29f: open module B lorebook content must be delivered to model');
+    assert.equal(okRes.readLorePins?.length, 1, '29f: open module B lore pin should be recorded');
+
+    // Continuation path with pending explicit open-module read must also survive deleted focused A
+    const contRes = await continueAgentLoop({
+      adapter: ad,
+      continuation: {
+        messages: [{ role: 'user', content: 'continue reading B' }],
+        pendingToolCalls: [openRead],
+        lastRawReply: '```risuhelper-tool\n' + JSON.stringify([openRead]) + '\n```',
+        callsUsedSoFar: 1,
+      },
+      pinnedCtx: { targetKind: 'general', requestBinding: rb },
+      maxAdditionalCalls: 1,
+      callModel: async (_api, messages) => {
+        assert.ok(JSON.stringify(messages).includes('B lore'), '29f (continue): must read B lore');
+        return 'continued ok';
+      },
+    });
+    assert.equal(contRes.readLorePins?.length, 1, '29f (continue): continuation open-module read must succeed');
+
+    // Multi-owner batch touching BOTH deleted focused A (0) and valid open B (1) MUST abort with TARGET_CHANGED
+    await assert.rejects(
+      () => runAgentLoop({
+        adapter: ad,
+        initialMessages: [{ role: 'user', content: 'read both A and B' }],
+        pinnedCtx: { targetKind: 'general', requestBinding: rb },
+        maxCalls: 2,
+        callModel: async () => '```risuhelper-tool\n' + JSON.stringify([openRead, focusRead]) + '\n```',
+      }),
+      (err) => err && err.code === 'TARGET_CHANGED',
+      '29f (multi-owner batch): batch including deleted focused A must abort with TARGET_CHANGED'
+    );
+
+    // Planned-pipeline preflight targeting explicit open module B (1) must survive deleted focused A (0)
+    let pipeCalls = 0;
+    const pipeLoopRes = await runAgentLoop({
+      adapter: ad,
+      initialMessages: [{ role: 'user', content: 'rewrite open module B lua' }],
+      pinnedCtx: { targetKind: 'module_lua', moduleIndex: 0, requestBinding: rb },
+      maxCalls: 3,
+      enablePipeline: true,
+      callModel: async () => {
+        pipeCalls++;
+        if (pipeCalls === 1) {
+          return '```risuhelper-plan\n' + JSON.stringify({
+            mode: 'chunked_rewrite',
+            goal: 'rewrite B lua',
+            target: { kind: 'lua', scope: 'module', moduleIndex: 1 },
+            step2Tasks: [],
+            step3Estimate: 1,
+          }) + '\n```';
+        }
+        return '<<<CHUNK>>>\nreturn 42\n<<<END_CHUNK>>>';
+      },
+    });
+    assert.equal(pipeLoopRes.pipeline?.cancelled, false, '29f (plan): explicit open-module plan must survive deleted focused A');
+    assert.equal(pipeLoopRes.previewedProposals?.[0]?.preview?.ok, true, '29f (plan): open-module B staged proposal preview must succeed');
+    assert.equal(pipeLoopRes.previewedProposals?.[0]?.preview?.hostBinding?.moduleId, 'B', '29f (plan): proposal must bind to open module B');
     await app.destroy();
   }
 });

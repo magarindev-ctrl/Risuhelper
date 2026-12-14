@@ -796,6 +796,45 @@ async function planManageChatMessages(adapter, proposal, binding = null) {
 // 6. update_memory (HypaV3 / HypaV2 / Supa)
 // ---------------------------------------------------------------------------
 
+function isPlainMemoryObject(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  if (proto === null || proto === Object.prototype) return true;
+  // Accept cross-realm plain objects (e.g. VM/iframe host `{}` whose prototype is the host
+  // realm's `Object.prototype`) while still rejecting `Map`, `Set`, `Date`, `RegExp`, custom classes, etc.
+  return (
+    Object.getPrototypeOf(proto) === null &&
+    typeof proto.constructor === 'function' &&
+    proto.constructor.name === 'Object' &&
+    proto.constructor.prototype === proto &&
+    Object.prototype.toString.call(value) === '[object Object]'
+  );
+}
+
+/**
+ * Validates raw (pre-JSON-clone) HypaV3 container shape so non-plain containers like `Map` / `Set`
+ * are rejected with `TARGET_CHANGED` before `JSON.parse(JSON.stringify(...))` can erase them (R25 H3).
+ */
+function assertValidHypaV3Container(chatObj, adapter, contextLabel = '') {
+  const data = chatObj?.hypaV3Data;
+  if (data === undefined || data === null) return;
+  if (!isPlainMemoryObject(data)) {
+    throw adapter.targetChangedError(
+      contextLabel
+        ? `${contextLabel} HypaV3 메모리 데이터 형식이 변경되거나 호환되지 않아 작업을 중단했습니다. 다시 시도해 주세요.`
+        : 'HypaV3 메모리 데이터 형식이 호환되지 않아 작업을 중단했습니다.'
+    );
+  }
+  const summaries = data.summaries;
+  if (summaries !== undefined && summaries !== null && !Array.isArray(summaries)) {
+    throw adapter.targetChangedError(
+      contextLabel
+        ? `${contextLabel} HypaV3 요약 목록 형식이 변경되거나 호환되지 않아 작업을 중단했습니다. 다시 시도해 주세요.`
+        : 'HypaV3 요약 목록 형식이 호환되지 않아 작업을 중단했습니다.'
+    );
+  }
+}
+
 async function planUpdateMemory(adapter, proposal, binding = null) {
   const memoryType = String(proposal.memoryType || 'supa').trim();
   if (!['supa', 'hypaV3', 'hypaV2'].includes(memoryType)) {
@@ -803,6 +842,9 @@ async function planUpdateMemory(adapter, proposal, binding = null) {
   }
   const resolved = await adapter._resolveTargetChat(proposal, binding, '적용');
   const { char, charIndex, chat, chatIndex, crossCharacter, crossChat } = resolved;
+  if (memoryType === 'hypaV3') {
+    assertValidHypaV3Container(chat, adapter);
+  }
   const crossPrefix = adapter._formatCrossPrefix({ char, charIndex, chat, chatIndex, crossCharacter, crossChat });
   const nextChat = clone(chat);
   let label;
@@ -830,17 +872,9 @@ async function planUpdateMemory(adapter, proposal, binding = null) {
     notice = '⚠️ HypaV3 임베딩 안내: 요약 본문·중요도만 수정되며 기존 검색 임베딩 벡터는 플러그인이 재계산하지 않아 일시적으로 어긋날 수 있습니다.';
     if (nextChat.hypaV3Data === undefined || nextChat.hypaV3Data === null) {
       nextChat.hypaV3Data = { summaries: [], metrics: {} };
-    } else if (
-      typeof nextChat.hypaV3Data !== 'object' ||
-      Array.isArray(nextChat.hypaV3Data) ||
-      (Object.getPrototypeOf(nextChat.hypaV3Data) !== Object.prototype && Object.getPrototypeOf(nextChat.hypaV3Data) !== null)
-    ) {
-      throw adapter.targetChangedError('HypaV3 메모리 데이터 형식이 호환되지 않아 작업을 중단했습니다.');
     }
     if (nextChat.hypaV3Data.summaries === undefined || nextChat.hypaV3Data.summaries === null) {
       nextChat.hypaV3Data.summaries = [];
-    } else if (!Array.isArray(nextChat.hypaV3Data.summaries)) {
-      throw adapter.targetChangedError('HypaV3 요약 목록 형식이 호환되지 않아 작업을 중단했습니다.');
     }
     const summaries = nextChat.hypaV3Data.summaries;
     const op = String(proposal.operation || (Number.isInteger(proposal.summaryIndex) ? 'edit' : 'add')).trim();
@@ -2699,9 +2733,17 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
           crossCharacter: plan.crossCharacter,
           crossChat: plan.crossChat,
           expectedChatBinding: plan.hostBinding,
-          verifyLive: memPin ? (liveChat) => adapter.verifyMemoryPin(liveChat, memPin, '저장') : null,
+          verifyLive: (liveChat) => {
+            if (plan.memoryType === 'hypaV3') {
+              assertValidHypaV3Container(liveChat, adapter, '저장 직전');
+            }
+            if (memPin) {
+              adapter.verifyMemoryPin(liveChat, memPin, '저장');
+            }
+          },
           rebaseLive: plan.memoryType === 'hypaV3' && plan.op === 'remove' && memPin
             ? (liveChat) => {
+                assertValidHypaV3Container(liveChat, adapter, '저장 직전');
                 adapter.verifyMemoryPin(liveChat, memPin, '삭제');
                 const nextLive = clone(liveChat);
                 nextLive.hypaV3Data.summaries.splice(plan.summaryIndex, 1);
@@ -2709,20 +2751,13 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
               }
             : (plan.memoryType === 'hypaV3' && plan.op === 'add' && plan.addedEntry
                 ? (liveChat) => {
+                    assertValidHypaV3Container(liveChat, adapter, '저장 직전');
                     const nextLive = clone(liveChat);
                     if (nextLive.hypaV3Data === undefined || nextLive.hypaV3Data === null) {
                       nextLive.hypaV3Data = { summaries: [], metrics: {} };
-                    } else if (
-                      typeof nextLive.hypaV3Data !== 'object' ||
-                      Array.isArray(nextLive.hypaV3Data) ||
-                      (Object.getPrototypeOf(nextLive.hypaV3Data) !== Object.prototype && Object.getPrototypeOf(nextLive.hypaV3Data) !== null)
-                    ) {
-                      throw adapter.targetChangedError('저장 직전 HypaV3 메모리 데이터 형식이 변경되어 추가를 중단했습니다. 다시 시도해 주세요.');
                     }
                     if (nextLive.hypaV3Data.summaries === undefined || nextLive.hypaV3Data.summaries === null) {
                       nextLive.hypaV3Data.summaries = [];
-                    } else if (!Array.isArray(nextLive.hypaV3Data.summaries)) {
-                      throw adapter.targetChangedError('저장 직전 HypaV3 요약 목록 형식이 변경되어 추가를 중단했습니다. 다시 시도해 주세요.');
                     }
                     nextLive.hypaV3Data.summaries.push(clone(plan.addedEntry));
                     return nextLive;

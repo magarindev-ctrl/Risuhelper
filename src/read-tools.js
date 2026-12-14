@@ -557,27 +557,82 @@ function resolveChatBound(adapter, hint, toolContext, verb) {
   return adapter._resolveTargetChat(hint, eff, verb);
 }
 
+function isLegacyMissingReadModulePin(rb, source = 'focused') {
+  if (!rb || typeof rb !== 'object') return false;
+  if (source === 'open') {
+    if (rb.openModuleId || rb.openPinnedModuleOwner || rb.openPinnedModuleLua) return false;
+    return Boolean(
+      (Number.isInteger(rb.openModuleIndex) && rb.openModuleIndex >= 0) ||
+      (Object.hasOwn(rb, 'openModuleId') && rb.openModuleId === null) ||
+      Object.hasOwn(rb, 'openPinnedModuleOwner') ||
+      Object.hasOwn(rb, 'openPinnedModuleLua')
+    );
+  }
+  if (rb.moduleId || rb.pinnedModuleOwner || rb.pinnedModuleLua) return false;
+  return Boolean(
+    (Number.isInteger(rb.moduleIndex) && rb.moduleIndex >= 0) ||
+    (Object.hasOwn(rb, 'moduleId') && rb.moduleId === null) ||
+    Object.hasOwn(rb, 'pinnedModuleOwner') ||
+    Object.hasOwn(rb, 'pinnedModuleLua')
+  );
+}
+
+function selectReadModuleBinding(adapter, rb, explicitIdx = null) {
+  if (!rb || typeof rb !== 'object') return null;
+  const hasExplicit = Number.isInteger(explicitIdx) && explicitIdx >= 0;
+  if (typeof adapter?.selectEffectiveModuleBinding === 'function') {
+    return adapter.selectEffectiveModuleBinding(rb, hasExplicit ? explicitIdx : null);
+  }
+  const hasFocusedLegacy = isLegacyMissingReadModulePin(rb, 'focused');
+  const hasOpenLegacy = isLegacyMissingReadModulePin(rb, 'open');
+  const focusedOwnerPin = rb.pinnedModuleOwner || rb.pinnedModuleLua || null;
+  const openOwnerPin = rb.openPinnedModuleOwner || rb.openPinnedModuleLua || null;
+  const hasFocused = Boolean(rb.moduleId || focusedOwnerPin || hasFocusedLegacy);
+  const hasOpen = Boolean(rb.openModuleId || openOwnerPin || hasOpenLegacy);
+  const focusedIdx = Number.isInteger(rb.moduleIndex)
+    ? rb.moduleIndex
+    : (Number.isInteger(rb.pinnedModuleOwner?.moduleIndex)
+        ? rb.pinnedModuleOwner.moduleIndex
+        : (Number.isInteger(rb.pinnedModuleLua?.moduleIndex) ? rb.pinnedModuleLua.moduleIndex : null));
+  const openIdx = Number.isInteger(rb.openModuleIndex)
+    ? rb.openModuleIndex
+    : (Number.isInteger(rb.openPinnedModuleOwner?.moduleIndex)
+        ? rb.openPinnedModuleOwner.moduleIndex
+        : (Number.isInteger(rb.openPinnedModuleLua?.moduleIndex) ? rb.openPinnedModuleLua.moduleIndex : null));
+  const makeEntry = (source) => {
+    if (source === 'focused') {
+      return {
+        source: 'focused',
+        moduleId: rb.moduleId || null,
+        ownerPin: !rb.moduleId ? focusedOwnerPin : null,
+        index: focusedIdx,
+        legacyMissingOwnerPin: hasFocusedLegacy,
+      };
+    }
+    return {
+      source: 'open',
+      moduleId: rb.openModuleId || null,
+      ownerPin: !rb.openModuleId ? openOwnerPin : null,
+      index: openIdx,
+      legacyMissingOwnerPin: hasOpenLegacy,
+    };
+  };
+  if (hasExplicit) {
+    if (hasFocused && focusedIdx === explicitIdx) return makeEntry('focused');
+    if (hasOpen && openIdx === explicitIdx) return makeEntry('open');
+    return null;
+  }
+  if (hasFocused) return makeEntry('focused');
+  if (hasOpen) return makeEntry('open');
+  return null;
+}
+
 function resolveBoundModuleForRead(adapter, modules, args, toolContext) {
   const list = Array.isArray(modules) ? modules : [];
   const rawIdx = optionalInt(args?.moduleIndex);
   const hasExplicitIdx = rawIdx !== undefined;
   const rb = toolContext?.requestBinding || null;
-  let sel = null;
-  if (rb && typeof adapter?.selectEffectiveModuleBinding === 'function') {
-    sel = adapter.selectEffectiveModuleBinding(rb, hasExplicitIdx ? rawIdx : null);
-  } else if (rb) {
-    const focusedOwnerPin = rb.pinnedModuleOwner || rb.pinnedModuleLua || null;
-    const openOwnerPin = rb.openPinnedModuleOwner || rb.openPinnedModuleLua || null;
-    const hasFocused = Boolean(rb.moduleId || focusedOwnerPin);
-    const hasOpen = Boolean(rb.openModuleId || openOwnerPin);
-    const matchesFocused = hasFocused && (!hasExplicitIdx || (Number.isInteger(rb.moduleIndex) && rawIdx === rb.moduleIndex));
-    const matchesOpen = hasOpen && (!hasExplicitIdx || (Number.isInteger(rb.openModuleIndex) && rawIdx === rb.openModuleIndex));
-    if (matchesFocused) {
-      sel = { source: 'focused', moduleId: rb.moduleId || null, ownerPin: !rb.moduleId ? focusedOwnerPin : null, index: rb.moduleIndex };
-    } else if (matchesOpen) {
-      sel = { source: 'open', moduleId: rb.openModuleId || null, ownerPin: !rb.openModuleId ? openOwnerPin : null, index: rb.openModuleIndex };
-    }
-  }
+  const sel = selectReadModuleBinding(adapter, rb, hasExplicitIdx ? rawIdx : null);
   if (sel?.moduleId) {
     const hits = [];
     for (let i = 0; i < list.length; i++) {
@@ -598,10 +653,18 @@ function resolveBoundModuleForRead(adapter, modules, args, toolContext) {
   const verifyFn = typeof adapter?.verifyPinnedModuleOwnerAt === 'function'
     ? adapter.verifyPinnedModuleOwnerAt.bind(adapter)
     : (typeof adapter?.verifyPinnedModuleLuaAt === 'function' ? adapter.verifyPinnedModuleLuaAt.bind(adapter) : null);
-  if (sel?.ownerPin && verifyFn) {
-    const v = verifyFn(list, modIdx, sel.ownerPin, '조회');
-    if (!v.ok) {
-      return { ok: false, code: 'TARGET_CHANGED', error: v.error };
+  if (sel?.ownerPin || sel?.legacyMissingOwnerPin) {
+    if (verifyFn) {
+      const v = verifyFn(list, modIdx, sel.ownerPin, '조회');
+      if (!v.ok) {
+        return { ok: false, code: 'TARGET_CHANGED', error: v.error };
+      }
+    } else if (sel.legacyMissingOwnerPin) {
+      return {
+        ok: false,
+        code: 'TARGET_CHANGED',
+        error: '저장된 ID 없는 모듈 식별 정보(구버전 핀)가 불완전해 안전하게 대상을 검증할 수 없어 조회를 중단했습니다. 대상을 다시 선택하거나 새로 요청해 주세요.',
+      };
     }
   }
   const mod = list[modIdx];
@@ -1828,14 +1891,8 @@ async function runAuditWorkspace(adapter, args, toolContext = {}) {
   }
 
   const auditRb = toolContext?.requestBinding || null;
-  const hasBoundAuditMod = Boolean(
-    auditRb?.moduleId ||
-    auditRb?.openModuleId ||
-    auditRb?.pinnedModuleOwner ||
-    auditRb?.openPinnedModuleOwner ||
-    auditRb?.pinnedModuleLua ||
-    auditRb?.openPinnedModuleLua
-  );
+  const auditModIdx = optionalInt(args.moduleIndex);
+  const hasBoundAuditMod = Boolean(selectReadModuleBinding(adapter, auditRb, auditModIdx !== undefined ? auditModIdx : null));
   if (scope === 'module' || (scope === 'all' && (Number.isInteger(args.moduleIndex) || hasBoundAuditMod))) {
     try {
       const { modules, permissionDenied } = await adapter.readModules();
@@ -2466,14 +2523,7 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
       if (!permissionDenied && Array.isArray(modules)) {
         const targetModIdx = optionalInt(args.moduleIndex);
         const searchRb = toolContext?.requestBinding || null;
-        const hasBoundSearchMod = Boolean(
-          searchRb?.moduleId ||
-          searchRb?.openModuleId ||
-          searchRb?.pinnedModuleOwner ||
-          searchRb?.openPinnedModuleOwner ||
-          searchRb?.pinnedModuleLua ||
-          searchRb?.openPinnedModuleLua
-        );
+        const hasBoundSearchMod = Boolean(selectReadModuleBinding(adapter, searchRb, targetModIdx !== undefined ? targetModIdx : null));
         let indices;
         if (targetModIdx !== undefined || (scope === 'module' && hasBoundSearchMod)) {
           const boundMod = resolveBoundModuleForRead(adapter, modules, args, toolContext);
@@ -3665,19 +3715,25 @@ function hasExplicitIndexArg(args, ...keys) {
  * before executing a batch of read tools against the host so an in-flight character/chat
  * switch cannot leak another target's data into the ongoing LLM session.
  */
-function inferReadToolBindingScope(toolCalls, requestBinding = null) {
-  if (!requestBinding || !Array.isArray(toolCalls) || toolCalls.length === 0) return 'none';
+function inferReadToolBindingChecks(toolCalls, requestBinding = null) {
+  if (!requestBinding || !Array.isArray(toolCalls) || toolCalls.length === 0) return [];
+  let needsChat = false;
   let needsChar = false;
-  let needsModule = false;
+  const moduleChecks = [];
+  const seenModuleKeys = new Set();
+  const addModuleCheck = (expModIdx) => {
+    const modSel = selectReadModuleBinding(null, requestBinding, expModIdx !== undefined ? expModIdx : null);
+    if (!modSel) return;
+    const key = expModIdx !== undefined ? `idx:${expModIdx}` : 'default';
+    if (seenModuleKeys.has(key)) return;
+    seenModuleKeys.add(key);
+    moduleChecks.push(
+      expModIdx !== undefined
+        ? { scope: 'module', moduleIndex: expModIdx }
+        : { scope: 'module' }
+    );
+  };
   const hasChatPin = Boolean(requestBinding.chatId || Number.isInteger(requestBinding.chatIndex));
-  const hasModulePin = Boolean(
-    requestBinding.moduleId ||
-    requestBinding.pinnedModuleOwner ||
-    requestBinding.pinnedModuleLua ||
-    requestBinding.openModuleId ||
-    requestBinding.openPinnedModuleOwner ||
-    requestBinding.openPinnedModuleLua
-  );
   for (const call of toolCalls) {
     if (!call || typeof call !== 'object') continue;
     const name = String(call.tool || call.name || '');
@@ -3686,8 +3742,8 @@ function inferReadToolBindingScope(toolCalls, requestBinding = null) {
 
     // Tools that ALWAYS query the active chat regardless of any targetCharIndex/targetChatIndex args
     if (name === 'active_lorebook') {
-      if (hasChatPin) return 'chat';
-      needsChar = true;
+      if (hasChatPin) needsChat = true;
+      else needsChar = true;
       continue;
     }
     if (name === 'test_regex_cbs') {
@@ -3699,8 +3755,8 @@ function inferReadToolBindingScope(toolCalls, requestBinding = null) {
         hasCbsSyntax(sampleText)
       );
       if (!readsSampleFromChat && !runsCbsOnActiveChat) continue;
-      if (hasChatPin) return 'chat';
-      needsChar = true;
+      if (hasChatPin) needsChat = true;
+      else needsChar = true;
       continue;
     }
 
@@ -3733,14 +3789,7 @@ function inferReadToolBindingScope(toolCalls, requestBinding = null) {
       name === 'inspect_assets' ||
       name === 'search_workspace';
     if (scopeRes.ok && supportsModuleScope && scope === 'module') {
-      if (hasModulePin) {
-        const expModIdx = optionalInt(args.moduleIndex);
-        const matchesBoundModSlot =
-          expModIdx === undefined ||
-          (Number.isInteger(requestBinding.moduleIndex) && expModIdx === requestBinding.moduleIndex) ||
-          (Number.isInteger(requestBinding.openModuleIndex) && expModIdx === requestBinding.openModuleIndex);
-        if (matchesBoundModSlot) needsModule = true;
-      }
+      addModuleCheck(optionalInt(args.moduleIndex));
       continue;
     }
     if (scopeRes.ok && name === 'search_workspace' && SEARCH_HOST_INDEPENDENT_SCOPES.has(scope)) continue;
@@ -3756,16 +3805,8 @@ function inferReadToolBindingScope(toolCalls, requestBinding = null) {
       kind === 'extensions' ||
       kind === 'attachment'
     )) {
-      if (
-        hasModulePin &&
-        (kind === 'module' || kind === 'module_lorebook' || kind === 'module_lua' || kind === 'module_regex')
-      ) {
-        const expModIdx = optionalInt(args.moduleIndex);
-        const matchesBoundModSlot =
-          expModIdx === undefined ||
-          (Number.isInteger(requestBinding.moduleIndex) && expModIdx === requestBinding.moduleIndex) ||
-          (Number.isInteger(requestBinding.openModuleIndex) && expModIdx === requestBinding.openModuleIndex);
-        if (matchesBoundModSlot) needsModule = true;
+      if (kind === 'module' || kind === 'module_lorebook' || kind === 'module_lua' || kind === 'module_regex') {
+        addModuleCheck(optionalInt(args.moduleIndex));
       }
       continue;
     }
@@ -3786,19 +3827,36 @@ function inferReadToolBindingScope(toolCalls, requestBinding = null) {
       (name === 'audit_workspace' && (!scopeRes.ok || scope === 'all' || scope === 'chat'));
 
     if (isChatTool) {
+      if (name === 'audit_workspace' && scope === 'all') {
+        addModuleCheck(optionalInt(args.moduleIndex));
+      } else if (name === 'search_workspace' && optionalInt(args.moduleIndex) !== undefined) {
+        addModuleCheck(optionalInt(args.moduleIndex));
+      }
       if (targetsDifferentChar) continue;
       if (explicitChat) {
         if (!explicitChar) needsChar = true;
         continue;
       }
-      if (hasChatPin) return 'chat';
-      if (!explicitChar) needsChar = true;
+      if (hasChatPin) needsChat = true;
+      else if (!explicitChar) needsChar = true;
       continue;
     }
 
     if (!explicitChar) needsChar = true;
   }
-  return needsChar ? 'character' : (needsModule ? 'module' : 'none');
+  const checks = [];
+  if (needsChat) checks.push({ scope: 'chat' });
+  else if (needsChar) checks.push({ scope: 'character' });
+  for (const mc of moduleChecks) checks.push(mc);
+  return checks;
+}
+
+function inferReadToolBindingScope(toolCalls, requestBinding = null) {
+  const checks = inferReadToolBindingChecks(toolCalls, requestBinding);
+  if (checks.some(c => c.scope === 'chat')) return 'chat';
+  if (checks.some(c => c.scope === 'character')) return 'character';
+  if (checks.some(c => c.scope === 'module')) return 'module';
+  return 'none';
 }
 
 export {
@@ -3814,7 +3872,9 @@ export {
   executeReadTool,
   executeReadToolBatch,
   inferSkillsFromToolBatch,
+  inferReadToolBindingChecks,
   inferReadToolBindingScope,
+  selectReadModuleBinding,
   normalizeReadToolScope,
   cloneUnlockEvidence,
   mergeUnlockEvidence,

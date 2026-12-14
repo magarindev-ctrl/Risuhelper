@@ -2620,6 +2620,8 @@ class RisuHelperApp {
               name: snap.module.name || '',
               tab: hints.tab || null,
             };
+            const openOwnerPin = snap.hostBinding?.pinnedModuleOwner || snap.hostBinding?.pinnedModuleLua || null;
+            const cloneOpenOwnerPin = () => (openOwnerPin ? JSON.parse(JSON.stringify(openOwnerPin)) : null);
             if (probeKind === 'module_lorebook' && snap.entry && Number.isInteger(snap.target?.loreIndex)) {
               const rawLore = String(snap.entry.content ?? '');
               const modLoreIndexKey = buildShownItemKey('lorebook', { scope: 'module', moduleIndex: snap.target?.moduleIndex, loreIndex: snap.target.loreIndex });
@@ -2631,11 +2633,13 @@ class RisuHelperApp {
               const modLorePin = snap.hostBinding?.pinnedLore || buildPinnedLoreIdentity(snap.entry, snap.target.loreIndex, snap.module?.lorebook || null);
               if (modLorePin) {
                 if (!Array.isArray(extra.initialReadLorePins)) extra.initialReadLorePins = [];
+                const clonedOwner = cloneOpenOwnerPin();
                 extra.initialReadLorePins.push({
                   targetKind: 'module_lorebook',
                   scope: 'module',
                   moduleIndex: snap.target?.moduleIndex,
                   moduleId: snap.hostBinding?.moduleId ?? snap.module?.id ?? null,
+                  ...(clonedOwner ? { pinnedModuleOwner: clonedOwner } : {}),
                   pinnedLore: modLorePin,
                   contentHash: hashTextExact(rawLore),
                   isFull: isFullModLore,
@@ -2672,6 +2676,7 @@ class RisuHelperApp {
                   const fullItem = modRegexFull[i] || r;
                   const pinnedRegex = buildPinnedRegexIdentity(fullItem, i, modRegexFull.length > 0 ? modRegexFull : null);
                   if (pinnedRegex) {
+                    const clonedOwner = cloneOpenOwnerPin();
                     extra.initialReadItemPins.push({
                       kind: 'regex',
                       targetKind: 'module_regex',
@@ -2679,6 +2684,7 @@ class RisuHelperApp {
                       originalIndex: i,
                       moduleIndex: snap.target?.moduleIndex,
                       moduleId: modIdVal,
+                      ...(clonedOwner ? { pinnedModuleOwner: clonedOwner } : {}),
                       pinnedRegex,
                       contentHash: hashTextExact(String(fullItem?.out ?? '')),
                       isFull: false,
@@ -2700,6 +2706,7 @@ class RisuHelperApp {
                 const isFullModRegex = rawOut.length <= effectiveInlineLimit;
                 const pinnedExpRegex = snap.hostBinding?.pinnedRegex || buildPinnedRegexIdentity(snap.entry, snap.target.regexIndex, modRegexFull.length > 0 ? modRegexFull : null);
                 if (pinnedExpRegex) {
+                  const clonedOwner = cloneOpenOwnerPin();
                   extra.initialReadItemPins.push({
                     kind: 'regex',
                     targetKind: 'module_regex',
@@ -2707,6 +2714,7 @@ class RisuHelperApp {
                     originalIndex: snap.target.regexIndex,
                     moduleIndex: snap.target?.moduleIndex,
                     moduleId: modIdVal,
+                    ...(clonedOwner ? { pinnedModuleOwner: clonedOwner } : {}),
                     pinnedRegex: pinnedExpRegex,
                     contentHash: hashTextExact(rawOut),
                     isFull: isFullModRegex,
@@ -2728,7 +2736,6 @@ class RisuHelperApp {
             extra.openModule = om;
             const resolvedOpenModId = snap.hostBinding?.moduleId ?? snap.module?.id ?? null;
             const openModIdx = Number.isInteger(snap.target?.moduleIndex) ? snap.target.moduleIndex : null;
-            const openOwnerPin = snap.hostBinding?.pinnedModuleOwner || snap.hostBinding?.pinnedModuleLua || null;
             if (resolvedOpenModId || openOwnerPin) {
               extra.openModuleBinding = {
                 ...(resolvedOpenModId ? { openModuleId: resolvedOpenModId } : {}),

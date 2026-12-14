@@ -19,7 +19,8 @@ import {
   executeReadToolBatch,
   describeToolCall,
   inferSkillsFromToolBatch,
-  inferReadToolBindingScope,
+  inferReadToolBindingChecks,
+  selectReadModuleBinding,
   createReadTrackingState,
   applyReadBatchToTrackingState,
 } from './read-tools.js';
@@ -58,7 +59,12 @@ function inferPinnedTargetBindingScope(pinnedCtx) {
   }
   const kind = String(pinnedCtx?.targetKind || '');
   if (kind === 'config' || kind === 'persona' || kind === 'general' || !kind) return 'none';
-  if (kind.startsWith('module_')) return binding.moduleId ? 'module' : 'none';
+  if (kind.startsWith('module_')) {
+    const ctxModIdx = Number.isInteger(pinnedCtx?.moduleIndex) && pinnedCtx.moduleIndex >= 0
+      ? pinnedCtx.moduleIndex
+      : null;
+    return selectReadModuleBinding(null, binding, ctxModIdx) ? 'module' : 'none';
+  }
   if (kind === 'chat_note' || kind === 'chat_input' || kind === 'chat_message' || kind === 'chat_lorebook') {
     return (binding.crossChat || (Number.isInteger(pinnedCtx?.targetChatIndex) && pinnedCtx.targetChatIndex >= 0))
       ? 'character'
@@ -67,14 +73,25 @@ function inferPinnedTargetBindingScope(pinnedCtx) {
   return 'character';
 }
 
-async function assertInFlightBinding(adapter, pinnedCtx, scope, actionVerb) {
+async function assertInFlightBinding(adapter, pinnedCtx, scopeOrChecks, actionVerb, options = {}) {
   const binding = pinnedCtx?.requestBinding || null;
-  if (!binding || scope === 'none' || typeof adapter?.validateRequestBinding !== 'function') return;
-  const check = await adapter.validateRequestBinding(binding, scope, actionVerb);
-  if (!check?.ok) {
-    const err = new Error(check?.error || `요청 처리 중 대상이 변경되어 ${actionVerb}을(를) 중단했습니다.`);
-    err.code = check?.code || 'TARGET_CHANGED';
-    throw err;
+  if (!binding || typeof adapter?.validateRequestBinding !== 'function') return;
+  const checks = Array.isArray(scopeOrChecks)
+    ? scopeOrChecks
+    : (scopeOrChecks && scopeOrChecks !== 'none'
+        ? [{ scope: scopeOrChecks, ...(Number.isInteger(options?.moduleIndex) ? { moduleIndex: options.moduleIndex } : {}) }]
+        : []);
+  for (const item of checks) {
+    if (!item || !item.scope || item.scope === 'none') continue;
+    const opts = Number.isInteger(item.moduleIndex) && item.moduleIndex >= 0
+      ? { moduleIndex: item.moduleIndex }
+      : {};
+    const check = await adapter.validateRequestBinding(binding, item.scope, actionVerb, opts);
+    if (!check?.ok) {
+      const err = new Error(check?.error || `요청 처리 중 대상이 변경되어 ${actionVerb}을(를) 중단했습니다.`);
+      err.code = check?.code || 'TARGET_CHANGED';
+      throw err;
+    }
   }
 }
 
@@ -374,9 +391,38 @@ async function runAgentLoop({
     if (enablePipeline && displayMaxCalls > 1 && parsed.plan) {
       const pinnedScope = inferPinnedTargetBindingScope(livePinnedCtx);
       const planScope = inferPlanBindingScope(parsed.plan, livePinnedCtx);
-      const scopeRank = { none: 0, module: 1, character: 2, chat: 3 };
-      const requiredScope = (scopeRank[planScope] || 0) >= (scopeRank[pinnedScope] || 0) ? planScope : pinnedScope;
-      await assertInFlightBinding(adapter, livePinnedCtx, requiredScope, '다단계 계획 실행');
+      const planTargetKind = String(parsed.plan?.target?.kind || 'current').trim();
+      const planChecks = [];
+      if (planScope !== 'none') {
+        const planModIdx = planScope === 'module'
+          ? (Number.isInteger(parsed.plan?.target?.moduleIndex) && parsed.plan.target.moduleIndex >= 0
+              ? parsed.plan.target.moduleIndex
+              : (planTargetKind === 'current' && Number.isInteger(livePinnedCtx?.moduleIndex) && livePinnedCtx.moduleIndex >= 0
+                  ? livePinnedCtx.moduleIndex
+                  : null))
+          : null;
+        planChecks.push({
+          scope: planScope,
+          ...(planModIdx !== null ? { moduleIndex: planModIdx } : {}),
+        });
+      }
+      const explicitNonCurrentChunkPlan = parsed.plan?.mode === 'chunked_rewrite' && planTargetKind !== 'current';
+      if (pinnedScope !== 'none' && !explicitNonCurrentChunkPlan) {
+        const alreadyCovered =
+          (pinnedScope === 'module' && planScope === 'module') ||
+          (pinnedScope === planScope) ||
+          (pinnedScope === 'character' && planScope === 'chat');
+        if (!alreadyCovered) {
+          const pinnedModIdx = pinnedScope === 'module' && Number.isInteger(livePinnedCtx?.moduleIndex) && livePinnedCtx.moduleIndex >= 0
+            ? livePinnedCtx.moduleIndex
+            : null;
+          planChecks.push({
+            scope: pinnedScope,
+            ...(pinnedModIdx !== null ? { moduleIndex: pinnedModIdx } : {}),
+          });
+        }
+      }
+      await assertInFlightBinding(adapter, livePinnedCtx, planChecks, '다단계 계획 실행');
       const pipeRes = await runStagedPipeline({
         api,
         adapter,
@@ -440,7 +486,7 @@ async function runAgentLoop({
       await assertInFlightBinding(
         adapter,
         livePinnedCtx,
-        inferReadToolBindingScope(parsed.toolCalls, livePinnedCtx?.requestBinding),
+        inferReadToolBindingChecks(parsed.toolCalls, livePinnedCtx?.requestBinding),
         '읽기 도구 조회'
       );
       const batch = await executeReadToolBatch(adapter, parsed.toolCalls, loopToolContext);
@@ -787,7 +833,7 @@ async function continueAgentLoop({
     await assertInFlightBinding(
       adapter,
       livePinnedCtx,
-      inferReadToolBindingScope(continuation.pendingToolCalls, livePinnedCtx?.requestBinding),
+      inferReadToolBindingChecks(continuation.pendingToolCalls, livePinnedCtx?.requestBinding),
       '이어서 조회'
     );
     const batch = await executeReadToolBatch(adapter, continuation.pendingToolCalls, contToolContext);

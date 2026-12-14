@@ -6412,10 +6412,27 @@ class HostAdapter {
     const requestBinding = options?.requestBinding || activeTarget?.requestBinding || null;
     if (res?.ok && requestBinding && res.hostBinding) {
       const effectiveTarget = res.target || activeTarget;
-      const scope = this.getProposalBindingScope(proposal, effectiveTarget, requestBinding);
+      const hasChunkModuleSource =
+        options?.expectedChunkSource?.sourceScope === 'module' ||
+        Object.hasOwn(options || {}, 'chunkSourceModuleIndex');
+      const rawChunkModIdx = Object.hasOwn(options || {}, 'chunkSourceModuleIndex')
+        ? options.chunkSourceModuleIndex
+        : options?.expectedChunkSource?.sourceModuleIndex;
+      const chunkSrcModIdx = hasChunkModuleSource
+        ? (Number.isInteger(rawChunkModIdx) && rawChunkModIdx >= 0 ? rawChunkModIdx : null)
+        : undefined;
+      const scopeProposal = hasChunkModuleSource
+        ? { ...proposal, moduleIndex: chunkSrcModIdx }
+        : proposal;
+      const scopeTarget = hasChunkModuleSource
+        ? { ...effectiveTarget, moduleIndex: chunkSrcModIdx }
+        : effectiveTarget;
+      const scope = this.getProposalBindingScope(scopeProposal, scopeTarget, requestBinding);
       const isMessageEdit = effectiveTarget?.targetKind === 'chat_message' &&
         (proposal?.action === 'replace_text' || proposal?.action === 'patch_text');
-      const requestedModIdx = resolveEffectiveExplicitModuleIndex(proposal, activeTarget).index;
+      const requestedModIdx = hasChunkModuleSource
+        ? chunkSrcModIdx
+        : resolveEffectiveExplicitModuleIndex(proposal, activeTarget).index;
       if (scope !== 'none' && !this.doesHostBindingMatch(requestBinding, res.hostBinding, scope, { checkMessageId: isMessageEdit, moduleIndex: requestedModIdx })) {
         return {
           ok: false,
@@ -6504,7 +6521,11 @@ class HostAdapter {
               scope: matchOpts.scope || (matchOpts.targetKind === 'module_regex' ? 'module' : 'character'),
               originalIndex: rawIndex,
               ...(matchOpts.scope === 'module' || matchOpts.targetKind === 'module_regex'
-                ? { moduleId: requestBinding.moduleId || null }
+                ? {
+                    moduleId: requestBinding.moduleId || null,
+                    ...(Number.isInteger(requestBinding.moduleIndex) ? { moduleIndex: requestBinding.moduleIndex } : {}),
+                    ...(requestBinding.pinnedModuleOwner ? { pinnedModuleOwner: requestBinding.pinnedModuleOwner } : {}),
+                  }
                 : { charId: requestBinding.charId || null, charName: requestBinding.charName ?? null, charIndex: requestBinding.charIndex }),
               pinnedRegex: requestBinding.pinnedRegex,
               source: 'focus',
@@ -7467,14 +7488,29 @@ class HostAdapter {
                 : `요청/조회 사이에 대상 모듈이나 Lua 원문이 변경되어 ${actionVerb}을(를) 중단했습니다.`),
         };
       }
+      if (
+        (pin?.moduleId && lookupModId && pin.moduleId !== lookupModId) ||
+        (pin?.moduleId && !lookupModId && (lookupPinnedModOwner?.pin || lookupPinnedModOwner?.legacyMissingOwnerPin)) ||
+        (pin && !pin.moduleId && lookupModId)
+      ) {
+        return {
+          used: true,
+          ok: false,
+          code: 'TARGET_CHANGED',
+          error: `요청/조회 사이에 대상 모듈 식별자가 변경되어 ${actionVerb}을(를) 중단했습니다.`,
+        };
+      }
       const pinnedModId = pin?.moduleId || lookupModId || null;
-      const activeOwnerPin = !pinnedModId ? (pin?.pinnedModuleOwner || pin?.pinnedModuleLua || lookupPinnedModOwner?.pin || null) : null;
-      const missingLegacyOwnerPin = Boolean(!pinnedModId && !activeOwnerPin && lookupPinnedModOwner?.legacyMissingOwnerPin);
-      if (!pin && !pinnedModId && !activeOwnerPin && !missingLegacyOwnerPin) return { used: false };
+      const pinOwnerPin = !pinnedModId && pin ? (pin.pinnedModuleOwner || pin.pinnedModuleLua || null) : null;
+      const reqOwnerPin = !pinnedModId ? (lookupPinnedModOwner?.pin || null) : null;
+      const hasLegacyPinWithoutOwner = Boolean(pin && !pinnedModId && !isCompleteModuleOwnerPin(pinOwnerPin));
+      const missingLegacyReqOwnerPin = Boolean(!pinnedModId && !reqOwnerPin && lookupPinnedModOwner?.legacyMissingOwnerPin);
+      if (!pin && !pinnedModId && !reqOwnerPin && !missingLegacyReqOwnerPin) return { used: false };
 
       const { modules, permissionDenied } = await this.readModules();
       if (permissionDenied) return { used: true, ok: false, permissionDenied: true, error: DB_PERMISSION_ERROR };
       let modIdx = null;
+      let verifiedOwnerPin = null;
       if (pinnedModId) {
         const hits = [];
         for (let mi = 0; mi < modules.length; mi++) {
@@ -7500,19 +7536,35 @@ class HostAdapter {
         if (!Number.isInteger(effModIdx) || !modules[effModIdx]) {
           return { used: true, ok: false, code: 'TARGET_CHANGED', error: `대상 모듈을 찾을 수 없어 ${actionVerb}을(를) 중단했습니다.` };
         }
-        if (activeOwnerPin || missingLegacyOwnerPin) {
-          const v = verifyPinnedModuleOwnerAt(modules, effModIdx, activeOwnerPin, actionVerb);
-          if (!v.ok) return { used: true, ok: false, code: 'TARGET_CHANGED', error: v.error };
-        } else if (pin) {
-          const cand = modules[effModIdx];
-          if (cand.id || (pin.moduleName !== null && pin.moduleName !== undefined && cand.name !== pin.moduleName)) {
-            return {
-              used: true,
-              ok: false,
-              code: 'TARGET_CHANGED',
-              error: `요청/조회 이후 ID 없는 대상 모듈이 변경되어 ${actionVerb}을(를) 중단했습니다.`,
-            };
+        if (pin) {
+          if (isCompleteModuleOwnerPin(pinOwnerPin)) {
+            const vPin = verifyPinnedModuleOwnerAt(modules, effModIdx, pinOwnerPin, actionVerb);
+            if (!vPin.ok) return { used: true, ok: false, code: 'TARGET_CHANGED', error: vPin.error };
+            if (reqOwnerPin || missingLegacyReqOwnerPin) {
+              const vReq = verifyPinnedModuleOwnerAt(modules, effModIdx, reqOwnerPin, actionVerb);
+              if (!vReq.ok) return { used: true, ok: false, code: 'TARGET_CHANGED', error: vReq.error };
+            }
+            verifiedOwnerPin = pinOwnerPin;
+          } else if (hasLegacyPinWithoutOwner) {
+            // Legacy ID-less Lua read pin without a complete V2 owner pin: reject unless an
+            // independently verified V2 requestBinding establishes the exact same intended owner (R25 H1).
+            const partialConflict = Boolean(
+              pinOwnerPin && typeof pinOwnerPin === 'object' && reqOwnerPin &&
+              REQUIRED_MODULE_OWNER_PIN_FIELDS.some(k => pinOwnerPin[k] !== undefined && pinOwnerPin[k] !== reqOwnerPin[k])
+            );
+            const nameConflict = pin.moduleName !== null && pin.moduleName !== undefined && modules[effModIdx].name !== pin.moduleName;
+            if (!isCompleteModuleOwnerPin(reqOwnerPin) || partialConflict || nameConflict) {
+              const vFail = verifyPinnedModuleOwnerAt(modules, effModIdx, pinOwnerPin, actionVerb);
+              return { used: true, ok: false, code: 'TARGET_CHANGED', error: vFail.error };
+            }
+            const vReq = verifyPinnedModuleOwnerAt(modules, effModIdx, reqOwnerPin, actionVerb);
+            if (!vReq.ok) return { used: true, ok: false, code: 'TARGET_CHANGED', error: vReq.error };
+            verifiedOwnerPin = reqOwnerPin;
           }
+        } else {
+          const v = verifyPinnedModuleOwnerAt(modules, effModIdx, reqOwnerPin, actionVerb);
+          if (!v.ok) return { used: true, ok: false, code: 'TARGET_CHANGED', error: v.error };
+          verifiedOwnerPin = reqOwnerPin;
         }
         modIdx = effModIdx;
       }
@@ -7528,8 +7580,8 @@ class HostAdapter {
       }
       if (mod.id) this._lastMatchedModuleId = mod.id;
       const pinnedModuleOwner = !mod.id
-        ? (isCompleteModuleOwnerPin(activeOwnerPin)
-            ? { ...activeOwnerPin }
+        ? (isCompleteModuleOwnerPin(verifiedOwnerPin)
+            ? { ...verifiedOwnerPin }
             : buildPinnedModuleOwner(modules, modIdx))
         : null;
       return {
@@ -7656,9 +7708,13 @@ class HostAdapter {
         const v = verifyPinnedModuleOwnerAt(modules, reqModSel.index, reqModSel.ownerPin, actionVerb);
         if (!v.ok) return { ok: false, code: 'TARGET_CHANGED', error: v.error };
       }
-      if (!effMod.hasExplicit && !lookupModId && !reqModSel?.ownerPin) {
-        // Determine the intended request-time module (e.g., open module editor in free-talk mode)
-        // BEFORE looking up regex pins so reading another module's regex #0 never hijacks it!
+      const reqBoundModId = lookupModId;
+      const reqBoundOwnerPin = !reqBoundModId ? (reqModSel?.ownerPin || null) : null;
+      if (!effMod.hasExplicit && !reqBoundModId && !reqBoundOwnerPin) {
+        // Determine the intended request-time module slot (e.g., open module editor in free-talk mode)
+        // BEFORE looking up regex pins so reading another module's regex #0 never hijacks it.
+        // Keep reqBoundModId separate from any live module's `.id` so an ID-bearing replacement at
+        // the same slot can never mask a legacy ID-less regex pin (R25 H1).
         const preMod = resolveModuleIndex(
           modules,
           {
@@ -7672,7 +7728,6 @@ class HostAdapter {
         }
         if (Number.isInteger(preMod.index) && modules[preMod.index]) {
           lookupModIdx = preMod.index;
-          lookupModId = modules[preMod.index].id || null;
         }
       }
 
@@ -7684,7 +7739,7 @@ class HostAdapter {
             targetKind,
             scope: 'module',
             ...(Number.isInteger(lookupModIdx) ? { moduleIndex: lookupModIdx } : {}),
-            ...(lookupModId ? { moduleId: lookupModId } : {}),
+            ...(reqBoundModId ? { moduleId: reqBoundModId } : {}),
           },
           requestBinding,
           readItemPins
@@ -7701,11 +7756,20 @@ class HostAdapter {
         };
       }
 
+      if (
+        (inFlightRegexPin?.moduleId && reqBoundModId && inFlightRegexPin.moduleId !== reqBoundModId) ||
+        (inFlightRegexPin?.moduleId && !reqBoundModId && (reqBoundOwnerPin || reqModSel?.legacyMissingOwnerPin)) ||
+        (inFlightRegexPin && !inFlightRegexPin.moduleId && reqBoundModId)
+      ) {
+        return {
+          ok: false,
+          code: 'TARGET_CHANGED',
+          error: `요청/조회 사이에 대상 모듈 식별자가 변경되어 ${actionVerb}을(를) 중단했습니다.`,
+        };
+      }
+
       let modIdx = null;
-      const pinnedModId = inFlightRegexPin?.moduleId || lookupModId || null;
-      const regexOwnerPin = !pinnedModId
-        ? (inFlightRegexPin?.pinnedModuleOwner || reqModSel?.ownerPin || null)
-        : null;
+      const pinnedModId = inFlightRegexPin?.moduleId || reqBoundModId || null;
       let verifiedRegexOwnerPin = null;
       if (pinnedModId) {
         const modHits = [];
@@ -7720,14 +7784,48 @@ class HostAdapter {
           };
         }
         modIdx = modHits[0];
-      } else if (regexOwnerPin) {
+      } else if (inFlightRegexPin) {
+        const pinOwnerPin = inFlightRegexPin.pinnedModuleOwner || inFlightRegexPin.pinnedModuleLua || null;
         const checkIdx = Number.isInteger(lookupModIdx)
           ? lookupModIdx
-          : (Number.isInteger(inFlightRegexPin?.moduleIndex) ? inFlightRegexPin.moduleIndex : regexOwnerPin.moduleIndex);
-        const v = verifyPinnedModuleOwnerAt(modules, checkIdx, regexOwnerPin, actionVerb);
+          : (Number.isInteger(inFlightRegexPin.moduleIndex)
+              ? inFlightRegexPin.moduleIndex
+              : (Number.isInteger(reqModSel?.index) ? reqModSel.index : pinOwnerPin?.moduleIndex));
+        if (isCompleteModuleOwnerPin(pinOwnerPin)) {
+          const vPin = verifyPinnedModuleOwnerAt(modules, checkIdx, pinOwnerPin, actionVerb);
+          if (!vPin.ok) return { ok: false, code: 'TARGET_CHANGED', error: vPin.error };
+          if (reqBoundOwnerPin) {
+            const vReq = verifyPinnedModuleOwnerAt(modules, checkIdx, reqBoundOwnerPin, actionVerb);
+            if (!vReq.ok) return { ok: false, code: 'TARGET_CHANGED', error: vReq.error };
+          }
+          modIdx = checkIdx;
+          verifiedRegexOwnerPin = pinOwnerPin;
+        } else {
+          // Legacy ID-less regex read pin without a complete V2 owner pin: reject unless an
+          // independently verified V2 requestBinding establishes the exact same intended owner (R25 H1).
+          const partialConflict = Boolean(
+            pinOwnerPin && typeof pinOwnerPin === 'object' && reqBoundOwnerPin &&
+            REQUIRED_MODULE_OWNER_PIN_FIELDS.some(k => pinOwnerPin[k] !== undefined && pinOwnerPin[k] !== reqBoundOwnerPin[k])
+          );
+          const nameConflict = inFlightRegexPin.moduleName !== null && inFlightRegexPin.moduleName !== undefined &&
+            modules[checkIdx]?.name !== inFlightRegexPin.moduleName;
+          if (!isCompleteModuleOwnerPin(reqBoundOwnerPin) || partialConflict || nameConflict) {
+            const vFail = verifyPinnedModuleOwnerAt(modules, checkIdx, pinOwnerPin, actionVerb);
+            return { ok: false, code: 'TARGET_CHANGED', error: vFail.error };
+          }
+          const vReq = verifyPinnedModuleOwnerAt(modules, checkIdx, reqBoundOwnerPin, actionVerb);
+          if (!vReq.ok) return { ok: false, code: 'TARGET_CHANGED', error: vReq.error };
+          modIdx = checkIdx;
+          verifiedRegexOwnerPin = reqBoundOwnerPin;
+        }
+      } else if (reqBoundOwnerPin) {
+        const checkIdx = Number.isInteger(lookupModIdx)
+          ? lookupModIdx
+          : (Number.isInteger(reqModSel?.index) ? reqModSel.index : reqBoundOwnerPin.moduleIndex);
+        const v = verifyPinnedModuleOwnerAt(modules, checkIdx, reqBoundOwnerPin, actionVerb);
         if (!v.ok) return { ok: false, code: 'TARGET_CHANGED', error: v.error };
         modIdx = checkIdx;
-        verifiedRegexOwnerPin = regexOwnerPin;
+        verifiedRegexOwnerPin = reqBoundOwnerPin;
       } else {
         const resolvedMod = resolveModuleIndex(
           modules,
@@ -8396,12 +8494,19 @@ class HostAdapter {
         }
       }
       if (!snap) {
+        const luaSnapBinding = (
+          scope === 'module_lua' &&
+          options?.expectedChunkSource?.sourceWasRequestBound &&
+          options?.expectedChunkSource?.sourceHostBinding
+        )
+          ? options.expectedChunkSource.sourceHostBinding
+          : requestBinding;
         snap = await this.readTargetSnapshot({
           targetKind: scope,
           moduleIndex: proposal.moduleIndex ?? target.moduleIndex,
           moduleDomHints: proposal.moduleIndex === undefined ? target.moduleDomHints : undefined,
           ...(proposal.targetCharIndex !== undefined ? { targetCharIndex: proposal.targetCharIndex } : {}),
-        }, requestBinding ? { requestBinding } : {});
+        }, luaSnapBinding ? { requestBinding: luaSnapBinding } : {});
       }
       if (!snap.ok) {
         const isDep = scope === 'module_lua' && !snap.permissionDenied && snap.code !== 'TARGET_CHANGED';
