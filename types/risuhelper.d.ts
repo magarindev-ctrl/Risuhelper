@@ -187,7 +187,7 @@ interface RisuaiApi {
   getCurrentCharacterIndex?(): Promise<number>;
   getCurrentChatIndex?(): Promise<number>;
   getChatFromIndex?(charIdx: number, chatIdx?: number): Promise<RisuChat | null>;
-  setChatFromIndex?(charIdx: number, chatIdx: number, chat: RisuChat): Promise<any>;
+  setChatToIndex?(charIdx: number, chatIdx: number, chat: RisuChat): Promise<any>;
   getDatabase?(keys?: string[]): Promise<RisuDatabase | null>;
   setDatabase?(db: Partial<RisuDatabase>): Promise<any>;
   setDatabaseLite?(db: Partial<RisuDatabase>): Promise<any>;
