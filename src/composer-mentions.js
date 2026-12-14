@@ -12,6 +12,7 @@ import {
   extractLuaFromTriggers,
   buildShownItemKey,
   buildLoreEntryUnlockKey,
+  buildContentBoundUnlockKey,
   buildPinnedLoreIdentity,
   hashTextExact,
 } from './host-adapter.js';
@@ -450,7 +451,7 @@ function clipMentionContent(text, maxChars) {
 async function resolveAtMentions(
   userInput,
   adapter,
-  { maxCharsPerTarget = 8000, maxTotalChars = 24000, maxTargets = 4 } = {}
+  { maxCharsPerTarget = 8000, maxTotalChars = 24000, maxTargets = 4, requestBinding = null } = {}
 ) {
   const raw = String(userInput ?? '');
   const result = {
@@ -462,6 +463,17 @@ async function resolveAtMentions(
     readLorePins: [],
   };
   if (!raw.includes('@') || !adapter) return result;
+
+  const readCharBound = async () => (
+    requestBinding && typeof adapter._requireSameActiveCharacter === 'function'
+      ? await adapter._requireSameActiveCharacter(requestBinding, '@멘션 조회')
+      : await adapter.readActiveCharacter()
+  );
+  const readChatBound = async () => (
+    requestBinding && typeof adapter._requireSameActiveChat === 'function'
+      ? await adapter._requireSameActiveChat(requestBinding, '@멘션 조회')
+      : await adapter.readActiveChat()
+  );
 
   const addSkill = (id) => {
     if (id && !result.skillIds.includes(id)) result.skillIds.push(id);
@@ -521,23 +533,30 @@ async function resolveAtMentions(
       if (seenKeys.has(dedupeKey)) continue;
       seenKeys.add(dedupeKey);
       try {
-        const { char, charIndex } = await adapter.readActiveCharacter();
+        const { char, charIndex } = await readCharBound();
         if (char) {
           const lua = extractLuaFromTriggers(char.triggerscript);
-          const clipped = clipWithinBudget(lua.code || '');
-          const unlockItemKey = !clipped.truncated ? buildShownItemKey('lua', { scope: 'character', charIndex }) : null;
+          const rawCode = lua.code || '';
+          const clipped = clipWithinBudget(rawCode);
+          const indexKey = buildShownItemKey('lua', { scope: 'character', charIndex });
+          const boundKey = buildContentBoundUnlockKey('lua', { scope: 'character', charId: char.chaId ?? char.id ?? null, charIndex }, rawCode);
+          const unlockItemKeys = !clipped.truncated ? [indexKey, boundKey] : [];
           result.mentions.push({
             token: `@${bodyStripped}`,
             kind: 'lua',
             label: `현재 캐릭터 Lua 트리거 (${char.name || '(무제)'})`,
             meta: { scope: 'character', charIndex },
             ...clipped,
-            ...(unlockItemKey ? { _unlock: { itemKey: unlockItemKey } } : {}),
+            ...(!clipped.truncated ? { _unlock: { itemKey: boundKey, itemKeys: unlockItemKeys } } : {}),
           });
-          if (unlockItemKey) result.itemsShownFull.push(unlockItemKey);
+          for (const k of unlockItemKeys) {
+            if (!result.itemsShownFull.includes(k)) result.itemsShownFull.push(k);
+          }
           addSkill('scripts');
         }
-      } catch {}
+      } catch (err) {
+        if (err?.code === 'TARGET_CHANGED') throw err;
+      }
       continue;
     }
 
@@ -552,29 +571,43 @@ async function resolveAtMentions(
       seenKeys.add(dedupeKey);
       try {
         if (mappedField === AUTHOR_NOTE_FIELD) {
-          const { chat, charIndex, chatIndex } = await adapter.readActiveChat();
+          const { chat, char, charIndex, chatIndex } = await readChatBound();
           if (chat) {
-            const clipped = clipWithinBudget(chat.note || '');
+            const rawNote = chat.note || '';
+            const clipped = clipWithinBudget(rawNote);
             const unlockField = !clipped.truncated ? AUTHOR_NOTE_FIELD : null;
+            const boundKey = !clipped.truncated
+              ? buildContentBoundUnlockKey('authorNote', { charId: char?.chaId ?? char?.id ?? null, charIndex, chatId: chat.id || null, chatIndex }, rawNote)
+              : null;
             result.mentions.push({
               token: `@${mappedField}`,
               kind: 'authorNote',
               label: `작가의 노트 (${chatName(chat, chatIndex)})`,
               meta: { field: AUTHOR_NOTE_FIELD, charIndex, chatIndex },
               ...clipped,
-              ...(unlockField ? { _unlock: { field: unlockField } } : {}),
+              ...(unlockField ? { _unlock: { field: unlockField, itemKey: boundKey, itemKeys: [boundKey] } } : {}),
             });
             if (unlockField) result.fieldsShownFull.push(unlockField);
             addSkill('char_fields');
           }
         } else {
-          const { char, charIndex } = await adapter.readActiveCharacter();
+          const { char, charIndex } = await readCharBound();
           if (char) {
             const val = mappedField === 'depthPrompt' ? (char.depth_prompt?.prompt || '') : (char[mappedField] || '');
             const clipped = clipWithinBudget(val);
             const metaLabel = CHAR_FIELD_META[mappedField]?.label || mappedField;
+            const charId = char.chaId ?? char.id ?? null;
+            const boundKeys = [];
+            if (!clipped.truncated) {
+              boundKeys.push(buildContentBoundUnlockKey('char_field', { charId, charIndex, field: mappedField }, val));
+              if (mappedField === 'firstMessage') {
+                boundKeys.push(buildContentBoundUnlockKey('greeting', { charId, charIndex, greetingIndex: -1 }, val));
+              }
+            }
             const unlock = !clipped.truncated
-              ? (mappedField === 'firstMessage' ? { greetingIndex: -1 } : { field: mappedField })
+              ? (mappedField === 'firstMessage'
+                  ? { greetingIndex: -1, field: 'firstMessage', itemKeys: boundKeys }
+                  : { field: mappedField, itemKeys: boundKeys })
               : null;
             result.mentions.push({
               token: `@${mappedField}`,
@@ -585,11 +618,13 @@ async function resolveAtMentions(
               ...(unlock ? { _unlock: unlock } : {}),
             });
             if (unlock?.greetingIndex === -1) result.greetingsShownFull.push(-1);
-            else if (unlock?.field) result.fieldsShownFull.push(unlock.field);
+            if (unlock?.field) result.fieldsShownFull.push(unlock.field);
             addSkill(mappedField === 'firstMessage' ? 'greetings' : 'char_fields');
           }
         }
-      } catch {}
+      } catch (err) {
+        if (err?.code === 'TARGET_CHANGED') throw err;
+      }
       continue;
     }
 
@@ -617,7 +652,7 @@ async function resolveAtMentions(
         let ownerMeta = {};
         let ownerBinding = {};
         if (isChatLore) {
-          const { chat, char, charIndex, chatIndex } = await adapter.readActiveChat();
+          const { chat, char, charIndex, chatIndex } = await readChatBound();
           list = Array.isArray(chat?.localLore) ? chat.localLore : [];
           ownerMeta = { scope: 'chat', charIndex, chatIndex };
           ownerBinding = {
@@ -629,7 +664,7 @@ async function resolveAtMentions(
             chatId: chat?.id || null,
           };
         } else {
-          const { char, charIndex } = await adapter.readActiveCharacter();
+          const { char, charIndex } = await readCharBound();
           list = Array.isArray(char?.globalLore) ? char.globalLore : [];
           ownerMeta = { scope: 'character', charIndex };
           ownerBinding = {
@@ -682,13 +717,15 @@ async function resolveAtMentions(
           }
           addSkill('lorebook');
         }
-      } catch {}
+      } catch (err) {
+        if (err?.code === 'TARGET_CHANGED') throw err;
+      }
       continue;
     }
 
     if (rawCat === '정규식' || rawCat === 'regex') {
       try {
-        const { char, charIndex } = await adapter.readActiveCharacter();
+        const { char, charIndex } = await readCharBound();
         const list = Array.isArray(char?.customscript) ? char.customscript : [];
         let targetIdx = idx0;
         if (targetIdx === null && nameQuery) {
@@ -701,19 +738,25 @@ async function resolveAtMentions(
           const r = list[targetIdx];
           const text = `comment: ${r.comment || ''}\ntype: ${r.type || 'editdisplay'}\nflag: ${r.flag || ''}\nIN:\n${r.in || ''}\nOUT:\n${r.out || ''}`;
           const clipped = clipWithinBudget(text);
-          const unlockItemKey = !clipped.truncated ? buildShownItemKey('regex', { scope: 'character', charIndex, regexIndex: targetIdx }) : null;
+          const indexKey = buildShownItemKey('regex', { scope: 'character', charIndex, regexIndex: targetIdx });
+          const boundKey = buildContentBoundUnlockKey('regex', { scope: 'character', charId: char?.chaId ?? char?.id ?? null, charIndex, regexIndex: targetIdx }, String(r.out ?? ''));
+          const unlockItemKeys = !clipped.truncated ? [indexKey, boundKey] : [];
           result.mentions.push({
             token: canonicalToken,
             kind: 'regex',
             label: `캐릭터 정규식 #${targetIdx + 1} "${r.comment || '(무제)'}"`,
             meta: { scope: 'character', charIndex, regexIndex: targetIdx },
             ...clipped,
-            ...(unlockItemKey ? { _unlock: { itemKey: unlockItemKey } } : {}),
+            ...(!clipped.truncated ? { _unlock: { itemKey: boundKey, itemKeys: unlockItemKeys } } : {}),
           });
-          if (unlockItemKey) result.itemsShownFull.push(unlockItemKey);
+          for (const k of unlockItemKeys) {
+            if (!result.itemsShownFull.includes(k)) result.itemsShownFull.push(k);
+          }
           addSkill('scripts');
         }
-      } catch {}
+      } catch (err) {
+        if (err?.code === 'TARGET_CHANGED') throw err;
+      }
       continue;
     }
 
@@ -774,17 +817,22 @@ async function resolveAtMentions(
             if (seenKeys.has(dedupeKey)) continue;
             seenKeys.add(dedupeKey);
             const p = personas[targetIdx];
-            const clipped = clipWithinBudget(p.personaPrompt || '');
-            const unlockItemKey = !clipped.truncated ? buildShownItemKey('persona', { personaIndex: targetIdx }) : null;
+            const rawPrompt = p.personaPrompt || '';
+            const clipped = clipWithinBudget(rawPrompt);
+            const indexKey = buildShownItemKey('persona', { personaIndex: targetIdx });
+            const boundKey = buildContentBoundUnlockKey('persona', { personaId: p.id || null, name: p.name, note: p.note, largePortrait: p.largePortrait }, rawPrompt);
+            const unlockItemKeys = !clipped.truncated ? [indexKey, boundKey] : [];
             result.mentions.push({
               token: canonicalToken,
               kind: 'persona',
               label: `페르소나 #${targetIdx + 1} "${p.name || '(무제)'}"`,
               meta: { personaIndex: targetIdx, note: p.note || '' },
               ...clipped,
-              ...(unlockItemKey ? { _unlock: { itemKey: unlockItemKey } } : {}),
+              ...(!clipped.truncated ? { _unlock: { itemKey: boundKey, itemKeys: unlockItemKeys } } : {}),
             });
-            if (unlockItemKey) result.itemsShownFull.push(unlockItemKey);
+            for (const k of unlockItemKeys) {
+              if (!result.itemsShownFull.includes(k)) result.itemsShownFull.push(k);
+            }
             addSkill('persona');
           }
         }
@@ -794,7 +842,7 @@ async function resolveAtMentions(
 
     if (rawCat === '채팅' || rawCat === 'chat') {
       try {
-        const { char, charIndex, chatIndex: curIdx } = await adapter.readActiveCharacter();
+        const { char, charIndex, chatIndex: curIdx } = await readCharBound();
         const chats = char ? listChats(char, curIdx ?? char.chatPage ?? 0) : [];
         let targetChat = idx0 !== null ? chats.find(c => c.index === idx0) : null;
         if (!targetChat && nameQuery) {
@@ -826,7 +874,9 @@ async function resolveAtMentions(
           });
           addSkill('chat_manage');
         }
-      } catch {}
+      } catch (err) {
+        if (err?.code === 'TARGET_CHANGED') throw err;
+      }
       continue;
     }
 

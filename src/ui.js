@@ -36,17 +36,19 @@ import {
   summarizeLoreList,
   buildShownItemKey,
   buildLoreEntryUnlockKey,
+  buildContentBoundUnlockKey,
   buildPinnedLoreIdentity,
+  sameLorePinEntry,
   hashTextExact,
 } from './host-adapter.js';
-import { callRisuModel, buildConversationMessages, reconcileFullTextUnlocks, parseAssistantReply, findUnknownProposalKeys, DELETE_ACTIONS, requiresConfirmation } from './llm.js';
+import { callRisuModel, buildConversationMessages, reconcileFullTextUnlocks, reconcileTrackingStateForMessages, parseAssistantReply, findUnknownProposalKeys, DELETE_ACTIONS, requiresConfirmation } from './llm.js';
 import {
   DEFAULT_AGENT_CALLS,
   runAgentLoop,
   continueAgentLoop,
   normalizeMaxCalls,
 } from './agent-loop.js';
-import { executeReadTool } from './read-tools.js';
+import { executeReadTool, createReadTrackingState } from './read-tools.js';
 import { dryRunExtensionRule } from './extensions-runtime.js';
 import { buildDiffPreview } from './text-edits.js';
 import { getQuickPromptsForContext } from './knowledge.js';
@@ -2141,9 +2143,12 @@ class RisuHelperApp {
     return out;
   }
 
-  async gatherExtraContext(ctx, userInput = '', historyMessages = [], userAttachments = [], snapshotOverride = null) {
+  async gatherExtraContext(ctx, userInput = '', historyMessages = [], userAttachments = [], snapshotOverride = null, requestBinding = null) {
     const snap = snapshotOverride ?? this.activeSnapshot;
     const extra = {};
+    extra.itemsShownFull = [];
+    extra.contentTruncated = false;
+    const activeUnlock = { fields: [], greetings: [], items: [] };
     const attachHints = Array.isArray(userAttachments) && userAttachments.length > 0
       ? extractAttachmentRoutingHints(userAttachments)
       : '';
@@ -2183,6 +2188,11 @@ class RisuHelperApp {
       if (!unlockEvidence[bucket][k]) unlockEvidence[bucket][k] = [];
       unlockEvidence[bucket][k].push(spec);
     };
+    const addFullItem = (key, spec = null, { fromActiveSnapshot = false } = {}) => {
+      if (key && !extra.itemsShownFull.includes(key)) extra.itemsShownFull.push(key);
+      if (fromActiveSnapshot && key && !activeUnlock.items.includes(key)) activeUnlock.items.push(key);
+      if (key && spec) recordEvidence('items', key, fromActiveSnapshot ? { ...spec, fromActiveSnapshot: true } : spec);
+    };
     const recentSkillIds = extractRecentAssistantSkillIds(historyMessages);
     const wantGreetingText = wantsGreetingText(ctx, userInput);
     const wantFields = mentionedFields(userInput);
@@ -2199,40 +2209,76 @@ class RisuHelperApp {
       /로어(?:북)?\s*(?:설정|예산|토큰|깊이)|loreSettings|토큰\s*예산|tokenBudget|스캔\s*(?:깊이|범위)|scanDepth|재귀\s*스캔|recursiveScanning|전체\s*단어|fullWordMatching|바이어스|로짓|bias|단어\s*(?:억제|감점|가중치|금지)|금지어|태그|tags/i.test(routingText);
     if (this.settings.includeCharSummary || this.settings.includeLoreSummary || wantGreetingText || wantFields.length > 0 || wantChatVars || wantCharRegex || wantCharSettings) {
       try {
-        const { char } = await this.adapter.readActiveCharacter();
+        const charRes = requestBinding && typeof this.adapter._requireSameActiveCharacter === 'function'
+          ? await this.adapter._requireSameActiveCharacter(requestBinding, '컨텍스트 수집')
+          : await this.adapter.readActiveCharacter();
+        const { char, charIndex } = charRes || {};
         if (char) {
+          const charId = char.chaId ?? char.id ?? null;
           if (char.name) this._activeCharName = String(char.name).slice(0, 48);
-          let cachedChat;
-          const getActiveChat = async () => {
-            if (cachedChat === undefined) {
+          let cachedChatRes;
+          const getActiveChatRes = async () => {
+            if (cachedChatRes === undefined) {
               try {
-                cachedChat = (await this.adapter.readActiveChat()).chat || null;
-              } catch {
-                cachedChat = null;
+                cachedChatRes = requestBinding && typeof this.adapter._requireSameActiveChat === 'function'
+                  ? await this.adapter._requireSameActiveChat(requestBinding, '컨텍스트 수집')
+                  : await this.adapter.readActiveChat();
+              } catch (err) {
+                if (err?.code === 'TARGET_CHANGED') throw err;
+                cachedChatRes = { chat: null, chatIndex: null };
               }
             }
-            return cachedChat;
+            return cachedChatRes;
           };
+          const getActiveChat = async () => (await getActiveChatRes())?.chat || null;
 
           if (wantGreetingText || this.settings.includeCharSummary) {
             const plan = planGreetingContext(char, await getActiveChat(), { includeFullText: wantGreetingText });
             extra.greetings = { activeIndex: plan.activeIndex, greetings: plan.greetings };
             extra.greetingsShownFull = plan.shownFull;
             for (const g of plan.greetings || []) {
-              if (!g.truncated) recordEvidence('greetings', g.index, { text: g.text, format: 'json' });
+              if (!g.truncated) {
+                const spec = { text: g.text, format: 'json' };
+                recordEvidence('greetings', g.index, spec);
+                addFullItem(buildContentBoundUnlockKey('greeting', { charId, charIndex, greetingIndex: g.index }, g.text), spec);
+                if (g.index === -1) {
+                  addFullItem(buildContentBoundUnlockKey('char_field', { charId, charIndex, field: 'firstMessage' }, g.text), spec);
+                }
+              }
             }
           }
           if (this.settings.includeCharSummary || wantFields.length > 0) {
             // Character text fields + author note: previews, and the full text of whichever
             // field the request mentions (src/fields.js).
-            const fieldPlan = planFieldContext(char, await getActiveChat(), {
+            const chatBundle = await getActiveChatRes();
+            const activeChatObj = chatBundle?.chat || null;
+            const fieldPlan = planFieldContext(char, activeChatObj, {
               userInput,
               onlyMentioned: !this.settings.includeCharSummary,
             });
             if (fieldPlan.fields.length > 0) extra.fields = fieldPlan.fields;
             extra.fieldsShownFull = fieldPlan.shownFull;
             for (const f of fieldPlan.fields || []) {
-              if (!f.truncated) recordEvidence('fields', f.field, { text: f.text, format: 'json' });
+              if (!f.truncated) {
+                const spec = { text: f.text, format: 'json' };
+                recordEvidence('fields', f.field, spec);
+                if (f.field === AUTHOR_NOTE_FIELD) {
+                  addFullItem(
+                    buildContentBoundUnlockKey('authorNote', {
+                      charId,
+                      charIndex,
+                      chatId: activeChatObj?.id || null,
+                      chatIndex: chatBundle?.chatIndex,
+                    }, f.text),
+                    spec
+                  );
+                } else {
+                  addFullItem(buildContentBoundUnlockKey('char_field', { charId, charIndex, field: f.field }, f.text), spec);
+                  if (f.field === 'firstMessage') {
+                    addFullItem(buildContentBoundUnlockKey('greeting', { charId, charIndex, greetingIndex: -1 }, f.text), spec);
+                  }
+                }
+              }
             }
           }
           if (this.settings.includeCharSummary || wantChatVars) {
@@ -2275,19 +2321,13 @@ class RisuHelperApp {
             }
           }
         }
-      } catch {}
+      } catch (err) {
+        if (err?.code === 'TARGET_CHANGED') throw err;
+      }
     }
 
     // Record items whose full text actually fits inside the prompt so overwrite guards never falsely
     // reject full-shown targets, while strictly flagging auto-outlined / truncated targets!
-    extra.itemsShownFull = [];
-    extra.contentTruncated = false;
-    const activeUnlock = { fields: [], greetings: [], items: [] };
-    const addFullItem = (key, spec = null, { fromActiveSnapshot = false } = {}) => {
-      if (key && !extra.itemsShownFull.includes(key)) extra.itemsShownFull.push(key);
-      if (fromActiveSnapshot && key && !activeUnlock.items.includes(key)) activeUnlock.items.push(key);
-      if (key && spec) recordEvidence('items', key, fromActiveSnapshot ? { ...spec, fromActiveSnapshot: true } : spec);
-    };
     const toolsEnabledNow = this.getEffectiveMaxCalls() > 1;
     const effectiveInlineLimit = toolsEnabledNow
       ? Math.min(this.settings.maxContentChars, LARGE_TARGET_OUTLINE_THRESHOLD)
@@ -2313,16 +2353,23 @@ class RisuHelperApp {
           if (Number.isInteger(idx)) recordEvidence('greetings', idx, activeSnapSpec);
         };
         const addActiveItem = (key) => addFullItem(key, activeSnapSpec, { fromActiveSnapshot: true });
+        const snapHb = snap.hostBinding || {};
         if (st?.targetKind === 'char_field' && st.fieldKey) {
           addFullField(st.fieldKey);
           addActiveItem(buildShownItemKey('char_field', { field: st.fieldKey }));
-          if (st.fieldKey === 'firstMessage') addFullGreeting(-1);
+          addActiveItem(buildContentBoundUnlockKey('char_field', { charId: snapHb.charId, charIndex: snapHb.charIndex, field: st.fieldKey }, snapText));
+          if (st.fieldKey === 'firstMessage') {
+            addFullGreeting(-1);
+            addActiveItem(buildContentBoundUnlockKey('greeting', { charId: snapHb.charId, charIndex: snapHb.charIndex, greetingIndex: -1 }, snapText));
+          }
         } else if (st?.targetKind === 'chat_note') {
           addFullField(AUTHOR_NOTE_FIELD);
           addActiveItem(buildShownItemKey('authorNote', {}));
+          addActiveItem(buildContentBoundUnlockKey('authorNote', { charId: snapHb.charId, charIndex: snapHb.charIndex, chatId: snapHb.chatId, chatIndex: snapHb.chatIndex }, snapText));
         } else if (st?.targetKind === 'char_alt_greeting' && Number.isInteger(st.greetingIndex)) {
           addFullGreeting(st.greetingIndex);
           addActiveItem(buildShownItemKey('greeting', { greetingIndex: st.greetingIndex }));
+          addActiveItem(buildContentBoundUnlockKey('greeting', { charId: snapHb.charId, charIndex: snapHb.charIndex, greetingIndex: st.greetingIndex }, snapText));
         } else if (st?.targetKind === 'char_lorebook' && Number.isInteger(st.loreIndex)) {
           if (!st.fieldKey || st.fieldKey === 'content') {
             addActiveItem(buildShownItemKey('lorebook', { scope: 'character', loreIndex: st.loreIndex }));
@@ -2346,14 +2393,43 @@ class RisuHelperApp {
           }
         } else if (st?.targetKind === 'char_lua') {
           addActiveItem(buildShownItemKey('lua', { scope: 'character' }));
+          addActiveItem(buildContentBoundUnlockKey('lua', { scope: 'character', charId: snapHb.charId, charIndex: snapHb.charIndex }, snapText));
         } else if (st?.targetKind === 'module_lua') {
           addActiveItem(buildShownItemKey('lua', { scope: 'module', moduleIndex: st.moduleIndex }));
+          addActiveItem(buildContentBoundUnlockKey('lua', { scope: 'module', moduleId: snapHb.moduleId, moduleIndex: st.moduleIndex }, snapText));
         } else if (st?.targetKind === 'char_regex' && Number.isInteger(st.regexIndex)) {
           addActiveItem(buildShownItemKey('regex', { scope: 'character', regexIndex: st.regexIndex }));
+          if (snap.entry) {
+            const rawOut = String(snap.entry.out ?? '');
+            addFullItem(
+              buildContentBoundUnlockKey('regex', { scope: 'character', charId: snapHb.charId, charIndex: snapHb.charIndex, regexIndex: st.regexIndex }, rawOut),
+              { text: rawOut, format: 'json', fromActiveSnapshot: true },
+              { fromActiveSnapshot: true }
+            );
+          }
         } else if (st?.targetKind === 'module_regex' && Number.isInteger(st.regexIndex)) {
           addActiveItem(buildShownItemKey('regex', { scope: 'module', moduleIndex: st.moduleIndex, regexIndex: st.regexIndex }));
+          if (snap.entry) {
+            const rawOut = String(snap.entry.out ?? '');
+            addFullItem(
+              buildContentBoundUnlockKey('regex', { scope: 'module', moduleId: snapHb.moduleId, moduleIndex: st.moduleIndex, regexIndex: st.regexIndex }, rawOut),
+              { text: rawOut, format: 'json', fromActiveSnapshot: true },
+              { fromActiveSnapshot: true }
+            );
+          }
         } else if (st?.targetKind === 'persona' && Number.isInteger(st.personaIndex)) {
           addActiveItem(buildShownItemKey('persona', { personaIndex: st.personaIndex }));
+          if (snap.entry) {
+            addActiveItem(
+              buildContentBoundUnlockKey('persona', {
+                personaId: snap.entry.id || null,
+                name: snap.entry.name,
+                note: snap.entry.note,
+                largePortrait: snap.entry.largePortrait,
+                fieldKey: st.fieldKey || 'personaPrompt',
+              }, snapText)
+            );
+          }
         }
       }
     }
@@ -2389,12 +2465,22 @@ class RisuHelperApp {
       // The chat tab of the lorebook is open: list the chat lorebook too.
       if (this.settings.includeLoreSummary && ctx.loreScope === 'chat' && !extra.chatLoreSummary) {
         try {
-          const snap = await this.adapter.readTargetSnapshot({ targetKind: 'chat_lorebook', loreScope: 'chat' });
+          const snap = await this.adapter.readTargetSnapshot(
+            { targetKind: 'chat_lorebook', loreScope: 'chat' },
+            requestBinding ? { requestBinding } : {}
+          );
+          if (!snap.ok && snap.code === 'TARGET_CHANGED') {
+            const err = new Error(snap.reason || '요청 처리 중 대상 채팅이 변경되어 중단했습니다.');
+            err.code = 'TARGET_CHANGED';
+            throw err;
+          }
           if (snap.ok && Array.isArray(snap.loreSummary)) {
             extra.chatLoreSummary = snap.loreSummary;
             if (snap.foldersSummary?.length > 0) extra.chatFoldersSummary = snap.foldersSummary;
           }
-        } catch {}
+        } catch (err) {
+          if (err?.code === 'TARGET_CHANGED') throw err;
+        }
       }
       // A module editor is open: identify the module and pass the active tab's context
       // (lorebook list + expanded entry, Lua trigger code, or regex list + expanded entry)
@@ -2467,6 +2553,10 @@ class RisuHelperApp {
                   buildShownItemKey('lua', { scope: 'module', moduleIndex: snap.target?.moduleIndex }),
                   { text: rawLua, format: 'raw' }
                 );
+                addFullItem(
+                  buildContentBoundUnlockKey('lua', { scope: 'module', moduleId: snap.hostBinding?.moduleId ?? snap.module?.id ?? null, moduleIndex: snap.target?.moduleIndex }, rawLua),
+                  { text: rawLua, format: 'raw' }
+                );
               }
             } else if (probeKind === 'module_regex') {
               if (Array.isArray(snap.regexList) && snap.regexList.length > 0) {
@@ -2480,10 +2570,15 @@ class RisuHelperApp {
               if (snap.entry && Number.isInteger(snap.target?.regexIndex)) {
                 om.expandedRegexIndex = snap.target.regexIndex;
                 om.expandedRegex = snap.entry;
-                if (String(snap.entry.out ?? '').length <= effectiveInlineLimit) {
+                const rawOut = String(snap.entry.out ?? '');
+                if (rawOut.length <= effectiveInlineLimit) {
                   addFullItem(
                     buildShownItemKey('regex', { scope: 'module', moduleIndex: snap.target?.moduleIndex, regexIndex: snap.target.regexIndex }),
-                    { text: String(snap.entry.out ?? ''), format: 'json' }
+                    { text: rawOut, format: 'json' }
+                  );
+                  addFullItem(
+                    buildContentBoundUnlockKey('regex', { scope: 'module', moduleId: snap.hostBinding?.moduleId ?? snap.module?.id ?? null, moduleIndex: snap.target?.moduleIndex, regexIndex: snap.target.regexIndex }, rawOut),
+                    { text: rawOut, format: 'json' }
                   );
                 }
               }
@@ -2508,6 +2603,10 @@ class RisuHelperApp {
             const fitInline = promptText.length <= 300;
             if (fitInline) {
               addFullItem(buildShownItemKey('persona', { personaIndex: i }), { text: promptText, format: 'json' });
+              addFullItem(
+                buildContentBoundUnlockKey('persona', { personaId: item.id || null, name: item.name, note: item.note, largePortrait: item.largePortrait }, promptText),
+                { text: promptText, format: 'json' }
+              );
             }
             return {
               index: i,
@@ -2556,7 +2655,8 @@ class RisuHelperApp {
       : 0;
     const effectiveHistory = compactedOffset > 0 ? historyMessages.slice(compactedOffset) : historyMessages;
     const userAttachments = Array.isArray(opts.userAttachments) ? opts.userAttachments : [];
-    const extraContext = await this.gatherExtraContext(ctx, userInput, effectiveHistory, userAttachments, snap);
+    const reqBinding = opts.requestBinding || null;
+    const extraContext = await this.gatherExtraContext(ctx, userInput, effectiveHistory, userAttachments, snap, reqBinding);
     const maxCalls = this.getEffectiveMaxCalls();
     const enableTools = opts.enableTools !== undefined ? Boolean(opts.enableTools) : maxCalls > 1;
     const allowFetchLog = Boolean(opts.allowFetchLog ?? this.attachedFetchLog);
@@ -2571,7 +2671,11 @@ class RisuHelperApp {
       maxCharsPerTarget: Math.min(this.settings.maxContentChars || 12000, 12000),
       maxTotalChars: mentionTotalBudget,
       maxTargets: 4,
-    }).catch(() => ({ mentions: [], skillIds: [], fieldsShownFull: [], greetingsShownFull: [], itemsShownFull: [], readLorePins: [] }));
+      requestBinding: reqBinding,
+    }).catch((err) => {
+      if (err?.code === 'TARGET_CHANGED') throw err;
+      return { mentions: [], skillIds: [], fieldsShownFull: [], greetingsShownFull: [], itemsShownFull: [], readLorePins: [] };
+    });
 
     if (atResolved.mentions.length > 0) {
       extraContext.pinnedMentions = atResolved.mentions;
@@ -2612,10 +2716,14 @@ class RisuHelperApp {
     let loreEntries = [];
     if (this.presetState.mode === 'preset') {
       try {
-        const res = await this.adapter.readActiveCharacter();
+        const res = reqBinding && typeof this.adapter._requireSameActiveCharacter === 'function'
+          ? await this.adapter._requireSameActiveCharacter(reqBinding, '프리셋 조립')
+          : await this.adapter.readActiveCharacter();
         activeChar = res?.char || null;
         if (Array.isArray(activeChar?.globalLore)) loreEntries = activeChar.globalLore;
-      } catch {}
+      } catch (err) {
+        if (err?.code === 'TARGET_CHANGED') throw err;
+      }
       try {
         const p = await this.adapter.readPersonas();
         if (!p.permissionDenied && p.personas[p.selectedPersona]) {
@@ -3072,6 +3180,7 @@ class RisuHelperApp {
         allowFetchLog: hadOptInFetchLog,
         userAttachments: turnAttachments,
         snapshot: targetSnapshot,
+        requestBinding,
       });
       this.lastPresetPreview = assembled;
       if (assembled.issues && assembled.issues.length > 0) {
@@ -3248,7 +3357,14 @@ class RisuHelperApp {
     };
 
     assistantMsg.proposals = [...preservedCards];
-    for (const { proposal: prop, preview, readLorePins: itemReadLorePins } of previewedProposals) {
+    for (const entry of previewedProposals) {
+      if (entry && entry.existingItem) {
+        if (!assistantMsg.proposals.includes(entry.existingItem)) {
+          assistantMsg.proposals.push(entry.existingItem);
+        }
+        continue;
+      }
+      const { proposal: prop, preview, readLorePins: itemReadLorePins } = entry;
       if (preserveApplied) {
         const sig = this._proposalDedupSignature(prop);
         if (sig && appliedSigs.has(sig)) continue;
@@ -3310,6 +3426,7 @@ class RisuHelperApp {
       content: msg.content,
       rawText: msg.rawText,
       proposals: Array.isArray(msg.proposals) ? [...msg.proposals] : [],
+      readLorePins: Array.isArray(msg._readLorePins) ? JSON.parse(JSON.stringify(msg._readLorePins)) : [],
       parseErrors: msg.parseErrors,
       loopMeta: msg.loopMeta,
     };
@@ -3470,6 +3587,7 @@ class RisuHelperApp {
       content: msg.content,
       rawText: msg.rawText,
       proposals: Array.isArray(msg.proposals) ? [...msg.proposals] : [],
+      readLorePins: Array.isArray(msg._readLorePins) ? JSON.parse(JSON.stringify(msg._readLorePins)) : [],
       parseErrors: msg.parseErrors,
       loopMeta: msg.loopMeta,
       continueError: msg.continueError,
@@ -3532,7 +3650,7 @@ class RisuHelperApp {
           ? 'chat'
           : contKind.startsWith('module_')
             ? (savedBinding.moduleId ? 'module' : 'none')
-            : (contKind === 'config' || contKind === 'persona' || contKind === 'general' || !contKind)
+            : (contKind === 'config' || contKind === 'persona')
               ? 'none'
               : 'character';
         if (contScope !== 'none') {
@@ -3540,7 +3658,10 @@ class RisuHelperApp {
           if (!check.ok) throw new Error(check.error);
         }
         ctx = savedCtx;
-        targetSnapshot = await this.adapter.readTargetSnapshot(ctx);
+        targetSnapshot = await this.adapter.readTargetSnapshot(ctx, { requestBinding: savedBinding });
+        if (!targetSnapshot.ok && targetSnapshot.code === 'TARGET_CHANGED') {
+          throw new Error(targetSnapshot.reason || '요청 처리 중 대상이 변경되어 이어서 출력을 중단했습니다.');
+        }
       } else {
         await this.refreshContextSnapshot({ forceChatList: false });
         ctx = JSON.parse(JSON.stringify(this.getEffectiveContext()));
@@ -3549,21 +3670,24 @@ class RisuHelperApp {
           : await this.adapter.readTargetSnapshot(ctx);
       }
       let effectiveBinding = savedBinding
-        || (targetSnapshot?.hostBinding ? JSON.parse(JSON.stringify(targetSnapshot.hostBinding)) : null);
-      const contActiveIdentity = await this.adapter.captureActiveRequestBinding();
-      if (!effectiveBinding) {
-        effectiveBinding = contActiveIdentity;
-      } else if (contActiveIdentity && !effectiveBinding.crossCharacter && !effectiveBinding.crossChat) {
-        if (!effectiveBinding.charId && contActiveIdentity.charId) effectiveBinding.charId = contActiveIdentity.charId;
-        if (effectiveBinding.charName === undefined && contActiveIdentity.charName !== undefined) {
-          effectiveBinding.charName = contActiveIdentity.charName;
-        }
-        if (!Number.isInteger(effectiveBinding.charIndex) && Number.isInteger(contActiveIdentity.charIndex)) {
-          effectiveBinding.charIndex = contActiveIdentity.charIndex;
-        }
-        if (!effectiveBinding.chatId && contActiveIdentity.chatId) effectiveBinding.chatId = contActiveIdentity.chatId;
-        if (!Number.isInteger(effectiveBinding.chatIndex) && Number.isInteger(contActiveIdentity.chatIndex)) {
-          effectiveBinding.chatIndex = contActiveIdentity.chatIndex;
+        ? JSON.parse(JSON.stringify(savedBinding))
+        : (targetSnapshot?.hostBinding ? JSON.parse(JSON.stringify(targetSnapshot.hostBinding)) : null);
+      if (!savedBinding) {
+        const contActiveIdentity = await this.adapter.captureActiveRequestBinding();
+        if (!effectiveBinding) {
+          effectiveBinding = contActiveIdentity;
+        } else if (contActiveIdentity && !effectiveBinding.crossCharacter && !effectiveBinding.crossChat) {
+          if (!effectiveBinding.charId && contActiveIdentity.charId) effectiveBinding.charId = contActiveIdentity.charId;
+          if (effectiveBinding.charName === undefined && contActiveIdentity.charName !== undefined) {
+            effectiveBinding.charName = contActiveIdentity.charName;
+          }
+          if (!Number.isInteger(effectiveBinding.charIndex) && Number.isInteger(contActiveIdentity.charIndex)) {
+            effectiveBinding.charIndex = contActiveIdentity.charIndex;
+          }
+          if (!effectiveBinding.chatId && contActiveIdentity.chatId) effectiveBinding.chatId = contActiveIdentity.chatId;
+          if (!Number.isInteger(effectiveBinding.chatIndex) && Number.isInteger(contActiveIdentity.chatIndex)) {
+            effectiveBinding.chatIndex = contActiveIdentity.chatIndex;
+          }
         }
       }
       const budget = Math.max(Number(this.settings.maxRequestChars) || DEFAULT_MAX_REQUEST_CHARS, 48000);
@@ -3588,6 +3712,7 @@ class RisuHelperApp {
         allowFetchLog: false,
         userAttachments: [],
         snapshot: targetSnapshot,
+        requestBinding: effectiveBinding,
       });
       if (assembled.issues && assembled.issues.length > 0) {
         throw new Error('프리셋 요청 점검에서 중단되었습니다:\n- ' + assembled.issues.join('\n- '));
@@ -3632,38 +3757,90 @@ class RisuHelperApp {
       const combinedRaw = baseRaw + addStr;
       const parsed = parseAssistantReply(combinedRaw);
       const pinnedCtx = JSON.parse(JSON.stringify(targetSnapshot?.target ? { ...ctx, ...targetSnapshot.target } : ctx));
-      const contReconciled = reconcileFullTextUnlocks(contMessages, {
-        fieldsShownFull: assembled.fieldsShownFull || [],
-        greetingsShownFull: assembled.greetingsShownFull || [],
-        itemsShownFull: assembled.itemsShownFull || [],
-        unlockEvidence: assembled._unlockEvidence || null,
-        activeSnapshotText: targetSnapshot?.ok ? String(targetSnapshot.content ?? '') : '',
-        activeUnlock: assembled._activeUnlock || null,
-        contentTruncated: Boolean(assembled.contentTruncated),
-        dropUnverified: contTrimmed,
-      });
-      pinnedCtx.greetingsShownFull = contReconciled.greetingsShownFull;
-      pinnedCtx.fieldsShownFull = contReconciled.fieldsShownFull;
-      pinnedCtx.itemsShownFull = contReconciled.itemsShownFull;
-      pinnedCtx.contentTruncated = contReconciled.contentTruncated;
+      pinnedCtx.greetingsShownFull = assembled.greetingsShownFull || [];
+      pinnedCtx.fieldsShownFull = assembled.fieldsShownFull || [];
+      pinnedCtx.itemsShownFull = assembled.itemsShownFull || [];
+      pinnedCtx.contentTruncated = Boolean(assembled.contentTruncated);
+      pinnedCtx.strictEntryBoundLore = true;
       pinnedCtx._activeUnlock = assembled._activeUnlock || { fields: [], greetings: [], items: [] };
       if (effectiveBinding) {
         pinnedCtx.requestBinding = JSON.parse(JSON.stringify(effectiveBinding));
       }
 
+      const contTracking = createReadTrackingState({
+        pinnedCtx,
+        unlockEvidence: assembled._unlockEvidence || null,
+        readLorePins: assembled.initialReadLorePins || [],
+      });
+      const contTracked = reconcileTrackingStateForMessages(contTracking, pinnedCtx, contMessages, {
+        activeSnapshotText: targetSnapshot?.ok ? String(targetSnapshot.content ?? '') : '',
+        mutateTracking: true,
+      });
+      if (contTrimmed) {
+        const dropUnverifiedRec = reconcileFullTextUnlocks(contMessages, {
+          fieldsShownFull: pinnedCtx.fieldsShownFull,
+          greetingsShownFull: pinnedCtx.greetingsShownFull,
+          itemsShownFull: pinnedCtx.itemsShownFull,
+          unlockEvidence: assembled._unlockEvidence || null,
+          activeSnapshotText: targetSnapshot?.ok ? String(targetSnapshot.content ?? '') : '',
+          activeUnlock: assembled._activeUnlock || null,
+          contentTruncated: Boolean(pinnedCtx.contentTruncated),
+          dropUnverified: true,
+        });
+        pinnedCtx.greetingsShownFull = dropUnverifiedRec.greetingsShownFull;
+        pinnedCtx.fieldsShownFull = dropUnverifiedRec.fieldsShownFull;
+        pinnedCtx.itemsShownFull = dropUnverifiedRec.itemsShownFull;
+        pinnedCtx.contentTruncated = dropUnverifiedRec.contentTruncated;
+      }
+
+      // Merge Turn-1 pins with continuation pins (flagging same-index divergence so
+      // _resolveInFlightPinnedLore fails closed with TARGET_CHANGED on any newly emitted proposal!)
+      const mergedContPins = [...prevSnapshot.readLorePins];
+      for (const np of contTracked.effectiveReadLorePins || []) {
+        if (!np || typeof np !== 'object') continue;
+        const sameSlotPrev = mergedContPins.filter(ep =>
+          ep &&
+          ep.targetKind === np.targetKind &&
+          ep.pinnedLore?.originalIndex === np.pinnedLore?.originalIndex
+        );
+        const alreadySame = sameSlotPrev.some(ep => sameLorePinEntry(ep.pinnedLore, np.pinnedLore));
+        if (alreadySame) continue;
+        const conflictsPrior = sameSlotPrev.some(ep => !sameLorePinEntry(ep.pinnedLore, np.pinnedLore));
+        mergedContPins.push(conflictsPrior ? { ...np, conflictWithPrior: true } : np);
+      }
+
+      // Preserve existing Turn-1 proposals (both applied and unapplied) along with their original
+      // hostBinding / pinnedLore / beforeFields / readLorePins so continuation NEVER discards Turn-1 pins!
+      const prevProposalQueues = new Map();
+      for (const existingItem of prevSnapshot.proposals || []) {
+        const sig = this._proposalDedupSignature(existingItem?.proposal);
+        if (!sig) continue;
+        if (!prevProposalQueues.has(sig)) prevProposalQueues.set(sig, []);
+        prevProposalQueues.get(sig).push(existingItem);
+      }
+
       const previewedProposals = [];
       for (const prop of parsed.proposals) {
+        const sig = this._proposalDedupSignature(prop);
+        const existingQueue = sig ? prevProposalQueues.get(sig) : null;
+        if (existingQueue && existingQueue.length > 0) {
+          previewedProposals.push({ existingItem: existingQueue.shift() });
+          continue;
+        }
         let preview;
         try {
           preview = await this.adapter.previewProposal(
             prop,
             pinnedCtx,
-            effectiveBinding ? { requestBinding: effectiveBinding } : {}
+            {
+              ...(effectiveBinding ? { requestBinding: effectiveBinding } : {}),
+              ...(mergedContPins.length > 0 ? { readLorePins: mergedContPins } : {}),
+            }
           );
         } catch (err) {
           preview = { ok: false, error: err?.message || String(err), target: pinnedCtx };
         }
-        previewedProposals.push({ proposal: prop, preview });
+        previewedProposals.push({ proposal: prop, preview, readLorePins: mergedContPins });
       }
 
       const prevMeta = prevSnapshot.loopMeta || { callsUsed: 1, maxCalls: this.getEffectiveMaxCalls() };
@@ -3672,6 +3849,7 @@ class RisuHelperApp {
         parsed,
         previewedProposals,
         pinnedCtx,
+        readLorePins: mergedContPins,
         canContinue: false,
         continuation: null,
         callsUsed: (Number(prevMeta.callsUsed) || 1) + 1,

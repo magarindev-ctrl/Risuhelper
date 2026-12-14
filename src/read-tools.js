@@ -14,6 +14,7 @@ import {
   summarizeLoreList,
   buildShownItemKey,
   buildLoreEntryUnlockKey,
+  buildContentBoundUnlockKey,
   buildPinnedLoreIdentity,
   hashTextExact,
 } from './host-adapter.js';
@@ -574,7 +575,12 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     const raw = field === 'depthPrompt' ? String(char.depth_prompt?.prompt ?? '') : String(char[field] ?? '');
     const win = buildReadWindowPayload(raw, args, 'char_field', maxChars, 'content');
     if (win.isFull) {
+      const charId = char?.chaId ?? char?.id ?? null;
       addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('char_field', { field, charIndex }), raw);
+      addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildContentBoundUnlockKey('char_field', { charId, charIndex, field }, raw), raw);
+      if (field === 'firstMessage') {
+        addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildContentBoundUnlockKey('greeting', { charId, charIndex, greetingIndex: -1 }, raw), raw);
+      }
       if (!crossCharacter) {
         addPendingUnlock(pendingUnlocks, 'fieldsShownFull', field, raw);
         addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('char_field', { field }), raw);
@@ -595,7 +601,10 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     const rawNote = String(chat.note ?? '');
     const win = buildReadWindowPayload(rawNote, args, 'authorNote', maxChars, 'content');
     if (win.isFull) {
+      const charId = char?.chaId ?? char?.id ?? null;
+      const chatId = chat?.id || null;
       addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('authorNote', { charIndex, chatIndex }), rawNote);
+      addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildContentBoundUnlockKey('authorNote', { charId, charIndex, chatId, chatIndex }, rawNote), rawNote);
       if (!crossCharacter && !crossChat) {
         addPendingUnlock(pendingUnlocks, 'fieldsShownFull', AUTHOR_NOTE_FIELD, rawNote);
         addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('authorNote', {}), rawNote);
@@ -628,7 +637,12 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     }
     const win = buildReadWindowPayload(raw, args, 'greeting', maxChars, 'content');
     if (win.isFull) {
+      const charId = char?.chaId ?? char?.id ?? null;
       addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('greeting', { greetingIndex: idx, charIndex }), raw);
+      addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildContentBoundUnlockKey('greeting', { charId, charIndex, greetingIndex: idx }, raw), raw);
+      if (idx === -1) {
+        addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildContentBoundUnlockKey('char_field', { charId, charIndex, field: 'firstMessage' }, raw), raw);
+      }
       if (!crossCharacter) {
         addPendingUnlock(pendingUnlocks, 'greetingsShownFull', idx, raw);
         addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('greeting', { greetingIndex: idx }), raw);
@@ -758,6 +772,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
       const win = buildReadWindowPayload(lua.code, args, 'lua', maxChars, 'code');
       if (win.isFull) {
         addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('lua', { scope: 'module', moduleIndex: modIdx }), lua.code);
+        addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildContentBoundUnlockKey('lua', { scope: 'module', moduleId: mod.id || null, moduleIndex: modIdx }, lua.code), lua.code);
       }
       return { ok: true, kind, scope, moduleIndex: modIdx, name: mod.name, isLua: lua.isLua, hasOtherTriggers: lua.hasOtherTriggers, ...win.fields };
     }
@@ -765,7 +780,9 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     const lua = extractLuaFromTriggers(char.triggerscript);
     const win = buildReadWindowPayload(lua.code, args, 'lua', maxChars, 'code');
     if (win.isFull) {
+      const charId = char?.chaId ?? char?.id ?? null;
       addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('lua', { scope: 'character', charIndex }), lua.code);
+      addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildContentBoundUnlockKey('lua', { scope: 'character', charId, charIndex }, lua.code), lua.code);
       if (!crossCharacter) {
         addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('lua', { scope: 'character' }), lua.code);
       }
@@ -783,6 +800,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     }
     let list = [];
     let unlockKeyOpts = { scope, regexIndex };
+    let boundOwnerOpts = { scope, regexIndex };
     let isCurrentOwner = true;
     if (scope === 'module') {
       const { modules, permissionDenied } = await adapter.readModules();
@@ -792,10 +810,12 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
       if (!mod) return { ok: false, error: `모듈 #${modIdx + 1}을(를) 찾을 수 없습니다.` };
       list = Array.isArray(mod.regex) ? mod.regex : [];
       unlockKeyOpts = { scope: 'module', moduleIndex: modIdx, regexIndex };
+      boundOwnerOpts = { scope: 'module', moduleId: mod.id || null, moduleIndex: modIdx, regexIndex };
     } else {
       const { char, charIndex, crossCharacter } = await resolveCharBound(adapter, charHint, toolContext, '조회');
       list = Array.isArray(char.customscript) ? char.customscript : [];
       unlockKeyOpts = { scope: 'character', charIndex, regexIndex };
+      boundOwnerOpts = { scope: 'character', charId: char?.chaId ?? char?.id ?? null, charIndex, regexIndex };
       isCurrentOwner = !crossCharacter;
     }
     const entry = list[regexIndex];
@@ -804,6 +824,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     const win = buildReadWindowPayload(rawOut, args, 'regex', maxChars, 'out');
     if (win.isFull) {
       addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('regex', unlockKeyOpts), rawOut);
+      addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildContentBoundUnlockKey('regex', boundOwnerOpts, rawOut), rawOut);
       if (isCurrentOwner && scope !== 'module') {
         addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('regex', { scope: 'character', regexIndex }), rawOut);
       }
@@ -832,6 +853,12 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     const win = buildReadWindowPayload(rawPrompt, args, 'persona', maxChars, 'personaPrompt');
     if (win.isFull) {
       addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('persona', { personaIndex: idx }), rawPrompt);
+      addPendingUnlock(
+        pendingUnlocks,
+        'itemsShownFull',
+        buildContentBoundUnlockKey('persona', { personaId: p.id || null, name: p.name, note: p.note, largePortrait: p.largePortrait }, rawPrompt),
+        rawPrompt
+      );
     }
     return {
       ok: true,

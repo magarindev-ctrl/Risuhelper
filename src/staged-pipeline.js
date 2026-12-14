@@ -13,7 +13,13 @@ import {
   DEFAULT_MAX_REQUEST_CHARS,
 } from './version.js';
 import { splitTextIntoChunks } from './text-edits.js';
-import { hashTextExact, buildPinnedLoreIdentity, buildLoreEntryUnlockKey } from './host-adapter.js';
+import {
+  hashTextExact,
+  buildPinnedLoreIdentity,
+  buildLoreEntryUnlockKey,
+  buildContentBoundUnlockKey,
+  matchesPersonaEditIdentity,
+} from './host-adapter.js';
 import {
   executeReadToolBatch,
   inferReadToolBindingScope,
@@ -371,6 +377,41 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
     if (kindType === 'lorebook' && snap.entry) {
       const entryKey = buildLoreEntryUnlockKey(resolvedMeta.scope || 'character', snap.hostBinding, snap.entry, beforeText);
       if (!itemKeys.includes(entryKey)) itemKeys.push(entryKey);
+    } else if (kindType === 'char_field') {
+      const bk = buildContentBoundUnlockKey('char_field', { charId: snap.hostBinding?.charId, charIndex, field: resolvedMeta.field }, beforeText);
+      if (bk && !itemKeys.includes(bk)) itemKeys.push(bk);
+      if (resolvedMeta.field === 'firstMessage') {
+        const gk = buildContentBoundUnlockKey('greeting', { charId: snap.hostBinding?.charId, charIndex, greetingIndex: -1 }, beforeText);
+        if (gk && !itemKeys.includes(gk)) itemKeys.push(gk);
+      }
+    } else if (kindType === 'authorNote') {
+      const bk = buildContentBoundUnlockKey('authorNote', { charId: snap.hostBinding?.charId, charIndex, chatId: snap.hostBinding?.chatId, chatIndex }, beforeText);
+      if (bk && !itemKeys.includes(bk)) itemKeys.push(bk);
+    } else if (kindType === 'greeting') {
+      const bk = buildContentBoundUnlockKey('greeting', { charId: snap.hostBinding?.charId, charIndex, greetingIndex: resolvedMeta.greetingIndex }, beforeText);
+      if (bk && !itemKeys.includes(bk)) itemKeys.push(bk);
+      if (resolvedMeta.greetingIndex === -1) {
+        const fk = buildContentBoundUnlockKey('char_field', { charId: snap.hostBinding?.charId, charIndex, field: 'firstMessage' }, beforeText);
+        if (fk && !itemKeys.includes(fk)) itemKeys.push(fk);
+      }
+    } else if (kindType === 'lua') {
+      const luaScope = snap.target?.targetKind === 'module_lua' ? 'module' : 'character';
+      const bk = buildContentBoundUnlockKey('lua', {
+        scope: luaScope,
+        charId: snap.hostBinding?.charId,
+        charIndex,
+        moduleId: snap.hostBinding?.moduleId,
+        moduleIndex: snap.target?.moduleIndex ?? resolvedMeta.moduleIndex,
+      }, beforeText);
+      if (bk && !itemKeys.includes(bk)) itemKeys.push(bk);
+    } else if (kindType === 'persona' && snap.entry) {
+      const bk = buildContentBoundUnlockKey('persona', {
+        personaId: snap.entry.id || null,
+        name: snap.entry.name,
+        note: snap.entry.note,
+        largePortrait: snap.entry.largePortrait,
+      }, beforeText);
+      if (bk && !itemKeys.includes(bk)) itemKeys.push(bk);
     }
 
     const buildProposal = (nextText, { partialEdits = null, titleSuffix = '', personaIndexOverride = undefined } = {}) => {
@@ -474,6 +515,7 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
       snapTarget: snap.target,
       sourceHostBinding: snap.hostBinding || null,
       personaId: kindType === 'persona' && snap.entry?.id ? String(snap.entry.id) : null,
+      pinnedPersona: kindType === 'persona' ? (snap.hostBinding?.pinnedPersona || null) : null,
       personaIndex: kindType === 'persona' ? (snap.target?.personaIndex ?? resolvedMeta.personaIndex ?? null) : null,
       itemKeys,
       lorePin,
@@ -1113,12 +1155,27 @@ async function runStagedPipeline({
             }
           }
         } else {
-          const pIdx = targetInfo.personaIndex;
-          const liveP = Number.isInteger(pIdx) ? personas[pIdx] : null;
-          if (!liveP || liveP.id || hashTextExact(liveP.personaPrompt ?? '') !== targetInfo.sourceHash) {
+          const pp = targetInfo.pinnedPersona;
+          if (!pp || pp.exactUniqueAtCapture === false) {
             verifiedChunkSourceOk = false;
-            abortedError = '분할 개편 진행 중 페르소나 목록이나 원문이 변경되어 덮어쓰기를 중단했습니다. 변경된 원문을 다시 확인한 뒤 요청해 주세요.';
+            abortedError = '요청 시점부터 동일한 ID 없는 페르소나가 여러 개 존재하거나 식별할 수 없어 적용 제안을 중단했습니다.';
             partial = true;
+          } else {
+            const fpHits = [];
+            for (let pi = 0; pi < personas.length; pi++) {
+              if (matchesPersonaEditIdentity(personas[pi], pp.fingerprint)) fpHits.push(pi);
+            }
+            if (fpHits.length !== 1) {
+              verifiedChunkSourceOk = false;
+              abortedError = '분할 개편 진행 중 페르소나 목록이나 원문이 변경되어 덮어쓰기를 중단했습니다. 변경된 원문을 다시 확인한 뒤 요청해 주세요.';
+              partial = true;
+            } else {
+              verifiedPersonaIndex = fpHits[0];
+              const liveKey = adapter._candidateItemKeys('persona', { personaIndex: fpHits[0] });
+              for (const k of liveKey) {
+                if (!targetInfo.itemKeys.includes(k)) targetInfo.itemKeys.push(k);
+              }
+            }
           }
         }
       } else if (targetInfo.snapTarget) {
@@ -1159,6 +1216,7 @@ async function runStagedPipeline({
               sourceHash: targetInfo.sourceHash,
               sourceHostBinding: targetInfo.sourceHostBinding || null,
               personaId: targetInfo.personaId || null,
+              pinnedPersona: targetInfo.pinnedPersona || null,
             },
           }
         : {}),
