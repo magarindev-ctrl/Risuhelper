@@ -1007,12 +1007,15 @@ class RisuHelperApp {
     const liveIds = new Set(this.adapter.undoStack.map(r => r.id));
     for (const msg of this.messages) {
       for (const item of msg.proposals || []) {
-        if (item.applied && item.undoId && !liveIds.has(item.undoId)) {
+        if ((item.applied || item.partialApplied) && item.undoId && !liveIds.has(item.undoId)) {
           item.undoId = null;
           if (conflict) {
-            item.statusMessage = '적용됨 (이후 직접 수정되어 되돌리지 않음)';
+            item.statusMessage = item.partialApplied
+              ? '부분 적용됨 (이후 직접 수정되어 되돌리지 않음)'
+              : '적용됨 (이후 직접 수정되어 되돌리지 않음)';
           } else {
             item.applied = false;
+            item.partialApplied = false;
             item.statusMessage = '되돌림 완료';
           }
         }
@@ -1032,7 +1035,7 @@ class RisuHelperApp {
 
   applicableProposals(msg) {
     return (msg.proposals || []).filter(item =>
-      item.preview?.ok && !item.applied && !item.sent && (!item.preview.requiresConfirm || item.destructiveConfirmed)
+      item.preview?.ok && !item.applied && !item.partialApplied && !item.sent && (!item.preview.requiresConfirm || item.destructiveConfirmed)
     );
   }
 
@@ -2701,9 +2704,11 @@ class RisuHelperApp {
             extra.openModule = om;
             const resolvedOpenModId = snap.hostBinding?.moduleId ?? snap.module?.id ?? null;
             const openModIdx = Number.isInteger(snap.target?.moduleIndex) ? snap.target.moduleIndex : null;
-            if (resolvedOpenModId || snap.hostBinding?.pinnedModuleLua) {
+            const openOwnerPin = snap.hostBinding?.pinnedModuleOwner || snap.hostBinding?.pinnedModuleLua || null;
+            if (resolvedOpenModId || openOwnerPin) {
               extra.openModuleBinding = {
                 ...(resolvedOpenModId ? { openModuleId: resolvedOpenModId } : {}),
+                ...(openOwnerPin ? { openPinnedModuleOwner: JSON.parse(JSON.stringify(openOwnerPin)) } : {}),
                 ...(snap.hostBinding?.pinnedModuleLua ? { openPinnedModuleLua: JSON.parse(JSON.stringify(snap.hostBinding.pinnedModuleLua)) } : {}),
                 openModuleIndex: openModIdx,
               };
@@ -2962,10 +2967,11 @@ class RisuHelperApp {
       ...(Array.isArray(atResolved.readItemPins) ? atResolved.readItemPins : []),
     ];
     assembled.initialSkillIds = initialSkillIds;
-    if (extraContext.openModuleBinding?.openModuleId || extraContext.openModuleBinding?.openPinnedModuleLua) {
+    if (extraContext.openModuleBinding?.openModuleId || extraContext.openModuleBinding?.openPinnedModuleOwner || extraContext.openModuleBinding?.openPinnedModuleLua) {
       assembled.openModuleBinding = extraContext.openModuleBinding;
-      if (reqBinding && !reqBinding.openModuleId && !reqBinding.openPinnedModuleLua) {
+      if (reqBinding && !reqBinding.openModuleId && !reqBinding.openPinnedModuleOwner && !reqBinding.openPinnedModuleLua) {
         if (extraContext.openModuleBinding.openModuleId) reqBinding.openModuleId = extraContext.openModuleBinding.openModuleId;
+        if (extraContext.openModuleBinding.openPinnedModuleOwner) reqBinding.openPinnedModuleOwner = extraContext.openModuleBinding.openPinnedModuleOwner;
         if (extraContext.openModuleBinding.openPinnedModuleLua) reqBinding.openPinnedModuleLua = extraContext.openModuleBinding.openPinnedModuleLua;
         reqBinding.openModuleIndex = extraContext.openModuleBinding.openModuleIndex;
       }
@@ -3365,16 +3371,18 @@ class RisuHelperApp {
       pinnedCtx.contentTruncated = Boolean(assembled.contentTruncated);
       pinnedCtx.strictEntryBoundLore = true;
       pinnedCtx._activeUnlock = assembled._activeUnlock || { fields: [], greetings: [], items: [] };
-      if (assembled.openModuleBinding?.openModuleId || assembled.openModuleBinding?.openPinnedModuleLua) {
+      if (assembled.openModuleBinding?.openModuleId || assembled.openModuleBinding?.openPinnedModuleOwner || assembled.openModuleBinding?.openPinnedModuleLua) {
         if (!requestBinding) requestBinding = {};
-        if (!requestBinding.openModuleId && !requestBinding.openPinnedModuleLua) {
+        if (!requestBinding.openModuleId && !requestBinding.openPinnedModuleOwner && !requestBinding.openPinnedModuleLua) {
           if (assembled.openModuleBinding.openModuleId) requestBinding.openModuleId = assembled.openModuleBinding.openModuleId;
+          if (assembled.openModuleBinding.openPinnedModuleOwner) requestBinding.openPinnedModuleOwner = assembled.openModuleBinding.openPinnedModuleOwner;
           if (assembled.openModuleBinding.openPinnedModuleLua) requestBinding.openPinnedModuleLua = assembled.openModuleBinding.openPinnedModuleLua;
           requestBinding.openModuleIndex = assembled.openModuleBinding.openModuleIndex;
         }
         if (!assistantMsg._requestBinding) assistantMsg._requestBinding = {};
-        if (!assistantMsg._requestBinding.openModuleId && !assistantMsg._requestBinding.openPinnedModuleLua) {
+        if (!assistantMsg._requestBinding.openModuleId && !assistantMsg._requestBinding.openPinnedModuleOwner && !assistantMsg._requestBinding.openPinnedModuleLua) {
           if (requestBinding.openModuleId) assistantMsg._requestBinding.openModuleId = requestBinding.openModuleId;
+          if (requestBinding.openPinnedModuleOwner) assistantMsg._requestBinding.openPinnedModuleOwner = requestBinding.openPinnedModuleOwner;
           if (requestBinding.openPinnedModuleLua) assistantMsg._requestBinding.openPinnedModuleLua = requestBinding.openPinnedModuleLua;
           assistantMsg._requestBinding.openModuleIndex = requestBinding.openModuleIndex;
         }
@@ -4507,6 +4515,30 @@ class RisuHelperApp {
     }
   }
 
+  _advanceBatchModuleBindings(appliedItem, transition) {
+    if (!transition || !transition.beforePin || !transition.afterPin) return;
+    const ownerMsg = this.messages.find(m => Array.isArray(m.proposals) && m.proposals.includes(appliedItem));
+    if (!ownerMsg) return;
+    const beforeStr = JSON.stringify(transition.beforePin);
+    const updateBinding = (b) => {
+      if (!b || b.moduleId) return false;
+      const curPin = b.pinnedModuleOwner || b.pinnedModuleLua;
+      if (!curPin || curPin.exactUniqueAtCapture === false) return false;
+      if (Number.isInteger(b.moduleIndex) && b.moduleIndex !== transition.moduleIndex) return false;
+      if (JSON.stringify(curPin) !== beforeStr) return false;
+      if (b.pinnedModuleOwner) b.pinnedModuleOwner = JSON.parse(JSON.stringify(transition.afterPin));
+      if (b.pinnedModuleLua) b.pinnedModuleLua = JSON.parse(JSON.stringify(transition.afterPin));
+      return true;
+    };
+    for (const sibling of ownerMsg.proposals) {
+      if (sibling === appliedItem || sibling.applied) continue;
+      if (sibling.hostBinding) updateBinding(sibling.hostBinding);
+      if (sibling.preview?.hostBinding && sibling.preview.hostBinding !== sibling.hostBinding) {
+        updateBinding(sibling.preview.hostBinding);
+      }
+    }
+  }
+
   async applyProposalItem(item, { skipDeleteConfirm = false, advanceGroupBindings = false } = {}) {
     if (requiresConfirmation(item.proposal) && !skipDeleteConfirm) {
       const confirmed = await this.askConfirm({
@@ -4532,10 +4564,14 @@ class RisuHelperApp {
         destructiveConfirmed: Boolean(item.destructiveConfirmed),
       });
       item.applied = true;
+      item.partialApplied = false;
       item.undoId = res.undoId;
       item.statusMessage = res.summary;
       if (advanceGroupBindings && res?._chatBindingTransition) {
         this._advanceBatchChatBindings(item, res._chatBindingTransition);
+      }
+      if (advanceGroupBindings && res?._moduleBindingTransition) {
+        this._advanceBatchModuleBindings(item, res._moduleBindingTransition);
       }
       if (item.proposal?.action === 'create_lorebook' || item.proposal?.action === 'organize_lorebook') {
         await this._repreviewSiblingProposals(item);
@@ -4571,6 +4607,19 @@ class RisuHelperApp {
       }
       this.syncActiveConversationToStore({ touchTimestamp: false });
     } catch (err) {
+      if (err?.partialApplied) {
+        item.partialApplied = true;
+        const liveUndoId =
+          err.undoId &&
+          (typeof this.adapter?.hasUndoRecord === 'function'
+            ? this.adapter.hasUndoRecord(err.undoId)
+            : Boolean(Array.isArray(this.adapter?.undoStack) && this.adapter.undoStack.some(r => r && r.id === err.undoId)))
+            ? err.undoId
+            : null;
+        item.undoId = liveUndoId;
+        this.syncAppliedCards();
+        this.syncActiveConversationToStore({ touchTimestamp: false });
+      }
       item.statusMessage = `적용 실패: ${err.message}`;
       this.showToast(`적용 실패: ${err.message}`);
     }
@@ -4589,6 +4638,7 @@ class RisuHelperApp {
     try {
       const res = await this.adapter.undo(item.undoId);
       item.applied = false;
+      item.partialApplied = false;
       item.undoId = null;
       item.statusMessage = `되돌림 완료 (${res.label})`;
       this.syncAppliedCards();
@@ -5202,6 +5252,19 @@ class RisuHelperApp {
             title: '대필 내용을 현재 채팅에 유저 메시지로 전송하고 캐릭터의 다음 응답을 생성합니다',
             onclick: () => this.sendDraftProposalItem(item),
           }, '🚀 바로 전송')
+        );
+      }
+      if (item.partialApplied && item.undoId) {
+        rightControls.push(
+          h(doc, 'button', {
+            class: 'rh-btn ok',
+            title: '부분 적용된 선행 변경의 되돌리기 기록을 확정하고 제거합니다',
+            onclick: () => this.commitUndoHistory({ undoId: item.undoId, label: item.proposal?.title || item.preview?.label }),
+          }, '✓ 확정'),
+          h(doc, 'button', {
+            class: 'rh-btn danger',
+            onclick: () => this.undoProposalItem(item),
+          }, '부분 변경 되돌리기')
         );
       }
     }

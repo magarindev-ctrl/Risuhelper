@@ -848,6 +848,7 @@ async function planUpdateMemory(adapter, proposal, binding = null) {
       before = `(기존 요약 ${summaries.length}개)`;
       after = `${JSON.stringify(entry, null, 2)}\n\n${notice}`;
       summaries.push(entry);
+      targetSummaryIndex = summaries.length - 1;
       label = `${crossPrefix}HypaV3 요약 추가 (#${summaries.length})`;
     } else {
       const idx = proposal.summaryIndex;
@@ -1176,12 +1177,23 @@ async function planOrganizeChatFolders(adapter, proposal, binding = null) {
         if (idHits !== 1) {
           throw adapter.targetChangedError(`동일한 ID를 가진 채팅이 중복되어 폴더 이동을 중단했습니다.`);
         }
+        if (rawChat._placeholder) {
+          if (preHydrated && existingPin.expectedFolderId !== undefined && (preHydrated.folderId ?? null) !== existingPin.expectedFolderId) {
+            throw adapter.targetChangedError(`미리보기 이후 채팅 #${idx + 1}의 원래 소속 폴더가 변경되어 중단했습니다.`);
+          }
+          if (!preHydrated && Object.hasOwn(rawChat, 'folderId') && existingPin.expectedFolderId !== undefined && (rawChat.folderId ?? null) !== existingPin.expectedFolderId) {
+            throw adapter.targetChangedError(`미리보기 이후 채팅 #${idx + 1}의 원래 소속 폴더가 변경되어 중단했습니다.`);
+          }
+        }
       } else if (rawChat._placeholder) {
         const hydrated = preHydrated || await adapter._readChatAt(charIndex, idx, char, { strict: true });
         if (!hydrated) {
           throw adapter.targetChangedError(`미리보기 이후 채팅 #${idx + 1}을(를) 확인할 수 없어 폴더 이동을 중단했습니다.`);
         }
         adapter._verifyPinnedChatIdentity(hydrated, idx, char, existingPin, '적용', { allowAppendedMessages: true });
+        if (existingPin.expectedFolderId !== undefined && (hydrated.folderId ?? null) !== existingPin.expectedFolderId) {
+          throw adapter.targetChangedError(`미리보기 이후 채팅 #${idx + 1}의 원래 소속 폴더가 변경되어 중단했습니다.`);
+        }
       } else {
         adapter._verifyPinnedChatIdentity(rawChat, idx, char, existingPin, '적용', { allowAppendedMessages: true });
       }
@@ -1191,7 +1203,22 @@ async function planOrganizeChatFolders(adapter, proposal, binding = null) {
     let pin;
     if (rawChat?._placeholder) {
       if (rawChat.id) {
-        pin = { chatIndex: idx, chatId: rawChat.id, isPlaceholder: true };
+        let expectedFolderId;
+        if (preHydrated) {
+          expectedFolderId = preHydrated.folderId ?? null;
+        } else if (Object.hasOwn(rawChat, 'folderId')) {
+          expectedFolderId = rawChat.folderId ?? null;
+        } else {
+          const hydrated = await adapter._readChatAt(charIndex, idx, char, { strict: true });
+          if (!hydrated) {
+            throw adapter.targetChangedError(`지연 로드된 채팅 #${idx + 1}의 내용을 확인할 수 없어 중단했습니다.`);
+          }
+          if (hydrated.id !== rawChat.id) {
+            throw adapter.targetChangedError(`지연 로드된 채팅 #${idx + 1}의 ID가 일치하지 않아 중단했습니다.`);
+          }
+          expectedFolderId = hydrated.folderId ?? null;
+        }
+        pin = { chatIndex: idx, chatId: rawChat.id, expectedFolderId, isPlaceholder: true };
       } else {
         const hydrated = preHydrated || await adapter._readChatAt(charIndex, idx, char, { strict: true });
         if (!hydrated) {
@@ -1200,6 +1227,7 @@ async function planOrganizeChatFolders(adapter, proposal, binding = null) {
         pin = {
           chatIndex: idx,
           ...adapter.getChatBindingIdentity(hydrated, idx, char),
+          expectedFolderId: hydrated.folderId ?? null,
           isPlaceholder: true,
         };
       }
@@ -1207,6 +1235,7 @@ async function planOrganizeChatFolders(adapter, proposal, binding = null) {
       pin = {
         chatIndex: idx,
         ...adapter.getChatBindingIdentity(rawChat, idx, char),
+        expectedFolderId: rawChat?.folderId ?? null,
         isPlaceholder: false,
       };
     }
@@ -1216,7 +1245,12 @@ async function planOrganizeChatFolders(adapter, proposal, binding = null) {
   const setChatFolder = async (idx, targetFolderId) => {
     const pin = await captureOrVerifyMovedChat(idx);
     if (nextChar.chats[idx]?._placeholder) {
-      placeholderUpdates.push({ chatIndex: idx, folderId: targetFolderId, pin });
+      placeholderUpdates.push({
+        chatIndex: idx,
+        folderId: targetFolderId,
+        ...(pin && Object.hasOwn(pin, 'expectedFolderId') ? { expectedFolderId: pin.expectedFolderId } : {}),
+        pin,
+      });
     } else {
       nextChar.chats[idx].folderId = targetFolderId;
     }
@@ -1269,7 +1303,7 @@ async function planOrganizeChatFolders(adapter, proposal, binding = null) {
         }
         if (hydrated.folderId === folder.id) {
           const pin = await captureOrVerifyMovedChat(idx, hydrated);
-          placeholderUpdates.push({ chatIndex: idx, folderId: null, pin });
+          placeholderUpdates.push({ chatIndex: idx, folderId: null, expectedFolderId: folder.id, pin });
         }
       } else if (c.folderId === folder.id) {
         await captureOrVerifyMovedChat(idx);
@@ -2653,8 +2687,17 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
                 return nextLive;
               }
             : null,
-          buildPostMemoryPin: memPin && plan.op !== 'remove'
-            ? (savedChat) => adapter.buildMemoryPin(savedChat, plan.memoryType, plan.summaryIndex)
+          buildPostMemoryPin: plan.op !== 'remove' && (memPin || (plan.memoryType === 'hypaV3' && plan.op === 'add'))
+            ? (savedChat) => {
+                if (plan.memoryType === 'hypaV3' && plan.op === 'add') {
+                  const list = Array.isArray(savedChat?.hypaV3Data?.summaries) ? savedChat.hypaV3Data.summaries : [];
+                  const addedIdx = Number.isInteger(plan.summaryIndex) && plan.summaryIndex >= 0 && plan.summaryIndex < list.length
+                    ? plan.summaryIndex
+                    : list.length - 1;
+                  return addedIdx >= 0 ? adapter.buildMemoryPin(savedChat, 'hypaV3', addedIdx) : null;
+                }
+                return adapter.buildMemoryPin(savedChat, plan.memoryType, plan.summaryIndex);
+              }
             : null,
         }
       );
@@ -2733,6 +2776,7 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
         {
           crossCharacter: plan.crossCharacter,
           verifyLive: (movedPins.length > 0 || pinnedFolderId) ? verifyFolderAndPins : null,
+          verifyEvenIfEmpty: Boolean(movedPins.length > 0 || pinnedFolderId),
           rebaseLive: plan.op === 'delete_folder' && pinnedFolderId
             ? (liveChar) => {
                 verifyFolderAndPins(liveChar);
@@ -2756,12 +2800,57 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
             : null,
         }
       );
+      const verifyDestFolderUnique = (ownerObj, destFolderId) => {
+        if (!destFolderId) return;
+        const liveFolders = Array.isArray(ownerObj?.chatFolders) ? ownerObj.chatFolders : [];
+        const folderHits = liveFolders.filter(f => f && f.id === destFolderId).length;
+        if (folderHits !== 1) {
+          throw adapter.targetChangedError(
+            folderHits > 1
+              ? '저장 직전 동일한 ID를 가진 목적 채팅 폴더가 중복되어 중단했습니다.'
+              : '저장 직전 목적 채팅 폴더가 삭제되었거나 변경되어 중단했습니다. 다시 시도해 주세요.'
+          );
+        }
+      };
+      const expectedCharIdentity = {
+        charIndex: plan.charIndex,
+        ...adapter.getCharIdentity(plan.char),
+      };
+      const readLatestOwnerForPlaceholder = async () => {
+        if (plan.crossCharacter) {
+          const live = await adapter._getCharacterAt(plan.charIndex);
+          if (!live) throw adapter.targetChangedError('저장 직전 대상 캐릭터를 확인할 수 없어 중단했습니다.');
+          const liveId = live.chaId ?? live.id ?? null;
+          if (expectedCharIdentity.charId && liveId !== expectedCharIdentity.charId) {
+            throw adapter.targetChangedError('저장 직전 대상 캐릭터가 변경되어 중단했습니다.');
+          }
+          if (!expectedCharIdentity.charId && expectedCharIdentity.charName !== undefined && live.name !== expectedCharIdentity.charName) {
+            throw adapter.targetChangedError('저장 직전 대상 캐릭터가 변경되어 중단했습니다.');
+          }
+          return live;
+        }
+        const liveAct = await adapter.readActiveCharacter();
+        if (
+          !liveAct?.char ||
+          (Number.isInteger(liveAct.charIndex) && liveAct.charIndex !== plan.charIndex) ||
+          (expectedCharIdentity.charId && (liveAct.char.chaId ?? liveAct.char.id ?? null) !== expectedCharIdentity.charId) ||
+          (!expectedCharIdentity.charId && expectedCharIdentity.charName !== undefined && liveAct.char.name !== expectedCharIdentity.charName)
+        ) {
+          throw adapter.targetChangedError('저장 직전 활성 캐릭터가 변경되어 중단했습니다.');
+        }
+        return liveAct.char;
+      };
       try {
         for (const upd of plan.placeholderUpdates || []) {
-          const realChat = await adapter._readChatAt(plan.charIndex, upd.chatIndex, plan.char, { strict: true });
+          const latestOwner = await readLatestOwnerForPlaceholder();
+          verifyDestFolderUnique(latestOwner, upd.folderId);
+          const realChat = await adapter._readChatAt(plan.charIndex, upd.chatIndex, latestOwner, { strict: true });
           if (!realChat) throw adapter.targetChangedError(`이동할 채팅 #${upd.chatIndex + 1}을(를) 확인할 수 없어 중단했습니다.`);
           if (upd.pin) {
-            adapter._verifyPinnedChatIdentity(realChat, upd.chatIndex, plan.char, upd.pin, '적용', { allowAppendedMessages: true });
+            adapter._verifyPinnedChatIdentity(realChat, upd.chatIndex, latestOwner, upd.pin, '적용', { allowAppendedMessages: true });
+          }
+          if (upd.expectedFolderId !== undefined && (realChat.folderId ?? null) !== upd.expectedFolderId) {
+            throw adapter.targetChangedError(`저장 직전 채팅 #${upd.chatIndex + 1}의 원래 소속 폴더가 변경되어 중단했습니다. 다시 시도해 주세요.`);
           }
           const nextChat = clone(realChat);
           nextChat.folderId = upd.folderId;
@@ -2772,10 +2861,16 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
             nextChat,
             plan.label,
             {
-              char: plan.char,
+              char: latestOwner,
               crossCharacter: plan.crossCharacter,
               crossChat: true,
               expectedChatBinding: upd.pin || null,
+              verifyLive: (liveChat, liveOwner) => {
+                verifyDestFolderUnique(liveOwner || latestOwner, upd.folderId);
+                if (upd.expectedFolderId !== undefined && (liveChat?.folderId ?? null) !== upd.expectedFolderId) {
+                  throw adapter.targetChangedError(`저장 직전 채팅 #${upd.chatIndex + 1}의 원래 소속 폴더가 변경되어 중단했습니다. 다시 시도해 주세요.`);
+                }
+              },
               appendTo: undoId,
             }
           );
@@ -2783,23 +2878,35 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
         }
       } catch (err) {
         if (undoId) {
+          const checkLiveUndoId = () =>
+            (typeof adapter.hasUndoRecord === 'function'
+              ? adapter.hasUndoRecord(undoId)
+              : Boolean(Array.isArray(adapter.undoStack) && adapter.undoStack.some(r => r && r.id === undoId)))
+              ? undoId
+              : null;
           try {
             const rb = await adapter.undo(undoId);
             if (rb?.ok && (!rb.conflicts || rb.conflicts.length === 0)) {
               throw err;
             }
+            const remainingUndoId = checkLiveUndoId();
             const partialErr = new Error(
-              `${err?.message || '채팅 폴더 저장 실패'} (선행 변경이 먼저 적용되었으나 자동 롤백에 충돌이 발생했습니다. Undo ID: ${undoId})`
+              remainingUndoId
+                ? `${err?.message || '채팅 폴더 저장 실패'} (선행 변경이 먼저 적용되었으나 자동 롤백에 충돌이 발생했습니다. Undo ID: ${remainingUndoId})`
+                : `${err?.message || '채팅 폴더 저장 실패'} (선행 변경이 먼저 적용되었으나 자동 롤백 충돌로 Undo 기록이 제거되었습니다. 현재 폴더 상태를 직접 확인해 주세요.)`
             );
-            partialErr.undoId = undoId;
+            partialErr.undoId = remainingUndoId;
             partialErr.partialApplied = true;
             throw partialErr;
           } catch (rbErr) {
             if (rbErr === err || rbErr?.partialApplied) throw rbErr;
+            const remainingUndoId = checkLiveUndoId();
             const partialErr = new Error(
-              `${err?.message || '채팅 폴더 저장 실패'} (선행 변경 자동 롤백 실패: ${rbErr?.message || rbErr}. Undo ID: ${undoId})`
+              remainingUndoId
+                ? `${err?.message || '채팅 폴더 저장 실패'} (선행 변경 자동 롤백 실패: ${rbErr?.message || rbErr}. Undo ID: ${remainingUndoId})`
+                : `${err?.message || '채팅 폴더 저장 실패'} (선행 변경 자동 롤백 실패로 Undo 기록이 제거되었습니다: ${rbErr?.message || rbErr})`
             );
-            partialErr.undoId = undoId;
+            partialErr.undoId = remainingUndoId;
             partialErr.partialApplied = true;
             throw partialErr;
           }

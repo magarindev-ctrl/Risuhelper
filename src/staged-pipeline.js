@@ -252,7 +252,9 @@ function inferPlanBindingScope(plan, pinnedCtx = {}) {
     }
     const pk = String(pinnedCtx?.targetKind || '');
     if (pk === 'config' || pk === 'persona' || pk === 'general' || !pk) return 'none';
-    if (pk.startsWith('module_')) return binding.moduleId ? 'module' : 'none';
+    if (pk.startsWith('module_')) {
+      return (binding.moduleId || binding.pinnedModuleOwner || binding.pinnedModuleLua) ? 'module' : 'none';
+    }
     if (pk === 'chat_note' || pk === 'chat_input' || pk === 'chat_message' || pk === 'chat_lorebook') {
       const diffPinnedChat = binding.crossChat ||
         (Number.isInteger(pinnedCtx?.targetChatIndex) && pinnedCtx.targetChatIndex >= 0 && pinnedCtx.targetChatIndex !== binding.chatIndex);
@@ -264,7 +266,21 @@ function inferPlanBindingScope(plan, pinnedCtx = {}) {
   }
   if (kind === 'persona') return 'none';
   if ((kind === 'lorebook' || kind === 'lua') && t.scope === 'module') {
-    return binding.moduleId ? 'module' : 'none';
+    const hasModPin = Boolean(
+      binding.moduleId ||
+      binding.pinnedModuleOwner ||
+      binding.pinnedModuleLua ||
+      binding.openModuleId ||
+      binding.openPinnedModuleOwner ||
+      binding.openPinnedModuleLua
+    );
+    if (!hasModPin) return 'none';
+    const expModIdx = Number.isInteger(t.moduleIndex) && t.moduleIndex >= 0 ? t.moduleIndex : undefined;
+    const matchesBoundSlot =
+      expModIdx === undefined ||
+      (Number.isInteger(binding.moduleIndex) && expModIdx === binding.moduleIndex) ||
+      (Number.isInteger(binding.openModuleIndex) && expModIdx === binding.openModuleIndex);
+    return matchesBoundSlot ? 'module' : 'none';
   }
   if (kind === 'authorNote' || kind === 'chat_note' || (kind === 'lorebook' && t.scope === 'chat')) {
     if (targetsDifferentChar) return 'none';
@@ -738,6 +754,7 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
           chatId: snap.hostBinding.chatId ?? null,
           moduleIndex: snap.hostBinding.moduleIndex,
           moduleId: snap.hostBinding.moduleId ?? null,
+          ...(snap.hostBinding.pinnedModuleOwner ? { pinnedModuleOwner: snap.hostBinding.pinnedModuleOwner } : {}),
           pinnedLore: snap.hostBinding.pinnedLore,
           contentHash: sourceHash,
           isFull: true,

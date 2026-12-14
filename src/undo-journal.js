@@ -81,47 +81,50 @@ function uniqueIdKey(...lists) {
   return null;
 }
 
-function elementUniqueIdSegment(beforeEl, afterEl, before, after) {
+function buildIdFreqMaps(list) {
+  const maps = {};
+  for (const key of ID_KEYS) maps[key] = new Map();
+  for (const el of list) {
+    if (!isPlainObject(el)) continue;
+    for (const key of ID_KEYS) {
+      const val = el[key];
+      if (typeof val === 'string' && val) {
+        const m = maps[key];
+        m.set(val, (m.get(val) || 0) + 1);
+      }
+    }
+  }
+  return maps;
+}
+
+function elementUniqueIdSegment(beforeEl, afterEl, beforeIdMaps, afterIdMaps) {
   if (!isPlainObject(beforeEl) || !isPlainObject(afterEl)) return null;
   for (const key of ID_KEYS) {
     const bv = beforeEl[key];
     const av = afterEl[key];
     if (typeof bv !== 'string' || !bv || bv !== av) continue;
-    let bCount = 0;
-    for (const el of before) {
-      if (isPlainObject(el) && el[key] === bv) {
-        bCount++;
-        if (bCount > 1) break;
-      }
+    if (beforeIdMaps[key].get(bv) === 1 && afterIdMaps[key].get(av) === 1) {
+      return { k: key, v: bv };
     }
-    if (bCount !== 1) continue;
-    let aCount = 0;
-    for (const el of after) {
-      if (isPlainObject(el) && el[key] === av) {
-        aCount++;
-        if (aCount > 1) break;
-      }
-    }
-    if (aCount === 1) return { k: key, v: bv };
   }
   return null;
 }
 
-function elementUniqueIdKeyInList(el, list) {
+function elementUniqueIdKeyInList(el, idMaps) {
   if (!isPlainObject(el)) return null;
   for (const key of ID_KEYS) {
     const val = el[key];
     if (typeof val !== 'string' || !val) continue;
-    let count = 0;
-    for (const item of list) {
-      if (isPlainObject(item) && item[key] === val) {
-        count++;
-        if (count > 1) break;
-      }
-    }
-    if (count === 1) return key;
+    if (idMaps[key].get(val) === 1) return key;
   }
   return null;
+}
+
+function fastInsertBucketKey(el) {
+  if (el === null || el === undefined) return `p:${String(el)}`;
+  if (typeof el !== 'object') return `${typeof el}:${String(el)}`;
+  if (Array.isArray(el)) return `a:${el.length}`;
+  return `o:${String(el.text ?? el.data ?? el.content ?? el.comment ?? el.name ?? el.key ?? '')}`;
 }
 
 function anchorOf(element) {
@@ -223,22 +226,72 @@ function diffValues(before, after, path = [], ops = [], opts = null) {
       }
     } else if (after.length >= before.length) {
       const anchorBefore = opts?.anchorFrom === 'before';
+      const beforeIdMaps = buildIdFreqMaps(before);
+      const afterIdMaps = buildIdFreqMaps(after);
       for (let i = 0; i < before.length; i++) {
-        const idSeg = elementUniqueIdSegment(before[i], after[i], before, after);
+        if (before[i] === after[i] || deepEqual(before[i], after[i])) continue;
+        const idSeg = elementUniqueIdSegment(before[i], after[i], beforeIdMaps, afterIdMaps);
         const seg = idSeg || indexSegment(i, anchorBefore ? before[i] : after[i]);
         diffValues(before[i], after[i], [...path, seg], ops, opts);
       }
-      for (let i = before.length; i < after.length; i++) {
-        ops.push({ op: 'insert', path: [...path], index: i, value: cloneJson(after[i]) });
+      if (after.length > before.length) {
+        const insertCount = after.length - before.length;
+        const useBucket = after.length * insertCount > 4096;
+        let afterBuckets = null;
+        for (let i = before.length; i < after.length; i++) {
+          const inserted = after[i];
+          const insertedIdKey = isPlainObject(inserted)
+            ? ID_KEYS.find(k => typeof inserted[k] === 'string' && inserted[k])
+            : null;
+          let exactUniqueAtInsert;
+          if (insertedIdKey) {
+            if (afterIdMaps[insertedIdKey].get(inserted[insertedIdKey]) > 1) {
+              exactUniqueAtInsert = false;
+            }
+          } else {
+            let candidates = after;
+            if (useBucket) {
+              if (!afterBuckets) {
+                afterBuckets = new Map();
+                for (const el of after) {
+                  const bk = fastInsertBucketKey(el);
+                  let arr = afterBuckets.get(bk);
+                  if (!arr) {
+                    arr = [];
+                    afterBuckets.set(bk, arr);
+                  }
+                  arr.push(el);
+                }
+              }
+              candidates = afterBuckets.get(fastInsertBucketKey(inserted)) || [];
+            }
+            let matches = 0;
+            for (const el of candidates) {
+              if (matchesWritten(el, inserted)) {
+                matches++;
+                if (matches > 1) break;
+              }
+            }
+            if (matches > 1) exactUniqueAtInsert = false;
+          }
+          ops.push({
+            op: 'insert',
+            path: [...path],
+            index: i,
+            value: cloneJson(inserted),
+            ...(exactUniqueAtInsert === false ? { exactUniqueAtInsert: false } : {}),
+          });
+        }
       }
       return ops;
     } else {
       const removedIndices = findRemovedIndices(before, after);
       if (removedIndices && removedIndices.length > 0) {
+        const beforeIdMaps = buildIdFreqMaps(before);
         // Emit in descending order so reverse-order revert restores original positions cleanly.
         for (let i = removedIndices.length - 1; i >= 0; i--) {
           const idx = removedIndices[i];
-          const elIdKey = elementUniqueIdKeyInList(before[idx], before);
+          const elIdKey = elementUniqueIdKeyInList(before[idx], beforeIdMaps);
           ops.push({
             op: 'remove',
             path: [...path],
@@ -368,7 +421,7 @@ function revertOps(current, ops) {
         ? ID_KEYS.find(k => typeof op.value[k] === 'string' && op.value[k])
         : null;
       let at = -1;
-      if (insertedIdKey) {
+      if (op.exactUniqueAtInsert !== false && insertedIdKey) {
         const idVal = op.value[insertedIdKey];
         const idHits = [];
         for (let i = 0; i < list.length; i++) {
@@ -377,9 +430,7 @@ function revertOps(current, ops) {
         if (idHits.length === 1 && matchesWritten(list[idHits[0]], op.value)) {
           at = idHits[0];
         }
-      } else if (op.index < list.length && matchesWritten(list[op.index], op.value)) {
-        at = op.index;
-      } else {
+      } else if (op.exactUniqueAtInsert !== false) {
         const hits = [];
         for (let i = 0; i < list.length; i++) {
           if (matchesWritten(list[i], op.value)) hits.push(i);

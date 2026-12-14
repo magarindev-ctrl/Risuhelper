@@ -184,6 +184,7 @@ function serializeProposalForStorage(item) {
     pinnedTarget: item.pinnedTarget ? JSON.parse(JSON.stringify(item.pinnedTarget)) : null,
     hostBinding: item.hostBinding ? JSON.parse(JSON.stringify(item.hostBinding)) : null,
     applied: Boolean(item.applied),
+    ...(item.partialApplied ? { partialApplied: true } : {}),
     sent: Boolean(item.sent),
     undoId: item.undoId || null,
     bindToCurrentChat: Boolean(item.bindToCurrentChat),
@@ -210,6 +211,7 @@ function deserializeProposalFromStorage(raw, nextCardKey) {
       ? { readItemPins: clampItemPinsForStorage(raw.readItemPins, 256) }
       : {}),
     applied: Boolean(raw.applied),
+    partialApplied: Boolean(raw.partialApplied),
     sent: Boolean(raw.sent),
     undoId: raw.undoId || null,
     bindToCurrentChat: Boolean(raw.bindToCurrentChat),
@@ -630,7 +632,7 @@ function formatConversationAsMarkdown(conv) {
     lines.push(m.error ? `> 오류: ${m.error}` : (m.content || ''), '');
     if (Array.isArray(m.proposals) && m.proposals.length > 0) {
       for (const p of m.proposals) {
-        const status = p.applied ? '적용됨' : '미적용';
+        const status = p.applied ? '적용됨' : (p.partialApplied ? '부분 적용됨' : '미적용');
         const label = p.proposal?.title || p.preview?.label || p.proposal?.action || '제안';
         lines.push(`- [${status}] \`${p.proposal?.action || 'proposal'}\`: ${label}`);
       }
