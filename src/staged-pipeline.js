@@ -503,6 +503,70 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
       }
     }
 
+    if (!snap && (kindType === 'char_field' || (kindType === 'greeting' && meta.greetingIndex === -1)) && typeof adapter._resolvePinnedCharFieldTarget === 'function') {
+      const fieldName = kindType === 'greeting' ? 'firstMessage' : String(meta.field || 'desc');
+      const hasExplicitCrossChar = Number.isInteger(meta.charIndex) && meta.charIndex >= 0;
+      const pinnedField = await adapter._resolvePinnedCharFieldTarget({
+        field: fieldName,
+        proposalOrMeta: hasExplicitCrossChar ? { targetCharIndex: meta.charIndex } : {},
+        target: snapTarget,
+        requestBinding: reqBinding,
+        readItemPins,
+        actionVerb: '분할 개편',
+      });
+      if (pinnedField.used) {
+        if (!pinnedField.ok) {
+          return { ok: false, code: pinnedField.code || 'TARGET_CHANGED', error: pinnedField.error };
+        }
+        if (kind === 'current' && Number.isInteger(reqBinding?.charIndex) && pinnedField.charIndex !== reqBinding.charIndex) {
+          return {
+            ok: false,
+            code: 'TARGET_CHANGED',
+            error: '요청 처리 중 포커스된 캐릭터의 순서가 변경되어 분할 개편을 중단했습니다. 대상 캐릭터를 다시 확인한 뒤 요청해 주세요.',
+          };
+        }
+        resolvedMeta = { ...meta, ...(pinnedField.crossCharacter ? { charIndex: pinnedField.charIndex } : {}) };
+        snap = pinnedField.snap;
+      }
+    }
+
+    if (!snap && kindType === 'authorNote' && typeof adapter._resolvePinnedAuthorNoteTarget === 'function') {
+      const hasExplicitCrossChar = Number.isInteger(meta.charIndex) && meta.charIndex >= 0;
+      const hasExplicitCrossChat = Number.isInteger(meta.chatIndex) && meta.chatIndex >= 0;
+      const pinnedNote = await adapter._resolvePinnedAuthorNoteTarget({
+        proposalOrMeta: {
+          ...(hasExplicitCrossChar ? { targetCharIndex: meta.charIndex } : {}),
+          ...(hasExplicitCrossChat ? { targetChatIndex: meta.chatIndex } : {}),
+        },
+        target: snapTarget,
+        requestBinding: reqBinding,
+        readItemPins,
+        actionVerb: '분할 개편',
+      });
+      if (pinnedNote.used) {
+        if (!pinnedNote.ok) {
+          return { ok: false, code: pinnedNote.code || 'TARGET_CHANGED', error: pinnedNote.error };
+        }
+        if (
+          kind === 'current' &&
+          ((Number.isInteger(reqBinding?.charIndex) && pinnedNote.charIndex !== reqBinding.charIndex) ||
+            (Number.isInteger(reqBinding?.chatIndex) && pinnedNote.chatIndex !== reqBinding.chatIndex))
+        ) {
+          return {
+            ok: false,
+            code: 'TARGET_CHANGED',
+            error: '요청 처리 중 포커스된 채팅의 순서가 변경되어 분할 개편을 중단했습니다. 대상 채팅을 다시 확인한 뒤 요청해 주세요.',
+          };
+        }
+        resolvedMeta = {
+          ...meta,
+          ...(pinnedNote.crossCharacter ? { charIndex: pinnedNote.charIndex } : {}),
+          ...(pinnedNote.crossChat ? { chatIndex: pinnedNote.chatIndex } : {}),
+        };
+        snap = pinnedNote.snap;
+      }
+    }
+
     if (!snap) {
       snap = await adapter.readTargetSnapshot(snapTarget, reqBinding ? { requestBinding: reqBinding } : {});
     }
@@ -755,7 +819,7 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
   }
 
   if (kind === 'char_field') {
-    const field = String(t.field || 'desc');
+    const field = String(t.field || t.fieldKey || 'desc');
     return await makeDesc(
       { targetKind: 'char_field', fieldKey: field, ...(Number.isInteger(t.charIndex) ? { targetCharIndex: t.charIndex } : {}) },
       'char_field',

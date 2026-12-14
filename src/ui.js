@@ -2696,6 +2696,13 @@ class RisuHelperApp {
               }
             }
             extra.openModule = om;
+            const resolvedOpenModId = snap.hostBinding?.moduleId ?? snap.module?.id ?? null;
+            if (resolvedOpenModId) {
+              extra.openModuleBinding = {
+                openModuleId: resolvedOpenModId,
+                openModuleIndex: Number.isInteger(snap.target?.moduleIndex) ? snap.target.moduleIndex : null,
+              };
+            }
           }
         } catch {}
       }
@@ -2716,11 +2723,12 @@ class RisuHelperApp {
             const pMeta = { personaId: item.id || null, name: item.name, note: item.note, largePortrait: item.largePortrait };
             const pinnedPersona = buildPinnedPersonaIdentity(item, i, p.personas);
             if (pinnedPersona) {
+              const hasPinnedReqPersona = Boolean(requestBinding?.selectedPersonaAtRequest);
               extra.initialReadItemPins.push({
                 kind: 'persona',
                 originalIndex: i,
                 personaId: item.id || null,
-                selectedAtCapture: i === p.selectedPersona,
+                selectedAtCapture: !hasPinnedReqPersona && i === p.selectedPersona,
                 pinnedPersona,
                 contentHash: hashTextExact(promptText),
                 isFull: fitInline,
@@ -2949,6 +2957,13 @@ class RisuHelperApp {
       ...(Array.isArray(atResolved.readItemPins) ? atResolved.readItemPins : []),
     ];
     assembled.initialSkillIds = initialSkillIds;
+    if (extraContext.openModuleBinding?.openModuleId) {
+      assembled.openModuleBinding = extraContext.openModuleBinding;
+      if (reqBinding && !reqBinding.openModuleId) {
+        reqBinding.openModuleId = extraContext.openModuleBinding.openModuleId;
+        reqBinding.openModuleIndex = extraContext.openModuleBinding.openModuleIndex;
+      }
+    }
     return assembled;
   }
 
@@ -3195,6 +3210,9 @@ class RisuHelperApp {
         if (!Number.isInteger(requestBinding.chatIndex) && Number.isInteger(activeIdentity.chatIndex)) {
           requestBinding.chatIndex = activeIdentity.chatIndex;
         }
+        if (!requestBinding.selectedPersonaAtRequest && activeIdentity.selectedPersonaAtRequest) {
+          requestBinding.selectedPersonaAtRequest = JSON.parse(JSON.stringify(activeIdentity.selectedPersonaAtRequest));
+        }
       }
     } catch (initErr) {
       this.busy = false;
@@ -3341,6 +3359,18 @@ class RisuHelperApp {
       pinnedCtx.contentTruncated = Boolean(assembled.contentTruncated);
       pinnedCtx.strictEntryBoundLore = true;
       pinnedCtx._activeUnlock = assembled._activeUnlock || { fields: [], greetings: [], items: [] };
+      if (assembled.openModuleBinding?.openModuleId) {
+        if (!requestBinding) requestBinding = {};
+        if (!requestBinding.openModuleId) {
+          requestBinding.openModuleId = assembled.openModuleBinding.openModuleId;
+          requestBinding.openModuleIndex = assembled.openModuleBinding.openModuleIndex;
+        }
+        if (!assistantMsg._requestBinding) assistantMsg._requestBinding = {};
+        if (!assistantMsg._requestBinding.openModuleId) {
+          assistantMsg._requestBinding.openModuleId = requestBinding.openModuleId;
+          assistantMsg._requestBinding.openModuleIndex = requestBinding.openModuleIndex;
+        }
+      }
       if (requestBinding) {
         pinnedCtx.requestBinding = JSON.parse(JSON.stringify(requestBinding));
       }
@@ -3836,6 +3866,9 @@ class RisuHelperApp {
           }
           if (!Number.isInteger(effectiveBinding.chatIndex) && Number.isInteger(contActiveIdentity.chatIndex)) {
             effectiveBinding.chatIndex = contActiveIdentity.chatIndex;
+          }
+          if (!effectiveBinding.selectedPersonaAtRequest && contActiveIdentity.selectedPersonaAtRequest) {
+            effectiveBinding.selectedPersonaAtRequest = JSON.parse(JSON.stringify(contActiveIdentity.selectedPersonaAtRequest));
           }
         }
       }

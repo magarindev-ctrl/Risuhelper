@@ -4849,3 +4849,471 @@ test('P0 Review #14 hardening: cross-char greeting reorder, omitted moduleIndex 
     await app.destroy();
   }
 });
+
+// 19) Review #15 regression suite: H1-H9 + M1-M2
+test('19) Review #15: unbounded char uniqueness, post-preview dup char, field/authorNote owner pins, freeTalk openModuleId, unified ID-less chat & Undo, single selectedPersona binding, chat_message OOB, strict plan target, M1 & M2', async () => {
+  const { createMemoryStorage, proposalBlock } = await import('./helpers/boot-bundle.mjs');
+  const { createMockDocument } = await import('./helpers/mock-document.mjs');
+  const { RisuHelperApp } = await import('../src/ui.js');
+  const { normalizePlanTarget } = await import('../src/llm.js');
+  const toolBlock = (tool, args = {}) =>
+    '```risuhelper-tool\n' + JSON.stringify([{ tool, args }]) + '\n```';
+  const planBlock = (obj) =>
+    '```risuhelper-plan\n' + JSON.stringify(obj) + '\n```';
+  const chunkReply = (txt) => `<<<CHUNK>>>\n${txt}\n<<<END_CHUNK>>>`;
+
+  function makeHost() {
+    const state = {
+      ci: 0,
+      ti: 0,
+      modules: [
+        {
+          id: 'MOD_0',
+          name: 'ModZero',
+          lorebook: [],
+          regex: [{ comment: 'M0_R0', type: 'editdisplay', in: 'm0_in', out: 'm0_out', flag: 'g', ableFlag: true }],
+          trigger: [],
+        },
+        {
+          id: 'MOD_1',
+          name: 'ModOne',
+          lorebook: [],
+          regex: [{ comment: 'M1_R0', type: 'editdisplay', in: 'm1_in', out: 'm1_out', flag: 'g', ableFlag: true }],
+          trigger: [],
+        },
+      ],
+      personas: [
+        { id: 'P0_ID', name: 'Persona0', note: 'note0', personaPrompt: 'SHORT_P0', largePortrait: false },
+        { id: 'P1_ID', name: 'Persona1', note: 'note1', personaPrompt: 'SHORT_P1', largePortrait: false },
+      ],
+      selectedPersona: 0,
+      chars: ['A', 'B'].map(c => ({
+        chaId: c,
+        name: `Char${c}`,
+        desc: `DESC_${c}_ORIG`,
+        firstMessage: `FM_${c}_ORIG`,
+        alternateGreetings: [`ALT_${c}_0_SHORT`, `ALT_${c}_1_SHORT`],
+        triggerscript: [],
+        customscript: [{ comment: `R0_${c}`, type: 'editdisplay', in: 'aaa', out: 'zzz', flag: 'g', ableFlag: true }],
+        chatPage: 0,
+        globalLore: [],
+        chats: [
+          {
+            id: `${c}_chat0`,
+            name: `Chat${c}0`,
+            note: `NOTE_${c}_0`,
+            fmIndex: -1,
+            bindedPersona: '',
+            modules: [],
+            localLore: [],
+            scriptstate: {},
+            message: [{ role: 'user', data: `MSG_${c}_0_ORIG`, chatId: `m_${c}_0` }],
+          },
+          {
+            id: `${c}_chat1`,
+            name: `Chat${c}1`,
+            note: `NOTE_${c}_1`,
+            fmIndex: -1,
+            bindedPersona: '',
+            modules: [],
+            localLore: [],
+            scriptstate: {},
+            message: [{ role: 'user', data: `MSG_${c}_1_ORIG`, chatId: `m_${c}_1` }],
+          },
+        ],
+      })),
+    };
+    const api = {
+      pluginStorage: createMemoryStorage(),
+      getCurrentCharacterIndex: async () => state.ci,
+      getCurrentChatIndex: async () => state.ti,
+      getCharacter: async () => structuredClone(state.chars[state.ci]),
+      getCharacterFromIndex: async i => (state.chars[i] ? structuredClone(state.chars[i]) : null),
+      setCharacter: async c => { state.chars[state.ci] = structuredClone(c); },
+      setCharacterToIndex: async (i, c) => { state.chars[i] = structuredClone(c); },
+      getChatFromIndex: async (i, j) => structuredClone(state.chars[i].chats[j]),
+      setChatToIndex: async (i, j, chat) => { state.chars[i].chats[j] = structuredClone(chat); },
+      getDatabase: async () => ({
+        modules: structuredClone(state.modules),
+        personas: structuredClone(state.personas),
+        selectedPersona: state.selectedPersona,
+        enabledModules: [],
+      }),
+      setDatabase: async (p) => {
+        if (p?.modules) state.modules = structuredClone(p.modules);
+        if (p?.personas) state.personas = structuredClone(p.personas);
+        if (p?.selectedPersona !== undefined) state.selectedPersona = p.selectedPersona;
+      },
+    };
+    const app = new RisuHelperApp(api, createMockDocument());
+    app.settings.confirmLargePlan = false;
+    return { state, api, app, ad: app.adapter };
+  }
+
+  // 19a) H1: Unbounded character uniqueness scan (67 chars, sparse hole, getCharacterFromIndex error fails closed)
+  for (const mode of ['valid67', 'dup67', 'hole_dup', 'read_error']) {
+    const { state, api, app } = makeHost();
+    const bRef = state.chars[1];
+    const filler = (i) => ({ ...structuredClone(bRef), name: `Fill${i}`, chaId: `F_${i}` });
+    if (mode === 'valid67' || mode === 'dup67') {
+      state.chars.splice(1, 0, ...Array.from({ length: 65 }, (_, i) => filler(i)));
+    }
+    const bIdx = state.chars.indexOf(bRef);
+    const dupB = { ...structuredClone(bRef), name: 'DupB' };
+    app.manualTarget = { targetKind: 'general', freeTalk: true };
+    app._maxCallsOverride = 2;
+    let n = 0;
+    api.runLLMModel = async () => {
+      n++;
+      if (n === 1) return toolBlock('read_item', { kind: 'regex', scope: 'character', targetCharIndex: bIdx, regexIndex: 0 });
+      if (mode === 'dup67') state.chars.splice(1, 0, dupB);
+      if (mode === 'hole_dup') state.chars.splice(1, 0, dupB, null);
+      if (mode === 'read_error') {
+        state.chars.splice(1, 0, dupB);
+        const orig = api.getCharacterFromIndex;
+        api.getCharacterFromIndex = async (i) => {
+          if (i === 2) throw new Error('busy');
+          return await orig(i);
+        };
+      }
+      return proposalBlock({ action: 'delete_regex', scope: 'character', targetCharIndex: bIdx, regexIndex: 0 });
+    };
+    await app.sendMessage('정규식 삭제');
+    const item = app.messages.at(-1).proposals[0];
+    if (mode === 'valid67') {
+      assert.equal(item.preview.ok, true, 'valid 67th char must NOT be rejected by 60/64 cap');
+      await app.applyProposalItem(item, { skipDeleteConfirm: true });
+      assert.equal(state.chars[bIdx].customscript.length, 0);
+    } else {
+      assert.equal(item.preview.ok, false, `${mode}: duplicate/error must fail closed with TARGET_CHANGED`);
+      assert.equal(item.preview.code, 'TARGET_CHANGED');
+      for (const ch of state.chars.filter(x => x?.chaId === 'B')) {
+        assert.equal(ch.customscript.length, 1, `${mode}: no char B/DupB regex may be deleted`);
+      }
+    }
+    await app.destroy();
+  }
+
+  // 19b) H2: Post-preview duplicate charId (including reload) & ID-less -> ID char replacement fail closed at apply
+  for (const mode of ['regex_reload', 'greeting_post']) {
+    const { state, api, app } = makeHost();
+    app.manualTarget = { targetKind: 'general', freeTalk: true };
+    app._maxCallsOverride = 2;
+    const isGreet = mode === 'greeting_post';
+    let n = 0;
+    api.runLLMModel = async () => {
+      n++;
+      if (n === 1) {
+        return toolBlock('read_item', isGreet
+          ? { kind: 'greeting', targetCharIndex: 1, greetingIndex: 0 }
+          : { kind: 'regex', scope: 'character', targetCharIndex: 1, regexIndex: 0 });
+      }
+      return proposalBlock(isGreet
+        ? { action: 'delete_greeting', targetCharIndex: 1, greetingIndex: 0 }
+        : { action: 'delete_regex', scope: 'character', targetCharIndex: 1, regexIndex: 0 });
+    };
+    await app.sendMessage('삭제해줘');
+    let msg = app.messages.at(-1);
+    assert.equal(msg.proposals[0]?.preview?.ok, true);
+    const dupB = { ...structuredClone(state.chars[1]), name: 'DupBeforeB' };
+    state.chars.splice(1, 0, dupB);
+    if (mode === 'regex_reload') {
+      const id = app.activeConversationId;
+      await app.startNewConversation();
+      await app.loadConversationById(id);
+      msg = app.messages.at(-1);
+    }
+    const item = msg.proposals[0];
+    await app.applyProposalItem(item, { skipDeleteConfirm: true });
+    assert.equal(item.applied, false, `${mode}: post-preview duplicate charId must block apply`);
+    for (const ch of state.chars.filter(x => x?.chaId === 'B')) {
+      assert.equal(isGreet ? ch.alternateGreetings.length : ch.customscript.length, isGreet ? 2 : 1);
+    }
+    await app.destroy();
+  }
+  {
+    // ID-less char B replaced by ID-bearing char C with identical name at same index -> blocked!
+    const { state, app, ad } = makeHost();
+    delete state.chars[1].chaId;
+    const pr = await ad.previewProposal({ action: 'delete_greeting', targetCharIndex: 1, greetingIndex: 0 }, { targetKind: 'general' });
+    assert.equal(pr.ok, true);
+    state.chars[1] = { ...structuredClone(state.chars[1]), chaId: 'NEW_ID_C' };
+    await assert.rejects(
+      () => ad.applyProposal({ action: 'delete_greeting', targetCharIndex: 1, greetingIndex: 0 }, pr.target, { hostBinding: pr.hostBinding }),
+      /변경되어/,
+      'ID-less char replaced by ID-bearing char with same name must be rejected'
+    );
+    assert.equal(state.chars[1].alternateGreetings.length, 2);
+    await app.destroy();
+  }
+
+  // 19c) H3: greetingIndex:-1, char_field (desc), and cross-chat authorNote owner pinning across reorder (edits & chunked_rewrite)
+  for (const mode of ['fm_chunk', 'desc_edits', 'note_chunk']) {
+    const { state, api, app } = makeHost();
+    app.manualTarget = { targetKind: 'general', freeTalk: true };
+    app._maxCallsOverride = 4;
+    let n = 0;
+    let leakedWrong = false;
+    api.runLLMModel = async (req) => {
+      n++;
+      const flat = JSON.stringify(req.messages);
+      if (n >= 3 && (flat.includes('CHAR_C_SECRET') || flat.includes('NOTE_INTRUDER_SECRET'))) leakedWrong = true;
+      if (n === 1) {
+        if (mode === 'fm_chunk') return toolBlock('read_item', { kind: 'greeting', targetCharIndex: 1, greetingIndex: -1 });
+        if (mode === 'desc_edits') return toolBlock('read_item', { kind: 'char_field', field: 'desc', targetCharIndex: 1 });
+        return toolBlock('read_item', { kind: 'authorNote', targetChatIndex: 1 });
+      }
+      if (n === 2) {
+        if (mode === 'note_chunk') {
+          state.chars[0].chats.splice(1, 0, {
+            id: 'A_intruder', name: 'Intruder', note: 'NOTE_INTRUDER_SECRET', fmIndex: -1,
+            bindedPersona: '', modules: [], localLore: [], scriptstate: {}, message: [],
+          });
+          return planBlock({ mode: 'chunked_rewrite', target: { kind: 'authorNote', chatIndex: 1 }, step2Tasks: [], goal: 'rewrite note', chunkSizeChars: 4000 });
+        }
+        const intruder = { ...structuredClone(state.chars[1]), chaId: 'C_INTRUDER', name: 'CharC', desc: 'CHAR_C_SECRET_ORIG', firstMessage: 'CHAR_C_SECRET_FM' };
+        state.chars.splice(1, 0, intruder); // [A, C, B]
+        if (mode === 'fm_chunk') {
+          return planBlock({ mode: 'chunked_rewrite', target: { kind: 'greeting', charIndex: 1, greetingIndex: -1 }, step2Tasks: [], goal: 'rewrite fm', chunkSizeChars: 4000 });
+        }
+        return proposalBlock({ action: 'update_field', field: 'desc', targetCharIndex: 1, edits: [{ before: 'ORIG', after: 'SAFE_B' }] });
+      }
+      return chunkReply(mode === 'note_chunk' ? 'REWRITTEN_NOTE_1' : 'REWRITTEN_FM_B');
+    };
+    await app.sendMessage('대상 수정');
+    const msg = app.messages.at(-1);
+    assert.equal(leakedWrong, false, `${mode}: intruder text must NEVER leak into chunk LLM`);
+    assert.equal(msg.proposals[0]?.preview?.ok, true, `${mode}: pinned target should safely re-locate`);
+    await app.applyAllProposals(msg);
+    if (mode === 'note_chunk') {
+      assert.equal(state.chars[0].chats.find(c => c.id === 'A_intruder').note, 'NOTE_INTRUDER_SECRET');
+      assert.equal(state.chars[0].chats.find(c => c.id === 'A_chat1').note, 'REWRITTEN_NOTE_1');
+    } else if (mode === 'fm_chunk') {
+      assert.equal(state.chars.find(c => c.chaId === 'C_INTRUDER').firstMessage, 'CHAR_C_SECRET_FM');
+      assert.equal(state.chars.find(c => c.chaId === 'B').firstMessage, 'REWRITTEN_FM_B');
+    } else {
+      assert.equal(state.chars.find(c => c.chaId === 'C_INTRUDER').desc, 'CHAR_C_SECRET_ORIG');
+      assert.equal(state.chars.find(c => c.chaId === 'B').desc, 'DESC_B_SAFE_B');
+    }
+    await app.destroy();
+  }
+
+  // 19d) H4: Free-talk open module M0 deleted mid-flight (+ M1 read_item) -> omitted moduleIndex delete_regex MUST NOT touch M1
+  {
+    const { state, api, app } = makeHost();
+    app.manualTarget = {
+      targetKind: 'general',
+      freeTalk: true,
+      moduleDomHints: { tab: 'regex', openIdx: 0, totalIdxCount: 1, items: [{ idx: 0, title: 'M0_R0' }], textPreview: 'm0_out' },
+    };
+    app._maxCallsOverride = 2;
+    let n = 0;
+    api.runLLMModel = async () => {
+      n++;
+      if (n === 1) return toolBlock('read_item', { kind: 'regex', scope: 'module', moduleIndex: 1, regexIndex: 0 });
+      state.modules.shift(); // Delete M0 -> M1 shifts to index 0!
+      return proposalBlock({ action: 'delete_regex', scope: 'module', regexIndex: 0 });
+    };
+    await app.sendMessage('현재 모듈 정규식 삭제해줘');
+    const msg = app.messages.at(-1);
+    assert.equal(msg._requestBinding?.openModuleId, 'MOD_0');
+    assert.equal(msg.proposals[0]?.preview?.ok, false, 'deleting M0 mid-flight must block omitted-moduleIndex delete_regex');
+    assert.equal(msg.proposals[0]?.preview?.code, 'TARGET_CHANGED');
+    assert.equal(state.modules[0].id, 'MOD_1');
+    assert.equal(state.modules[0].regex.length, 1, 'M1 regex must NEVER be deleted');
+    await app.destroy();
+  }
+
+  // 19e) H5: Unified ID-less chat binding blocks read_item(targetChatIndex:0), update_field, update_chat_vars, create_lorebook(scope:'chat') after [A0,A1] swap
+  for (const mode of ['read', 'note_explicit', 'vars', 'lore']) {
+    const { state, api, app } = makeHost();
+    for (const ch of state.chars[0].chats) delete ch.id;
+    app.manualTarget = { targetKind: 'general', freeTalk: true };
+    app._maxCallsOverride = mode === 'read' ? 2 : 1;
+    const swap = () => { [state.chars[0].chats[0], state.chars[0].chats[1]] = [state.chars[0].chats[1], state.chars[0].chats[0]]; };
+    let n = 0;
+    let leakedA1 = false;
+    api.runLLMModel = async (req) => {
+      n++;
+      if (mode === 'read') {
+        if (n === 1) {
+          swap();
+          return toolBlock('read_item', { kind: 'authorNote', targetChatIndex: 0 });
+        }
+        if (JSON.stringify(req.messages).includes('NOTE_A_1')) leakedA1 = true;
+        return 'OK';
+      }
+      if (mode === 'note_explicit') {
+        return proposalBlock({ action: 'update_field', field: 'authorNote', targetChatIndex: 0, edits: [{ before: 'NOTE', after: 'EDITED' }] });
+      }
+      if (mode === 'vars') {
+        return proposalBlock({ action: 'update_chat_vars', set: { x: 'val' } });
+      }
+      return proposalBlock({ action: 'create_lorebook', scope: 'chat', key: 'k', comment: 'K', content: 'OnlyA0' });
+    };
+    await app.sendMessage('현재 채팅 작업');
+    const msg = app.messages.at(-1);
+    if (mode === 'read') {
+      assert.equal(leakedA1, false, 'swapped ID-less A1 note must NEVER leak to LLM via targetChatIndex:0');
+    } else {
+      assert.ok(msg.proposals[0]?.hostBinding?.chatFingerprint, `${mode}: preview hostBinding must carry chatFingerprint`);
+      swap();
+      const it = msg.proposals[0];
+      await app.applyProposalItem(it, { skipDeleteConfirm: true });
+      assert.equal(it.applied, false, `${mode}: apply after ID-less chat swap must be blocked`);
+      const a1 = state.chars[0].chats.find(c => c.name === 'ChatA1');
+      assert.equal(a1.note, 'NOTE_A_1');
+      assert.equal(a1.localLore.length, 0);
+      assert.equal(Object.keys(a1.scriptstate || {}).length, 0);
+    }
+    await app.destroy();
+  }
+
+  // 19f) H6: ID-less chat Undo blocks reverting swapped A1 even when A1 has identical post-apply note text
+  {
+    const { state, api, app, ad } = makeHost();
+    for (const ch of state.chars[0].chats) delete ch.id;
+    state.chars[0].chats[1].note = 'REPLACED_A_0'; // Matches A0's post-edit note!
+    app.manualTarget = { targetKind: 'general', freeTalk: true };
+    app._maxCallsOverride = 1;
+    api.runLLMModel = async () => proposalBlock({ action: 'update_field', field: 'authorNote', edits: [{ before: 'NOTE', after: 'REPLACED' }] });
+    await app.sendMessage('노트 수정');
+    await app.applyAllProposals(app.messages.at(-1));
+    assert.equal(state.chars[0].chats[0].note, 'REPLACED_A_0');
+    // Swap ID-less A0 and A1 before Undo!
+    [state.chars[0].chats[0], state.chars[0].chats[1]] = [state.chars[0].chats[1], state.chars[0].chats[0]];
+    await assert.rejects(
+      () => ad.undo(),
+      /중단/,
+      'ID-less chat Undo after swap must reject instead of reverting A1'
+    );
+    assert.equal(state.chars[0].chats[0].name, 'ChatA1');
+    assert.equal(state.chars[0].chats[0].note, 'REPLACED_A_0', 'A1 note must stay untouched');
+    await app.destroy();
+  }
+
+  // 19g) H7: Single request-time selectedPersona binding prevents mid-flight switch + read_item(persona, 1) or reload-continue from editing P1
+  for (const mode of ['select', 'reload']) {
+    const { state, api, app } = makeHost();
+    app.manualTarget = { targetKind: 'general', freeTalk: true };
+    app._maxCallsOverride = 2;
+    let n = 0;
+    api.runLLMModel = async () => {
+      n++;
+      if (n === 1) {
+        if (mode === 'reload') return 'Partial thought...\n';
+        state.selectedPersona = 1;
+        return toolBlock('read_item', { kind: 'persona', personaIndex: 1 });
+      }
+      return proposalBlock({ action: 'update_persona', personaPrompt: 'FOR_P0_ONLY' });
+    };
+    await app.sendMessage('선택 페르소나 수정');
+    let msg = app.messages.at(-1);
+    if (mode === 'reload') {
+      const id = app.activeConversationId;
+      await app.startNewConversation();
+      await app.loadConversationById(id);
+      state.selectedPersona = 1;
+      msg = app.messages.at(-1);
+      await app.continueAssistantOutput(msg);
+    }
+    const it = msg.proposals[0];
+    assert.equal(it.preview.ok, true);
+    await app.applyProposalItem(it);
+    assert.equal(state.personas[0].personaPrompt, 'FOR_P0_ONLY', `${mode}: omitted personaIndex must update P0 (request-time selection)`);
+    assert.equal(state.personas[1].personaPrompt, 'SHORT_P1', `${mode}: P1 must NEVER be modified`);
+    await app.destroy();
+  }
+
+  // 19h) H8: Deleted focused chat_message out-of-range returns TARGET_CHANGED immediately (continuation & ID-less patch_text)
+  for (const mode of ['continue_deleted', 'idless_patch_deleted']) {
+    const { state, api, app } = makeHost();
+    const list = state.chars[0].chats[0].message;
+    if (mode === 'idless_patch_deleted') delete list[0].chatId;
+    list.push({ role: 'char', data: 'TARGET_ONE', ...(mode === 'continue_deleted' ? { chatId: 'm_1' } : {}) });
+    app.manualTarget = { targetKind: 'chat_message', messageIndex: 1, fieldKey: 'data' };
+    app._maxCallsOverride = 1;
+    let n = 0;
+    let leakedZero = false;
+    api.runLLMModel = async (req) => {
+      n++;
+      if (mode === 'idless_patch_deleted') {
+        list.pop();
+        list[0].data = 'MSG_ZERO_SAFE';
+        return proposalBlock({ action: 'patch_text', edits: [{ before: 'SAFE', after: 'CLOBBERED' }] });
+      }
+      if (n === 1) return 'partial.\n';
+      if (JSON.stringify(req.messages).includes('DIFFERENT_ZERO')) leakedZero = true;
+      return 'OK';
+    };
+    await app.sendMessage('이 메시지 다듬어줘');
+    const msg = app.messages.at(-1);
+    if (mode === 'continue_deleted') {
+      list.pop();
+      list[0].data = 'DIFFERENT_ZERO';
+      await app.continueAssistantOutput(msg);
+      assert.equal(n, 1, 'continuation must abort BEFORE calling LLM when focused messageIndex is deleted');
+      assert.equal(leakedZero, false);
+      assert.ok(msg.continueError);
+    } else {
+      assert.equal(msg.proposals[0]?.preview?.ok, false, 'patch_text must NOT clamp deleted messageIndex 1 to message 0');
+      assert.equal(msg.proposals[0]?.preview?.code, 'TARGET_CHANGED');
+      assert.equal(list[0].data, 'MSG_ZERO_SAFE');
+    }
+    await app.destroy();
+  }
+
+  // 19i) H9: normalizePlanTarget rejects bad index types/ranges, cross indices on current, and resolves fieldKey alias on char_field
+  {
+    assert.equal(normalizePlanTarget({ kind: 'greeting', charIndex: '1', greetingIndex: 0 }).ok, false);
+    assert.equal(normalizePlanTarget({ kind: 'greeting', charIndex: 1, greetingIndex: '0' }).ok, false);
+    assert.equal(normalizePlanTarget({ kind: 'greeting', charIndex: -1, greetingIndex: 0 }).ok, false);
+    assert.equal(normalizePlanTarget({ kind: 'persona', personaIndex: '1' }).ok, false);
+    assert.equal(normalizePlanTarget({ kind: 'authorNote', chatIndex: '1' }).ok, false);
+    assert.equal(normalizePlanTarget({ kind: 'current', targetCharIndex: 1 }).ok, false);
+    const fmRes = normalizePlanTarget({ kind: 'char_field', fieldKey: 'firstMessage' });
+    assert.equal(fmRes.ok, true);
+    assert.equal(fmRes.target.field, 'firstMessage');
+    assert.equal(normalizePlanTarget({ kind: 'char_field', field: 'desc', fieldKey: 'firstMessage' }).ok, false);
+    assert.equal(normalizePlanTarget({ kind: 'char_field', fieldKey: 'notAValidField' }).ok, false);
+  }
+
+  // 19j) M1: Focusing Char A regex #0 and explicitly reading/editing Char B regex #0 succeeds without false TARGET_CHANGED
+  {
+    const { state, api, app } = makeHost();
+    app.manualTarget = { targetKind: 'char_regex', regexIndex: 0 };
+    app._maxCallsOverride = 2;
+    let n = 0;
+    api.runLLMModel = async () => {
+      n++;
+      if (n === 1) return toolBlock('read_item', { kind: 'regex', scope: 'character', targetCharIndex: 1, regexIndex: 0 });
+      return proposalBlock({ action: 'upsert_regex', scope: 'character', targetCharIndex: 1, regexIndex: 0, comment: 'R0_B_NEW', in: 'aaa', out: 'bbb', type: 'editdisplay', flag: 'g', ableFlag: true });
+    };
+    await app.sendMessage('2번 캐릭터 정규식 수정');
+    const item = app.messages.at(-1).proposals[0];
+    assert.equal(item.preview.ok, true, 'explicit cross-char regex #0 must NOT conflict with focused Char A regex #0');
+    await app.applyProposalItem(item);
+    assert.equal(state.chars[1].customscript[0].out, 'bbb');
+    assert.equal(state.chars[0].customscript[0].out, 'zzz');
+    await app.destroy();
+  }
+
+  // 19k) M2: ID-based delete_persona honors exactUniqueAtCapture:false even after duplicate disappears
+  {
+    const { state, app, ad } = makeHost();
+    state.personas[1] = structuredClone(state.personas[0]); // Duplicate ID + identical content
+    const pr = await ad.previewProposal({ action: 'delete_persona', personaIndex: 0 }, { targetKind: 'general' });
+    assert.equal(pr.ok, true);
+    assert.equal(pr.hostBinding?.deletePersona?.exactUniqueAtCapture, false);
+    // One duplicate disappears, leaving only 1 matching persona!
+    state.personas.shift();
+    state.personas.push({ id: 'P2_ID', name: 'Other', note: '', personaPrompt: 'OTHER' });
+    await assert.rejects(
+      () => ad.applyProposal({ action: 'delete_persona', personaIndex: 0 }, pr.target, { hostBinding: pr.hostBinding }),
+      /동일한 페르소나 항목이 여러 개/,
+      'ID-based delete_persona must still reject when exactUniqueAtCapture was false at preview time'
+    );
+    assert.equal(state.personas.length, 2);
+    await app.destroy();
+  }
+});

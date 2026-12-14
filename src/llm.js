@@ -511,26 +511,6 @@ function normalizePlanTarget(rawTarget) {
     return { ok: false, error: `지원하지 않는 계획 target.kind입니다: ${kind}` };
   }
   const out = { ...rawTarget, kind };
-  // Normalize cross-target index aliases (`targetCharIndex` -> `charIndex`, `targetChatIndex` -> `chatIndex`)
-  // and reject conflicting pairs so staged pipelines never silently ignore a target character/chat!
-  if (rawTarget.targetCharIndex !== undefined && rawTarget.targetCharIndex !== null) {
-    if (!Number.isInteger(rawTarget.targetCharIndex) || rawTarget.targetCharIndex < 0) {
-      return { ok: false, error: `계획 target.targetCharIndex는 0 이상의 정수여야 합니다: ${String(rawTarget.targetCharIndex)}` };
-    }
-    if (rawTarget.charIndex !== undefined && rawTarget.charIndex !== null && rawTarget.charIndex !== rawTarget.targetCharIndex) {
-      return { ok: false, error: '계획 target에 서로 다른 charIndex와 targetCharIndex를 동시에 지정할 수 없습니다.' };
-    }
-    out.charIndex = rawTarget.targetCharIndex;
-  }
-  if (rawTarget.targetChatIndex !== undefined && rawTarget.targetChatIndex !== null) {
-    if (!Number.isInteger(rawTarget.targetChatIndex) || rawTarget.targetChatIndex < 0) {
-      return { ok: false, error: `계획 target.targetChatIndex는 0 이상의 정수여야 합니다: ${String(rawTarget.targetChatIndex)}` };
-    }
-    if (rawTarget.chatIndex !== undefined && rawTarget.chatIndex !== null && rawTarget.chatIndex !== rawTarget.targetChatIndex) {
-      return { ok: false, error: '계획 target에 서로 다른 chatIndex와 targetChatIndex를 동시에 지정할 수 없습니다.' };
-    }
-    out.chatIndex = rawTarget.targetChatIndex;
-  }
   const KNOWN_PLAN_TARGET_KEYS = new Set([
     'kind', 'scope', 'field', 'fieldKey',
     'loreIndex', 'moduleIndex', 'greetingIndex', 'personaIndex', 'regexIndex',
@@ -540,6 +520,64 @@ function normalizePlanTarget(rawTarget) {
     if (!KNOWN_PLAN_TARGET_KEYS.has(k) && /index$/i.test(k)) {
       return { ok: false, error: `계획 target에서 지원하지 않는 인덱스 키입니다: "${k}"` };
     }
+  }
+  const NON_NEG_INDEX_KEYS = [
+    'charIndex', 'targetCharIndex', 'chatIndex', 'targetChatIndex',
+    'loreIndex', 'moduleIndex', 'personaIndex', 'regexIndex',
+  ];
+  for (const k of NON_NEG_INDEX_KEYS) {
+    if (rawTarget[k] !== undefined && rawTarget[k] !== null) {
+      if (!Number.isInteger(rawTarget[k]) || rawTarget[k] < 0) {
+        return { ok: false, error: `계획 target.${k}는 0 이상의 정수여야 합니다: ${String(rawTarget[k])}` };
+      }
+    }
+  }
+  if (rawTarget.greetingIndex !== undefined && rawTarget.greetingIndex !== null) {
+    if (!Number.isInteger(rawTarget.greetingIndex) || rawTarget.greetingIndex < -1) {
+      return { ok: false, error: `계획 target.greetingIndex는 -1 이상의 정수여야 합니다: ${String(rawTarget.greetingIndex)}` };
+    }
+  }
+  // Normalize cross-target index aliases (`targetCharIndex` -> `charIndex`, `targetChatIndex` -> `chatIndex`)
+  // and reject conflicting pairs so staged pipelines never silently ignore a target character/chat!
+  if (rawTarget.targetCharIndex !== undefined && rawTarget.targetCharIndex !== null) {
+    if (rawTarget.charIndex !== undefined && rawTarget.charIndex !== null && rawTarget.charIndex !== rawTarget.targetCharIndex) {
+      return { ok: false, error: '계획 target에 서로 다른 charIndex와 targetCharIndex를 동시에 지정할 수 없습니다.' };
+    }
+    out.charIndex = rawTarget.targetCharIndex;
+  }
+  if (rawTarget.targetChatIndex !== undefined && rawTarget.targetChatIndex !== null) {
+    if (rawTarget.chatIndex !== undefined && rawTarget.chatIndex !== null && rawTarget.chatIndex !== rawTarget.targetChatIndex) {
+      return { ok: false, error: '계획 target에 서로 다른 chatIndex와 targetChatIndex를 동시에 지정할 수 없습니다.' };
+    }
+    out.chatIndex = rawTarget.targetChatIndex;
+  }
+  if (kind === 'current') {
+    const forbiddenForCurrent = [...NON_NEG_INDEX_KEYS, 'greetingIndex'];
+    for (const k of forbiddenForCurrent) {
+      if (rawTarget[k] !== undefined && rawTarget[k] !== null) {
+        return { ok: false, error: `계획 target(kind="current")에는 ${k}를 지정할 수 없습니다. 다른 대상을 지정하려면 해당 kind를 명시해 주세요.` };
+      }
+    }
+  } else if (kind === 'char_field') {
+    const hasField = rawTarget.field !== undefined && rawTarget.field !== null;
+    const hasFieldKey = rawTarget.fieldKey !== undefined && rawTarget.fieldKey !== null;
+    if (hasField && typeof rawTarget.field !== 'string') {
+      return { ok: false, error: '계획 target.field는 문자열이어야 합니다.' };
+    }
+    if (hasFieldKey && typeof rawTarget.fieldKey !== 'string') {
+      return { ok: false, error: '계획 target.fieldKey는 문자열이어야 합니다.' };
+    }
+    const f1 = hasField ? rawTarget.field.trim() : '';
+    const f2 = hasFieldKey ? rawTarget.fieldKey.trim() : '';
+    if (f1 && f2 && f1 !== f2) {
+      return { ok: false, error: '계획 target에 서로 다른 field와 fieldKey를 동시에 지정할 수 없습니다.' };
+    }
+    const resolvedField = f1 || f2 || 'desc';
+    if (!ALLOWED_CHAR_FIELDS.includes(resolvedField)) {
+      return { ok: false, error: `계획 target(char_field)에서 지원하지 않는 필드입니다: "${resolvedField}"` };
+    }
+    out.field = resolvedField;
+    out.fieldKey = resolvedField;
   }
   if (kind === 'lorebook') {
     const rawScope = rawTarget.scope === undefined || rawTarget.scope === null

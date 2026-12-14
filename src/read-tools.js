@@ -18,6 +18,7 @@ import {
   buildPinnedLoreIdentity,
   buildPinnedPersonaIdentity,
   buildPinnedRegexIdentity,
+  getChatBindingIdentity,
   sameItemPinEntry,
   hashTextExact,
 } from './host-adapter.js';
@@ -577,8 +578,35 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     const { char, charIndex, crossCharacter } = await resolveCharBound(adapter, charHint, toolContext, '조회');
     const raw = field === 'depthPrompt' ? String(char.depth_prompt?.prompt ?? '') : String(char[field] ?? '');
     const win = buildReadWindowPayload(raw, args, 'char_field', maxChars, 'content');
+    const charId = char?.chaId ?? char?.id ?? null;
+    if (Array.isArray(pendingUnlocks?.itemPins)) {
+      const rawHash = hashTextExact(raw);
+      pendingUnlocks.itemPins.push({
+        kind: 'char_field',
+        field,
+        originalIndex: charIndex,
+        charIndex,
+        charId,
+        charName: char?.name ?? null,
+        contentHash: rawHash,
+        isFull: win.isFull,
+        source: 'read_item',
+      });
+      if (field === 'firstMessage') {
+        pendingUnlocks.itemPins.push({
+          kind: 'greeting',
+          originalIndex: -1,
+          charIndex,
+          charId,
+          charName: char?.name ?? null,
+          contentHash: rawHash,
+          exactUniqueAtCapture: true,
+          isFull: win.isFull,
+          source: 'read_item',
+        });
+      }
+    }
     if (win.isFull) {
-      const charId = char?.chaId ?? char?.id ?? null;
       addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('char_field', { field, charIndex }), raw);
       addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildContentBoundUnlockKey('char_field', { charId, charIndex, field }, raw), raw);
       if (field === 'firstMessage') {
@@ -603,8 +631,23 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     const { chat, char, charIndex, chatIndex, crossCharacter, crossChat } = await resolveChatBound(adapter, chatHint, toolContext, '조회');
     const rawNote = String(chat.note ?? '');
     const win = buildReadWindowPayload(rawNote, args, 'authorNote', maxChars, 'content');
+    const charId = char?.chaId ?? char?.id ?? null;
+    const chatBindId = getChatBindingIdentity(chat, chatIndex, char);
+    if (Array.isArray(pendingUnlocks?.itemPins)) {
+      pendingUnlocks.itemPins.push({
+        kind: 'authorNote',
+        originalIndex: chatIndex,
+        charIndex,
+        charId,
+        charName: char?.name ?? null,
+        chatIndex,
+        ...chatBindId,
+        contentHash: hashTextExact(rawNote),
+        isFull: win.isFull,
+        source: 'read_item',
+      });
+    }
     if (win.isFull) {
-      const charId = char?.chaId ?? char?.id ?? null;
       const chatId = chat?.id || null;
       addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('authorNote', { charIndex, chatIndex }), rawNote);
       addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildContentBoundUnlockKey('authorNote', { charId, charIndex, chatId, chatIndex }, rawNote), rawNote);
@@ -640,21 +683,46 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     }
     const win = buildReadWindowPayload(raw, args, 'greeting', maxChars, 'content');
     const charId = char?.chaId ?? char?.id ?? null;
-    if (idx >= 0 && Array.isArray(char.alternateGreetings) && Array.isArray(pendingUnlocks?.itemPins)) {
-      const altList = char.alternateGreetings;
+    if (Array.isArray(pendingUnlocks?.itemPins)) {
       const rawHash = hashTextExact(raw);
-      const exactCount = altList.filter(g => hashTextExact(String(g ?? '')) === rawHash).length;
-      pendingUnlocks.itemPins.push({
-        kind: 'greeting',
-        originalIndex: idx,
-        charIndex,
-        charId,
-        charName: char?.name ?? null,
-        contentHash: rawHash,
-        exactUniqueAtCapture: exactCount === 1,
-        isFull: win.isFull,
-        source: 'read_item',
-      });
+      if (idx === -1) {
+        pendingUnlocks.itemPins.push({
+          kind: 'greeting',
+          originalIndex: -1,
+          charIndex,
+          charId,
+          charName: char?.name ?? null,
+          contentHash: rawHash,
+          exactUniqueAtCapture: true,
+          isFull: win.isFull,
+          source: 'read_item',
+        });
+        pendingUnlocks.itemPins.push({
+          kind: 'char_field',
+          field: 'firstMessage',
+          originalIndex: charIndex,
+          charIndex,
+          charId,
+          charName: char?.name ?? null,
+          contentHash: rawHash,
+          isFull: win.isFull,
+          source: 'read_item',
+        });
+      } else if (idx >= 0 && Array.isArray(char.alternateGreetings)) {
+        const altList = char.alternateGreetings;
+        const exactCount = altList.filter(g => hashTextExact(String(g ?? '')) === rawHash).length;
+        pendingUnlocks.itemPins.push({
+          kind: 'greeting',
+          originalIndex: idx,
+          charIndex,
+          charId,
+          charName: char?.name ?? null,
+          contentHash: rawHash,
+          exactUniqueAtCapture: exactCount === 1,
+          isFull: win.isFull,
+          source: 'read_item',
+        });
+      }
     }
     if (win.isFull) {
       addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('greeting', { greetingIndex: idx, charIndex }), raw);
@@ -702,7 +770,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
         charId: char?.chaId ?? char?.id ?? null,
         charName: char?.name ?? null,
         chatIndex,
-        chatId: chat?.id || null,
+        ...getChatBindingIdentity(chat, chatIndex, char),
       };
     } else if (scope === 'module') {
       const { modules, permissionDenied } = await adapter.readModules();
@@ -894,7 +962,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
           kind: 'persona',
           originalIndex: idx,
           personaId: p.id || null,
-          selectedAtCapture: idx === selectedPersona,
+          selectedAtCapture: false,
           pinnedPersona,
           contentHash: hashTextExact(rawPrompt),
           isFull: win.isFull,
@@ -3150,13 +3218,21 @@ function sameItemPinSlot(a, b) {
   if (a.kind === 'greeting') {
     if (Number.isInteger(a.charIndex) && Number.isInteger(b.charIndex) && a.charIndex !== b.charIndex) return false;
   }
+  if (a.kind === 'char_field') {
+    if (a.field !== b.field) return false;
+    if (Number.isInteger(a.charIndex) && Number.isInteger(b.charIndex) && a.charIndex !== b.charIndex) return false;
+  }
+  if (a.kind === 'authorNote') {
+    if (Number.isInteger(a.charIndex) && Number.isInteger(b.charIndex) && a.charIndex !== b.charIndex) return false;
+    if (Number.isInteger(a.chatIndex) && Number.isInteger(b.chatIndex) && a.chatIndex !== b.chatIndex) return false;
+  }
   return true;
 }
 
 function focusPinForSlot(requestBinding, samplePin) {
   if (!requestBinding || typeof requestBinding !== 'object' || !samplePin) return null;
-  if (samplePin.kind === 'persona' && (requestBinding.personaId || requestBinding.pinnedPersona)) {
-    if (requestBinding.personaIndex === samplePin.originalIndex) {
+  if (samplePin.kind === 'persona') {
+    if ((requestBinding.personaId || requestBinding.pinnedPersona) && requestBinding.personaIndex === samplePin.originalIndex) {
       return {
         kind: 'persona',
         originalIndex: requestBinding.personaIndex,
@@ -3165,9 +3241,21 @@ function focusPinForSlot(requestBinding, samplePin) {
         contentHash: requestBinding.personaPromptHash || null,
       };
     }
+    const sel = requestBinding.selectedPersonaAtRequest;
+    if (sel && Number.isInteger(sel.personaIndex) && sel.personaIndex === samplePin.originalIndex) {
+      return {
+        kind: 'persona',
+        originalIndex: sel.personaIndex,
+        personaId: sel.personaId || null,
+        pinnedPersona: sel.pinnedPersona || null,
+        contentHash: sel.contentHash || null,
+      };
+    }
   }
   if (samplePin.kind === 'greeting' && requestBinding.greetingContentHash && requestBinding.greetingIndex === samplePin.originalIndex) {
-    if (!Number.isInteger(samplePin.charIndex) || !Number.isInteger(requestBinding.charIndex) || samplePin.charIndex === requestBinding.charIndex) {
+    const idxOk = !Number.isInteger(samplePin.charIndex) || !Number.isInteger(requestBinding.charIndex) || samplePin.charIndex === requestBinding.charIndex;
+    const idOk = !samplePin.charId || !requestBinding.charId || samplePin.charId === requestBinding.charId;
+    if (idxOk && idOk) {
       return {
         kind: 'greeting',
         originalIndex: requestBinding.greetingIndex,
@@ -3180,6 +3268,12 @@ function focusPinForSlot(requestBinding, samplePin) {
   if (samplePin.kind === 'regex' && requestBinding.pinnedRegex && requestBinding.pinnedRegexKind === samplePin.targetKind) {
     if (requestBinding.pinnedRegex.originalIndex === samplePin.originalIndex) {
       const isMod = samplePin.scope === 'module' || samplePin.targetKind === 'module_regex';
+      const ownerOk = isMod
+        ? ((!Number.isInteger(samplePin.moduleIndex) || !Number.isInteger(requestBinding.moduleIndex) || samplePin.moduleIndex === requestBinding.moduleIndex) &&
+           (!samplePin.moduleId || !requestBinding.moduleId || samplePin.moduleId === requestBinding.moduleId))
+        : ((!Number.isInteger(samplePin.charIndex) || !Number.isInteger(requestBinding.charIndex) || samplePin.charIndex === requestBinding.charIndex) &&
+           (!samplePin.charId || !requestBinding.charId || samplePin.charId === requestBinding.charId));
+      if (!ownerOk) return null;
       return {
         kind: 'regex',
         targetKind: samplePin.targetKind,
@@ -3234,7 +3328,10 @@ function mergeReadItemPins(existingPins, incomingPins, { maxPins = MAX_READ_ITEM
       const hasConflictPrev = sameSlotPrev.some(ep => ep.conflictWithPrior || !sameItemPinEntry(ep, np));
       if (exactIdx !== -1 && !hasConflictPrev && !np.conflictWithPrior) {
         if (np.isFull && !out[exactIdx].isFull) out[exactIdx] = { ...out[exactIdx], isFull: true };
-        if (np.selectedAtCapture && !out[exactIdx].selectedAtCapture) out[exactIdx] = { ...out[exactIdx], selectedAtCapture: true };
+        if (np.selectedAtCapture && !out[exactIdx].selectedAtCapture) {
+          const alreadyHasOtherSelected = out.some((p, i) => i !== exactIdx && p.kind === 'persona' && p.selectedAtCapture && !sameItemPinEntry(p, np));
+          if (!alreadyHasOtherSelected) out[exactIdx] = { ...out[exactIdx], selectedAtCapture: true };
+        }
         return;
       }
       if (hasConflictPrev) {
