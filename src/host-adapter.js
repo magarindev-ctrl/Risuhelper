@@ -13,7 +13,7 @@ import {
   ALLOWED_PERSONA_TEXT_FIELDS,
 } from './version.js';
 import { applyTextEdits } from './text-edits.js';
-import { diffValues, revertOps, applyOps, canonicalSerializeValue, cloneDeep } from './undo-journal.js';
+import { diffValues, revertOps, applyOps, canonicalSerializeValue, cloneDeep, locate } from './undo-journal.js';
 import { FREE_EDIT_FIELDS, AUTHOR_NOTE_FIELD, fieldLabel } from './fields.js';
 import { listChats, buildReferenceChat, planChatImport, chatName, isColdStoredChat } from './chat-transfer.js';
 import {
@@ -522,10 +522,133 @@ function selectEffectiveModuleBinding(binding, explicitModIdx = null) {
   return null;
 }
 
-function buildPinnedModuleOwner(modules, modIdx) {
+function selectEffectiveModuleBindingWithPins(binding, explicitModIdx = null, extraItemPins = null, extraLorePins = null) {
+  const baseSel = selectEffectiveModuleBinding(binding, explicitModIdx);
+  const hasExplicit = Number.isInteger(explicitModIdx) && explicitModIdx >= 0;
+  const itemPins = Array.isArray(extraItemPins) && extraItemPins.length > 0
+    ? extraItemPins
+    : (Array.isArray(binding?.readItemPins) ? binding.readItemPins : null);
+  const lorePins = Array.isArray(extraLorePins) && extraLorePins.length > 0
+    ? extraLorePins
+    : (Array.isArray(binding?.readLorePins) ? binding.readLorePins : null);
+  if (!hasExplicit || (!itemPins?.length && !lorePins?.length)) {
+    return baseSel;
+  }
+
+  let agreedId = baseSel?.moduleId || null;
+  let agreedOwner = !agreedId ? (baseSel?.ownerPin || null) : null;
+  let hasKnownOwner = Boolean(agreedId || agreedOwner || baseSel?.legacyMissingOwnerPin);
+  let conflict = false;
+  let liveSlotOccupiedByOtherSlot = false;
+
+  const mergeIdentity = (candId, candOwner, candConflict = false) => {
+    if (candConflict) {
+      conflict = true;
+      return;
+    }
+    const normId = candId || null;
+    const normOwner = !normId ? (candOwner || null) : null;
+    if (!normId && !normOwner) return;
+    if (!hasKnownOwner) {
+      agreedId = normId;
+      agreedOwner = normOwner;
+      hasKnownOwner = true;
+      return;
+    }
+    if (agreedId || normId) {
+      if (agreedId !== normId) conflict = true;
+      return;
+    }
+    if (isCompleteModuleOwnerPin(agreedOwner) && isCompleteModuleOwnerPin(normOwner)) {
+      if (REQUIRED_MODULE_OWNER_PIN_FIELDS.some(k => agreedOwner[k] !== normOwner[k])) {
+        conflict = true;
+      }
+    } else if (!agreedOwner && normOwner) {
+      agreedOwner = normOwner;
+    }
+  };
+
+  if (itemPins) {
+    for (const p of itemPins) {
+      if (!p || p.truncatedOverflow) continue;
+      const isModPin = p.kind === 'module_discovery' || p.kind === 'module' || p.scope === 'module';
+      if (!isModPin) continue;
+      if (Number.isInteger(p.moduleIndex) && p.moduleIndex === explicitModIdx) {
+        mergeIdentity(p.moduleId || null, p.pinnedModuleOwner || p.pinnedModuleLua || null, Boolean(p.conflictWithPrior));
+      } else if (Number.isInteger(p.liveModuleIndex) && p.liveModuleIndex === explicitModIdx && p.moduleIndex !== explicitModIdx) {
+        liveSlotOccupiedByOtherSlot = true;
+      }
+    }
+  }
+  if (lorePins) {
+    for (const p of lorePins) {
+      if (!p || p.targetKind !== 'module_lorebook') continue;
+      if (p.truncatedOverflow) {
+        if (Array.isArray(p.evictedLiveModuleIndices) && p.evictedLiveModuleIndices.includes(explicitModIdx)) {
+          liveSlotOccupiedByOtherSlot = true;
+        }
+        continue;
+      }
+      if (Number.isInteger(p.moduleIndex) && p.moduleIndex === explicitModIdx) {
+        mergeIdentity(p.moduleId || null, p.pinnedModuleOwner || null, Boolean(p.conflictWithPrior));
+      } else if (
+        (Number.isInteger(p.liveModuleIndex) && p.liveModuleIndex === explicitModIdx) ||
+        (Array.isArray(p.liveModuleIndices) && p.liveModuleIndices.includes(explicitModIdx))
+      ) {
+        liveSlotOccupiedByOtherSlot = true;
+      }
+    }
+  }
+
+  if (conflict || (!hasKnownOwner && liveSlotOccupiedByOtherSlot)) {
+    return {
+      source: 'accumulated_conflict',
+      moduleId: null,
+      ownerPin: null,
+      index: explicitModIdx,
+      conflict: true,
+    };
+  }
+  if (!hasKnownOwner) return baseSel;
+  return {
+    source: baseSel ? baseSel.source : 'accumulated_pin',
+    moduleId: agreedId,
+    ownerPin: agreedOwner,
+    index: explicitModIdx,
+    legacyMissingOwnerPin: Boolean(!agreedId && !agreedOwner && baseSel?.legacyMissingOwnerPin),
+  };
+}
+
+function buildPinnedModuleOwner(modules, modIdx, ownerPinCache = null) {
   const list = Array.isArray(modules) ? modules : [];
   const mod = Number.isInteger(modIdx) && modIdx >= 0 ? list[modIdx] : null;
   if (!mod || mod.id) return null;
+  if (ownerPinCache instanceof Map) {
+    let snap = ownerPinCache.get(list);
+    if (!snap) {
+      const fpsByIdx = new Map();
+      const countsBySig = new Map();
+      for (let i = 0; i < list.length; i++) {
+        const m = list[i];
+        if (!m || m.id) continue;
+        const mfp = moduleOwnerFingerprint(m);
+        const sig = JSON.stringify(mfp);
+        fpsByIdx.set(i, { fp: mfp, sig });
+        countsBySig.set(sig, (countsBySig.get(sig) || 0) + 1);
+      }
+      snap = { fpsByIdx, countsBySig };
+      ownerPinCache.set(list, snap);
+    }
+    const rec = snap.fpsByIdx.get(modIdx);
+    if (rec) {
+      return {
+        moduleIndex: modIdx,
+        ...rec.fp,
+        codeHash: rec.fp.luaHash,
+        exactUniqueAtCapture: snap.countsBySig.get(rec.sig) === 1,
+      };
+    }
+  }
   const fp = moduleOwnerFingerprint(mod);
   const exactMatches = list.filter(m => matchesModuleOwnerPin(m, fp)).length;
   return {
@@ -576,6 +699,10 @@ function verifyPinnedModuleLuaAt(modules, modIdx, pml, actionVerb = '적용') {
   return verifyPinnedModuleOwnerAt(modules, modIdx, pml, actionVerb);
 }
 
+function isValidMessageIdValue(v) {
+  return (typeof v === 'string' && v.length > 0) || (typeof v === 'number' && Number.isFinite(v));
+}
+
 function buildMessagePin(chat, msgIdx) {
   const messages = Array.isArray(chat?.message) ? chat.message : [];
   const msg = Number.isInteger(msgIdx) && msgIdx >= 0 ? messages[msgIdx] : null;
@@ -583,7 +710,7 @@ function buildMessagePin(chat, msgIdx) {
   const role = String(msg.role ?? '');
   const dataHash = hashTextExact(String(msg.data ?? ''));
   const time = msg.time !== undefined && msg.time !== null ? msg.time : null;
-  if (msg.chatId) {
+  if (isValidMessageIdValue(msg.chatId)) {
     const idHits = messages.filter(m => m && m.chatId === msg.chatId).length;
     return {
       messageIndex: msgIdx,
@@ -596,7 +723,7 @@ function buildMessagePin(chat, msgIdx) {
     };
   }
   const sameRoleData = messages.filter(
-    m => m && !m.chatId && String(m.role ?? '') === role && hashTextExact(String(m.data ?? '')) === dataHash
+    m => m && !isValidMessageIdValue(m.chatId) && String(m.role ?? '') === role && hashTextExact(String(m.data ?? '')) === dataHash
   );
   const timeUniqueAtCapture = time !== null
     ? sameRoleData.filter(m => m.time === time).length === 1
@@ -614,12 +741,12 @@ function buildMessagePin(chat, msgIdx) {
 }
 
 function verifyMessagePin(chat, msgIdx, pin, actionVerb = '적용', { forUndo = false } = {}) {
-  if (!pin || typeof pin !== 'object') return;
+  if (!pin || typeof pin !== 'object') return null;
   const messages = Array.isArray(chat?.message) ? chat.message : [];
   const checkIdx = Number.isInteger(msgIdx) ? msgIdx : pin.messageIndex;
   // When `forUndo && pin.messageId` (or any pinned `messageId`), search by ID BEFORE checking
   // `messages[checkIdx]` bounds so deleting earlier messages does not falsely block Undo (M1).
-  if (pin.messageId) {
+  if (isValidMessageIdValue(pin.messageId)) {
     if (pin.exactUniqueAtCapture === false) {
       throw targetChangedError(`동일한 ID를 가진 채팅 메시지가 중복되어 있어 ${actionVerb}을(를) 중단했습니다.`);
     }
@@ -648,7 +775,7 @@ function verifyMessagePin(chat, msgIdx, pin, actionVerb = '적용', { forUndo = 
     if (pin.time !== undefined && pin.time !== null && targetById.time !== pin.time) {
       throw targetChangedError(`대상 채팅 메시지의 시각/순서가 변경되어 ${actionVerb}을(를) 중단했습니다.`);
     }
-    return;
+    return { index: idIndices[0] };
   }
   const msg = Number.isInteger(checkIdx) && checkIdx >= 0 ? messages[checkIdx] : null;
   if (!msg) {
@@ -656,7 +783,7 @@ function verifyMessagePin(chat, msgIdx, pin, actionVerb = '적용', { forUndo = 
   }
   const liveRole = String(msg.role ?? '');
   const liveHash = hashTextExact(String(msg.data ?? ''));
-  if (msg.chatId) {
+  if (isValidMessageIdValue(msg.chatId)) {
     throw targetChangedError(`ID 없는 대상 채팅 메시지가 다른 메시지로 교체되어 ${actionVerb}을(를) 중단했습니다.`);
   }
   if (
@@ -668,10 +795,10 @@ function verifyMessagePin(chat, msgIdx, pin, actionVerb = '적용', { forUndo = 
   if (pin.time !== undefined && pin.time !== null && msg.time !== pin.time) {
     throw targetChangedError(`대상 채팅 메시지의 시각/순서가 변경되어 ${actionVerb}을(를) 중단했습니다.`);
   }
-  const sameHits = [];
+    const sameHits = [];
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i];
-    if (m && !m.chatId && String(m.role ?? '') === liveRole && hashTextExact(String(m.data ?? '')) === liveHash) {
+    if (m && !isValidMessageIdValue(m.chatId) && String(m.role ?? '') === liveRole && hashTextExact(String(m.data ?? '')) === liveHash) {
       sameHits.push(i);
     }
   }
@@ -685,11 +812,11 @@ function verifyMessagePin(chat, msgIdx, pin, actionVerb = '적용', { forUndo = 
         pin.timeUniqueAtCapture === true
       ) {
         const timeHits = sameHits.filter(i => messages[i]?.time === pin.time);
-        if (timeHits.length === 1 && timeHits[0] === checkIdx) return;
+        if (timeHits.length === 1 && timeHits[0] === checkIdx) return { index: checkIdx };
       }
       throw targetChangedError(`적용 직후 동일한 ID 없는 채팅 메시지가 여러 개 존재해 유일한 식별 근거 없이는 ${actionVerb}을(를) 중단합니다.`);
     }
-    if (sameHits.length === 1 && sameHits[0] === checkIdx) return;
+    if (sameHits.length === 1 && sameHits[0] === checkIdx) return { index: checkIdx };
     if (
       sameHits.length > 1 &&
       pin.time !== undefined &&
@@ -697,7 +824,7 @@ function verifyMessagePin(chat, msgIdx, pin, actionVerb = '적용', { forUndo = 
       pin.timeUniqueAtCapture === true
     ) {
       const timeHits = sameHits.filter(i => messages[i]?.time === pin.time);
-      if (timeHits.length === 1 && timeHits[0] === checkIdx) return;
+      if (timeHits.length === 1 && timeHits[0] === checkIdx) return { index: checkIdx };
     }
     throw targetChangedError(`되돌릴 ID 없는 채팅 메시지가 중복되거나 위치가 변경되어 안전하게 특정할 수 없어 ${actionVerb}을(를) 중단했습니다.`);
   }
@@ -707,6 +834,7 @@ function verifyMessagePin(chat, msgIdx, pin, actionVerb = '적용', { forUndo = 
   if (sameHits.length !== 1 || sameHits[0] !== checkIdx) {
     throw targetChangedError(`동일한 ID 없는 채팅 메시지가 중복되거나 위치가 변경되어 ${actionVerb}을(를) 중단했습니다.`);
   }
+  return { index: checkIdx };
 }
 
 function normalizeHypaV3Tags(tags) {
@@ -2587,8 +2715,8 @@ class HostAdapter {
     return verifyMemoryPin(chat, pin, actionVerb, opts);
   }
 
-  buildPinnedModuleOwner(modules, modIdx) {
-    return buildPinnedModuleOwner(modules, modIdx);
+  buildPinnedModuleOwner(modules, modIdx, ownerPinCache = null) {
+    return buildPinnedModuleOwner(modules, modIdx, ownerPinCache);
   }
 
   selectEffectiveModuleBinding(binding, explicitModIdx = null) {
@@ -2640,7 +2768,12 @@ class HostAdapter {
     }
     const reqB = options?.requestBinding || target?.requestBinding || null;
     const hbSel = selectEffectiveModuleBinding(options?.hostBinding || null, null);
-    const reqSel = !hbSel ? selectEffectiveModuleBinding(reqB, effMod.index) : null;
+    const reqSel = !hbSel
+      ? selectEffectiveModuleBindingWithPins(reqB, effMod.index, options?.readItemPins || null, options?.readLorePins || null)
+      : null;
+    if (reqSel?.conflict) {
+      throw targetChangedError('요청/조회 사이에 대상 모듈 인덱스가 서로 다른 모듈을 가리켜 적용을 중단했습니다. 목록 상태를 다시 확인한 뒤 요청해 주세요.');
+    }
     const activeSel = hbSel || reqSel;
     const pinnedId = activeSel?.moduleId || null;
     if (pinnedId) {
@@ -4842,7 +4975,20 @@ class HostAdapter {
           content: '',
         };
       }
-      const reqModSel = selectEffectiveModuleBinding(reqBinding, effMod.index);
+      const reqModSel = selectEffectiveModuleBindingWithPins(
+        reqBinding,
+        effMod.index,
+        options?.readItemPins || null,
+        options?.readLorePins || null
+      );
+      if (reqModSel?.conflict) {
+        return {
+          ok: false,
+          code: 'TARGET_CHANGED',
+          reason: '요청/조회 사이에 대상 모듈 인덱스가 서로 다른 모듈을 가리켜 중단했습니다. 모듈을 다시 확인한 뒤 요청해 주세요.',
+          content: '',
+        };
+      }
       let resolvedMod;
       let verifiedOwnerPin = null;
       if (reqModSel?.moduleId) {
@@ -5758,10 +5904,21 @@ class HostAdapter {
         this._verifyPinnedChatIdentity(latestChat, targetChatIndex, ownerChar, entity.binding, '되돌리기', {
           allowAppendedMessages: true,
         });
+        const assertJournalMessagePinAlignment = (chatSnap, verifiedMsgRes) => {
+          if (!verifiedMsgRes || !Number.isInteger(verifiedMsgRes.index)) return;
+          for (const op of ops) {
+            if (!op || !Array.isArray(op.path) || op.path[0] !== 'message' || op.path.length < 2) continue;
+            const slot = locate(chatSnap, ['message', op.path[1]], null, { strictUniqueId: true });
+            if (!slot || slot.key !== verifiedMsgRes.index) {
+              throw targetChangedError('되돌릴 대상 채팅 메시지의 위치/식별자가 저널 경로와 일치하지 않아 되돌리기를 중단했습니다.');
+            }
+          }
+        };
         if (entity.binding?.postMessagePin) {
-          verifyMessagePin(latestChat, entity.binding.postMessagePin.messageIndex, entity.binding.postMessagePin, '되돌리기', {
+          const verifiedBaseMsg = verifyMessagePin(latestChat, entity.binding.postMessagePin.messageIndex, entity.binding.postMessagePin, '되돌리기', {
             forUndo: true,
           });
+          assertJournalMessagePinAlignment(latestChat, verifiedBaseMsg);
         }
         if (entity.binding?.postMemoryPin) {
           verifyMemoryPin(latestChat, entity.binding.postMemoryPin, '되돌리기', { forUndo: true });
@@ -5774,15 +5931,22 @@ class HostAdapter {
             baseChat: latestChat,
             verifyLive: (liveSlotChat) => {
               if (entity.binding?.postMessagePin) {
-                verifyMessagePin(liveSlotChat, entity.binding.postMessagePin.messageIndex, entity.binding.postMessagePin, '되돌리기', {
+                const verifiedLiveMsg = verifyMessagePin(liveSlotChat, entity.binding.postMessagePin.messageIndex, entity.binding.postMessagePin, '되돌리기', {
                   forUndo: true,
                 });
+                assertJournalMessagePinAlignment(liveSlotChat, verifiedLiveMsg);
               }
               if (entity.binding?.postMemoryPin) {
                 verifyMemoryPin(liveSlotChat, entity.binding.postMemoryPin, '되돌리기', { forUndo: true });
               }
             },
             rebaseLive: (liveSlotChat) => {
+              if (entity.binding?.postMessagePin) {
+                const verifiedLiveMsg = verifyMessagePin(liveSlotChat, entity.binding.postMessagePin.messageIndex, entity.binding.postMessagePin, '되돌리기', {
+                  forUndo: true,
+                });
+                assertJournalMessagePinAlignment(liveSlotChat, verifiedLiveMsg);
+              }
               const liveRes = revertOps(liveSlotChat, ops);
               const baseConflictIds = Array.isArray(res.conflictIdentities)
                 ? res.conflictIdentities
@@ -5979,7 +6143,7 @@ class HostAdapter {
     return this.undoStack.length;
   }
 
-  async _loadLorebookForPreview(scope, proposal, target, binding = null) {
+  async _loadLorebookForPreview(scope, proposal, target, binding = null, pinOpts = null) {
     const crossHint = {
       targetCharIndex: proposal?.targetCharIndex ?? target?.targetCharIndex,
       targetChatIndex: proposal?.targetChatIndex ?? target?.targetChatIndex,
@@ -6039,7 +6203,20 @@ class HostAdapter {
           target: modTarget,
         };
       }
-      const modSel = selectEffectiveModuleBinding(binding, effMod.index);
+      const modSel = selectEffectiveModuleBindingWithPins(
+        binding,
+        effMod.index,
+        pinOpts?.readItemPins || null,
+        pinOpts?.readLorePins || null
+      );
+      if (modSel?.conflict) {
+        return {
+          ok: false,
+          code: 'TARGET_CHANGED',
+          error: '요청/조회 사이에 대상 모듈 인덱스가 서로 다른 모듈을 가리켜 미리보기를 중단했습니다. 목록 상태를 다시 확인한 뒤 요청해 주세요.',
+          target: modTarget,
+        };
+      }
       let verifiedOwnerPin = null;
       if (modSel?.moduleId) {
         const modHits = [];
@@ -6414,7 +6591,15 @@ class HostAdapter {
         }
         return `제안이 가리키는 모듈 인덱스(${formatBadIndex(effMod.raw)})가 올바르지 않습니다.`;
       }
-      const reqModSelForPin = scope === 'module' ? selectEffectiveModuleBinding(reqB, effMod.index) : null;
+      const reqModSelForPin = scope === 'module'
+        ? selectEffectiveModuleBindingWithPins(reqB, effMod.index, options?.readItemPins || null, options?.readLorePins || null)
+        : null;
+      if (reqModSelForPin?.conflict) {
+        return {
+          code: 'TARGET_CHANGED',
+          error: '요청/조회 사이에 대상 모듈 인덱스가 서로 다른 모듈을 가리켜 작업을 중단했습니다. 목록 상태를 다시 확인한 뒤 요청해 주세요.',
+        };
+      }
       let list = [];
       let regexOwnerOpts = { targetKind, scope };
       const prePin = !options?.hostBinding?.deleteRegex && !options?.hostBinding?.pinnedRegex
@@ -6443,7 +6628,20 @@ class HostAdapter {
           if (permissionDenied) return DB_PERMISSION_ERROR;
           let modIdx = null;
           const hbSel = selectEffectiveModuleBinding(options?.hostBinding || null, null);
-          const reqSel = !hbSel ? selectEffectiveModuleBinding(options?.requestBinding || target?.requestBinding || null, effMod.index) : null;
+          const reqSel = !hbSel
+            ? selectEffectiveModuleBindingWithPins(
+                options?.requestBinding || target?.requestBinding || null,
+                effMod.index,
+                options?.readItemPins || null,
+                options?.readLorePins || null
+              )
+            : null;
+          if (reqSel?.conflict) {
+            return {
+              code: 'TARGET_CHANGED',
+              error: '요청/조회 사이에 대상 모듈 인덱스가 서로 다른 모듈을 가리켜 작업을 중단했습니다. 목록 상태를 다시 확인한 뒤 요청해 주세요.',
+            };
+          }
           const activeSel = hbSel || reqSel;
           const strictModId = activeSel?.moduleId || null;
           const ownerPinInfo = !strictModId && (activeSel?.ownerPin || activeSel?.legacyMissingOwnerPin)
@@ -6506,7 +6704,13 @@ class HostAdapter {
         }
       }
       if (!loaded) {
-        loaded = await this._loadLorebookForPreview(scope, proposal, target, options?.hostBinding || null);
+        loaded = await this._loadLorebookForPreview(
+          scope,
+          proposal,
+          target,
+          options?.hostBinding || options?.requestBinding || null,
+          { readItemPins: options?.readItemPins || null, readLorePins: options?.readLorePins || null }
+        );
         if (!loaded.ok) return loaded.error;
         const pinnedLore = options?.hostBinding?.deleteLore || null;
         const resolved = resolvePinnedLoreDeleteIndex(loaded.list, proposal.loreIndex, pinnedLore, loaded.scopeLabel);
@@ -7647,7 +7851,7 @@ class HostAdapter {
    * pin or pinned `openModuleId` / `moduleId` slot so reordering modules or cross-characters never
    * reads or overwrites the wrong Lua script in `update_lua` or `chunked_rewrite(lua)`.
    */
-  async _resolvePinnedLuaTarget({ scope = 'character', proposalOrMeta = {}, target = {}, requestBinding = null, readItemPins = null, actionVerb = '미리보기' }) {
+  async _resolvePinnedLuaTarget({ scope = 'character', proposalOrMeta = {}, target = {}, requestBinding = null, readItemPins = null, readLorePins = null, actionVerb = '미리보기' }) {
     if (scope === 'module') {
       const effMod = resolveEffectiveExplicitModuleIndex(proposalOrMeta, target);
       if (effMod.hasExplicit && !effMod.valid) {
@@ -7660,7 +7864,15 @@ class HostAdapter {
             : `제안이 가리키는 모듈 인덱스(${formatInvalidModuleIndex(effMod.raw)})가 올바르지 않습니다.`,
         };
       }
-      const reqModSel = selectEffectiveModuleBinding(requestBinding, effMod.index);
+      const reqModSel = selectEffectiveModuleBindingWithPins(requestBinding, effMod.index, readItemPins, readLorePins);
+      if (reqModSel?.conflict) {
+        return {
+          used: true,
+          ok: false,
+          code: 'TARGET_CHANGED',
+          error: `요청/조회 사이에 대상 모듈 인덱스가 서로 다른 모듈을 가리켜 ${actionVerb}을(를) 중단했습니다. 목록 상태를 다시 확인한 뒤 요청해 주세요.`,
+        };
+      }
       const rawModIdx = effMod.hasExplicit
         ? effMod.index
         : (Number.isInteger(reqModSel?.index) ? reqModSel.index : undefined);
@@ -7886,6 +8098,7 @@ class HostAdapter {
     target,
     requestBinding = null,
     readItemPins = null,
+    readLorePins = null,
     actionVerb = '미리보기',
   }) {
     let snap;
@@ -7908,7 +8121,14 @@ class HostAdapter {
             : `제안이 가리키는 모듈 인덱스(${formatInvalidModuleIndex(effMod.raw)})가 올바르지 않습니다.`,
         };
       }
-      const reqModSel = selectEffectiveModuleBinding(requestBinding, effMod.index);
+      const reqModSel = selectEffectiveModuleBindingWithPins(requestBinding, effMod.index, readItemPins, readLorePins);
+      if (reqModSel?.conflict) {
+        return {
+          ok: false,
+          code: 'TARGET_CHANGED',
+          error: `요청/조회 사이에 대상 모듈 인덱스가 서로 다른 모듈을 가리켜 ${actionVerb}을(를) 중단했습니다. 목록 상태를 다시 확인한 뒤 요청해 주세요.`,
+        };
+      }
       let lookupModIdx = effMod.hasExplicit
         ? effMod.index
         : (Number.isInteger(reqModSel?.index) ? reqModSel.index : undefined);
@@ -8238,9 +8458,35 @@ class HostAdapter {
       let readMatch = null;
       let conflictingReadPins = false;
       let liveModuleSlotLoreConflict = false;
+      let evictedLoreSlotConflict = false;
       const reqModIdForLore = isModuleOnly && Number.isInteger(proposal?.moduleIndex)
-        ? (selectEffectiveModuleBinding(requestBinding, proposal.moduleIndex)?.moduleId || null)
+        ? (selectEffectiveModuleBindingWithPins(requestBinding, proposal.moduleIndex, readItemPins, readLorePins)?.moduleId || null)
         : null;
+      const expectedLoreSlotKey = (() => {
+        if (!Number.isInteger(rawLoreIndex)) return null;
+        if (isModuleOnly) {
+          const mi = Number.isInteger(proposal?.moduleIndex)
+            ? proposal.moduleIndex
+            : (Number.isInteger(target?.moduleIndex)
+                ? target.moduleIndex
+                : (Number.isInteger(requestBinding?.moduleIndex) ? requestBinding.moduleIndex : ''));
+          return `m:${mi}:${rawLoreIndex}`;
+        }
+        const ci = Number.isInteger(proposal?.targetCharIndex)
+          ? proposal.targetCharIndex
+          : (Number.isInteger(target?.targetCharIndex)
+              ? target.targetCharIndex
+              : (Number.isInteger(requestBinding?.charIndex) ? requestBinding.charIndex : ''));
+        if (isChatOnly) {
+          const chi = Number.isInteger(proposal?.targetChatIndex)
+            ? proposal.targetChatIndex
+            : (Number.isInteger(target?.targetChatIndex)
+                ? target.targetChatIndex
+                : (Number.isInteger(requestBinding?.chatIndex) ? requestBinding.chatIndex : ''));
+          return `c:${ci}:${chi}:${rawLoreIndex}`;
+        }
+        return `g:${ci}:${rawLoreIndex}`;
+      })();
       if (readLorePins && readLorePins.length > 0) {
         for (let i = readLorePins.length - 1; i >= 0; i--) {
           const pin = readLorePins[i];
@@ -8253,6 +8499,12 @@ class HostAdapter {
               pin.evictedLiveModuleIndices.includes(proposal.moduleIndex)
             ) {
               liveModuleSlotLoreConflict = true;
+            }
+            if (
+              pin.evictedAll === true ||
+              (expectedLoreSlotKey && Array.isArray(pin.evictedSlotKeys) && pin.evictedSlotKeys.includes(expectedLoreSlotKey))
+            ) {
+              evictedLoreSlotConflict = true;
             }
             continue;
           }
@@ -8288,12 +8540,14 @@ class HostAdapter {
         }
       }
 
-      if (conflictingReadPins || (!focusMatch && !readMatch && liveModuleSlotLoreConflict)) {
+      if (conflictingReadPins || (!focusMatch && !readMatch && (liveModuleSlotLoreConflict || evictedLoreSlotConflict))) {
         return {
           used: true,
           ok: false,
           code: 'TARGET_CHANGED',
-          error: '이전 시점과 이후 시점에 같은 인덱스로 조회한 로어북이 목록 재정렬로 인해 서로 다른 항목을 가리켜 미리보기를 중단했습니다. 목록 상태를 다시 확인한 뒤 요청해 주세요.',
+          error: evictedLoreSlotConflict && !conflictingReadPins && !liveModuleSlotLoreConflict
+            ? '로어북 핀 이력이 용량 제한으로 일부 생략되어 대상 항목을 안전하게 특정할 수 없어 미리보기를 중단했습니다. 해당 항목을 다시 조회한 뒤 요청해 주세요.'
+            : '이전 시점과 이후 시점에 같은 인덱스로 조회한 로어북이 목록 재정렬로 인해 서로 다른 항목을 가리켜 미리보기를 중단했습니다. 목록 상태를 다시 확인한 뒤 요청해 주세요.',
         };
       }
 
@@ -8483,7 +8737,16 @@ class HostAdapter {
           entry,
         };
       } else {
-        snap = await this.readTargetSnapshot(target, requestBinding ? { requestBinding } : {});
+        snap = await this.readTargetSnapshot(
+          target,
+          (requestBinding || options?.readItemPins || options?.readLorePins)
+            ? {
+                ...(requestBinding ? { requestBinding } : {}),
+                ...(options?.readItemPins ? { readItemPins: options.readItemPins } : {}),
+                ...(options?.readLorePins ? { readLorePins: options.readLorePins } : {}),
+              }
+            : {}
+        );
       }
       if (!snap.ok) return { ok: false, ...(snap.code ? { code: snap.code } : {}), error: snap.reason };
       if (snap.moduleUncertain) return { ok: false, error: MODULE_UNCERTAIN_ERROR, label: snap.label, target: snap.target };
@@ -8761,6 +9024,7 @@ class HostAdapter {
           target,
           requestBinding,
           readItemPins: options?.readItemPins || null,
+          readLorePins: options?.readLorePins || null,
           actionVerb: '미리보기',
         });
         if (pinnedLua.used) {
@@ -8790,7 +9054,13 @@ class HostAdapter {
           moduleIndex: hasExplicitLuaMod ? proposal.moduleIndex : target.moduleIndex,
           moduleDomHints: !hasExplicitLuaMod ? target.moduleDomHints : undefined,
           ...(proposal.targetCharIndex !== undefined ? { targetCharIndex: proposal.targetCharIndex } : {}),
-        }, luaSnapBinding ? { requestBinding: luaSnapBinding } : {});
+        }, (luaSnapBinding || options?.readItemPins || options?.readLorePins)
+          ? {
+              ...(luaSnapBinding ? { requestBinding: luaSnapBinding } : {}),
+              ...(options?.readItemPins ? { readItemPins: options.readItemPins } : {}),
+              ...(options?.readLorePins ? { readLorePins: options.readLorePins } : {}),
+            }
+          : {});
       }
       if (!snap.ok) {
         const isDep = scope === 'module_lua' && !snap.permissionDenied && snap.code !== 'TARGET_CHANGED';
@@ -8894,7 +9164,10 @@ class HostAdapter {
         const effLoreBind = scope === 'module'
           ? requestBinding
           : this._effectiveReadBinding(proposal, requestBinding, { isChat: scope === 'chat' });
-        loaded = await this._loadLorebookForPreview(scope, proposal, target, effLoreBind);
+        loaded = await this._loadLorebookForPreview(scope, proposal, target, effLoreBind, {
+          readItemPins: options?.readItemPins || null,
+          readLorePins: options?.readLorePins || null,
+        });
         if (!loaded.ok) {
           const isDep = Boolean(loaded.repreviewable) || (scope === 'module' && !loaded.permissionDenied && !loaded.moduleUncertain && loaded.code !== 'TARGET_CHANGED');
           return {
@@ -9101,7 +9374,10 @@ class HostAdapter {
       const effLoreBind = scope === 'module'
         ? requestBinding
         : this._effectiveReadBinding(proposal, requestBinding, { isChat: scope === 'chat' });
-      const loaded = await this._loadLorebookForPreview(scope, proposal, target, effLoreBind);
+      const loaded = await this._loadLorebookForPreview(scope, proposal, target, effLoreBind, {
+        readItemPins: options?.readItemPins || null,
+        readLorePins: options?.readLorePins || null,
+      });
       if (!loaded.ok) {
         const isDep = Boolean(loaded.repreviewable) || (scope === 'module' && !loaded.permissionDenied && !loaded.moduleUncertain && loaded.code !== 'TARGET_CHANGED');
         return {
@@ -9279,6 +9555,7 @@ class HostAdapter {
         target,
         requestBinding,
         readItemPins: options?.readItemPins || null,
+        readLorePins: options?.readLorePins || null,
         actionVerb: '미리보기',
       });
       if (!loadedRegex.ok) {
@@ -9422,7 +9699,10 @@ class HostAdapter {
       const effLoreBind = scope === 'module'
         ? requestBinding
         : this._effectiveReadBinding(proposal, requestBinding, { isChat: scope === 'chat' });
-      const loaded = await this._loadLorebookForPreview(scope, proposal, target, effLoreBind);
+      const loaded = await this._loadLorebookForPreview(scope, proposal, target, effLoreBind, {
+        readItemPins: options?.readItemPins || null,
+        readLorePins: options?.readLorePins || null,
+      });
       if (!loaded.ok) {
         const isDep = Boolean(loaded.repreviewable) || (scope === 'module' && !loaded.permissionDenied && !loaded.moduleUncertain && loaded.code !== 'TARGET_CHANGED');
         return {
@@ -9537,7 +9817,16 @@ class HostAdapter {
         }
       }
       if (!snap) {
-        snap = await this.readTargetSnapshot(fTarget, requestBinding ? { requestBinding } : {});
+        snap = await this.readTargetSnapshot(
+          fTarget,
+          (requestBinding || options?.readItemPins || options?.readLorePins)
+            ? {
+                ...(requestBinding ? { requestBinding } : {}),
+                ...(options?.readItemPins ? { readItemPins: options.readItemPins } : {}),
+                ...(options?.readLorePins ? { readLorePins: options.readLorePins } : {}),
+              }
+            : {}
+        );
       }
       if (!snap.ok) return { ok: false, ...(snap.code ? { code: snap.code } : {}), error: snap.reason };
       const before = String(snap.content ?? '');
@@ -9946,7 +10235,10 @@ class HostAdapter {
         : this._effectiveReadBinding(proposal, requestBinding, { isChat: scope === 'chat' });
       const loaded = inFlightLore.used
         ? inFlightLore.loaded
-        : await this._loadLorebookForPreview(scope, proposal, target, effLoreBind);
+        : await this._loadLorebookForPreview(scope, proposal, target, effLoreBind, {
+            readItemPins: options?.readItemPins || null,
+            readLorePins: options?.readLorePins || null,
+          });
       if (!loaded.ok) return { ok: false, ...(loaded.code ? { code: loaded.code } : {}), error: loaded.error, label: loaded.label, target: loaded.target };
       const idx = inFlightLore.used ? inFlightLore.index : proposal.loreIndex;
       const entry = loaded.list[idx];
@@ -9999,6 +10291,7 @@ class HostAdapter {
         target,
         requestBinding,
         readItemPins: options?.readItemPins || null,
+        readLorePins: options?.readLorePins || null,
         actionVerb: '삭제 미리보기',
       });
       if (!loadedRegex.ok) {

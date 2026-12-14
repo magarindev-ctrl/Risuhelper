@@ -6,9 +6,13 @@
 // still holds the value RisuHelper wrote, so later edits by the user are reported as conflicts
 // instead of being overwritten.
 
-const ID_KEYS = ['id', 'chatId', 'chaId'];
+const ID_KEYS = ['chatId', 'id', 'chaId'];
 const ANCHOR_KEYS = ['comment', 'key', 'name', 'title', 'role', 'in', 'type'];
 const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isValidIdValue(v) {
+  return (typeof v === 'string' && v.length > 0) || (typeof v === 'number' && Number.isFinite(v));
+}
 
 const toObjectTag = (v) => Object.prototype.toString.call(v);
 const arrayBufferByteLengthGetter = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')?.get || null;
@@ -62,13 +66,16 @@ function cloneStructuredFallback(value, seen = new WeakMap()) {
   if (value === null || typeof value !== 'object') return value;
   if (seen.has(value)) return seen.get(value);
   if (isDateValue(value)) {
-    return new Date(Date.prototype.getTime.call(value));
+    const out = new Date(Date.prototype.getTime.call(value));
+    seen.set(value, out);
+    return out;
   }
   if (isRegExpValue(value)) {
     const src = regExpSourceGetter ? regExpSourceGetter.call(value) : value.source;
     const flags = regExpFlagsGetter ? regExpFlagsGetter.call(value) : value.flags;
     const re = new RegExp(src, flags);
     re.lastIndex = value.lastIndex;
+    seen.set(value, re);
     return re;
   }
   if (isSetValue(value)) {
@@ -91,20 +98,28 @@ function cloneStructuredFallback(value, seen = new WeakMap()) {
     const bytes = new Uint8Array(value);
     const out = new ArrayBuffer(bytes.byteLength);
     new Uint8Array(out).set(bytes);
+    seen.set(value, out);
     return out;
   }
   if (ArrayBuffer.isView(value)) {
-    const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-    const ab = new ArrayBuffer(bytes.byteLength);
-    new Uint8Array(ab).set(bytes);
+    const clonedBuf = cloneStructuredFallback(value.buffer, seen);
     const tag = toObjectTag(value);
     const ctorName = tag.slice(8, -1);
     const LocalCtor = typeof globalThis[ctorName] === 'function' ? globalThis[ctorName] : value.constructor;
-    if (ctorName === 'DataView') return new DataView(ab);
-    if (typeof LocalCtor === 'function') {
-      try { return new LocalCtor(ab); } catch {}
+    let out;
+    if (ctorName === 'DataView') {
+      out = new DataView(clonedBuf, value.byteOffset, value.byteLength);
+    } else if (typeof LocalCtor === 'function') {
+      try {
+        out = new LocalCtor(clonedBuf, value.byteOffset, value.length);
+      } catch {
+        out = new Uint8Array(clonedBuf, value.byteOffset, value.byteLength);
+      }
+    } else {
+      out = new Uint8Array(clonedBuf, value.byteOffset, value.byteLength);
     }
-    return new Uint8Array(ab);
+    seen.set(value, out);
+    return out;
   }
   if (Array.isArray(value)) {
     const out = new Array(value.length);
@@ -350,7 +365,7 @@ function uniqueIdKey(...lists) {
     const ok = lists.every(list => {
       const seen = new Set();
       for (const el of list) {
-        if (!isPlainObject(el) || typeof el[key] !== 'string' || !el[key] || seen.has(el[key])) return false;
+        if (!isPlainObject(el) || !isValidIdValue(el[key]) || seen.has(el[key])) return false;
         seen.add(el[key]);
       }
       return true;
@@ -367,7 +382,7 @@ function buildIdFreqMaps(list) {
     if (!isPlainObject(el)) continue;
     for (const key of ID_KEYS) {
       const val = el[key];
-      if (typeof val === 'string' && val) {
+      if (isValidIdValue(val)) {
         const m = maps[key];
         m.set(val, (m.get(val) || 0) + 1);
       }
@@ -381,7 +396,7 @@ function elementUniqueIdSegment(beforeEl, afterEl, beforeIdMaps, afterIdMaps) {
   for (const key of ID_KEYS) {
     const bv = beforeEl[key];
     const av = afterEl[key];
-    if (typeof bv !== 'string' || !bv || bv !== av) continue;
+    if (!isValidIdValue(bv) || bv !== av) continue;
     if (beforeIdMaps[key].get(bv) === 1 && afterIdMaps[key].get(av) === 1) {
       return { k: key, v: bv };
     }
@@ -393,7 +408,7 @@ function elementUniqueIdKeyInList(el, idMaps) {
   if (!isPlainObject(el)) return null;
   for (const key of ID_KEYS) {
     const val = el[key];
-    if (typeof val !== 'string' || !val) continue;
+    if (!isValidIdValue(val)) continue;
     if (idMaps[key].get(val) === 1) return key;
   }
   return null;
@@ -641,14 +656,35 @@ function diffValues(before, after, path = [], ops = [], opts = null) {
     const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
     for (const key of keys) {
       if (BAD_KEYS.has(key)) continue;
-      const inBefore = Object.hasOwn(before, key) && before[key] !== undefined;
-      const inAfter = Object.hasOwn(after, key) && after[key] !== undefined;
+      const ownBefore = Object.hasOwn(before, key);
+      const ownAfter = Object.hasOwn(after, key);
+      const inBefore = ownBefore && before[key] !== undefined;
+      const inAfter = ownAfter && after[key] !== undefined;
       if (inBefore && inAfter) {
         diffValues(before[key], after[key], [...path, key], ops, opts);
       } else if (inAfter) {
-        ops.push({ op: 'set', path: [...path, key], had: false, value: cloneJson(after[key]) });
+        ops.push({
+          op: 'set',
+          path: [...path, key],
+          had: ownBefore,
+          ...(ownBefore ? { oldWasUndefined: true } : {}),
+          value: cloneDeep(after[key]),
+        });
       } else if (inBefore) {
-        ops.push({ op: 'set', path: [...path, key], had: true, old: cloneJson(before[key]), gone: true });
+        ops.push({
+          op: 'set',
+          path: [...path, key],
+          had: true,
+          old: cloneDeep(before[key]),
+          gone: !ownAfter,
+          ...(ownAfter ? { valueWasUndefined: true } : {}),
+        });
+      } else if (ownBefore !== ownAfter) {
+        if (ownAfter) {
+          ops.push({ op: 'set', path: [...path, key], had: false, valueWasUndefined: true });
+        } else {
+          ops.push({ op: 'set', path: [...path, key], had: true, oldWasUndefined: true, gone: true });
+        }
       }
     }
     return ops;
@@ -667,11 +703,11 @@ function diffValues(before, after, path = [], ops = [], opts = null) {
         // Emit removals in descending index order so reverse-order revert re-inserts in ascending order.
         for (let i = before.length - 1; i >= 0; i--) {
           if (!afterById.has(before[i][idKey])) {
-            ops.push({ op: 'remove', path: [...path], index: i, value: cloneJson(before[i]), idKey });
+            ops.push({ op: 'remove', path: [...path], index: i, value: cloneDeep(before[i]), idKey });
           }
         }
         after.forEach((el, index) => {
-          if (!beforeIds.has(el[idKey])) ops.push({ op: 'insert', path: [...path], index, value: cloneJson(el) });
+          if (!beforeIds.has(el[idKey])) ops.push({ op: 'insert', path: [...path], index, value: cloneDeep(el) });
         });
         return ops;
       }
@@ -692,7 +728,7 @@ function diffValues(before, after, path = [], ops = [], opts = null) {
         for (let i = before.length; i < after.length; i++) {
           const inserted = after[i];
           const insertedIdKey = isPlainObject(inserted)
-            ? ID_KEYS.find(k => typeof inserted[k] === 'string' && inserted[k])
+            ? ID_KEYS.find(k => isValidIdValue(inserted[k]))
             : null;
           let exactUniqueAtInsert;
           if (insertedIdKey) {
@@ -716,7 +752,7 @@ function diffValues(before, after, path = [], ops = [], opts = null) {
             op: 'insert',
             path: [...path],
             index: i,
-            value: cloneJson(inserted),
+            value: cloneDeep(inserted),
             ...(exactUniqueAtInsert === false ? { exactUniqueAtInsert: false } : {}),
           });
         }
@@ -734,7 +770,7 @@ function diffValues(before, after, path = [], ops = [], opts = null) {
             op: 'remove',
             path: [...path],
             index: idx,
-            value: cloneJson(before[idx]),
+            value: cloneDeep(before[idx]),
             ...(elIdKey ? { idKey: elIdKey } : {}),
           });
         }
@@ -743,7 +779,7 @@ function diffValues(before, after, path = [], ops = [], opts = null) {
     }
   }
 
-  ops.push({ op: 'set', path: [...path], had: true, old: cloneJson(before), value: cloneJson(after) });
+  ops.push({ op: 'set', path: [...path], had: true, old: cloneDeep(before), value: cloneDeep(after) });
   return ops;
 }
 
@@ -862,7 +898,7 @@ function revertOps(current, ops) {
       }
       const list = target.value;
       const insertedIdKey = isPlainObject(op.value)
-        ? ID_KEYS.find(k => typeof op.value[k] === 'string' && op.value[k])
+        ? ID_KEYS.find(k => isValidIdValue(op.value[k]))
         : null;
       let at = -1;
       if (op.exactUniqueAtInsert !== false && insertedIdKey) {
@@ -900,15 +936,14 @@ function revertOps(current, ops) {
       if (
         op.idKey &&
         isPlainObject(op.value) &&
-        typeof op.value[op.idKey] === 'string' &&
-        op.value[op.idKey] &&
+        isValidIdValue(op.value[op.idKey]) &&
         list.some(el => isPlainObject(el) && el[op.idKey] === op.value[op.idKey])
       ) {
         pushConflict(n, op, where, '삭제했던 항목과 같은 ID의 항목이 이미 목록에 존재합니다.');
         continue;
       }
       const at = Math.max(0, Math.min(Number.isInteger(op.index) ? op.index : list.length, list.length));
-      list.splice(at, 0, cloneJson(op.value));
+      list.splice(at, 0, cloneDeep(op.value));
       reverted++;
       continue;
     }
@@ -918,7 +953,7 @@ function revertOps(current, ops) {
         pushConflict(n, op, '(전체)', '적용 이후 값이 다시 변경되었습니다.');
         continue;
       }
-      root = cloneJson(op.old);
+      root = cloneDeep(op.old);
       reverted++;
       continue;
     }
@@ -928,16 +963,24 @@ function revertOps(current, ops) {
       pushConflict(n, op, where, '대상 항목을 찾을 수 없습니다.');
       continue;
     }
+    const hasOwnKey = Array.isArray(slot.parent) ? true : Object.hasOwn(slot.parent, slot.key);
     const exists = Array.isArray(slot.parent)
       ? true
-      : Object.hasOwn(slot.parent, slot.key) && slot.parent[slot.key] !== undefined;
-    const untouched = op.gone ? !exists : (exists && matchesWritten(slot.parent[slot.key], op.value));
+      : hasOwnKey && slot.parent[slot.key] !== undefined;
+    const untouched = op.gone
+      ? !hasOwnKey
+      : op.valueWasUndefined
+        ? (hasOwnKey && slot.parent[slot.key] === undefined)
+        : (exists && matchesWritten(slot.parent[slot.key], op.value));
     if (!untouched) {
       pushConflict(n, op, where, '적용 이후 값이 다시 변경되었습니다.');
       continue;
     }
-    if (op.had) slot.parent[slot.key] = cloneJson(op.old);
-    else delete slot.parent[slot.key];
+    if (op.had) {
+      slot.parent[slot.key] = op.oldWasUndefined ? undefined : cloneDeep(op.old);
+    } else {
+      delete slot.parent[slot.key];
+    }
     reverted++;
   }
 
@@ -974,7 +1017,7 @@ function applyOps(current, ops) {
         conflicts.push({ path: where, reason: '저장 직전 대상 목록의 길이가 변경되었습니다.' });
         return { ok: false, value: root, applied, conflicts };
       }
-      list.splice(op.index, 0, cloneJson(op.value));
+      list.splice(op.index, 0, cloneDeep(op.value));
       applied++;
       continue;
     }
@@ -1000,7 +1043,7 @@ function applyOps(current, ops) {
         conflicts.push({ path: '(전체)', reason: '저장 직전 대상 전체가 변경되었습니다.' });
         return { ok: false, value: root, applied, conflicts };
       }
-      root = cloneJson(op.value);
+      root = cloneDeep(op.value);
       applied++;
       continue;
     }
@@ -1010,22 +1053,27 @@ function applyOps(current, ops) {
       conflicts.push({ path: where, reason: '저장 직전 대상 경로를 찾을 수 없습니다.' });
       return { ok: false, value: root, applied, conflicts };
     }
-    const exists = Array.isArray(slot.parent)
+    const hasOwnKey = Array.isArray(slot.parent)
       ? slot.key >= 0 && slot.key < slot.parent.length
-      : Object.hasOwn(slot.parent, slot.key) && slot.parent[slot.key] !== undefined;
+      : Object.hasOwn(slot.parent, slot.key);
+    const exists = Array.isArray(slot.parent)
+      ? hasOwnKey
+      : hasOwnKey && slot.parent[slot.key] !== undefined;
     const matchesBefore = op.had
-      ? (exists && deepEqual(slot.parent[slot.key], op.old))
-      : !exists;
+      ? (op.oldWasUndefined
+          ? (hasOwnKey && slot.parent[slot.key] === undefined)
+          : (exists && deepEqual(slot.parent[slot.key], op.old)))
+      : !hasOwnKey;
     if (!matchesBefore) {
       conflicts.push({ path: where, reason: '저장 직전 대상 필드 값이 동시에 변경되었습니다.' });
       return { ok: false, value: root, applied, conflicts };
     }
     if (op.gone) delete slot.parent[slot.key];
-    else slot.parent[slot.key] = cloneJson(op.value);
+    else slot.parent[slot.key] = op.valueWasUndefined ? undefined : cloneDeep(op.value);
     applied++;
   }
 
   return { ok: true, value: root, applied, conflicts };
 }
 
-export { diffValues, revertOps, applyOps, deepEqual, matchesWritten, canonicalSerializeValue, cloneDeep };
+export { diffValues, revertOps, applyOps, deepEqual, matchesWritten, canonicalSerializeValue, cloneDeep, locate };

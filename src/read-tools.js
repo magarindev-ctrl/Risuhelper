@@ -747,12 +747,12 @@ function collectBoundModuleSlotEntries(requestBinding, toolContext = null) {
   return { entries, bySlot, conflictedSlots, reservedSlots };
 }
 
-function buildModuleDiscoveryPin(adapter, modules, liveIdx, reportIdx, source = 'list_items') {
+function buildModuleDiscoveryPin(adapter, modules, liveIdx, reportIdx, source = 'list_items', ownerPinCache = null) {
   if (!Number.isInteger(reportIdx) || reportIdx < 0) return null;
   const mod = Array.isArray(modules) ? modules[liveIdx] : null;
   if (!mod) return null;
   const pinnedModuleOwner = !mod.id && typeof adapter?.buildPinnedModuleOwner === 'function'
-    ? adapter.buildPinnedModuleOwner(modules, liveIdx)
+    ? adapter.buildPinnedModuleOwner(modules, liveIdx, ownerPinCache)
     : null;
   return {
     kind: 'module_discovery',
@@ -1744,11 +1744,12 @@ async function runListItems(adapter, args, toolContext = {}, pendingUnlocks = nu
     const cleaned = rows.map(({ _sortKey, _liveOrder, ...rest }) => rest);
     const paged = paginate(cleaned);
     if (Array.isArray(pendingUnlocks?.itemPins)) {
+      const ownerPinCache = new Map();
       for (const item of paged.items || []) {
         if (!Number.isInteger(item?.moduleIndex)) continue;
         const liveIdx = liveOrderByReport.get(item.moduleIndex);
         if (!Number.isInteger(liveIdx)) continue;
-        const discPin = buildModuleDiscoveryPin(adapter, modules, liveIdx, item.moduleIndex, 'list_items');
+        const discPin = buildModuleDiscoveryPin(adapter, modules, liveIdx, item.moduleIndex, 'list_items', ownerPinCache);
         if (discPin) pendingUnlocks.itemPins.push(discPin);
       }
     }
@@ -2867,8 +2868,8 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}, pendingU
           const mod = modules[liveIdx];
           if (!mod) continue;
           if (Number.isInteger(reportIdx) && !discoveredModulePinsBySlot.has(reportIdx)) {
-            const discPin = buildModuleDiscoveryPin(adapter, modules, liveIdx, reportIdx, 'search_workspace');
-            if (discPin) discoveredModulePinsBySlot.set(reportIdx, discPin);
+            // Defer owner fingerprinting until emitted matches are known (R29 M3).
+            discoveredModulePinsBySlot.set(reportIdx, { modules, liveIdx, reportIdx });
           }
           const modIdx = reportIdx;
           const displayModIdx = Number.isInteger(modIdx) ? `#${modIdx + 1}` : `#${liveIdx + 1}`;
@@ -3219,12 +3220,23 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}, pendingU
 
   if (Array.isArray(pendingUnlocks?.itemPins) && discoveredModulePinsBySlot.size > 0) {
     const emittedSlots = new Set();
+    const ownerPinCache = new Map();
     for (const m of passRes.matches || []) {
       if (m?.scope === 'module' && Number.isInteger(m.moduleIndex) && !emittedSlots.has(m.moduleIndex)) {
-        const discPin = discoveredModulePinsBySlot.get(m.moduleIndex);
-        if (discPin) {
-          emittedSlots.add(m.moduleIndex);
-          pendingUnlocks.itemPins.push(discPin);
+        const slotInfo = discoveredModulePinsBySlot.get(m.moduleIndex);
+        if (slotInfo) {
+          const discPin = buildModuleDiscoveryPin(
+            adapter,
+            slotInfo.modules,
+            slotInfo.liveIdx,
+            slotInfo.reportIdx,
+            'search_workspace',
+            ownerPinCache
+          );
+          if (discPin) {
+            emittedSlots.add(m.moduleIndex);
+            pendingUnlocks.itemPins.push(discPin);
+          }
         }
       }
     }
@@ -3735,6 +3747,23 @@ function sameLorePinIdentity(a, b) {
 }
 
 const MAX_READ_LORE_PINS = 256;
+const MAX_EVICTED_LORE_SLOT_KEYS = 1024;
+
+function lorePinOverflowSlotKey(pin) {
+  if (!pin || typeof pin !== 'object' || !pin.targetKind) return null;
+  const origIdx = pin.pinnedLore?.originalIndex;
+  if (!Number.isInteger(origIdx)) return null;
+  if (pin.targetKind === 'module_lorebook') {
+    const modIdx = Number.isInteger(pin.moduleIndex) ? pin.moduleIndex : '';
+    return `m:${modIdx}:${origIdx}`;
+  }
+  const charIdx = Number.isInteger(pin.charIndex) ? pin.charIndex : '';
+  if (pin.targetKind === 'chat_lorebook') {
+    const chatIdx = Number.isInteger(pin.chatIndex) ? pin.chatIndex : '';
+    return `c:${charIdx}:${chatIdx}:${origIdx}`;
+  }
+  return `g:${charIdx}:${origIdx}`;
+}
 
 function sameLorePinSlot(a, b) {
   if (!a || !b || a.truncatedOverflow || b.truncatedOverflow) return false;
@@ -3776,22 +3805,41 @@ function applyLoreReadPins(existingPins, incomingPins, itemsShownFullSet, unlock
   const out = [];
   const overflowByKind = new Map();
 
-  const recordOverflow = (targetKind, liveIndices = []) => {
+  const recordOverflow = (targetKind, liveIndices = [], slotKeys = [], evictedAll = false) => {
     if (!targetKind) return;
     let entry = overflowByKind.get(targetKind);
     if (!entry) {
-      entry = { targetKind, truncatedOverflow: true, evictedLiveSet: new Set() };
+      entry = { targetKind, truncatedOverflow: true, evictedLiveSet: new Set(), evictedSlotKeys: new Set(), evictedAll: false };
       overflowByKind.set(targetKind, entry);
     }
     for (const li of liveIndices) {
       if (Number.isInteger(li)) entry.evictedLiveSet.add(li);
+    }
+    if (evictedAll) {
+      entry.evictedAll = true;
+    } else if (!entry.evictedAll) {
+      for (const sk of slotKeys) {
+        if (typeof sk === 'string' && sk) {
+          entry.evictedSlotKeys.add(sk);
+          if (entry.evictedSlotKeys.size > MAX_EVICTED_LORE_SLOT_KEYS) {
+            entry.evictedAll = true;
+            entry.evictedSlotKeys.clear();
+            break;
+          }
+        }
+      }
     }
   };
 
   for (const ep of Array.isArray(existingPins) ? existingPins : []) {
     if (!ep || typeof ep !== 'object') continue;
     if (ep.truncatedOverflow) {
-      recordOverflow(ep.targetKind, Array.isArray(ep.evictedLiveModuleIndices) ? ep.evictedLiveModuleIndices : []);
+      recordOverflow(
+        ep.targetKind,
+        Array.isArray(ep.evictedLiveModuleIndices) ? ep.evictedLiveModuleIndices : [],
+        Array.isArray(ep.evictedSlotKeys) ? ep.evictedSlotKeys : [],
+        Boolean(ep.evictedAll)
+      );
       continue;
     }
     const copy = { ...ep };
@@ -3806,7 +3854,12 @@ function applyLoreReadPins(existingPins, incomingPins, itemsShownFullSet, unlock
   for (const pin of incomingPins || []) {
     if (!pin || typeof pin !== 'object') continue;
     if (pin.truncatedOverflow) {
-      recordOverflow(pin.targetKind, Array.isArray(pin.evictedLiveModuleIndices) ? pin.evictedLiveModuleIndices : []);
+      recordOverflow(
+        pin.targetKind,
+        Array.isArray(pin.evictedLiveModuleIndices) ? pin.evictedLiveModuleIndices : [],
+        Array.isArray(pin.evictedSlotKeys) ? pin.evictedSlotKeys : [],
+        Boolean(pin.evictedAll)
+      );
       continue;
     }
     const keys = Array.isArray(pin.unlockKeys) ? pin.unlockKeys : [];
@@ -3852,10 +3905,24 @@ function applyLoreReadPins(existingPins, incomingPins, itemsShownFullSet, unlock
       const latestLive = Number.isInteger(np.liveModuleIndex)
         ? np.liveModuleIndex
         : (Number.isInteger(out[exactIdx].liveModuleIndex) ? out[exactIdx].liveModuleIndex : [...mergedLive].at(-1));
+      // Merge uniqueness evidence conservatively: once any capture observes ambiguity
+      // (`exactUniqueAtCapture === false`), deduplication MUST retain that evidence (R29 H2).
+      const prevPl = out[exactIdx].pinnedLore;
+      const nextPl = np.pinnedLore;
+      const ambiguousObserved = Boolean(
+        prevPl?.exactUniqueAtCapture === false || nextPl?.exactUniqueAtCapture === false
+      );
+      const mergedPinnedLore = (prevPl && nextPl)
+        ? {
+            ...prevPl,
+            ...(ambiguousObserved ? { exactUniqueAtCapture: false } : {}),
+          }
+        : (nextPl || prevPl);
       const updated = {
         ...out[exactIdx],
+        ...(mergedPinnedLore ? { pinnedLore: mergedPinnedLore } : {}),
         isFull: Boolean(np.isFull),
-        ...(out[exactIdx].priority || np.priority ? { priority: true } : {}),
+        ...(out[exactIdx].priority || np.priority || ambiguousObserved ? { priority: true } : {}),
         ...(mergedLive.size > 0 ? { liveModuleIndex: latestLive, liveModuleIndices: [...mergedLive] } : {}),
       };
       out.splice(exactIdx, 1);
@@ -3881,14 +3948,16 @@ function applyLoreReadPins(existingPins, incomingPins, itemsShownFullSet, unlock
     if (isPriorityLorePin(p)) {
       if (dropPrio > 0) {
         dropPrio--;
-        recordOverflow(p?.targetKind, [...collectLoreLiveModuleIndices(p)]);
+        const sk = lorePinOverflowSlotKey(p);
+        recordOverflow(p?.targetKind, [...collectLoreLiveModuleIndices(p)], sk ? [sk] : []);
         continue;
       }
       kept.push(p);
     } else {
       if (dropNormal > 0) {
         dropNormal--;
-        recordOverflow(p?.targetKind, [...collectLoreLiveModuleIndices(p)]);
+        const sk = lorePinOverflowSlotKey(p);
+        recordOverflow(p?.targetKind, [...collectLoreLiveModuleIndices(p)], sk ? [sk] : []);
         continue;
       }
       kept.push(p);
@@ -3899,6 +3968,9 @@ function applyLoreReadPins(existingPins, incomingPins, itemsShownFullSet, unlock
     targetKind: o.targetKind,
     truncatedOverflow: true,
     ...(o.evictedLiveSet.size > 0 ? { evictedLiveModuleIndices: [...o.evictedLiveSet] } : {}),
+    ...(o.evictedAll
+      ? { evictedAll: true }
+      : (o.evictedSlotKeys.size > 0 ? { evictedSlotKeys: [...o.evictedSlotKeys] } : {})),
   }));
   return [...sentinels, ...kept];
 }

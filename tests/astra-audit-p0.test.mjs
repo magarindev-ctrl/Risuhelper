@@ -11176,3 +11176,284 @@ test('32) Review #28: explicit null moduleIndex rejection, read-pin-aware discov
     }
   }
 });
+
+test('33. Review #29 H1..H4 & M1..M3: cross-kind canonical module pins, ambiguity-preserving lore dedup, Undo message-journal alignment, 257-read overflow sentinel, shared ArrayBuffer fallback clone, lossless folder Undo, and O(N) ID-less module discovery', async () => {
+  const mkMod = (id, name, needle) => ({
+    id,
+    name,
+    namespace: `ns_${id}`,
+    description: `Desc ${needle}`,
+    lorebook: [{ comment: `Lore_${id}`, key: `k_${id}`, content: `Lore ${needle} shared_line` }],
+    regex: [{ comment: `Rx_${id}`, in: `in_${id}`, out: `out_${id} shared_line`, type: 'editoutput' }],
+    trigger: [{ type: 'start', effect: [{ type: 'triggerlua', code: `-- ${needle} lua\nlocal shared_line = 1` }] }],
+  });
+  const makeHost = (modules = [mkMod('A', 'ModA', 'Alpha'), mkMod('B', 'ModB', 'Beta'), mkMod('C', 'ModC', 'Gamma')], opts = {}) => {
+    const state = {
+      ci: 0,
+      chars: [{
+        chaId: 'CHAR_33',
+        name: 'Char33',
+        chatPage: 0,
+        globalLore: [],
+        chatFolders: [{ id: 'f1', name: 'Folder1', folded: false }, { id: 'f2', name: 'Folder2', folded: false }],
+        chats: [{
+          id: 'CHAT_33',
+          name: 'Main33',
+          folderId: 'f1',
+          message: [
+            { role: 'user', data: 'msg-first-unique', disabled: false, bookmarked: false },
+            { role: 'user', data: 'msg-second-unique', disabled: true, bookmarked: true },
+          ],
+        }],
+      }],
+      modules: structuredClone(modules),
+    };
+    const api = {
+      getDatabase: async () => ({ characters: state.chars, modules: state.modules, enabledModules: [] }),
+      setDatabase: async (patch) => { if (patch.modules) state.modules = patch.modules; if (patch.characters) state.chars = patch.characters; },
+      setDatabaseLite: async (patch) => { if (patch.modules) state.modules = patch.modules; if (patch.characters) state.chars = patch.characters; },
+      getCurrentCharacterIndex: async () => state.ci,
+      getCurrentChatIndex: async () => state.chars[state.ci].chatPage,
+      getCharacter: async () => state.chars[state.ci],
+      getChar: async () => state.chars[state.ci],
+      setCharacter: async (c) => { state.chars[state.ci] = c; },
+      setChar: async (c) => { state.chars[state.ci] = c; },
+      getCharacterFromIndex: async (i) => state.chars[i] || null,
+      setCharacterToIndex: async (i, c) => { state.chars[i] = c; },
+      getChat: async () => state.chars[state.ci].chats[state.chars[state.ci].chatPage],
+      getCurrentChat: async () => state.chars[state.ci].chats[state.chars[state.ci].chatPage],
+      ...(opts.noSetCurrentChat ? {} : {
+        setChat: async (c) => { state.chars[state.ci].chats[state.chars[state.ci].chatPage] = c; },
+        setCurrentChat: async (c) => { state.chars[state.ci].chats[state.chars[state.ci].chatPage] = c; },
+        setChatToIndex: async (ci, ch, c) => { state.chars[ci].chats[ch] = c; },
+      }),
+      getChatFromIndex: async (ci, ch) => state.chars[ci]?.chats?.[ch] || null,
+      getPersona: async () => null,
+      getPlugins: async () => [],
+      requestPluginPermission: async () => true,
+      pluginStorage: createMemoryStorage(),
+    };
+    const app = new RisuHelperApp(api, createMockDocument());
+    app.adapter._dbWritePermission = true;
+    return { state, api, app, ad: app.adapter };
+  };
+  const req = { charIndex: 0, charId: 'CHAR_33', chatIndex: 0, chatId: 'CHAT_33', moduleIndex: 2, moduleId: 'C' };
+  const block = (...calls) => '```risuhelper-tool\n' + JSON.stringify(calls) + '\n```';
+
+  // 33a (H1): Cross-kind discovery & read pins resolve canonical module index 0 -> A (never B) after [A,B,C] -> [B,A,C]
+  {
+    const rr = (kind, i) => ({ tool: 'read_item', args: { kind, scope: 'module', moduleIndex: i, regexIndex: 0, loreIndex: 0 } });
+    const list = { tool: 'list_items', args: { kind: 'module' } };
+    const upd = (kind, i) => kind === 'lua'
+      ? { action: 'update_lua', scope: 'module', moduleIndex: i, edits: [{ before: 'local shared_line = 1', after: 'local shared_line = 5' }] }
+      : kind === 'delete_regex'
+        ? { action: 'delete_regex', scope: 'module', moduleIndex: i, regexIndex: 0 }
+        : { action: 'update_lorebook', scope: 'module', moduleIndex: i, loreIndex: 0, edits: [{ before: 'shared_line', after: 'changed' }] };
+    for (const [first, kind] of [[rr('lorebook', 0), 'lua'], [rr('lua', 0), 'lorebook'], [rr('module', 0), 'lua'], [rr('module', 0), 'lorebook'], [rr('module', 0), 'delete_regex']]) {
+      const h = makeHost();
+      let step = 0;
+      const steps = [
+        () => block(first),
+        () => { const [a, b, ...rest] = h.state.modules; h.state.modules = [b, a, ...rest]; return block(list); },
+        () => proposalBlock(upd(kind, 0)),
+      ];
+      const r = await runAgentLoop({
+        adapter: h.ad,
+        initialMessages: [{ role: 'user', content: 'edit ModA' }],
+        pinnedCtx: { targetKind: 'general', requestBinding: req, strictEntryBoundLore: true },
+        maxCalls: 3,
+        callModel: async () => steps[step++](),
+      });
+      const item = r.previewedProposals?.[0];
+      assert.equal(item?.preview?.ok, true, `33a (${first.args.kind}->${kind}): must preview on A`);
+      assert.equal(item?.preview?.hostBinding?.moduleId, 'A', `33a (${first.args.kind}->${kind}): must bind A`);
+      const wr = await h.ad.applyProposal(item.proposal, item.preview.target, { hostBinding: item.preview.hostBinding });
+      assert.equal(wr.ok, true);
+      const modB = h.state.modules.find((m) => m.id === 'B');
+      assert.equal(modB.regex.length, 1);
+      assert.ok(modB.lorebook[0].content.includes('shared_line'));
+      assert.ok(modB.trigger[0].effect[0].code.includes('= 1'));
+      await h.app.destroy();
+    }
+  }
+
+  // 33b (H2): Lore pin deduplication retains newly observed ambiguity (`exactUniqueAtCapture === false`)
+  {
+    const h = makeHost();
+    const modA = h.state.modules[0];
+    modA.lorebook = [{ comment: 'DupLore', key: 'dk', content: 'line1\nline2\nline3' }];
+    let step = 0;
+    const steps = [
+      () => block({ tool: 'read_item', args: { kind: 'lorebook', scope: 'module', moduleIndex: 0, loreIndex: 0 } }),
+      () => {
+        modA.lorebook.push({ comment: 'DupLore', key: 'dk', content: 'line1\nline2\nline3', custom: 'copy' });
+        return block({ tool: 'read_item', args: { kind: 'lorebook', scope: 'module', moduleIndex: 0, loreIndex: 0, startLine: 1 } });
+      },
+      () => {
+        modA.lorebook.shift();
+        return proposalBlock({ action: 'update_lorebook', scope: 'module', moduleIndex: 0, loreIndex: 0, edits: [{ before: 'line2', after: 'EDITED' }] });
+      },
+    ];
+    const r = await runAgentLoop({
+      adapter: h.ad,
+      initialMessages: [{ role: 'user', content: 'edit lore' }],
+      pinnedCtx: { targetKind: 'general', requestBinding: req, strictEntryBoundLore: true },
+      maxCalls: 3,
+      callModel: async () => steps[step++](),
+    });
+    assert.equal(r.previewedProposals?.[0]?.preview?.ok, false);
+    assert.equal(r.previewedProposals?.[0]?.preview?.code, 'TARGET_CHANGED');
+    await h.app.destroy();
+  }
+
+  // 33c (H3): Fallback Undo with numeric chatId and string chatId + slot-following id modifies exact verified message
+  {
+    for (const op of ['toggle_disabled', 'bookmark']) {
+      for (const mode of ['number', 'both']) {
+        const h = makeHost(undefined, { noSetCurrentChat: true });
+        const chat = h.state.chars[0].chats[0];
+        chat.message.forEach((m, i) => {
+          m.chatId = mode === 'number' ? 101 + i : 'm' + i;
+          if (mode === 'both') m.id = 'slot' + i;
+        });
+        const prop = { action: 'manage_chat_messages', operation: op, messageIndex: 0 };
+        const pre = await h.ad.previewProposal(prop, { targetKind: 'chat_messages' });
+        const wr = await h.ad.applyProposal(prop, { targetKind: 'chat_messages' }, { hostBinding: pre.hostBinding });
+        assert.equal(wr.ok, true);
+        let during = false, fired = false;
+        const origSet = h.ad._setChat.bind(h.ad);
+        h.ad._setChat = async (...a) => { during = true; try { return await origSet(...a); } finally { during = false; } };
+        const origGet = h.api.getCharacter;
+        h.api.getCharacter = async (...a) => {
+          if (during && !fired) {
+            fired = true;
+            chat.message.reverse();
+            if (mode === 'both') chat.message.forEach((m, i) => { m.id = 'slot' + i; });
+          }
+          return origGet(...a);
+        };
+        const u = await h.ad.undo(wr.undoId);
+        assert.equal(fired, true);
+        assert.equal(u.ok, true);
+        const key = op === 'toggle_disabled' ? 'disabled' : 'bookmarked';
+        assert.equal(chat.message.find((m) => m.chatId === (mode === 'number' ? 101 : 'm0'))[key], false);
+        assert.equal(chat.message.find((m) => m.chatId === (mode === 'number' ? 102 : 'm1'))[key], true);
+        await h.app.destroy();
+      }
+    }
+  }
+
+  // 33d (H4): 257 module lore reads evict index 0 into sentinel -> fails closed before & after storage round-trip
+  {
+    const h = makeHost();
+    h.state.modules[0].lorebook = Array.from({ length: 257 }, (_, i) => ({
+      id: `L_${i}`,
+      comment: `Entry_${i}`,
+      key: `k_${i}`,
+      content: `Body ${i} editable_shared_token`,
+    }));
+    const track = createReadTrackingState();
+    for (let i = 0; i < 257; i += 6) {
+      const calls = [];
+      for (let j = i; j < Math.min(257, i + 6); j++) {
+        calls.push({ tool: 'read_item', args: { kind: 'lorebook', scope: 'module', moduleIndex: 0, loreIndex: j } });
+      }
+      const batch = await executeReadToolBatch(h.ad, calls, { requestBinding: req, readLorePins: track.readLorePins, readItemPins: track.readItemPins });
+      applyReadBatchToTrackingState(track, batch);
+    }
+    const [e0, e1, ...rest] = h.state.modules[0].lorebook;
+    h.state.modules[0].lorebook = [e1, e0, ...rest];
+    const prop = { action: 'update_lorebook', scope: 'module', moduleIndex: 0, loreIndex: 0, edits: [{ before: 'editable_shared_token', after: 'CORRUPTED' }] };
+    const pre = await h.ad.previewProposal(prop, { targetKind: 'module_lorebook', moduleIndex: 0, loreIndex: 0 }, { requestBinding: req, readLorePins: track.readLorePins, readItemPins: track.readItemPins });
+    assert.equal(pre.ok, false);
+    assert.equal(pre.code, 'TARGET_CHANGED');
+    const ser = serializeMessageForStorage({ role: 'assistant', content: 'x', readLorePins: track.readLorePins });
+    const deser = deserializeMessageFromStorage(ser);
+    const preDeser = await h.ad.previewProposal(prop, { targetKind: 'module_lorebook', moduleIndex: 0, loreIndex: 0 }, { requestBinding: req, readLorePins: deser._readLorePins, readItemPins: track.readItemPins });
+    assert.equal(preDeser.ok, false);
+    assert.equal(preDeser.code, 'TARGET_CHANGED');
+    await h.app.destroy();
+  }
+
+  // 33e (M1): Fallback clone preserves shared ArrayBuffer, view offset, and Map key identity
+  {
+    const origSC = globalThis.structuredClone;
+    globalThis.structuredClone = undefined;
+    try {
+      const bytes = new Uint8Array([44, 55, 66, 77, 88]);
+      const view = new Uint8Array(bytes.buffer, 1, 3);
+      const metrics = { bytes, view, scores: new Map([[view, 'ok']]) };
+      const cloned = cloneDeep(metrics);
+      assert.equal(cloned.view.byteOffset, 1);
+      assert.equal(cloned.view.buffer.byteLength, 5);
+      assert.equal(cloned.view.buffer === cloned.bytes.buffer, true);
+      assert.equal(cloned.scores.get(cloned.view), 'ok');
+    } finally {
+      globalThis.structuredClone = origSC;
+    }
+  }
+
+  // 33f (M2): Folder final sparse check + Map metadata & own folderId:undefined lossless Undo
+  {
+    const delProp = { action: 'organize_chat_folders', operation: 'delete_folder', folderId: 'f1' };
+    const h1 = makeHost();
+    const pre1 = await h1.ad.previewProposal(delProp, { targetKind: 'character' });
+    const origGet = h1.api.getCharacterFromIndex;
+    let injected = false;
+    h1.api.getCharacterFromIndex = async (i) => {
+      const ch = await origGet(i);
+      if (!injected) {
+        injected = true;
+        ch.chatFolders = [ch.chatFolders[0], , ch.chatFolders[1]]; // eslint-disable-line no-sparse-arrays
+      }
+      return ch;
+    };
+    await assert.rejects(
+      () => h1.ad.applyProposal(delProp, { targetKind: 'character' }, { hostBinding: pre1.hostBinding }),
+      (e) => e?.code === 'TARGET_CHANGED'
+    );
+    await h1.app.destroy();
+
+    const h2 = makeHost();
+    h2.state.chars[0].chatFolders[0].meta = new Map([['k', 'v']]);
+    const pre2 = await h2.ad.previewProposal(delProp, { targetKind: 'character' });
+    const wr2 = await h2.ad.applyProposal(delProp, { targetKind: 'character' }, { hostBinding: pre2.hostBinding });
+    assert.equal(wr2.ok, true);
+    const u2 = await h2.ad.undo(wr2.undoId);
+    assert.equal(u2.ok, true);
+    assert.ok(h2.state.chars[0].chatFolders[0].meta instanceof Map);
+    assert.equal(h2.state.chars[0].chatFolders[0].meta.get('k'), 'v');
+    await h2.app.destroy();
+
+    const h3 = makeHost();
+    h3.state.chars[0].chats[0].folderId = undefined;
+    const mvProp = { action: 'organize_chat_folders', operation: 'move_chats', folderId: 'f2', chatIndices: [0] };
+    const pre3 = await h3.ad.previewProposal(mvProp, { targetKind: 'character' });
+    const wr3 = await h3.ad.applyProposal(mvProp, { targetKind: 'character' }, { hostBinding: pre3.hostBinding });
+    assert.equal(wr3.ok, true);
+    const u3 = await h3.ad.undo(wr3.undoId);
+    assert.equal(u3.ok, true);
+    assert.equal(Object.hasOwn(h3.state.chars[0].chats[0], 'folderId'), true);
+    assert.equal(h3.state.chars[0].chats[0].folderId, undefined);
+    await h3.app.destroy();
+  }
+
+  // 33g (M3): 200 ID-less 16KiB modules zero-match search stays linear (<100ms)
+  {
+    const bigLore = 'x'.repeat(16384);
+    const mods200 = Array.from({ length: 200 }, (_, i) => ({
+      name: `Mod_${i}`,
+      namespace: `ns_${i}`,
+      description: `Desc_${i}`,
+      lorebook: [{ comment: `L_${i}`, key: `k_${i}`, content: bigLore + i }],
+      regex: [],
+      trigger: [],
+    }));
+    const h = makeHost(mods200);
+    const t0 = performance.now();
+    await executeReadToolBatch(h.ad, [{ tool: 'search_workspace', args: { scope: 'all', query: 'zzzero' } }], { requestBinding: req });
+    const dt = performance.now() - t0;
+    assert.ok(dt < 100, `33g: 200-module zero-match search should be <100ms, got ${dt.toFixed(1)}ms`);
+    await h.app.destroy();
+  }
+});

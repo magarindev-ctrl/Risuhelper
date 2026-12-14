@@ -158,16 +158,44 @@ function clampItemPinsForStorage(pins, maxPins = 256) {
 
 function clampLorePinsForStorage(pins, maxPins = 256) {
   if (!Array.isArray(pins) || pins.length === 0) return [];
+  const MAX_EVICTED_SLOT_KEYS = 1024;
+  const loreSlotOverflowKey = (pin) => {
+    if (!pin || typeof pin !== 'object' || !pin.targetKind) return null;
+    const origIdx = pin.pinnedLore?.originalIndex;
+    if (!Number.isInteger(origIdx)) return null;
+    if (pin.targetKind === 'module_lorebook') {
+      return `m:${Number.isInteger(pin.moduleIndex) ? pin.moduleIndex : ''}:${origIdx}`;
+    }
+    const ci = Number.isInteger(pin.charIndex) ? pin.charIndex : '';
+    if (pin.targetKind === 'chat_lorebook') {
+      return `c:${ci}:${Number.isInteger(pin.chatIndex) ? pin.chatIndex : ''}:${origIdx}`;
+    }
+    return `g:${ci}:${origIdx}`;
+  };
   const overflowByKind = new Map();
-  const recordOverflow = (targetKind, liveIndices = []) => {
+  const recordOverflow = (targetKind, liveIndices = [], slotKeys = [], evictedAll = false) => {
     if (!targetKind) return;
     let entry = overflowByKind.get(targetKind);
     if (!entry) {
-      entry = { targetKind, evictedLiveSet: new Set() };
+      entry = { targetKind, evictedLiveSet: new Set(), evictedSlotKeys: new Set(), evictedAll: false };
       overflowByKind.set(targetKind, entry);
     }
     for (const li of liveIndices) {
       if (Number.isInteger(li)) entry.evictedLiveSet.add(li);
+    }
+    if (evictedAll) {
+      entry.evictedAll = true;
+    } else if (!entry.evictedAll) {
+      for (const sk of slotKeys) {
+        if (typeof sk === 'string' && sk) {
+          entry.evictedSlotKeys.add(sk);
+          if (entry.evictedSlotKeys.size > MAX_EVICTED_SLOT_KEYS) {
+            entry.evictedAll = true;
+            entry.evictedSlotKeys.clear();
+            break;
+          }
+        }
+      }
     }
   };
   const isPrio = (p) => Boolean(
@@ -190,7 +218,12 @@ function clampLorePinsForStorage(pins, maxPins = 256) {
   for (const p of pins) {
     if (!p || typeof p !== 'object') continue;
     if (p.truncatedOverflow) {
-      recordOverflow(p.targetKind, Array.isArray(p.evictedLiveModuleIndices) ? p.evictedLiveModuleIndices : []);
+      recordOverflow(
+        p.targetKind,
+        Array.isArray(p.evictedLiveModuleIndices) ? p.evictedLiveModuleIndices : [],
+        Array.isArray(p.evictedSlotKeys) ? p.evictedSlotKeys : [],
+        Boolean(p.evictedAll)
+      );
       continue;
     }
     const copy = JSON.parse(JSON.stringify(p));
@@ -205,14 +238,16 @@ function clampLorePinsForStorage(pins, maxPins = 256) {
     if (isPrio(item)) {
       if (dropPrio > 0) {
         dropPrio--;
-        recordOverflow(item?.targetKind, collectLive(item));
+        const sk = loreSlotOverflowKey(item);
+        recordOverflow(item?.targetKind, collectLive(item), sk ? [sk] : []);
         continue;
       }
       kept.push(item);
     } else {
       if (dropNormal > 0) {
         dropNormal--;
-        recordOverflow(item?.targetKind, collectLive(item));
+        const sk = loreSlotOverflowKey(item);
+        recordOverflow(item?.targetKind, collectLive(item), sk ? [sk] : []);
         continue;
       }
       kept.push(item);
@@ -222,6 +257,9 @@ function clampLorePinsForStorage(pins, maxPins = 256) {
     targetKind: o.targetKind,
     truncatedOverflow: true,
     ...(o.evictedLiveSet.size > 0 ? { evictedLiveModuleIndices: [...o.evictedLiveSet] } : {}),
+    ...(o.evictedAll
+      ? { evictedAll: true }
+      : (o.evictedSlotKeys.size > 0 ? { evictedSlotKeys: [...o.evictedSlotKeys] } : {})),
   }));
   return [...sentinels, ...kept];
 }

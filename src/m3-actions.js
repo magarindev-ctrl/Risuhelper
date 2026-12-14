@@ -3018,7 +3018,19 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
       const movedPins = Array.isArray(plan.movedChatPins) ? plan.movedChatPins : [];
       const pinnedFolderId = plan.pinnedFolderId || null;
       const plannedPlaceholderIndices = new Set((plan.placeholderUpdates || []).map(u => u.chatIndex));
+      const assertValidFolderContainers = (liveChar) => {
+        if (liveChar && Object.hasOwn(liveChar, 'chatFolders') && liveChar.chatFolders === undefined) {
+          throw adapter.targetChangedError('저장 직전 채팅 폴더 목록 속성이 undefined로 변경되어 무손실 복원을 보장할 수 없어 중단했습니다.');
+        }
+        if (liveChar && Object.hasOwn(liveChar, 'chats') && liveChar.chats === undefined) {
+          throw adapter.targetChangedError('저장 직전 채팅 목록 속성이 undefined로 변경되어 무손실 복원을 보장할 수 없어 중단했습니다.');
+        }
+        if (hasSparseHole(liveChar?.chatFolders) || hasSparseHole(liveChar?.chats)) {
+          throw adapter.targetChangedError('저장 직전 채팅 또는 폴더 목록에 희소 배열 빈 슬롯(sparse hole)이 포함되어 무손실 복원을 보장할 수 없어 중단했습니다.');
+        }
+      };
       const verifyFolderAndPins = (liveChar) => {
+        assertValidFolderContainers(liveChar);
         if (pinnedFolderId) {
           const liveFolders = Array.isArray(liveChar?.chatFolders) ? liveChar.chatFolders : [];
           const folderHits = liveFolders.filter(f => f && f.id === pinnedFolderId).length;
@@ -3062,8 +3074,8 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
         plan.label,
         {
           crossCharacter: plan.crossCharacter,
-          verifyLive: (movedPins.length > 0 || pinnedFolderId) ? verifyFolderAndPins : null,
-          verifyEvenIfEmpty: Boolean(movedPins.length > 0 || pinnedFolderId),
+          verifyLive: verifyFolderAndPins,
+          verifyEvenIfEmpty: true,
           rebaseLive: plan.op === 'delete_folder' && pinnedFolderId
             ? (liveChar) => {
                 verifyFolderAndPins(liveChar);
