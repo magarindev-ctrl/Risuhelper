@@ -2740,3 +2740,361 @@ test('P0 Review #9 hardening: plan target scope normalization, post-read TOCTOU,
     await app.destroy();
   }
 });
+
+test('P0 Review #10 hardening: alias toolContext, post-CBS check, chat lorebook apply regression, @mention/openModule entry-bound unlocks, persona/greeting chunk pins, and cross-target sourceHostBinding', async () => {
+  const toolBlock = (tool, args = {}) =>
+    '```risuhelper-tool\n' + JSON.stringify([{ tool, args }]) + '\n```';
+  const planBlock = (obj) =>
+    '```risuhelper-plan\n' + JSON.stringify(obj) + '\n```';
+  const chunkReply = (txt) => `<<<CHUNK>>>\n${txt}\n<<<END_CHUNK>>>`;
+
+  function makeHost() {
+    const state = {
+      ci: 0,
+      ti: 0,
+      modules: [
+        {
+          id: 'MOD_0',
+          name: 'ModZero',
+          lorebook: [
+            { id: 'ML0', comment: 'mod-l0', key: 'mk0', content: 'MOD_LORE_0_SHORT' },
+            { id: 'ML1', comment: 'mod-l1', key: 'mk1', content: 'HIDDEN_MOD-' + 'M'.repeat(21500) + '-END' },
+          ],
+          trigger: [{ type: 'start', effect: [{ type: 'triggerlua', code: 'SAME_LUA_' + 'L'.repeat(500) }] }],
+        },
+        {
+          id: 'MOD_1',
+          name: 'ModOne',
+          lorebook: [{ id: 'ML_OTHER', comment: 'other', key: 'ok', content: 'OTHER' }],
+          trigger: [{ type: 'start', effect: [{ type: 'triggerlua', code: 'SAME_LUA_' + 'L'.repeat(500) }] }],
+        },
+      ],
+      personas: [
+        { id: 'P0_ID', name: 'Persona0', note: '', personaPrompt: 'PERSONA_0_ORIG' },
+        { id: 'P1_ID', name: 'Persona1', note: '', personaPrompt: 'PERSONA_1_ORIG' },
+      ],
+      selectedPersona: 0,
+      chars: ['A', 'B', 'C'].map(c => ({
+        chaId: c,
+        name: `Char${c}`,
+        desc: c === 'A' ? 'DESC_A_ORIG' : 'SAME_DESC_' + 'D'.repeat(500),
+        firstMessage: `FM_${c}_ORIG`,
+        alternateGreetings: [`ALT_${c}_0_ORIG`, `ALT_${c}_1_ORIG`],
+        chatPage: 0,
+        globalLore: [
+          { id: `${c}_L1`, comment: 'L1', key: 'k1', content: `SHORT_${c}_L1` },
+          { id: `${c}_L2`, comment: 'L2', key: 'k2', content: `HIDDEN_${c}_L2-` + 'Q'.repeat(21500) + '-TAIL' },
+        ],
+        chats: [
+          {
+            id: `${c}_chat0`,
+            name: `Chat${c}0`,
+            note: `NOTE_${c}_0_ORIG`,
+            localLore: [{ id: `${c}_CL0`, comment: 'CL0', key: 'ck0', content: `CHAT_LORE_${c}_0_ORIG` }],
+            message: [{ role: 'user', data: `MSG_${c}_0`, chatId: `m_${c}_0` }],
+          },
+          {
+            id: `${c}_chat1`,
+            name: `Chat${c}1`,
+            note: 'SAME_NOTE_' + 'N'.repeat(500),
+            localLore: [{ id: `${c}_CL1`, comment: 'CL1', key: 'ck1', content: `CHAT_LORE_${c}_1_ORIG` }],
+            message: [{ role: 'user', data: `MSG_${c}_1`, chatId: `m_${c}_1` }],
+          },
+          {
+            id: `${c}_chat2`,
+            name: `Chat${c}2`,
+            note: 'SAME_NOTE_' + 'N'.repeat(500),
+            localLore: [{ id: `${c}_CL2`, comment: 'CL2', key: 'ck2', content: `CHAT_LORE_${c}_2_ORIG` }],
+            message: [{ role: 'user', data: `MSG_${c}_2`, chatId: `m_${c}_2` }],
+          },
+        ],
+      })),
+    };
+    const api = {
+      pluginStorage: createMemoryStorage(),
+      getCurrentCharacterIndex: async () => state.ci,
+      getCurrentChatIndex: async () => state.ti,
+      getCharacter: async () => structuredClone(state.chars[state.ci]),
+      getCharacterFromIndex: async i => structuredClone(state.chars[i]),
+      setCharacter: async c => { state.chars[state.ci] = structuredClone(c); },
+      setCharacterToIndex: async (i, c) => { state.chars[i] = structuredClone(c); },
+      getChatFromIndex: async (i, j) => structuredClone(state.chars[i].chats[j]),
+      setChatToIndex: async (i, j, chat) => { state.chars[i].chats[j] = structuredClone(chat); },
+      getDatabase: async () => ({
+        modules: structuredClone(state.modules),
+        personas: structuredClone(state.personas),
+        selectedPersona: state.selectedPersona,
+        temperature: 50,
+      }),
+      setDatabase: async (p) => {
+        if (p?.modules) state.modules = structuredClone(p.modules);
+        if (p?.personas) state.personas = structuredClone(p.personas);
+      },
+    };
+    const app = new RisuHelperApp(api, createMockDocument());
+    app.settings.confirmLargePlan = false;
+    return { state, api, app, ad: app.adapter };
+  }
+
+  // 14a) High ①: read_item(char_field, field:'authorNote') alias preserves toolContext -> TOCTOU switch aborts with zero leak
+  for (const mode of ['loop', 'stage2', 'stage3']) {
+    const { state, api, app } = makeHost();
+    state.chars[0].chats[1].note = 'SECRET_ALIAS_NOTE_A1';
+    app.manualTarget = { targetKind: 'general', freeTalk: true };
+    app._maxCallsOverride = 3;
+    const origGetChat = api.getChatFromIndex;
+    let llmCalls = 0;
+    let chatReadsDuringTool = 0;
+    let leaked = false;
+    api.getChatFromIndex = async (ci, ti) => {
+      const res = await origGetChat(ci, ti);
+      if (llmCalls === 1) {
+        chatReadsDuringTool++;
+        if (chatReadsDuringTool === 1) {
+          state.ti = 1;
+          state.chars[0].chatPage = 1;
+        }
+      }
+      return res;
+    };
+    api.runLLMModel = async (req) => {
+      llmCalls++;
+      if (llmCalls > 1 && JSON.stringify(req.messages).includes('SECRET_ALIAS_NOTE_A1')) leaked = true;
+      if (llmCalls === 1) {
+        const readCall = { tool: 'read_item', args: { kind: 'char_field', field: 'authorNote' } };
+        if (mode === 'loop') return toolBlock(readCall.tool, readCall.args);
+        return planBlock({
+          mode: 'batch_proposals',
+          goal: 'inspect note',
+          step2Tasks: mode === 'stage2' ? [{ label: 'read', instruction: 'read', readCalls: [readCall] }] : [],
+          step3Tasks: mode === 'stage3' ? [{ label: 'edit', instruction: 'edit', readCalls: [readCall] }] : [{ label: 'edit', instruction: 'edit' }],
+        });
+      }
+      return 'done';
+    };
+    await app.sendMessage('check author note');
+    assert.equal(leaked, false, `mode=${mode}: char_field(authorNote) alias must NOT leak switched chat note`);
+    assert.equal(llmCalls, 1, `mode=${mode}: TOCTOU chat switch must abort before follow-up LLM call`);
+    await app.destroy();
+  }
+
+  // 14b) High ②: test_regex_cbs post-CBS revalidation aborts & discards switched chat output
+  {
+    const { state, api, app } = makeHost();
+    state.chars[0].chats[1].note = 'SECRET_CBS_CHAT1_VALUE';
+    app.manualTarget = { targetKind: 'general', freeTalk: true };
+    app._maxCallsOverride = 3;
+    let llmCalls = 0;
+    let leaked = false;
+    api.parseRisuChat = async () => {
+      state.ti = 1;
+      state.chars[0].chatPage = 1;
+      return state.chars[0].chats[state.ti].note;
+    };
+    api.runLLMModel = async (req) => {
+      llmCalls++;
+      if (llmCalls > 1 && JSON.stringify(req.messages).includes('SECRET_CBS_CHAT1_VALUE')) leaked = true;
+      if (llmCalls === 1) return toolBlock('test_regex_cbs', { text: 'ok', cbs: '{{getvar::foo}}' });
+      return 'done';
+    };
+    await app.sendMessage('test cbs');
+    assert.equal(leaked, false, 'post-CBS chat switch must NOT leak switched chat CBS output');
+    assert.equal(llmCalls, 1, 'post-CBS chat switch must abort before follow-up LLM call');
+    await app.destroy();
+  }
+
+  // 14c) High ③ (Regression): normal chat_lorebook workflows MUST succeed through BOTH preview AND apply!
+  for (const mode of ['chat-focus', 'chat-read', 'chat-explicit', 'chat-focus-chunk']) {
+    const { state, api, app } = makeHost();
+    app._maxCallsOverride = 3;
+    if (mode === 'chat-focus' || mode === 'chat-focus-chunk') {
+      app.manualTarget = { targetKind: 'chat_lorebook', loreIndex: 0, fieldKey: 'content' };
+    } else {
+      app.manualTarget = { targetKind: 'general', freeTalk: true };
+    }
+    let n = 0;
+    api.runLLMModel = async () => {
+      n++;
+      if (mode === 'chat-focus') {
+        return proposalBlock({ action: 'update_lorebook', scope: 'chat', loreIndex: 0, content: 'CHAT_UPDATED_FOCUS' });
+      }
+      if (mode === 'chat-read') {
+        if (n === 1) return toolBlock('read_item', { kind: 'lorebook', scope: 'chat', loreIndex: 0 });
+        return proposalBlock({ action: 'update_lorebook', scope: 'chat', loreIndex: 0, content: 'CHAT_UPDATED_READ' });
+      }
+      if (mode === 'chat-explicit') {
+        if (n === 1) return toolBlock('read_item', { kind: 'lorebook', scope: 'chat', loreIndex: 0, targetChatIndex: 1 });
+        return proposalBlock({ action: 'update_lorebook', scope: 'chat', loreIndex: 0, targetChatIndex: 1, content: 'CHAT_UPDATED_EXPLICIT' });
+      }
+      if (n === 1) return planBlock({ mode: 'chunked_rewrite', target: { kind: 'current' }, goal: 'rewrite chat lore', chunkSizeChars: 4000, step2Tasks: [] });
+      return chunkReply('CHAT_UPDATED_CHUNK');
+    };
+    await app.sendMessage('update chat lore');
+    const msg = app.messages.at(-1);
+    assert.equal(msg.proposals.length, 1, `mode=${mode}: must produce 1 proposal`);
+    assert.equal(msg.proposals[0].preview.ok, true, `mode=${mode}: preview must succeed (${msg.proposals[0].preview.error})`);
+    await app.applyAllProposals(msg);
+    assert.equal(msg.proposals[0].applied, true, `mode=${mode}: apply must succeed (${msg.proposals[0].statusMessage})`);
+    if (mode === 'chat-explicit') {
+      assert.equal(state.chars[0].chats[1].localLore[0].content, 'CHAT_UPDATED_EXPLICIT');
+    } else {
+      assert.ok(state.chars[0].chats[0].localLore[0].content.startsWith('CHAT_UPDATED_'));
+    }
+    await app.destroy();
+  }
+
+  // 14d) High ④: @lorebook#1 mention & openModule entry-bound unlocks + pins prevent overwriting hidden L2 (including folder conversion)
+  for (const variant of ['mention-reorder', 'mention-deleted-L1', 'mention-folder', 'open-module-reorder', 'open-module-deleted-ML0']) {
+    const { state, api, app } = makeHost();
+    const hiddenCharL2 = state.chars[0].globalLore[1].content;
+    const hiddenModL1 = state.modules[0].lorebook[1].content;
+    const isOpenMod = variant.startsWith('open-module-');
+    app.manualTarget = isOpenMod
+      ? {
+          targetKind: 'general',
+          freeTalk: true,
+          moduleDomHints: {
+            tab: 'lorebook',
+            openIdx: 0,
+            totalIdxCount: 2,
+            items: [{ idx: 0, title: 'mod-l0' }, { idx: 1, title: 'mod-l1' }],
+          },
+        }
+      : { targetKind: 'general', freeTalk: true };
+    app._maxCallsOverride = 1;
+    api.runLLMModel = async () => {
+      if (isOpenMod) {
+        state.modules[0].lorebook.reverse(); // [ML1 (21.5K), ML0]
+        if (variant === 'open-module-deleted-ML0') {
+          state.modules[0].lorebook.pop(); // remove ML0 so only ML1 remains at index 0
+        }
+        return proposalBlock({ action: 'update_lorebook', scope: 'module', moduleIndex: 0, loreIndex: 0, content: 'EDITED_ML0' });
+      }
+      state.chars[0].globalLore.reverse(); // [L2 (21.5K), L1]
+      if (variant === 'mention-deleted-L1') {
+        state.chars[0].globalLore.pop(); // remove L1 so only L2 remains at index 0
+      }
+      if (variant === 'mention-folder') {
+        return proposalBlock({ action: 'update_lorebook', scope: 'character', loreIndex: 0, mode: 'folder' });
+      }
+      return proposalBlock({ action: 'update_lorebook', scope: 'character', loreIndex: 0, content: 'EDITED_L1' });
+    };
+    await app.sendMessage(isOpenMod ? '모듈 로어북 수정해줘' : '@lorebook#1 수정해줘');
+    const msg = app.messages.at(-1);
+    const item = msg.proposals[0];
+    if (item?.preview?.ok) {
+      await app.applyAllProposals(msg);
+    }
+    if (variant === 'open-module-reorder') {
+      assert.equal(state.modules[0].lorebook.find(e => e.id === 'ML1').content, hiddenModL1, 'hidden ML1 must NEVER be overwritten');
+      assert.equal(state.modules[0].lorebook.find(e => e.id === 'ML0').content, 'EDITED_ML0', 'pinned ML0 should be safely re-located and updated');
+    } else if (variant === 'open-module-deleted-ML0') {
+      assert.equal(item.preview.ok, false, 'deleted ML0 must fail closed rather than touching ML1');
+      assert.equal(state.modules[0].lorebook[0].content, hiddenModL1, 'hidden ML1 must NEVER be overwritten when ML0 is deleted');
+    } else if (variant === 'mention-deleted-L1') {
+      assert.equal(item.preview.ok, false, 'deleted L1 must fail closed rather than touching L2');
+      assert.equal(state.chars[0].globalLore[0].content, hiddenCharL2, 'hidden L2 must NEVER be overwritten when L1 is deleted');
+    } else {
+      assert.equal(state.chars[0].globalLore.find(e => e.id === 'A_L2').content, hiddenCharL2, `${variant}: hidden L2 must NEVER be overwritten`);
+    }
+    await app.destroy();
+  }
+
+  // 14e) High ⑤: Persona & alt greeting chunked_rewrite pre-plan reorder + post-preview identical-prompt persona reorder
+  {
+    // 14e-1: Persona P0 focused -> reorder [P0, P1] -> [P1, P0] before Step 1 plan resolves -> chunked_rewrite MUST abort (never edit P1)
+    const { state, api, app } = makeHost();
+    app.manualTarget = { targetKind: 'persona', personaIndex: 0, fieldKey: 'personaPrompt' };
+    app._maxCallsOverride = 3;
+    let n = 0;
+    api.runLLMModel = async () => {
+      n++;
+      if (n === 1) {
+        state.personas.reverse();
+        return planBlock({ mode: 'chunked_rewrite', target: { kind: 'current' }, goal: 'rewrite persona', chunkSizeChars: 4000, step2Tasks: [] });
+      }
+      return chunkReply('CLOBBERED_P1');
+    };
+    await app.sendMessage('rewrite persona');
+    assert.equal(n, 1, 'reordered persona before chunked_rewrite prepare must abort before chunk LLM call');
+    assert.equal(app.messages.at(-1).proposals.length, 0);
+    assert.equal(state.personas.find(p => p.id === 'P1_ID').personaPrompt, 'PERSONA_1_ORIG');
+    await app.destroy();
+  }
+  {
+    // 14e-2: Alt greeting #0 focused -> reorder [ALT0, ALT1] -> [ALT1, ALT0] before Step 1 plan resolves -> MUST abort
+    const { state, api, app } = makeHost();
+    app.manualTarget = { targetKind: 'char_alt_greeting', greetingIndex: 0 };
+    app._maxCallsOverride = 3;
+    let n = 0;
+    api.runLLMModel = async () => {
+      n++;
+      if (n === 1) {
+        state.chars[0].alternateGreetings.reverse();
+        return planBlock({ mode: 'chunked_rewrite', target: { kind: 'current' }, goal: 'rewrite alt greeting', chunkSizeChars: 4000, step2Tasks: [] });
+      }
+      return chunkReply('CLOBBERED_ALT1');
+    };
+    await app.sendMessage('rewrite greeting');
+    assert.equal(n, 1, 'reordered alt greeting before chunked_rewrite prepare must abort before chunk LLM call');
+    assert.equal(app.messages.at(-1).proposals.length, 0);
+    assert.equal(state.chars[0].alternateGreetings[0], 'ALT_A_1_ORIG');
+    await app.destroy();
+  }
+  {
+    // 14e-3: Identical-prompt P0/P1 reordered AFTER preview -> _applyUpdatePersona re-locates by personaId (leaves P1 untouched)
+    const { state, ad, app } = makeHost();
+    state.personas[0].personaPrompt = 'IDENTICAL_PROMPT';
+    state.personas[1].personaPrompt = 'IDENTICAL_PROMPT';
+    const pr = await ad.previewProposal(
+      { action: 'update_persona', personaIndex: 0, personaPrompt: 'FOR_P0_ONLY' },
+      { targetKind: 'persona', personaIndex: 0, fieldKey: 'personaPrompt' }
+    );
+    assert.equal(pr.ok, true);
+    state.personas.reverse(); // [P1, P0]
+    await ad.applyProposal(
+      { action: 'update_persona', personaIndex: 0, personaPrompt: 'FOR_P0_ONLY' },
+      pr.target,
+      { hostBinding: pr.hostBinding }
+    );
+    assert.equal(state.personas.find(p => p.id === 'P0_ID').personaPrompt, 'FOR_P0_ONLY', 'P0 must receive P0 update');
+    assert.equal(state.personas.find(p => p.id === 'P1_ID').personaPrompt, 'IDENTICAL_PROMPT', 'P1 must NEVER receive P0 update');
+    await app.destroy();
+  }
+
+  // 14f) High ⑥: Cross-target chunked_rewrite verifies sourceHostBinding (charId, chatId, moduleId) even when content is identical!
+  for (const kind of ['cross-char', 'cross-chat', 'module-lua']) {
+    const { state, api, app } = makeHost();
+    app.manualTarget = { targetKind: 'general', freeTalk: true };
+    app._maxCallsOverride = 3;
+    let n = 0;
+    api.runLLMModel = async () => {
+      n++;
+      if (n === 1) {
+        const target =
+          kind === 'cross-char'
+            ? { kind: 'char_field', field: 'desc', charIndex: 1 }
+            : kind === 'cross-chat'
+              ? { kind: 'authorNote', chatIndex: 1 }
+              : { kind: 'lua', scope: 'module', moduleIndex: 0 };
+        return planBlock({ mode: 'chunked_rewrite', target, goal: 'rewrite cross target', chunkSizeChars: 4000, step2Tasks: [] });
+      }
+      // Reorder targets with IDENTICAL text during chunking!
+      if (kind === 'cross-char') {
+        [state.chars[1], state.chars[2]] = [state.chars[2], state.chars[1]]; // [A, C, B]
+      } else if (kind === 'cross-chat') {
+        [state.chars[0].chats[1], state.chars[0].chats[2]] = [state.chars[0].chats[2], state.chars[0].chats[1]]; // [0, 2, 1]
+      } else {
+        state.modules.reverse(); // [Mod1, Mod0]
+      }
+      return chunkReply('REWRITTEN_SHOULD_NOT_APPLY_TO_WRONG_ID');
+    };
+    await app.sendMessage('cross chunk rewrite');
+    const msg = app.messages.at(-1);
+    assert.equal(msg.proposals.length, 0, `${kind}: identical-text swapped target must NOT produce an applicable proposal`);
+    assert.ok(state.chars.find(c => c.chaId === 'C').desc.startsWith('SAME_DESC_'));
+    assert.ok(state.chars[0].chats.find(c => c.id === 'A_chat2').note.startsWith('SAME_NOTE_'));
+    assert.ok(state.modules.find(m => m.id === 'MOD_1').trigger[0].effect[0].code.startsWith('SAME_LUA_'));
+    await app.destroy();
+  }
+});

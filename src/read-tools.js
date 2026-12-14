@@ -565,7 +565,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
   if (kind === 'char_field') {
     const field = String(args.field || 'desc');
     if (field === AUTHOR_NOTE_FIELD) {
-      return await runReadItem(adapter, { ...args, kind: 'authorNote' }, pendingUnlocks);
+      return await runReadItem(adapter, { ...args, kind: 'authorNote' }, pendingUnlocks, toolContext);
     }
     if (!ALLOWED_CHAR_FIELDS.includes(field)) {
       return { ok: false, error: `허용되지 않는 캐릭터 필드입니다: ${field}` };
@@ -1391,8 +1391,10 @@ async function runTestRegexCbs(adapter, args, toolContext = {}) {
       : (out.regex?.matched ? out.regex.after : (args.regex?.out || sampleText));
     if (cbsInput) {
       const reqBinding = toolContext?.requestBinding || null;
+      const cbsScope = reqBinding
+        ? ((reqBinding.chatId || Number.isInteger(reqBinding.chatIndex)) ? 'chat' : 'character')
+        : 'none';
       if (reqBinding && typeof adapter?.validateRequestBinding === 'function') {
-        const cbsScope = (reqBinding.chatId || Number.isInteger(reqBinding.chatIndex)) ? 'chat' : 'character';
         const check = await adapter.validateRequestBinding(reqBinding, cbsScope, 'CBS 미리보기');
         if (!check.ok) {
           const err = new Error(check.error || '요청 처리 중 대상이 변경되어 CBS 미리보기를 중단했습니다.');
@@ -1401,6 +1403,14 @@ async function runTestRegexCbs(adapter, args, toolContext = {}) {
         }
       }
       const sim = await adapter.simulateRisuChat(cbsInput, { processRegex: false, role: args.role || 'char' });
+      if (reqBinding && typeof adapter?.validateRequestBinding === 'function') {
+        const postCheck = await adapter.validateRequestBinding(reqBinding, cbsScope, 'CBS 미리보기');
+        if (!postCheck.ok) {
+          const err = new Error(postCheck.error || '요청 처리 중 대상이 변경되어 CBS 미리보기를 중단했습니다.');
+          err.code = postCheck.code || 'TARGET_CHANGED';
+          throw err;
+        }
+      }
       out.cbs = sim.ok
         ? { ok: true, output: clipText(sim.output, 3000).text }
         : { ok: false, unsupported: Boolean(sim.unsupported), reason: sim.reason };

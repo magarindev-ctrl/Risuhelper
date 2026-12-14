@@ -30,7 +30,15 @@ import {
   clampQuickWidgetRect,
   MIN_DOCK_VIEWPORT_PX,
 } from './focus-detector.js';
-import { HostAdapter, resolveModuleIndex, summarizeLoreList, buildShownItemKey, buildLoreEntryUnlockKey } from './host-adapter.js';
+import {
+  HostAdapter,
+  resolveModuleIndex,
+  summarizeLoreList,
+  buildShownItemKey,
+  buildLoreEntryUnlockKey,
+  buildPinnedLoreIdentity,
+  hashTextExact,
+} from './host-adapter.js';
 import { callRisuModel, buildConversationMessages, reconcileFullTextUnlocks, parseAssistantReply, findUnknownProposalKeys, DELETE_ACTIONS, requiresConfirmation } from './llm.js';
 import {
   DEFAULT_AGENT_CALLS,
@@ -2424,14 +2432,31 @@ class RisuHelperApp {
             };
             if (probeKind === 'module_lorebook' && snap.entry && Number.isInteger(snap.target?.loreIndex)) {
               const rawLore = String(snap.entry.content ?? '');
+              const modLoreIndexKey = buildShownItemKey('lorebook', { scope: 'module', moduleIndex: snap.target?.moduleIndex, loreIndex: snap.target.loreIndex });
+              const modLoreEntryKey = buildLoreEntryUnlockKey('module', snap.hostBinding, snap.entry, rawLore);
+              const isFullModLore = rawLore.length <= effectiveInlineLimit;
               om.expandedLoreIndex = snap.target.loreIndex;
               om.expandedLoreTitle = snap.entry.comment || '';
               om.expandedLoreContent = rawLore.slice(0, effectiveInlineLimit);
-              if (rawLore.length <= effectiveInlineLimit) {
-                addFullItem(
-                  buildShownItemKey('lorebook', { scope: 'module', moduleIndex: snap.target?.moduleIndex, loreIndex: snap.target.loreIndex }),
-                  { text: rawLore, format: 'raw' }
-                );
+              const modLorePin = snap.hostBinding?.pinnedLore || buildPinnedLoreIdentity(snap.entry, snap.target.loreIndex, snap.module?.lorebook || null);
+              if (modLorePin) {
+                if (!Array.isArray(extra.initialReadLorePins)) extra.initialReadLorePins = [];
+                extra.initialReadLorePins.push({
+                  targetKind: 'module_lorebook',
+                  scope: 'module',
+                  moduleIndex: snap.target?.moduleIndex,
+                  moduleId: snap.hostBinding?.moduleId ?? snap.module?.id ?? null,
+                  pinnedLore: modLorePin,
+                  contentHash: hashTextExact(rawLore),
+                  isFull: isFullModLore,
+                  entryUnlockKey: isFullModLore ? modLoreEntryKey : null,
+                  source: 'open_module',
+                  unlockKeys: isFullModLore ? [modLoreIndexKey, modLoreEntryKey] : [],
+                });
+              }
+              if (isFullModLore) {
+                addFullItem(modLoreIndexKey, { text: rawLore, format: 'raw' });
+                addFullItem(modLoreEntryKey, { text: rawLore, format: 'raw' });
               }
             } else if (probeKind === 'module_lua') {
               const rawLua = String(snap.content ?? '');
@@ -2546,7 +2571,7 @@ class RisuHelperApp {
       maxCharsPerTarget: Math.min(this.settings.maxContentChars || 12000, 12000),
       maxTotalChars: mentionTotalBudget,
       maxTargets: 4,
-    }).catch(() => ({ mentions: [], skillIds: [], fieldsShownFull: [], greetingsShownFull: [], itemsShownFull: [] }));
+    }).catch(() => ({ mentions: [], skillIds: [], fieldsShownFull: [], greetingsShownFull: [], itemsShownFull: [], readLorePins: [] }));
 
     if (atResolved.mentions.length > 0) {
       extraContext.pinnedMentions = atResolved.mentions;
@@ -2644,7 +2669,12 @@ class RisuHelperApp {
         if (!candidateGreetings.includes(mention._unlock.greetingIndex)) candidateGreetings.push(mention._unlock.greetingIndex);
         pushMentionEvidence('greetings', mention._unlock.greetingIndex, spec);
       }
-      if (mention._unlock.itemKey) {
+      if (Array.isArray(mention._unlock.itemKeys) && mention._unlock.itemKeys.length > 0) {
+        for (const ik of mention._unlock.itemKeys) {
+          if (!candidateItems.includes(ik)) candidateItems.push(ik);
+          pushMentionEvidence('items', ik, spec);
+        }
+      } else if (mention._unlock.itemKey) {
         if (!candidateItems.includes(mention._unlock.itemKey)) candidateItems.push(mention._unlock.itemKey);
         pushMentionEvidence('items', mention._unlock.itemKey, spec);
       }
@@ -2668,6 +2698,10 @@ class RisuHelperApp {
     assembled.contentTruncated = reconciled.contentTruncated;
     assembled._activeUnlock = activeUnlock;
     assembled._unlockEvidence = unlockEvidence;
+    assembled.initialReadLorePins = [
+      ...(Array.isArray(extraContext.initialReadLorePins) ? extraContext.initialReadLorePins : []),
+      ...(Array.isArray(atResolved.readLorePins) ? atResolved.readLorePins : []),
+    ];
     assembled.initialSkillIds = initialSkillIds;
     return assembled;
   }
@@ -3054,6 +3088,7 @@ class RisuHelperApp {
       pinnedCtx.fieldsShownFull = assembled.fieldsShownFull || [];
       pinnedCtx.itemsShownFull = assembled.itemsShownFull || [];
       pinnedCtx.contentTruncated = Boolean(assembled.contentTruncated);
+      pinnedCtx.strictEntryBoundLore = true;
       pinnedCtx._activeUnlock = assembled._activeUnlock || { fields: [], greetings: [], items: [] };
       if (requestBinding) {
         pinnedCtx.requestBinding = JSON.parse(JSON.stringify(requestBinding));
@@ -3072,6 +3107,7 @@ class RisuHelperApp {
         pinnedCtx,
         currentSourceExcerpt: targetSnapshot?.content || '',
         unlockEvidence: assembled._unlockEvidence || null,
+        initialReadLorePins: assembled.initialReadLorePins || null,
         maxCalls,
         maxRequestChars: this.settings.maxRequestChars,
         initialLoadedSkillIds: assembled.initialSkillIds || [],

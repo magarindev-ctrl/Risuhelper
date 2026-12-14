@@ -162,6 +162,7 @@ async function runAgentLoop({
   pinnedCtx = null,
   currentSourceExcerpt = '',
   unlockEvidence = null,
+  initialReadLorePins = null,
   maxCalls = DEFAULT_AGENT_CALLS,
   maxRequestChars = DEFAULT_MAX_REQUEST_CHARS,
   initialLoadedSkillIds = [],
@@ -186,7 +187,7 @@ async function runAgentLoop({
   const tracking = createReadTrackingState({
     pinnedCtx: livePinnedCtx,
     unlockEvidence,
-    readLorePins: _resumeMeta?.readLorePins,
+    readLorePins: _resumeMeta?.readLorePins || initialReadLorePins,
     loadedSkillIds: [...loadedSkillIds],
   });
 

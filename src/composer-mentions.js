@@ -11,6 +11,9 @@ import { listChats, chatName, isColdStoredChat } from './chat-transfer.js';
 import {
   extractLuaFromTriggers,
   buildShownItemKey,
+  buildLoreEntryUnlockKey,
+  buildPinnedLoreIdentity,
+  hashTextExact,
 } from './host-adapter.js';
 import {
   getSkillCatalog,
@@ -456,6 +459,7 @@ async function resolveAtMentions(
     fieldsShownFull: [],
     greetingsShownFull: [],
     itemsShownFull: [],
+    readLorePins: [],
   };
   if (!raw.includes('@') || !adapter) return result;
 
@@ -611,14 +615,29 @@ async function resolveAtMentions(
       try {
         let list = [];
         let ownerMeta = {};
+        let ownerBinding = {};
         if (isChatLore) {
-          const { chat, charIndex, chatIndex } = await adapter.readActiveChat();
+          const { chat, char, charIndex, chatIndex } = await adapter.readActiveChat();
           list = Array.isArray(chat?.localLore) ? chat.localLore : [];
           ownerMeta = { scope: 'chat', charIndex, chatIndex };
+          ownerBinding = {
+            targetKind: 'chat_lorebook',
+            charIndex,
+            charId: char?.chaId ?? char?.id ?? null,
+            charName: char?.name ?? null,
+            chatIndex,
+            chatId: chat?.id || null,
+          };
         } else {
           const { char, charIndex } = await adapter.readActiveCharacter();
           list = Array.isArray(char?.globalLore) ? char.globalLore : [];
           ownerMeta = { scope: 'character', charIndex };
+          ownerBinding = {
+            targetKind: 'char_lorebook',
+            charIndex,
+            charId: char?.chaId ?? char?.id ?? null,
+            charName: char?.name ?? null,
+          };
         }
         let targetIdx = idx0;
         if (targetIdx === null && nameQuery) {
@@ -629,17 +648,38 @@ async function resolveAtMentions(
           if (seenKeys.has(dedupeKey)) continue;
           seenKeys.add(dedupeKey);
           const entry = list[targetIdx];
-          const clipped = clipWithinBudget(entry.content || '');
-          const unlockItemKey = !clipped.truncated ? buildShownItemKey('lorebook', { ...ownerMeta, loreIndex: targetIdx }) : null;
+          const rawContent = String(entry.content ?? '');
+          const clipped = clipWithinBudget(rawContent);
+          const indexKey = buildShownItemKey('lorebook', { ...ownerMeta, loreIndex: targetIdx });
+          const shortIndexKey = buildShownItemKey('lorebook', { scope: ownerMeta.scope, loreIndex: targetIdx });
+          const entryUnlockKey = buildLoreEntryUnlockKey(ownerMeta.scope, ownerBinding, entry, rawContent);
+          const unlockItemKeys = !clipped.truncated
+            ? [...new Set([indexKey, shortIndexKey, entryUnlockKey])]
+            : [];
+          const pinnedLore = buildPinnedLoreIdentity(entry, targetIdx, list);
+          if (pinnedLore) {
+            result.readLorePins.push({
+              ...ownerBinding,
+              scope: ownerMeta.scope,
+              pinnedLore,
+              contentHash: hashTextExact(rawContent),
+              isFull: !clipped.truncated,
+              entryUnlockKey: !clipped.truncated ? entryUnlockKey : null,
+              source: 'mention',
+              unlockKeys: unlockItemKeys,
+            });
+          }
           result.mentions.push({
             token: canonicalToken,
             kind: 'lorebook',
             label: `${isChatLore ? '채팅 ' : ''}로어북 #${targetIdx + 1} "${entry.comment || '(무제)'}"`,
             meta: { ...ownerMeta, loreIndex: targetIdx, key: entry.key || '', alwaysActive: Boolean(entry.alwaysActive) },
             ...clipped,
-            ...(unlockItemKey ? { _unlock: { itemKey: unlockItemKey } } : {}),
+            ...(!clipped.truncated ? { _unlock: { itemKey: entryUnlockKey, itemKeys: unlockItemKeys } } : {}),
           });
-          if (unlockItemKey) result.itemsShownFull.push(unlockItemKey);
+          for (const k of unlockItemKeys) {
+            if (!result.itemsShownFull.includes(k)) result.itemsShownFull.push(k);
+          }
           addSkill('lorebook');
         }
       } catch {}

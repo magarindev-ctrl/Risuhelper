@@ -453,9 +453,21 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
         }
       : null;
 
+    const sourceScope =
+      kindType === 'authorNote'
+        ? 'chat'
+        : kindType === 'lua'
+          ? (snap.target?.targetKind === 'module_lua' ? 'module' : 'character')
+          : kindType === 'persona'
+            ? 'persona'
+            : (kindType === 'char_field' || kindType === 'greeting')
+              ? 'character'
+              : 'none';
+
     return {
       ok: true,
       kindType,
+      sourceScope,
       beforeText,
       sourceHash,
       label: snap.label,
@@ -1118,6 +1130,16 @@ async function runStagedPipeline({
           verifiedChunkSourceOk = false;
           abortedError = liveSnap.reason || '분할 개편 진행 중 대상이 변경되어 적용 제안을 중단했습니다.';
           partial = true;
+        } else if (
+          targetInfo.sourceHostBinding &&
+          targetInfo.sourceScope &&
+          targetInfo.sourceScope !== 'none' &&
+          targetInfo.sourceScope !== 'persona' &&
+          !adapter.doesHostBindingMatch(targetInfo.sourceHostBinding, liveSnap.hostBinding, targetInfo.sourceScope)
+        ) {
+          verifiedChunkSourceOk = false;
+          abortedError = '분할 개편 진행 중 대상(캐릭터·채팅·모듈)이 변경되거나 순서가 바뀌어 덮어쓰기를 중단했습니다. 대상을 다시 확인한 뒤 요청해 주세요.';
+          partial = true;
         } else if (hashTextExact(liveSnap.content ?? '') !== targetInfo.sourceHash) {
           verifiedChunkSourceOk = false;
           abortedError = '분할 개편 진행 중 원문이 직접 변경되거나 항목 순서가 바뀌어 덮어쓰기를 중단했습니다. 변경된 원문을 다시 확인한 뒤 요청해 주세요.';
@@ -1133,7 +1155,9 @@ async function runStagedPipeline({
         ? {
             expectedChunkSource: {
               kindType: targetInfo.kindType,
+              sourceScope: targetInfo.sourceScope || 'none',
               sourceHash: targetInfo.sourceHash,
+              sourceHostBinding: targetInfo.sourceHostBinding || null,
               personaId: targetInfo.personaId || null,
             },
           }
