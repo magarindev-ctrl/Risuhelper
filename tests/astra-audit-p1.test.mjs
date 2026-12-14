@@ -768,3 +768,236 @@ test('P1-9 (P1 Review #2 regressions): H1 deferred partial-edit & unrelated-targ
     }
   }
 });
+
+test('P1-10 (Review #3 regressions): module editor sync protects deleted/reordered entries and custom->preset theme Undo/rollback restores custom values', async () => {
+  const { createE2eState, createSimulatedForkApi } = await import('../tools/e2e/hosts.mjs');
+  const { parseOpeningTagAttrs } = await import('../src/focus-detector.js');
+  const makeSim = () => {
+    const state = createE2eState();
+    const api = createSimulatedForkApi('risuai', state, {
+      storage: createMemoryStorage(),
+      registeredButtons: [],
+      onUnloadRef: {},
+      runLLMModel: async () => ({ type: 'success', result: 'ok' }),
+    });
+    const app = new RisuHelperApp(api, createMockDocument());
+    return { state, api, app, ad: app.adapter, db: state.db };
+  };
+  const makeSyncNode = ({ tag, outerHtml = '', text = '', className = '', children = [] }) => {
+    const resolvedOuter = outerHtml || `<${tag.toLowerCase()}${className ? ` class="${className}"` : ''}></${tag.toLowerCase()}>`;
+    const node = {
+      _tag: tag.toLowerCase(),
+      _outerHtml: resolvedOuter,
+      _className: className,
+      _text: text,
+      _parent: null,
+      _children: children,
+      async getOuterHTML() { return node._outerHtml; },
+      async nodeName() { return tag.toUpperCase(); },
+      async textContent() { return node._text; },
+      async innerText() { return node._text; },
+      async setTextContent(v) { node._text = String(v); },
+      async focus() {},
+      async getClassName() { return node._className; },
+      async getParent() { return node._parent; },
+      async querySelectorAll(sel) {
+        const parts = sel.split(',').map(s => s.trim()).filter(Boolean);
+        const out = [];
+        const walk = (cur) => {
+          for (const c of cur._children) {
+            const attrs = parseOpeningTagAttrs(c._outerHtml);
+            const hit = parts.some(p => {
+              if (p === 'h2') return c._tag === 'h2';
+              if (p === '[role="tab"]') return attrs.role === 'tab';
+              if (p === '[role="tab"][aria-selected="true"]') return attrs.role === 'tab' && attrs['aria-selected'] === 'true';
+              if (p === '[data-risu-idx]') return attrs['data-risu-idx'] !== undefined;
+              if (p === '[contenteditable="true"]') return attrs.contenteditable === 'true';
+              if (p === '[contenteditable=""]') return attrs.contenteditable === '';
+              return false;
+            });
+            if (hit) out.push(c);
+            walk(c);
+          }
+        };
+        walk(node);
+        return { async length() { return out.length; }, async at(i) { return out[i] || null; } };
+      },
+      async querySelector(sel) {
+        const list = await node.querySelectorAll(sel);
+        return (await list.length()) > 0 ? await list.at(0) : null;
+      },
+    };
+    for (const c of children) c._parent = node;
+    return node;
+  };
+  const walkUi = (n) => [n, ...(n?.children || []).flatMap(walkUi)];
+
+  // H1: delete_lorebook, delete_regex, reordered update_lorebook, reordered upsert_regex must NEVER fill B's text into A's editor
+  for (const action of ['delete_lorebook', 'update_lorebook', 'delete_regex', 'upsert_regex']) {
+    const { app, ad, db } = makeSim();
+    const isRegex = action.endsWith('regex');
+    const tab = isRegex ? '정규식 스크립트' : '로어북';
+    const kind = isRegex ? 'module_regex' : 'module_lorebook';
+    const listKey = isRegex ? 'regex' : 'lorebook';
+    const entryA = { id: 'entryA', key: 'aa', comment: 'Alpha', content: 'Text A', in: 'alpha', out: 'Text A', type: 'editoutput' };
+    const entryB = { id: 'entryB', key: 'bb', comment: 'Beta', content: 'Text B', in: 'beta', out: 'Text B', type: 'editoutput' };
+    db.modules = [{ id: 'A', name: 'ModA', lorebook: [], assets: [], regex: [], trigger: [], [listKey]: [entryA, entryB] }];
+
+    const proposal = {
+      action,
+      scope: 'module',
+      moduleIndex: 0,
+      ...(isRegex ? { regexIndex: 0 } : { loreIndex: 0 }),
+      ...(action.startsWith('delete') ? {} : isRegex ? { out: 'New A' } : { content: 'New A' }),
+    };
+    const pre = await ad.previewProposal(proposal, { targetKind: 'general' });
+    assert.equal(pre.ok, true, `H1 (${action}): preview must succeed`);
+    const item = { proposal, preview: pre, pinnedTarget: pre.target, hostBinding: pre.hostBinding };
+
+    app.settings.autoFillModuleEditor = true;
+    app.tracker.enabled = true;
+    app.askConfirm = async () => true;
+    const editor = makeSyncNode({ tag: 'div', outerHtml: '<div contenteditable="true"></div>', text: 'Text A' });
+    const tabBtn = makeSyncNode({ tag: 'button', outerHtml: `<button role="tab" aria-selected="true">${tab}</button>`, text: tab });
+    app.tracker.rootDoc = makeSyncNode({
+      tag: 'html',
+      children: [
+        makeSyncNode({
+          tag: 'div',
+          children: [
+            makeSyncNode({ tag: 'h2', text: '모듈 수정' }),
+            tabBtn,
+            makeSyncNode({ tag: 'div', outerHtml: '<div data-risu-idx="0"></div>', children: [editor] }),
+          ],
+        }),
+      ],
+    });
+    app.detectedContext = { screen: 'module', targetKind: kind, moduleIndex: 0, fieldKey: isRegex ? 'out' : 'content', loreIndex: 0, regexIndex: 0, moduleDomHints: { tab: listKey, name: 'ModA' } };
+
+    if (!action.startsWith('delete')) {
+      db.modules[0][listKey].reverse();
+    }
+    await app.applyProposalItem(item);
+    assert.equal(item.applied, true, `H1 (${action}): DB apply must succeed`);
+    assert.equal(item.moduleDomSynced, false, `H1 (${action}): DOM sync must be skipped`);
+    assert.equal(editor._text, 'Text A', `H1 (${action}): A's editor must NEVER be overwritten with B's text`);
+
+    const card = app.renderProposalCard(item);
+    const refillBtn = walkUi(card).find(x => x?.textContent?.includes('입력칸에 채우기') && x.listeners?.get('click'));
+    if (action.startsWith('delete')) {
+      assert.equal(refillBtn, undefined, `H1 (${action}): deletion card must NOT render manual refill button`);
+    } else if (refillBtn) {
+      await refillBtn.listeners.get('click')[0]();
+      assert.equal(editor._text, 'Text A', `H1 (${action}): manual refill after reorder must NOT overwrite A's editor with B's text`);
+    }
+    app.tracker.rootDoc = null;
+    await app.destroy();
+  }
+
+  // H1 positive + post-apply reorder guard: unmoved update syncs New A cleanly, then post-apply reorder blocks manual refill
+  {
+    const { app, ad, db } = makeSim();
+    const entryA = { id: 'entryA', key: 'aa', comment: 'Alpha', content: 'Text A' };
+    const entryB = { id: 'entryB', key: 'bb', comment: 'Beta', content: 'Text B' };
+    db.modules = [{ id: 'A', name: 'ModA', lorebook: [entryA, entryB], assets: [], regex: [], trigger: [] }];
+    const proposal = { action: 'update_lorebook', scope: 'module', moduleIndex: 0, loreIndex: 0, content: 'New A' };
+    const pre = await ad.previewProposal(proposal, { targetKind: 'general' });
+    const item = { proposal, preview: pre, pinnedTarget: pre.target, hostBinding: pre.hostBinding };
+    app.settings.autoFillModuleEditor = true;
+    app.tracker.enabled = true;
+    const editor = makeSyncNode({ tag: 'div', outerHtml: '<div contenteditable="true"></div>', text: 'Text A' });
+    app.tracker.rootDoc = makeSyncNode({
+      tag: 'html',
+      children: [
+        makeSyncNode({
+          tag: 'div',
+          children: [
+            makeSyncNode({ tag: 'h2', text: '모듈 수정' }),
+            makeSyncNode({ tag: 'button', outerHtml: '<button role="tab" aria-selected="true">로어북</button>', text: '로어북' }),
+            makeSyncNode({ tag: 'div', outerHtml: '<div data-risu-idx="0"></div>', children: [editor] }),
+          ],
+        }),
+      ],
+    });
+    app.detectedContext = { screen: 'module', targetKind: 'module_lorebook', moduleIndex: 0, fieldKey: 'content', loreIndex: 0, moduleDomHints: { tab: 'lorebook', name: 'ModA' } };
+    await app.applyProposalItem(item);
+    assert.equal(item.moduleDomSynced, true, 'H1 (unmoved): Apply must sync New A');
+    assert.equal(editor._text, 'New A');
+
+    // Reorder after Apply, then click manual refill -> must refuse to overwrite with Text B
+    db.modules[0].lorebook.reverse();
+    const card = app.renderProposalCard(item);
+    const refillBtn = walkUi(card).find(x => x?.textContent?.includes('다시 채우기') && x.listeners?.get('click'));
+    assert.ok(refillBtn, 'H1 (unmoved): refill button should exist for update card');
+    await refillBtn.listeners.get('click')[0]();
+    assert.equal(editor._text, 'New A', 'H1 (post-apply reorder): manual refill must NOT overwrite editor with Text B');
+    app.tracker.rootDoc = null;
+    await app.destroy();
+  }
+
+  // M1: Custom theme -> named preset -> Undo restores custom values (both colorScheme and customTextTheme)
+  for (const isText of [false, true]) {
+    const { ad, db, app, state } = makeSim();
+    const p1 = isText
+      ? { action: 'update_theme', customTextTheme: { FontColorStandard: '#123456' } }
+      : { action: 'update_theme', colorScheme: { bgcolor: '#123456' } };
+    const p2 = isText
+      ? { action: 'update_theme', textThemeName: 'highcontrast' }
+      : { action: 'update_theme', colorSchemeName: 'dark' };
+
+    const pre1 = await ad.previewProposal(p1, { targetKind: 'general' });
+    const res1 = await ad.applyProposal(p1, pre1.target, { hostBinding: pre1.hostBinding });
+    assert.equal(res1.ok, true);
+    assert.equal(isText ? db.textTheme : db.colorSchemeName, 'custom');
+
+    const pre2 = await ad.previewProposal(p2, { targetKind: 'general' });
+    const res2 = await ad.applyProposal(p2, pre2.target, { hostBinding: pre2.hostBinding });
+    assert.equal(res2.ok, true);
+    assert.equal(isText ? db.textTheme : db.colorSchemeName, isText ? 'highcontrast' : 'dark');
+
+    const undoRes = await ad.undo(res2.undoId);
+    assert.equal(undoRes.ok, true, `M1 (${isText ? 'text' : 'color'}): Undo custom->preset must succeed`);
+    assert.equal(undoRes.reverted, 1, `M1 (${isText ? 'text' : 'color'}): must actually revert custom theme`);
+    assert.equal(isText ? db.textTheme : db.colorSchemeName, 'custom', `M1 (${isText ? 'text' : 'color'}): must restore custom mode`);
+    if (isText) {
+      assert.equal(state.hostMeta.textTheme.customTheme.FontColorStandard, '#123456');
+    } else {
+      assert.equal(state.hostMeta.colorScheme.scheme.bgcolor, '#123456');
+    }
+    await app.destroy();
+  }
+
+  // M1: Custom theme -> named preset when initial getter failed -> Undo must report UNDO_CONFLICT (never silently consume)
+  {
+    const { api, ad, db, app, state } = makeSim();
+    await api.setColorScheme({ ...state.hostMeta.colorScheme.scheme, bgcolor: '#115599' });
+    api.getColorScheme = async () => { throw new Error('getter unavailable'); };
+    const p = { action: 'update_theme', colorSchemeName: 'dark' };
+    const pre = await ad.previewProposal(p, { targetKind: 'general' });
+    const res = await ad.applyProposal(p, pre.target, { hostBinding: pre.hostBinding });
+    assert.equal(res.ok, true);
+    assert.equal(db.colorSchemeName, 'dark');
+    await assert.rejects(
+      () => ad.undo(res.undoId),
+      (err) => err && err.code === 'UNDO_CONFLICT',
+      'M1 (missing getter): Undo of custom->preset without captured custom color must report UNDO_CONFLICT'
+    );
+    await app.destroy();
+  }
+
+  // M1: Custom color -> preset rollback on partial failure restores custom color cleanly via setColorScheme
+  {
+    const { api, ad, db, app, state } = makeSim();
+    await api.setColorScheme({ ...state.hostMeta.colorScheme.scheme, bgcolor: '#115599' });
+    api.changeTextTheme = async () => { throw new Error('text failed'); };
+    const p = { action: 'update_theme', colorSchemeName: 'dark', textThemeName: 'highcontrast' };
+    const pre = await ad.previewProposal(p, { targetKind: 'general' });
+    let caught = null;
+    try { await ad.applyProposal(p, pre.target, { hostBinding: pre.hostBinding }); } catch (e) { caught = e; }
+    assert.ok(caught, 'M1 (rollback): must throw on second step failure');
+    assert.equal(Boolean(caught.partialApplied), false, 'M1 (rollback): custom color rollback must succeed cleanly');
+    assert.equal(db.colorSchemeName, 'custom', 'M1 (rollback): colorSchemeName must be restored to custom');
+    assert.equal(state.hostMeta.colorScheme.scheme.bgcolor, '#115599', 'M1 (rollback): custom bgcolor must be restored');
+    await app.destroy();
+  }
+});

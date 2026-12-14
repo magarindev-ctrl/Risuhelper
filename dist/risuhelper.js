@@ -13745,7 +13745,22 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
           }
         }
         if (applied.textThemeName && !textPresetRestored) {
-          if (!undoBefore.textThemeName || !ALLOWED_TEXT_THEME_PRESETS.has(undoBefore.textThemeName) || typeof api?.changeTextTheme !== 'function') {
+          if (undoBefore.textThemeName === 'custom') {
+            if (!undoBefore.customTextTheme || typeof api?.setCustomTextTheme !== 'function') {
+              failedRollbacks.push('textThemeName(이전 커스텀 텍스트 테마 미확보)');
+              remainingBefore.textThemeName = undoBefore.textThemeName;
+              remainingAfter.textThemeName = undoAfter.textThemeName;
+            } else {
+              try {
+                await api.setCustomTextTheme(unwrapTextTheme(undoBefore.customTextTheme));
+              } catch (rbErr) {
+                failedRollbacks.push(`textThemeName(${rbErr?.message || rbErr})`);
+                remainingBefore.textThemeName = undoBefore.textThemeName;
+                remainingBefore.customTextTheme = undoBefore.customTextTheme;
+                remainingAfter.textThemeName = undoAfter.textThemeName;
+              }
+            }
+          } else if (!undoBefore.textThemeName || !ALLOWED_TEXT_THEME_PRESETS.has(undoBefore.textThemeName) || typeof api?.changeTextTheme !== 'function') {
             failedRollbacks.push('textThemeName(이전 텍스트 프리셋 미확보)');
             remainingBefore.textThemeName = undoBefore.textThemeName;
             remainingAfter.textThemeName = undoAfter.textThemeName;
@@ -13802,7 +13817,22 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
           }
         }
         if (applied.colorSchemeName && !colorPresetRestored) {
-          if (!undoBefore.colorSchemeName || !ALLOWED_COLOR_SCHEME_PRESETS.has(undoBefore.colorSchemeName) || typeof api?.changeColorScheme !== 'function') {
+          if (undoBefore.colorSchemeName === 'custom') {
+            if (!undoBefore.colorScheme || typeof api?.setColorScheme !== 'function') {
+              failedRollbacks.push('colorSchemeName(이전 커스텀 색상 미확보)');
+              remainingBefore.colorSchemeName = undoBefore.colorSchemeName;
+              remainingAfter.colorSchemeName = undoAfter.colorSchemeName;
+            } else {
+              try {
+                await api.setColorScheme(unwrapColorScheme(undoBefore.colorScheme));
+              } catch (rbErr) {
+                failedRollbacks.push(`colorSchemeName(${rbErr?.message || rbErr})`);
+                remainingBefore.colorSchemeName = undoBefore.colorSchemeName;
+                remainingBefore.colorScheme = undoBefore.colorScheme;
+                remainingAfter.colorSchemeName = undoAfter.colorSchemeName;
+              }
+            }
+          } else if (!undoBefore.colorSchemeName || !ALLOWED_COLOR_SCHEME_PRESETS.has(undoBefore.colorSchemeName) || typeof api?.changeColorScheme !== 'function') {
             failedRollbacks.push('colorSchemeName(이전 색상 프리셋 미확보)');
             remainingBefore.colorSchemeName = undoBefore.colorSchemeName;
             remainingAfter.colorSchemeName = undoAfter.colorSchemeName;
@@ -14544,6 +14574,7 @@ async function revertHostApiRecord(adapter, entity, ops) {
           colorConflict = true;
         }
       }
+      let colorCustomRestored = false;
       if (!colorConflict && after.colorScheme && typeof api?.setColorScheme === 'function') {
         let cur = null;
         try {
@@ -14555,16 +14586,35 @@ async function revertHostApiRecord(adapter, entity, ops) {
           colorConflict = true;
         } else if (before.colorScheme) {
           await api.setColorScheme(unwrapColorScheme(before.colorScheme));
+          colorCustomRestored = true;
           reverted++;
         } else {
           conflicts.push({ path: 'theme.colorScheme', reason: '적용 전 커스텀 색상 기록이 없어 자동으로 복원할 수 없습니다.' });
           colorConflict = true;
         }
       }
-      if (!colorConflict && effectiveAfterColorName !== null && typeof api?.changeColorScheme === 'function') {
-        if (before.colorSchemeName && ALLOWED_COLOR_SCHEME_PRESETS.has(before.colorSchemeName)) {
-          await api.changeColorScheme(before.colorSchemeName);
-          reverted++;
+      if (!colorConflict && effectiveAfterColorName !== null) {
+        if (before.colorSchemeName === 'custom') {
+          if (!colorCustomRestored) {
+            if (before.colorScheme && typeof api?.setColorScheme === 'function') {
+              await api.setColorScheme(unwrapColorScheme(before.colorScheme));
+              reverted++;
+            } else {
+              conflicts.push({ path: 'theme.colorScheme', reason: '적용 전 커스텀 색상 기록이 없거나 복원 API가 없어 자동으로 복원할 수 없습니다.' });
+              colorConflict = true;
+            }
+          }
+        } else if (before.colorSchemeName && ALLOWED_COLOR_SCHEME_PRESETS.has(before.colorSchemeName)) {
+          if (typeof api?.changeColorScheme === 'function') {
+            await api.changeColorScheme(before.colorSchemeName);
+            reverted++;
+          } else {
+            conflicts.push({ path: 'theme.colorSchemeName', reason: '색상 스킴 프리셋을 복원할 API가 없어 자동으로 복원할 수 없습니다.' });
+            colorConflict = true;
+          }
+        } else if (!colorCustomRestored) {
+          conflicts.push({ path: 'theme.colorSchemeName', reason: '적용 전 색상 스킴 프리셋 기록이 없어 자동으로 복원할 수 없습니다.' });
+          colorConflict = true;
         }
       }
 
@@ -14577,6 +14627,7 @@ async function revertHostApiRecord(adapter, entity, ops) {
           textConflict = true;
         }
       }
+      let textCustomRestored = false;
       if (!textConflict && after.customTextTheme && typeof api?.setCustomTextTheme === 'function') {
         let cur = null;
         try {
@@ -14588,16 +14639,35 @@ async function revertHostApiRecord(adapter, entity, ops) {
           textConflict = true;
         } else if (before.customTextTheme) {
           await api.setCustomTextTheme(unwrapTextTheme(before.customTextTheme));
+          textCustomRestored = true;
           reverted++;
         } else {
           conflicts.push({ path: 'theme.customTextTheme', reason: '적용 전 커스텀 텍스트 테마 기록이 없어 자동으로 복원할 수 없습니다.' });
           textConflict = true;
         }
       }
-      if (!textConflict && effectiveAfterTextName !== null && typeof api?.changeTextTheme === 'function') {
-        if (before.textThemeName && ALLOWED_TEXT_THEME_PRESETS.has(before.textThemeName)) {
-          await api.changeTextTheme(before.textThemeName);
-          reverted++;
+      if (!textConflict && effectiveAfterTextName !== null) {
+        if (before.textThemeName === 'custom') {
+          if (!textCustomRestored) {
+            if (before.customTextTheme && typeof api?.setCustomTextTheme === 'function') {
+              await api.setCustomTextTheme(unwrapTextTheme(before.customTextTheme));
+              reverted++;
+            } else {
+              conflicts.push({ path: 'theme.customTextTheme', reason: '적용 전 커스텀 텍스트 테마 기록이 없거나 복원 API가 없어 자동으로 복원할 수 없습니다.' });
+              textConflict = true;
+            }
+          }
+        } else if (before.textThemeName && ALLOWED_TEXT_THEME_PRESETS.has(before.textThemeName)) {
+          if (typeof api?.changeTextTheme === 'function') {
+            await api.changeTextTheme(before.textThemeName);
+            reverted++;
+          } else {
+            conflicts.push({ path: 'theme.textTheme', reason: '텍스트 테마 프리셋을 복원할 API가 없어 자동으로 복원할 수 없습니다.' });
+            textConflict = true;
+          }
+        } else if (!textCustomRestored) {
+          conflicts.push({ path: 'theme.textTheme', reason: '적용 전 텍스트 테마 프리셋 기록이 없어 자동으로 복원할 수 없습니다.' });
+          textConflict = true;
         }
       }
       continue;
@@ -20161,6 +20231,134 @@ class HostAdapter {
     }
 
     return { ok: true, target: t, label: t.screenHint ? `자유대화 · ${t.screenHint}` : '자유대화', content: '' };
+  }
+
+  /**
+   * Resolves and identity-verifies the exact committed text for open module editor DOM sync
+   * (Apply, Undo, and manual refill). Refuses to sync whenever an entry moved, was deleted,
+   * or no longer matches the pinned entry at the original `[data-risu-idx]` editor slot.
+   */
+  async readCommittedModuleSyncText(pinnedTarget, { requestBinding = null, syncMeta = null, forUndo = false } = {}) {
+    if (!pinnedTarget || typeof pinnedTarget !== 'object') {
+      return { ok: false, text: '', reason: '모듈 대상을 확인할 수 없어 입력칸 자동 채우기를 건너뛰었습니다.' };
+    }
+    const kind = pinnedTarget.targetKind;
+    if (kind === 'module_lorebook') {
+      if (!Number.isInteger(pinnedTarget.loreIndex) || pinnedTarget.loreIndex < 0) {
+        return { ok: false, text: '', reason: '대상 로어북 인덱스를 확인할 수 없어 입력칸 채우기를 건너뛰었습니다.' };
+      }
+      if (syncMeta && Number.isInteger(syncMeta.resolvedIndex) && syncMeta.resolvedIndex !== pinnedTarget.loreIndex) {
+        return {
+          ok: false,
+          text: '',
+          reason: '대상 로어북 항목의 순서가 변경되어 열려 있는 입력칸 위치를 안전하게 특정할 수 없어 채우기를 건너뛰었습니다.',
+        };
+      }
+    } else if (kind === 'module_regex') {
+      if (!Number.isInteger(pinnedTarget.regexIndex) || pinnedTarget.regexIndex < 0) {
+        return { ok: false, text: '', reason: '대상 정규식 인덱스를 확인할 수 없어 입력칸 채우기를 건너뛰었습니다.' };
+      }
+      if (syncMeta && syncMeta.isUpdate === false) {
+        return { ok: false, text: '', reason: '새로 추가한 정규식은 열려 있는 기존 입력칸에 자동 채우지 않습니다.' };
+      }
+      if (syncMeta && Number.isInteger(syncMeta.resolvedIndex) && syncMeta.resolvedIndex !== pinnedTarget.regexIndex) {
+        return {
+          ok: false,
+          text: '',
+          reason: '대상 정규식 항목의 순서가 변경되어 열려 있는 입력칸 위치를 안전하게 특정할 수 없어 채우기를 건너뛰었습니다.',
+        };
+      }
+    }
+
+    const snap = await this.readTargetSnapshot(
+      pinnedTarget,
+      requestBinding ? { requestBinding } : {}
+    );
+    if (!snap?.ok) {
+      return {
+        ok: false,
+        text: '',
+        reason: snap?.reason || '모듈 최신 본문을 불러오지 못해 입력칸 자동 채우기를 건너뛰었습니다.',
+      };
+    }
+
+    if (kind === 'module_lorebook') {
+      if (!snap.entry || snap.target?.loreIndex !== pinnedTarget.loreIndex) {
+        return {
+          ok: false,
+          text: '',
+          reason: '대상 로어북 항목이 삭제되었거나 위치가 변경되어 입력칸 채우기를 건너뛰었습니다.',
+        };
+      }
+      const expectedPin = forUndo
+        ? (requestBinding?.pinnedLore || null)
+        : (syncMeta?.committedPin || null);
+      if (expectedPin) {
+        if (!matchesPinnedLoreEntry(snap.entry, expectedPin)) {
+          return {
+            ok: false,
+            text: '',
+            reason: '현재 위치의 로어북 항목이 대상 항목과 달라 다른 항목 덮어쓰기를 막기 위해 입력칸 채우기를 건너뛰었습니다.',
+          };
+        }
+      } else if (!forUndo && requestBinding?.pinnedLore) {
+        const prePin = requestBinding.pinnedLore;
+        const idOk = prePin.id
+          ? String(snap.entry.id || '') === prePin.id
+          : (!snap.entry.id && prePin.fingerprint && matchesLoreEditIdentity(snap.entry, prePin.fingerprint, { includeContent: false }));
+        if (!idOk) {
+          return {
+            ok: false,
+            text: '',
+            reason: '현재 위치의 로어북 항목이 대상 항목과 달라 다른 항목 덮어쓰기를 막기 위해 입력칸 채우기를 건너뛰었습니다.',
+          };
+        }
+      }
+      return { ok: true, text: String(snap.content ?? '') };
+    }
+
+    if (kind === 'module_regex') {
+      if (!snap.entry || snap.target?.regexIndex !== pinnedTarget.regexIndex) {
+        return {
+          ok: false,
+          text: '',
+          reason: '대상 정규식 항목이 삭제되었거나 위치가 변경되어 입력칸 채우기를 건너뛰었습니다.',
+        };
+      }
+      const expectedPin = forUndo
+        ? (requestBinding?.pinnedRegex || null)
+        : (syncMeta?.committedPin || null);
+      if (expectedPin?.fingerprint) {
+        if (!matchesRegexFingerprint(snap.entry, expectedPin.fingerprint)) {
+          return {
+            ok: false,
+            text: '',
+            reason: '현재 위치의 정규식 항목이 대상 항목과 달라 다른 항목 덮어쓰기를 막기 위해 입력칸 채우기를 건너뛰었습니다.',
+          };
+        }
+      } else if (!forUndo && requestBinding?.pinnedRegex?.fingerprint) {
+        const fp = requestBinding.pinnedRegex.fingerprint;
+        const inOk = fp.inHash !== undefined
+          ? hashTextExact(String(snap.entry.in ?? '')) === fp.inHash
+          : String(snap.entry.in ?? '') === String(fp.in ?? '');
+        const nonOutOk =
+          String(snap.entry.comment ?? '') === fp.comment &&
+          inOk &&
+          String(snap.entry.type || 'editdisplay') === fp.type &&
+          String(snap.entry.flag ?? '') === fp.flag &&
+          Boolean(snap.entry.ableFlag) === fp.ableFlag;
+        if (!nonOutOk) {
+          return {
+            ok: false,
+            text: '',
+            reason: '현재 위치의 정규식 항목이 대상 항목과 달라 다른 항목 덮어쓰기를 막기 위해 입력칸 채우기를 건너뛰었습니다.',
+          };
+        }
+      }
+      return { ok: true, text: String(snap.entry?.out ?? '') };
+    }
+
+    return { ok: true, text: String(snap.content ?? '') };
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -27283,7 +27481,22 @@ class HostAdapter {
         }
       },
     });
-    return { ok: true, undoId, summary: `${opened.name} 로어북 #${resolvedIndex + 1}을(를) 수정했습니다.` };
+    const _moduleSyncMeta = opened.scope === 'module'
+      ? {
+          targetKind: 'module_lorebook',
+          resolvedIndex,
+          originalIndex: Number.isInteger(options.hostBinding?.pinnedLore?.originalIndex)
+            ? options.hostBinding.pinnedLore.originalIndex
+            : loreIndex,
+          committedPin: buildPinnedLoreIdentity(next, resolvedIndex, list),
+        }
+      : null;
+    return {
+      ok: true,
+      undoId,
+      summary: `${opened.name} 로어북 #${resolvedIndex + 1}을(를) 수정했습니다.`,
+      ...(_moduleSyncMeta ? { _moduleSyncMeta } : {}),
+    };
   }
 
   async _applyOrganizeLorebook(proposal, target, options = {}) {
@@ -27506,7 +27719,23 @@ class HostAdapter {
           },
         }
       : {});
-    return { ok: true, undoId, summary: `${opened.name} 정규식 "${proposal.comment || 'New Regex'}"을(를) 저장했습니다.` };
+    const _moduleSyncMeta = opened.scope === 'module'
+      ? {
+          targetKind: 'module_regex',
+          isUpdate,
+          resolvedIndex: isUpdate ? idx : list.length - 1,
+          originalIndex: isUpdate
+            ? (Number.isInteger(pinnedRegex?.originalIndex) ? pinnedRegex.originalIndex : rawIdx)
+            : null,
+          committedPin: isUpdate ? buildPinnedRegexIdentity(list[idx], idx, list) : null,
+        }
+      : null;
+    return {
+      ok: true,
+      undoId,
+      summary: `${opened.name} 정규식 "${proposal.comment || 'New Regex'}"을(를) 저장했습니다.`,
+      ...(_moduleSyncMeta ? { _moduleSyncMeta } : {}),
+    };
   }
 
   /**
@@ -44355,6 +44584,7 @@ function serializeProposalForStorage(item) {
     preview: storedPreview,
     pinnedTarget: item.pinnedTarget ? JSON.parse(JSON.stringify(item.pinnedTarget)) : null,
     hostBinding: item.hostBinding ? JSON.parse(JSON.stringify(item.hostBinding)) : null,
+    ...(item.moduleSyncMeta ? { moduleSyncMeta: JSON.parse(JSON.stringify(item.moduleSyncMeta)) } : {}),
     applied: Boolean(item.applied),
     ...(item.partialApplied ? { partialApplied: true } : {}),
     sent: Boolean(item.sent),
@@ -44376,6 +44606,7 @@ function deserializeProposalFromStorage(raw, nextCardKey) {
     preview: raw.preview ? JSON.parse(JSON.stringify(raw.preview)) : { ok: false, error: '저장된 미리보기 정보가 없습니다.' },
     pinnedTarget: raw.pinnedTarget ? JSON.parse(JSON.stringify(raw.pinnedTarget)) : null,
     hostBinding: raw.hostBinding ? JSON.parse(JSON.stringify(raw.hostBinding)) : null,
+    ...(raw.moduleSyncMeta ? { moduleSyncMeta: JSON.parse(JSON.stringify(raw.moduleSyncMeta)) } : {}),
     ...(Array.isArray(raw.readLorePins) && raw.readLorePins.length > 0
       ? { readLorePins: clampLorePinsForStorage(raw.readLorePins, 256) }
       : {}),
@@ -47352,12 +47583,19 @@ class RisuHelperApp {
     return this.moduleHintSnapshot || null;
   }
 
-  /** Resolves the exact committed text from the concrete proposal-bound module target (never unrelated activeSnapshot). */
-  async _resolveCommittedModuleSyncText(pinnedTarget, hostBinding = null) {
+  /** Resolves and verifies the exact committed text from the concrete proposal-bound module target (never unrelated entries or activeSnapshot). */
+  async _resolveCommittedModuleSyncText(pinnedTarget, hostBinding = null, { syncMeta = null, forUndo = false } = {}) {
     if (!pinnedTarget || typeof pinnedTarget !== 'object') {
       return { ok: false, text: '', reason: '모듈 대상을 확인할 수 없어 입력칸 자동 채우기를 건너뛰었습니다.' };
     }
     try {
+      if (typeof this.adapter?.readCommittedModuleSyncText === 'function') {
+        return await this.adapter.readCommittedModuleSyncText(pinnedTarget, {
+          requestBinding: hostBinding,
+          syncMeta,
+          forUndo,
+        });
+      }
       const snap = await this.adapter.readTargetSnapshot(
         pinnedTarget,
         hostBinding ? { requestBinding: hostBinding } : {}
@@ -49824,7 +50062,16 @@ class RisuHelperApp {
 
   _isModuleDomFillable(target, proposal = null) {
     if (!target) return false;
-    if (proposal?.action === 'organize_lorebook' || proposal?.action === 'create_lorebook') {
+    if (
+      proposal?.action === 'organize_lorebook' ||
+      proposal?.action === 'create_lorebook' ||
+      proposal?.action === 'delete_lorebook' ||
+      proposal?.action === 'delete_regex' ||
+      proposal?.action === 'create_module'
+    ) {
+      return false;
+    }
+    if (proposal?.action === 'upsert_regex' && (!Number.isInteger(proposal.regexIndex) || proposal.regexIndex < 0)) {
       return false;
     }
     if (target.targetKind === 'module_lorebook') {
@@ -50072,9 +50319,13 @@ class RisuHelperApp {
       if (isModuleEdit) {
         item.moduleDbSaved = true;
         item.moduleDomSynced = false;
+        item.moduleSyncMeta = res?._moduleSyncMeta || null;
         const canFillDom = this.tracker?.enabled && this._isModuleDomFillable(pinnedTarget, item.proposal);
         if (this.settings.autoFillModuleEditor && canFillDom) {
-          const syncTextRes = await this._resolveCommittedModuleSyncText(pinnedTarget, hostBinding);
+          const syncTextRes = await this._resolveCommittedModuleSyncText(pinnedTarget, hostBinding, {
+            syncMeta: item.moduleSyncMeta,
+            forUndo: false,
+          });
           if (syncTextRes.ok) {
             const syncRes = await this.syncOpenModuleEditor(pinnedTarget, syncTextRes.text, {
               moduleId: hostBinding?.moduleId || this.activeSnapshot?.hostBinding?.moduleId || null,
@@ -50146,7 +50397,10 @@ class RisuHelperApp {
         const pinnedTarget = item.pinnedTarget || item.preview?.target;
         const hostBinding = item.hostBinding || item.preview?.hostBinding || null;
         if (this.settings.autoFillModuleEditor && this.tracker?.enabled && this._isModuleDomFillable(pinnedTarget, item.proposal)) {
-          const restoredRes = await this._resolveCommittedModuleSyncText(pinnedTarget, hostBinding);
+          const restoredRes = await this._resolveCommittedModuleSyncText(pinnedTarget, hostBinding, {
+            syncMeta: item.moduleSyncMeta || null,
+            forUndo: true,
+          });
           if (restoredRes.ok) {
             const syncRes = await this.syncOpenModuleEditor(pinnedTarget, restoredRes.text, {
               moduleId: hostBinding?.moduleId || this.activeSnapshot?.hostBinding?.moduleId || null,
@@ -50703,7 +50957,10 @@ class RisuHelperApp {
             class: 'rh-btn',
             onclick: async () => {
               const refillBinding = item.hostBinding || preview.hostBinding || null;
-              const refillRes = await this._resolveCommittedModuleSyncText(syncTarget, refillBinding);
+              const refillRes = await this._resolveCommittedModuleSyncText(syncTarget, refillBinding, {
+                syncMeta: item.moduleSyncMeta || null,
+                forUndo: false,
+              });
               if (!refillRes.ok) {
                 item.moduleSyncNotice = `⚠️ ${refillRes.reason}`;
                 this.showToast(refillRes.reason);

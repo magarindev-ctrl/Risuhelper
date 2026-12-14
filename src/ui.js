@@ -1976,12 +1976,19 @@ class RisuHelperApp {
     return this.moduleHintSnapshot || null;
   }
 
-  /** Resolves the exact committed text from the concrete proposal-bound module target (never unrelated activeSnapshot). */
-  async _resolveCommittedModuleSyncText(pinnedTarget, hostBinding = null) {
+  /** Resolves and verifies the exact committed text from the concrete proposal-bound module target (never unrelated entries or activeSnapshot). */
+  async _resolveCommittedModuleSyncText(pinnedTarget, hostBinding = null, { syncMeta = null, forUndo = false } = {}) {
     if (!pinnedTarget || typeof pinnedTarget !== 'object') {
       return { ok: false, text: '', reason: '모듈 대상을 확인할 수 없어 입력칸 자동 채우기를 건너뛰었습니다.' };
     }
     try {
+      if (typeof this.adapter?.readCommittedModuleSyncText === 'function') {
+        return await this.adapter.readCommittedModuleSyncText(pinnedTarget, {
+          requestBinding: hostBinding,
+          syncMeta,
+          forUndo,
+        });
+      }
       const snap = await this.adapter.readTargetSnapshot(
         pinnedTarget,
         hostBinding ? { requestBinding: hostBinding } : {}
@@ -4448,7 +4455,16 @@ class RisuHelperApp {
 
   _isModuleDomFillable(target, proposal = null) {
     if (!target) return false;
-    if (proposal?.action === 'organize_lorebook' || proposal?.action === 'create_lorebook') {
+    if (
+      proposal?.action === 'organize_lorebook' ||
+      proposal?.action === 'create_lorebook' ||
+      proposal?.action === 'delete_lorebook' ||
+      proposal?.action === 'delete_regex' ||
+      proposal?.action === 'create_module'
+    ) {
+      return false;
+    }
+    if (proposal?.action === 'upsert_regex' && (!Number.isInteger(proposal.regexIndex) || proposal.regexIndex < 0)) {
       return false;
     }
     if (target.targetKind === 'module_lorebook') {
@@ -4696,9 +4712,13 @@ class RisuHelperApp {
       if (isModuleEdit) {
         item.moduleDbSaved = true;
         item.moduleDomSynced = false;
+        item.moduleSyncMeta = res?._moduleSyncMeta || null;
         const canFillDom = this.tracker?.enabled && this._isModuleDomFillable(pinnedTarget, item.proposal);
         if (this.settings.autoFillModuleEditor && canFillDom) {
-          const syncTextRes = await this._resolveCommittedModuleSyncText(pinnedTarget, hostBinding);
+          const syncTextRes = await this._resolveCommittedModuleSyncText(pinnedTarget, hostBinding, {
+            syncMeta: item.moduleSyncMeta,
+            forUndo: false,
+          });
           if (syncTextRes.ok) {
             const syncRes = await this.syncOpenModuleEditor(pinnedTarget, syncTextRes.text, {
               moduleId: hostBinding?.moduleId || this.activeSnapshot?.hostBinding?.moduleId || null,
@@ -4770,7 +4790,10 @@ class RisuHelperApp {
         const pinnedTarget = item.pinnedTarget || item.preview?.target;
         const hostBinding = item.hostBinding || item.preview?.hostBinding || null;
         if (this.settings.autoFillModuleEditor && this.tracker?.enabled && this._isModuleDomFillable(pinnedTarget, item.proposal)) {
-          const restoredRes = await this._resolveCommittedModuleSyncText(pinnedTarget, hostBinding);
+          const restoredRes = await this._resolveCommittedModuleSyncText(pinnedTarget, hostBinding, {
+            syncMeta: item.moduleSyncMeta || null,
+            forUndo: true,
+          });
           if (restoredRes.ok) {
             const syncRes = await this.syncOpenModuleEditor(pinnedTarget, restoredRes.text, {
               moduleId: hostBinding?.moduleId || this.activeSnapshot?.hostBinding?.moduleId || null,
@@ -5327,7 +5350,10 @@ class RisuHelperApp {
             class: 'rh-btn',
             onclick: async () => {
               const refillBinding = item.hostBinding || preview.hostBinding || null;
-              const refillRes = await this._resolveCommittedModuleSyncText(syncTarget, refillBinding);
+              const refillRes = await this._resolveCommittedModuleSyncText(syncTarget, refillBinding, {
+                syncMeta: item.moduleSyncMeta || null,
+                forUndo: false,
+              });
               if (!refillRes.ok) {
                 item.moduleSyncNotice = `⚠️ ${refillRes.reason}`;
                 this.showToast(refillRes.reason);

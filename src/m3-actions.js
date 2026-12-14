@@ -2816,7 +2816,22 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
           }
         }
         if (applied.textThemeName && !textPresetRestored) {
-          if (!undoBefore.textThemeName || !ALLOWED_TEXT_THEME_PRESETS.has(undoBefore.textThemeName) || typeof api?.changeTextTheme !== 'function') {
+          if (undoBefore.textThemeName === 'custom') {
+            if (!undoBefore.customTextTheme || typeof api?.setCustomTextTheme !== 'function') {
+              failedRollbacks.push('textThemeName(이전 커스텀 텍스트 테마 미확보)');
+              remainingBefore.textThemeName = undoBefore.textThemeName;
+              remainingAfter.textThemeName = undoAfter.textThemeName;
+            } else {
+              try {
+                await api.setCustomTextTheme(unwrapTextTheme(undoBefore.customTextTheme));
+              } catch (rbErr) {
+                failedRollbacks.push(`textThemeName(${rbErr?.message || rbErr})`);
+                remainingBefore.textThemeName = undoBefore.textThemeName;
+                remainingBefore.customTextTheme = undoBefore.customTextTheme;
+                remainingAfter.textThemeName = undoAfter.textThemeName;
+              }
+            }
+          } else if (!undoBefore.textThemeName || !ALLOWED_TEXT_THEME_PRESETS.has(undoBefore.textThemeName) || typeof api?.changeTextTheme !== 'function') {
             failedRollbacks.push('textThemeName(이전 텍스트 프리셋 미확보)');
             remainingBefore.textThemeName = undoBefore.textThemeName;
             remainingAfter.textThemeName = undoAfter.textThemeName;
@@ -2873,7 +2888,22 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
           }
         }
         if (applied.colorSchemeName && !colorPresetRestored) {
-          if (!undoBefore.colorSchemeName || !ALLOWED_COLOR_SCHEME_PRESETS.has(undoBefore.colorSchemeName) || typeof api?.changeColorScheme !== 'function') {
+          if (undoBefore.colorSchemeName === 'custom') {
+            if (!undoBefore.colorScheme || typeof api?.setColorScheme !== 'function') {
+              failedRollbacks.push('colorSchemeName(이전 커스텀 색상 미확보)');
+              remainingBefore.colorSchemeName = undoBefore.colorSchemeName;
+              remainingAfter.colorSchemeName = undoAfter.colorSchemeName;
+            } else {
+              try {
+                await api.setColorScheme(unwrapColorScheme(undoBefore.colorScheme));
+              } catch (rbErr) {
+                failedRollbacks.push(`colorSchemeName(${rbErr?.message || rbErr})`);
+                remainingBefore.colorSchemeName = undoBefore.colorSchemeName;
+                remainingBefore.colorScheme = undoBefore.colorScheme;
+                remainingAfter.colorSchemeName = undoAfter.colorSchemeName;
+              }
+            }
+          } else if (!undoBefore.colorSchemeName || !ALLOWED_COLOR_SCHEME_PRESETS.has(undoBefore.colorSchemeName) || typeof api?.changeColorScheme !== 'function') {
             failedRollbacks.push('colorSchemeName(이전 색상 프리셋 미확보)');
             remainingBefore.colorSchemeName = undoBefore.colorSchemeName;
             remainingAfter.colorSchemeName = undoAfter.colorSchemeName;
@@ -3615,6 +3645,7 @@ async function revertHostApiRecord(adapter, entity, ops) {
           colorConflict = true;
         }
       }
+      let colorCustomRestored = false;
       if (!colorConflict && after.colorScheme && typeof api?.setColorScheme === 'function') {
         let cur = null;
         try {
@@ -3626,16 +3657,35 @@ async function revertHostApiRecord(adapter, entity, ops) {
           colorConflict = true;
         } else if (before.colorScheme) {
           await api.setColorScheme(unwrapColorScheme(before.colorScheme));
+          colorCustomRestored = true;
           reverted++;
         } else {
           conflicts.push({ path: 'theme.colorScheme', reason: '적용 전 커스텀 색상 기록이 없어 자동으로 복원할 수 없습니다.' });
           colorConflict = true;
         }
       }
-      if (!colorConflict && effectiveAfterColorName !== null && typeof api?.changeColorScheme === 'function') {
-        if (before.colorSchemeName && ALLOWED_COLOR_SCHEME_PRESETS.has(before.colorSchemeName)) {
-          await api.changeColorScheme(before.colorSchemeName);
-          reverted++;
+      if (!colorConflict && effectiveAfterColorName !== null) {
+        if (before.colorSchemeName === 'custom') {
+          if (!colorCustomRestored) {
+            if (before.colorScheme && typeof api?.setColorScheme === 'function') {
+              await api.setColorScheme(unwrapColorScheme(before.colorScheme));
+              reverted++;
+            } else {
+              conflicts.push({ path: 'theme.colorScheme', reason: '적용 전 커스텀 색상 기록이 없거나 복원 API가 없어 자동으로 복원할 수 없습니다.' });
+              colorConflict = true;
+            }
+          }
+        } else if (before.colorSchemeName && ALLOWED_COLOR_SCHEME_PRESETS.has(before.colorSchemeName)) {
+          if (typeof api?.changeColorScheme === 'function') {
+            await api.changeColorScheme(before.colorSchemeName);
+            reverted++;
+          } else {
+            conflicts.push({ path: 'theme.colorSchemeName', reason: '색상 스킴 프리셋을 복원할 API가 없어 자동으로 복원할 수 없습니다.' });
+            colorConflict = true;
+          }
+        } else if (!colorCustomRestored) {
+          conflicts.push({ path: 'theme.colorSchemeName', reason: '적용 전 색상 스킴 프리셋 기록이 없어 자동으로 복원할 수 없습니다.' });
+          colorConflict = true;
         }
       }
 
@@ -3648,6 +3698,7 @@ async function revertHostApiRecord(adapter, entity, ops) {
           textConflict = true;
         }
       }
+      let textCustomRestored = false;
       if (!textConflict && after.customTextTheme && typeof api?.setCustomTextTheme === 'function') {
         let cur = null;
         try {
@@ -3659,16 +3710,35 @@ async function revertHostApiRecord(adapter, entity, ops) {
           textConflict = true;
         } else if (before.customTextTheme) {
           await api.setCustomTextTheme(unwrapTextTheme(before.customTextTheme));
+          textCustomRestored = true;
           reverted++;
         } else {
           conflicts.push({ path: 'theme.customTextTheme', reason: '적용 전 커스텀 텍스트 테마 기록이 없어 자동으로 복원할 수 없습니다.' });
           textConflict = true;
         }
       }
-      if (!textConflict && effectiveAfterTextName !== null && typeof api?.changeTextTheme === 'function') {
-        if (before.textThemeName && ALLOWED_TEXT_THEME_PRESETS.has(before.textThemeName)) {
-          await api.changeTextTheme(before.textThemeName);
-          reverted++;
+      if (!textConflict && effectiveAfterTextName !== null) {
+        if (before.textThemeName === 'custom') {
+          if (!textCustomRestored) {
+            if (before.customTextTheme && typeof api?.setCustomTextTheme === 'function') {
+              await api.setCustomTextTheme(unwrapTextTheme(before.customTextTheme));
+              reverted++;
+            } else {
+              conflicts.push({ path: 'theme.customTextTheme', reason: '적용 전 커스텀 텍스트 테마 기록이 없거나 복원 API가 없어 자동으로 복원할 수 없습니다.' });
+              textConflict = true;
+            }
+          }
+        } else if (before.textThemeName && ALLOWED_TEXT_THEME_PRESETS.has(before.textThemeName)) {
+          if (typeof api?.changeTextTheme === 'function') {
+            await api.changeTextTheme(before.textThemeName);
+            reverted++;
+          } else {
+            conflicts.push({ path: 'theme.textTheme', reason: '텍스트 테마 프리셋을 복원할 API가 없어 자동으로 복원할 수 없습니다.' });
+            textConflict = true;
+          }
+        } else if (!textCustomRestored) {
+          conflicts.push({ path: 'theme.textTheme', reason: '적용 전 텍스트 테마 프리셋 기록이 없어 자동으로 복원할 수 없습니다.' });
+          textConflict = true;
         }
       }
       continue;

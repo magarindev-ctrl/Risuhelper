@@ -5205,6 +5205,134 @@ class HostAdapter {
     return { ok: true, target: t, label: t.screenHint ? `자유대화 · ${t.screenHint}` : '자유대화', content: '' };
   }
 
+  /**
+   * Resolves and identity-verifies the exact committed text for open module editor DOM sync
+   * (Apply, Undo, and manual refill). Refuses to sync whenever an entry moved, was deleted,
+   * or no longer matches the pinned entry at the original `[data-risu-idx]` editor slot.
+   */
+  async readCommittedModuleSyncText(pinnedTarget, { requestBinding = null, syncMeta = null, forUndo = false } = {}) {
+    if (!pinnedTarget || typeof pinnedTarget !== 'object') {
+      return { ok: false, text: '', reason: '모듈 대상을 확인할 수 없어 입력칸 자동 채우기를 건너뛰었습니다.' };
+    }
+    const kind = pinnedTarget.targetKind;
+    if (kind === 'module_lorebook') {
+      if (!Number.isInteger(pinnedTarget.loreIndex) || pinnedTarget.loreIndex < 0) {
+        return { ok: false, text: '', reason: '대상 로어북 인덱스를 확인할 수 없어 입력칸 채우기를 건너뛰었습니다.' };
+      }
+      if (syncMeta && Number.isInteger(syncMeta.resolvedIndex) && syncMeta.resolvedIndex !== pinnedTarget.loreIndex) {
+        return {
+          ok: false,
+          text: '',
+          reason: '대상 로어북 항목의 순서가 변경되어 열려 있는 입력칸 위치를 안전하게 특정할 수 없어 채우기를 건너뛰었습니다.',
+        };
+      }
+    } else if (kind === 'module_regex') {
+      if (!Number.isInteger(pinnedTarget.regexIndex) || pinnedTarget.regexIndex < 0) {
+        return { ok: false, text: '', reason: '대상 정규식 인덱스를 확인할 수 없어 입력칸 채우기를 건너뛰었습니다.' };
+      }
+      if (syncMeta && syncMeta.isUpdate === false) {
+        return { ok: false, text: '', reason: '새로 추가한 정규식은 열려 있는 기존 입력칸에 자동 채우지 않습니다.' };
+      }
+      if (syncMeta && Number.isInteger(syncMeta.resolvedIndex) && syncMeta.resolvedIndex !== pinnedTarget.regexIndex) {
+        return {
+          ok: false,
+          text: '',
+          reason: '대상 정규식 항목의 순서가 변경되어 열려 있는 입력칸 위치를 안전하게 특정할 수 없어 채우기를 건너뛰었습니다.',
+        };
+      }
+    }
+
+    const snap = await this.readTargetSnapshot(
+      pinnedTarget,
+      requestBinding ? { requestBinding } : {}
+    );
+    if (!snap?.ok) {
+      return {
+        ok: false,
+        text: '',
+        reason: snap?.reason || '모듈 최신 본문을 불러오지 못해 입력칸 자동 채우기를 건너뛰었습니다.',
+      };
+    }
+
+    if (kind === 'module_lorebook') {
+      if (!snap.entry || snap.target?.loreIndex !== pinnedTarget.loreIndex) {
+        return {
+          ok: false,
+          text: '',
+          reason: '대상 로어북 항목이 삭제되었거나 위치가 변경되어 입력칸 채우기를 건너뛰었습니다.',
+        };
+      }
+      const expectedPin = forUndo
+        ? (requestBinding?.pinnedLore || null)
+        : (syncMeta?.committedPin || null);
+      if (expectedPin) {
+        if (!matchesPinnedLoreEntry(snap.entry, expectedPin)) {
+          return {
+            ok: false,
+            text: '',
+            reason: '현재 위치의 로어북 항목이 대상 항목과 달라 다른 항목 덮어쓰기를 막기 위해 입력칸 채우기를 건너뛰었습니다.',
+          };
+        }
+      } else if (!forUndo && requestBinding?.pinnedLore) {
+        const prePin = requestBinding.pinnedLore;
+        const idOk = prePin.id
+          ? String(snap.entry.id || '') === prePin.id
+          : (!snap.entry.id && prePin.fingerprint && matchesLoreEditIdentity(snap.entry, prePin.fingerprint, { includeContent: false }));
+        if (!idOk) {
+          return {
+            ok: false,
+            text: '',
+            reason: '현재 위치의 로어북 항목이 대상 항목과 달라 다른 항목 덮어쓰기를 막기 위해 입력칸 채우기를 건너뛰었습니다.',
+          };
+        }
+      }
+      return { ok: true, text: String(snap.content ?? '') };
+    }
+
+    if (kind === 'module_regex') {
+      if (!snap.entry || snap.target?.regexIndex !== pinnedTarget.regexIndex) {
+        return {
+          ok: false,
+          text: '',
+          reason: '대상 정규식 항목이 삭제되었거나 위치가 변경되어 입력칸 채우기를 건너뛰었습니다.',
+        };
+      }
+      const expectedPin = forUndo
+        ? (requestBinding?.pinnedRegex || null)
+        : (syncMeta?.committedPin || null);
+      if (expectedPin?.fingerprint) {
+        if (!matchesRegexFingerprint(snap.entry, expectedPin.fingerprint)) {
+          return {
+            ok: false,
+            text: '',
+            reason: '현재 위치의 정규식 항목이 대상 항목과 달라 다른 항목 덮어쓰기를 막기 위해 입력칸 채우기를 건너뛰었습니다.',
+          };
+        }
+      } else if (!forUndo && requestBinding?.pinnedRegex?.fingerprint) {
+        const fp = requestBinding.pinnedRegex.fingerprint;
+        const inOk = fp.inHash !== undefined
+          ? hashTextExact(String(snap.entry.in ?? '')) === fp.inHash
+          : String(snap.entry.in ?? '') === String(fp.in ?? '');
+        const nonOutOk =
+          String(snap.entry.comment ?? '') === fp.comment &&
+          inOk &&
+          String(snap.entry.type || 'editdisplay') === fp.type &&
+          String(snap.entry.flag ?? '') === fp.flag &&
+          Boolean(snap.entry.ableFlag) === fp.ableFlag;
+        if (!nonOutOk) {
+          return {
+            ok: false,
+            text: '',
+            reason: '현재 위치의 정규식 항목이 대상 항목과 달라 다른 항목 덮어쓰기를 막기 위해 입력칸 채우기를 건너뛰었습니다.',
+          };
+        }
+      }
+      return { ok: true, text: String(snap.entry?.out ?? '') };
+    }
+
+    return { ok: true, text: String(snap.content ?? '') };
+  }
+
   // ---------------------------------------------------------------------------------------------
   // Undo journal. Every write goes through a _commit* helper, which stores the JSON operations
   // (src/undo-journal.js) that turn the previous entity state into the written one. Records are
@@ -12325,7 +12453,22 @@ class HostAdapter {
         }
       },
     });
-    return { ok: true, undoId, summary: `${opened.name} 로어북 #${resolvedIndex + 1}을(를) 수정했습니다.` };
+    const _moduleSyncMeta = opened.scope === 'module'
+      ? {
+          targetKind: 'module_lorebook',
+          resolvedIndex,
+          originalIndex: Number.isInteger(options.hostBinding?.pinnedLore?.originalIndex)
+            ? options.hostBinding.pinnedLore.originalIndex
+            : loreIndex,
+          committedPin: buildPinnedLoreIdentity(next, resolvedIndex, list),
+        }
+      : null;
+    return {
+      ok: true,
+      undoId,
+      summary: `${opened.name} 로어북 #${resolvedIndex + 1}을(를) 수정했습니다.`,
+      ...(_moduleSyncMeta ? { _moduleSyncMeta } : {}),
+    };
   }
 
   async _applyOrganizeLorebook(proposal, target, options = {}) {
@@ -12548,7 +12691,23 @@ class HostAdapter {
           },
         }
       : {});
-    return { ok: true, undoId, summary: `${opened.name} 정규식 "${proposal.comment || 'New Regex'}"을(를) 저장했습니다.` };
+    const _moduleSyncMeta = opened.scope === 'module'
+      ? {
+          targetKind: 'module_regex',
+          isUpdate,
+          resolvedIndex: isUpdate ? idx : list.length - 1,
+          originalIndex: isUpdate
+            ? (Number.isInteger(pinnedRegex?.originalIndex) ? pinnedRegex.originalIndex : rawIdx)
+            : null,
+          committedPin: isUpdate ? buildPinnedRegexIdentity(list[idx], idx, list) : null,
+        }
+      : null;
+    return {
+      ok: true,
+      undoId,
+      summary: `${opened.name} 정규식 "${proposal.comment || 'New Regex'}"을(를) 저장했습니다.`,
+      ...(_moduleSyncMeta ? { _moduleSyncMeta } : {}),
+    };
   }
 
   /**
