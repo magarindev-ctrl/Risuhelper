@@ -11457,3 +11457,151 @@ test('33. Review #29 H1..H4 & M1..M3: cross-kind canonical module pins, ambiguit
     await h.app.destroy();
   }
 });
+
+test('34. Review #30 H1, H2 & relocated delete_lorebook: staged module lorebook rewrite, module_asset preview-to-Apply identity binding, and relocated module delete_lorebook Apply', async () => {
+  const mkLongLore = (label) => Array.from({ length: 120 }, (_, i) => `${label} paragraph line ${i + 1} with world details and narrative text.`).join('\n');
+  const mkMod = (id, name, label) => ({
+    id,
+    name,
+    namespace: `ns_${id}`,
+    description: `Desc ${label}`,
+    lorebook: [{ id: `LORE_${id}_0`, comment: `Lore_${id}`, key: `k_${id}`, content: mkLongLore(label) }],
+    regex: [],
+    trigger: [],
+    assets: [],
+  });
+  const makeHost = (modules = [mkMod('A', 'ModA', 'ALPHA'), mkMod('B', 'ModB', 'BETA'), mkMod('C', 'ModC', 'GAMMA')]) => {
+    const state = {
+      ci: 0,
+      chars: [{ chaId: 'CHAR_34', name: 'Char34', chatPage: 0, globalLore: [], chats: [{ id: 'CHAT_34', name: 'Main34', message: [] }] }],
+      modules: structuredClone(modules),
+    };
+    const api = {
+      getDatabase: async () => ({ characters: state.chars, modules: state.modules, enabledModules: [] }),
+      setDatabase: async (patch) => { if (patch.modules) state.modules = patch.modules; if (patch.characters) state.chars = patch.characters; },
+      setDatabaseLite: async (patch) => { if (patch.modules) state.modules = patch.modules; if (patch.characters) state.chars = patch.characters; },
+      getCurrentCharacterIndex: async () => state.ci,
+      getCurrentChatIndex: async () => 0,
+      getCharacter: async () => state.chars[state.ci],
+      getChar: async () => state.chars[state.ci],
+      setCharacter: async (c) => { state.chars[state.ci] = c; },
+      setChar: async (c) => { state.chars[state.ci] = c; },
+      getCharacterFromIndex: async (i) => state.chars[i] || null,
+      setCharacterToIndex: async (i, c) => { state.chars[i] = c; },
+      getChat: async () => state.chars[state.ci].chats[0],
+      getCurrentChat: async () => state.chars[state.ci].chats[0],
+      saveAsset: async () => 'asset_sky_saved_1',
+      getPersona: async () => null,
+      getPlugins: async () => [],
+      requestPluginPermission: async () => true,
+      pluginStorage: createMemoryStorage(),
+    };
+    const app = new RisuHelperApp(api, createMockDocument());
+    app.adapter._dbWritePermission = true;
+    app.adapter._capabilities = { ...(app.adapter._capabilities || {}), saveAsset: true };
+    return { state, api, app, ad: app.adapter };
+  };
+  const req = { charIndex: 0, charId: 'CHAR_34', chatIndex: 0, chatId: 'CHAT_34', moduleIndex: 2, moduleId: 'C' };
+
+  // 34a (H1): Staged chunked_rewrite of canonical module lorebook after [A,B,C]->[B,A,C] and after removing A ([A,B,C]->[B,C] rewriting B)
+  for (const scenario of ['swap_A_B', 'remove_A_rewrite_B']) {
+    const h = makeHost();
+    const listBatch = await executeReadToolBatch(h.ad, [{ tool: 'list_items', args: { kind: 'module' } }], { requestBinding: req });
+    const discPins = listBatch.itemReadPins || [];
+    const targetCanonicalIdx = scenario === 'swap_A_B' ? 0 : 1;
+    const expectedModId = scenario === 'swap_A_B' ? 'A' : 'B';
+    const untouchedModId = scenario === 'swap_A_B' ? 'B' : 'C';
+    const expectedLabel = scenario === 'swap_A_B' ? 'ALPHA' : 'BETA';
+
+    if (scenario === 'swap_A_B') {
+      const [a, b, ...rest] = h.state.modules;
+      h.state.modules = [b, a, ...rest];
+    } else {
+      h.state.modules.shift();
+    }
+
+    const plan = {
+      mode: 'chunked_rewrite',
+      goal: `Rewrite ${expectedModId}`,
+      target: { kind: 'lorebook', scope: 'module', moduleIndex: targetCanonicalIdx, loreIndex: 0 },
+      step2Tasks: [],
+      step3Estimate: 2,
+      chunkSizeChars: 4000,
+    };
+    const seenChunkPrompts = [];
+    let chunkNo = 0;
+    const res = await runStagedPipeline({
+      adapter: h.ad,
+      plan,
+      pinnedCtx: { targetKind: 'general', requestBinding: req, strictEntryBoundLore: true },
+      initialReadItemPins: discPins,
+      confirmLargePlan: false,
+      callModel: async (_api, msgs) => {
+        chunkNo++;
+        const promptText = msgs.map((m) => String(m.content || '')).join('\n');
+        seenChunkPrompts.push(promptText);
+        return `REWRITTEN_${expectedModId}_CHUNK_${chunkNo}`;
+      },
+    });
+    assert.ok(seenChunkPrompts.length > 0 && seenChunkPrompts.every((p) => p.includes(expectedLabel)), `34a (${scenario}): every chunk must read ${expectedLabel}`);
+    const item = res.previewedProposals?.[0];
+    assert.equal(item?.preview?.ok, true, `34a (${scenario}): preview must succeed on ${expectedModId}, got ${JSON.stringify(item?.preview)}`);
+    assert.equal(item?.preview?.hostBinding?.moduleId, expectedModId);
+    const wr = await h.ad.applyProposal(item.proposal, item.preview.target, { hostBinding: item.preview.hostBinding });
+    assert.equal(wr.ok, true);
+    assert.ok(h.state.modules.find((m) => m.id === expectedModId).lorebook[0].content.includes(`REWRITTEN_${expectedModId}_CHUNK_1`));
+    assert.ok(!h.state.modules.find((m) => m.id === untouchedModId).lorebook[0].content.includes('REWRITTEN_'));
+    await h.app.destroy();
+  }
+
+  // 34b (H2): register_asset (module_asset) preserves ModA identity across [A,B,C]->[B,A,C] reorder between preview and Apply
+  {
+    const h = makeHost();
+    const listBatch = await executeReadToolBatch(h.ad, [{ tool: 'list_items', args: { kind: 'module' } }], { requestBinding: req });
+    const prop = {
+      action: 'register_asset',
+      mode: 'module_asset',
+      moduleIndex: 0,
+      name: 'sky',
+      mimeType: 'image/svg+xml',
+      content: '<svg xmlns="http://www.w3.org/2000/svg"></svg>',
+    };
+    const pre = await h.ad.previewProposal(prop, { targetKind: 'general' }, { requestBinding: req, readItemPins: listBatch.itemReadPins });
+    assert.equal(pre.ok, true);
+    assert.ok(pre.label.includes('ModA'));
+    assert.equal(pre.hostBinding?.moduleId, 'A');
+
+    // Reorder [A, B, C] -> [B, A, C] BEFORE Apply!
+    const [a, b, ...rest] = h.state.modules;
+    h.state.modules = [b, a, ...rest];
+
+    const wr = await h.ad.applyProposal(prop, pre.target, { hostBinding: pre.hostBinding, requestBinding: req, readItemPins: listBatch.itemReadPins });
+    assert.equal(wr.ok, true);
+    const modA = h.state.modules.find((m) => m.id === 'A');
+    const modB = h.state.modules.find((m) => m.id === 'B');
+    assert.equal(modA.assets.length, 1, '34b: sky asset must be registered on ModA');
+    assert.equal(modA.assets[0][0], 'sky');
+    assert.equal(modB.assets.length, 0, '34b: ModB must remain untouched');
+    const u = await h.ad.undo(wr.undoId);
+    assert.equal(u.ok, true);
+    assert.equal(h.state.modules.find((m) => m.id === 'A').assets.length, 0, '34b: Undo removes asset from ModA');
+    await h.app.destroy();
+  }
+
+  // 34c (Non-blocking observation): Relocated module delete_lorebook previewed on ModA applies cleanly to ModA
+  {
+    const h = makeHost();
+    const listBatch = await executeReadToolBatch(h.ad, [{ tool: 'list_items', args: { kind: 'module' } }], { requestBinding: req });
+    const [a, b, ...rest] = h.state.modules;
+    h.state.modules = [b, a, ...rest];
+    const delProp = { action: 'delete_lorebook', scope: 'module', moduleIndex: 0, loreIndex: 0 };
+    const pre = await h.ad.previewProposal(delProp, { targetKind: 'general' }, { requestBinding: req, readItemPins: listBatch.itemReadPins });
+    assert.equal(pre.ok, true);
+    assert.equal(pre.hostBinding?.moduleId, 'A');
+    const wr = await h.ad.applyProposal(delProp, pre.target, { hostBinding: pre.hostBinding, requestBinding: req, readItemPins: listBatch.itemReadPins });
+    assert.equal(wr.ok, true);
+    assert.equal(h.state.modules.find((m) => m.id === 'A').lorebook.length, 0);
+    assert.equal(h.state.modules.find((m) => m.id === 'B').lorebook.length, 1);
+    await h.app.destroy();
+  }
+});

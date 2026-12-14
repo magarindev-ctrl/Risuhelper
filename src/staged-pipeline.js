@@ -399,7 +399,8 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
         loreHintProposal,
         pinnedCtx,
         reqBinding,
-        readLorePins
+        readLorePins,
+        readItemPins
       );
       if (inFlight.used && !inFlight.ok) {
         return { ok: false, code: inFlight.code || 'TARGET_CHANGED', error: inFlight.error };
@@ -667,6 +668,7 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
         target: snapTarget,
         requestBinding: reqBinding,
         readItemPins,
+        readLorePins,
         actionVerb: '분할 개편',
       });
       if (pinnedLua.used) {
@@ -683,7 +685,16 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
     }
 
     if (!snap) {
-      snap = await adapter.readTargetSnapshot(snapTarget, reqBinding ? { requestBinding: reqBinding } : {});
+      snap = await adapter.readTargetSnapshot(
+        snapTarget,
+        (reqBinding || readItemPins?.length || readLorePins?.length)
+          ? {
+              ...(reqBinding ? { requestBinding: reqBinding } : {}),
+              ...(readItemPins?.length ? { readItemPins } : {}),
+              ...(readLorePins?.length ? { readLorePins } : {}),
+            }
+          : {}
+      );
     }
     if (!snap.ok) {
       return { ok: false, ...(snap.code ? { code: snap.code } : {}), error: snap.reason || '대상 원문을 읽을 수 없습니다.' };
@@ -757,6 +768,10 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
       if (bk && !itemKeys.includes(bk)) itemKeys.push(bk);
     }
 
+    const canonicalModuleIndex =
+      resolvedMeta.scope === 'module' && Number.isInteger(meta.moduleIndex) && meta.moduleIndex >= 0
+        ? meta.moduleIndex
+        : (snap.target?.moduleIndex ?? resolvedMeta.moduleIndex);
     const buildProposal = (nextText, { partialEdits = null, titleSuffix = '', personaIndexOverride = undefined } = {}) => {
       const title = `${goal || snap.label}${titleSuffix}`;
       if (kindType === 'lorebook') {
@@ -765,7 +780,7 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
           title,
           scope: resolvedMeta.scope || 'character',
           loreIndex: resolvedMeta.loreIndex,
-          ...(resolvedMeta.scope === 'module' ? { moduleIndex: snap.target?.moduleIndex ?? resolvedMeta.moduleIndex } : {}),
+          ...(resolvedMeta.scope === 'module' ? { moduleIndex: canonicalModuleIndex } : {}),
           ...(Number.isInteger(resolvedMeta.charIndex) ? { targetCharIndex: resolvedMeta.charIndex } : {}),
           ...(Number.isInteger(resolvedMeta.chatIndex) ? { targetChatIndex: resolvedMeta.chatIndex } : {}),
         };
@@ -826,7 +841,10 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
           charName: snap.hostBinding.charName ?? null,
           chatIndex: snap.hostBinding.chatIndex,
           chatId: snap.hostBinding.chatId ?? null,
-          moduleIndex: snap.hostBinding.moduleIndex,
+          moduleIndex: resolvedMeta.scope === 'module' ? canonicalModuleIndex : snap.hostBinding.moduleIndex,
+          ...(resolvedMeta.scope === 'module' && Number.isInteger(snap.hostBinding.moduleIndex) && snap.hostBinding.moduleIndex !== canonicalModuleIndex
+            ? { liveModuleIndex: snap.hostBinding.moduleIndex }
+            : {}),
           moduleId: snap.hostBinding.moduleId ?? null,
           ...(snap.hostBinding.pinnedModuleOwner ? { pinnedModuleOwner: snap.hostBinding.pinnedModuleOwner } : {}),
           pinnedLore: snap.hostBinding.pinnedLore,
@@ -1573,7 +1591,13 @@ async function runStagedPipeline({
           : reqB;
         const liveSnap = await adapter.readTargetSnapshot(
           targetInfo.snapTarget,
-          verifyBinding ? { requestBinding: verifyBinding } : {}
+          (verifyBinding || tracking.readItemPins.length > 0 || tracking.readLorePins.length > 0)
+            ? {
+                ...(verifyBinding ? { requestBinding: verifyBinding } : {}),
+                ...(tracking.readItemPins.length > 0 ? { readItemPins: tracking.readItemPins } : {}),
+                ...(tracking.readLorePins.length > 0 ? { readLorePins: tracking.readLorePins } : {}),
+              }
+            : {}
         );
         if (!liveSnap.ok) {
           verifiedChunkSourceOk = false;
@@ -1605,6 +1629,7 @@ async function runStagedPipeline({
     const chunkPreviewOpts = {
       ...(livePinnedCtx?.requestBinding ? { requestBinding: livePinnedCtx.requestBinding } : {}),
       ...(chunkLorePins.length > 0 ? { readLorePins: chunkLorePins } : {}),
+      ...(tracking.readItemPins.length > 0 ? { readItemPins: tracking.readItemPins } : {}),
       ...(targetInfo?.lorePin?.scope === 'module' ? { chunkSourceModuleIndex: chunkSourceModIdx } : {}),
       ...(targetInfo && targetInfo.kindType !== 'lorebook'
         ? {
@@ -1635,7 +1660,12 @@ async function runStagedPipeline({
         livePinnedCtx,
         chunkPreviewOpts
       );
-      previewedProposals.push({ proposal, preview, readLorePins: chunkLorePins });
+      previewedProposals.push({
+        proposal,
+        preview,
+        readLorePins: chunkLorePins,
+        ...(tracking.readItemPins.length > 0 ? { readItemPins: [...tracking.readItemPins] } : {}),
+      });
     } else if (verifiedChunkSourceOk && completedOutputs.length > 0) {
       // Partial checkpoint preservation: emit a safe lineRange-scoped partial edit for ONLY completed chunks 1..k!
       partial = true;
@@ -1657,7 +1687,12 @@ async function runStagedPipeline({
         livePinnedCtx,
         chunkPreviewOpts
       );
-      previewedProposals.push({ proposal: partialProp, preview, readLorePins: chunkLorePins });
+      previewedProposals.push({
+        proposal: partialProp,
+        preview,
+        readLorePins: chunkLorePins,
+        ...(tracking.readItemPins.length > 0 ? { readItemPins: [...tracking.readItemPins] } : {}),
+      });
     }
   } else if (!abortedError && plan.mode === 'batch_proposals') {
     const capabilities = adapter?.getCapabilities ? adapter.getCapabilities() : null;

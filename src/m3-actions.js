@@ -440,7 +440,7 @@ function planChatPanel(adapter, proposal) {
 // 3. register_asset
 // ---------------------------------------------------------------------------
 
-async function planRegisterAsset(adapter, proposal, target, binding = null) {
+async function planRegisterAsset(adapter, proposal, target, binding = null, options = {}) {
   const mode = String(proposal.mode || 'character_asset').trim();
   const name = String(proposal.name || '').trim();
   if (!name && mode !== 'inlay') {
@@ -476,10 +476,33 @@ async function planRegisterAsset(adapter, proposal, target, binding = null) {
     }
     const db = await adapter.readDbSubset(['modules']);
     const modules = Array.isArray(db?.modules) ? db.modules : [];
-    const idx = adapter._resolveWriteModuleIndex(modules, proposal, target);
+    let idx;
+    try {
+      idx = adapter._resolveWriteModuleIndex(modules, proposal, target, {
+        hostBinding: binding || options?.hostBinding || null,
+        requestBinding: options?.requestBinding || target?.requestBinding || null,
+        readItemPins: options?.readItemPins || null,
+        readLorePins: options?.readLorePins || null,
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        ...(err?.code ? { code: err.code } : {}),
+        error: err?.message || '에셋을 등록할 모듈을 찾을 수 없습니다(moduleIndex를 지정하세요).',
+      };
+    }
     if (idx < 0 || !modules[idx]) {
       return { ok: false, error: '에셋을 등록할 모듈을 찾을 수 없습니다(moduleIndex를 지정하세요).' };
     }
+    const mod = modules[idx];
+    const pinnedModuleOwner = !mod.id
+      ? (binding?.pinnedModuleOwner || adapter.buildPinnedModuleOwner(modules, idx))
+      : null;
+    const hostBinding = {
+      moduleIndex: idx,
+      moduleId: mod.id || null,
+      ...(pinnedModuleOwner ? { pinnedModuleOwner } : {}),
+    };
     const decoded = decodeTextAssetBytes(proposal.content, proposal.mimeType || 'image/svg+xml');
     const ext = String(proposal.ext || (decoded.mimeType.includes('svg') ? 'svg' : 'txt')).replace(/[^a-z0-9]/gi, '') || 'svg';
     return {
@@ -489,12 +512,13 @@ async function planRegisterAsset(adapter, proposal, target, binding = null) {
       ext,
       decoded,
       moduleIndex: idx,
-      moduleName: modules[idx].name || `모듈 #${idx + 1}`,
+      moduleName: mod.name || `모듈 #${idx + 1}`,
       modules,
-      label: `모듈 에셋 등록: ${modules[idx].name || `#${idx + 1}`} / ${name}.${ext}`,
-      before: JSON.stringify((modules[idx].assets || []).map(a => a[0]), null, 2),
-      after: JSON.stringify([...(modules[idx].assets || []).map(a => a[0]), name], null, 2),
-      hostBinding: null,
+      target: { ...(target || {}), targetKind: 'module_field', moduleIndex: idx },
+      label: `모듈 에셋 등록: ${mod.name || `#${idx + 1}`} / ${name}.${ext}`,
+      before: JSON.stringify((mod.assets || []).map(a => a[0]), null, 2),
+      after: JSON.stringify([...(mod.assets || []).map(a => a[0]), name], null, 2),
+      hostBinding,
     };
   }
 
@@ -2073,7 +2097,7 @@ async function planPatchRisuNestConversation(adapter, proposal) {
 // Public entry points wired into HostAdapter
 // ---------------------------------------------------------------------------
 
-async function previewM3Proposal(adapter, proposal, target) {
+async function previewM3Proposal(adapter, proposal, target, options = {}) {
   switch (proposal.action) {
     case 'update_theme': {
       const plan = await planThemeUpdate(adapter, proposal);
@@ -2100,14 +2124,14 @@ async function previewM3Proposal(adapter, proposal, target) {
       };
     }
     case 'register_asset': {
-      const plan = await planRegisterAsset(adapter, proposal, target);
-      if (!plan.ok) return { ok: false, error: plan.error };
+      const plan = await planRegisterAsset(adapter, proposal, target, options?.hostBinding || null, options);
+      if (!plan.ok) return { ok: false, ...(plan.code ? { code: plan.code } : {}), error: plan.error };
       return {
         ok: true,
         before: plan.before,
         after: plan.after,
         label: plan.label,
-        target,
+        target: plan.target || target,
         hostBinding: plan.hostBinding,
       };
     }
@@ -2778,8 +2802,11 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
     }
 
     case 'register_asset': {
-      const plan = await planRegisterAsset(adapter, proposal, target, binding);
-      if (!plan.ok) throw new Error(plan.error);
+      const plan = await planRegisterAsset(adapter, proposal, target, binding, options);
+      if (!plan.ok) {
+        if (plan.code === 'TARGET_CHANGED') throw adapter.targetChangedError(plan.error);
+        throw new Error(plan.error);
+      }
 
       if (plan.mode === 'inlay') {
         // Exact upstream signature: createInlay(data: Uint8Array | string, options?: { name?: string }): Promise<string | null>
@@ -2801,10 +2828,18 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
         // Upstream saveAsset(data: Uint8Array): Promise<string>
         const saved = await api.saveAsset(new Uint8Array(plan.decoded.bytes));
         const savedId = typeof saved === 'string' ? saved : String(saved?.id || saved?.path || `${plan.name}.${plan.ext}`);
-        const nextMods = clone(plan.modules);
-        if (!Array.isArray(nextMods[plan.moduleIndex].assets)) nextMods[plan.moduleIndex].assets = [];
-        nextMods[plan.moduleIndex].assets.push([plan.name, savedId, plan.ext]);
-        const undoId = await adapter._commitDb({ modules: plan.modules }, { modules: nextMods }, plan.label);
+        const nextMod = clone(plan.modules[plan.moduleIndex]);
+        if (!Array.isArray(nextMod.assets)) nextMod.assets = [];
+        nextMod.assets.push([plan.name, savedId, plan.ext]);
+        const undoId = await adapter._commitModuleAt(
+          plan.modules,
+          plan.moduleIndex,
+          nextMod,
+          plan.label,
+          {
+            ...(plan.hostBinding?.pinnedModuleOwner ? { pinnedModuleOwner: plan.hostBinding.pinnedModuleOwner } : {}),
+          }
+        );
         return { ok: true, message: `${plan.label} 완료 (ID: ${savedId})`, assetId: savedId, undoId };
       }
 

@@ -3569,6 +3569,12 @@ class HostAdapter {
       return 'character';
     }
 
+    if (action === 'register_asset') {
+      if (proposal?.mode === 'inlay') return 'none';
+      if (proposal?.mode === 'module_asset') return modPinApplies ? 'module' : 'none';
+      return 'character';
+    }
+
     // Only treat config/persona/module/general targetKind as non-character scope for direct text edits!
     // Explicit actions like update_field invoked while focused on config/persona still target the active character.
     if (isDirectTextAction) {
@@ -6203,12 +6209,14 @@ class HostAdapter {
           target: modTarget,
         };
       }
-      const modSel = selectEffectiveModuleBindingWithPins(
-        binding,
-        effMod.index,
-        pinOpts?.readItemPins || null,
-        pinOpts?.readLorePins || null
-      );
+      const modSel = pinOpts?.useConcreteBinding
+        ? selectEffectiveModuleBinding(binding, null)
+        : selectEffectiveModuleBindingWithPins(
+            binding,
+            effMod.index,
+            pinOpts?.readItemPins || null,
+            pinOpts?.readLorePins || null
+          );
       if (modSel?.conflict) {
         return {
           ok: false,
@@ -6704,12 +6712,17 @@ class HostAdapter {
         }
       }
       if (!loaded) {
+        const hasConcreteHostMod = Boolean(options?.hostBinding && (options.hostBinding.moduleId || options.hostBinding.pinnedModuleOwner));
         loaded = await this._loadLorebookForPreview(
           scope,
           proposal,
           target,
           options?.hostBinding || options?.requestBinding || null,
-          { readItemPins: options?.readItemPins || null, readLorePins: options?.readLorePins || null }
+          {
+            useConcreteBinding: hasConcreteHostMod,
+            readItemPins: options?.readItemPins || null,
+            readLorePins: options?.readLorePins || null,
+          }
         );
         if (!loaded.ok) return loaded.error;
         const pinnedLore = options?.hostBinding?.deleteLore || null;
@@ -10644,7 +10657,7 @@ class HostAdapter {
     }
 
     if (M3_ACTIONS.has(proposal.action)) {
-      return await previewM3Proposal(this, proposal, target);
+      return await previewM3Proposal(this, proposal, target, options);
     }
 
     return { ok: false, error: `지원하지 않는 작업 종류입니다: ${proposal.action}` };
