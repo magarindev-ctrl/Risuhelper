@@ -635,3 +635,126 @@ test('H-01/H-04 edge cases: chat_lorebook omitted scope, TOCTOU switch, read_var
     await app.destroy();
   }
 });
+
+test('H-02: chat reorder blocks active apply on different chatId, re-locates Undo by chatId, rejects deleted/duplicate/placeholder mismatch while preserving undo record, and keeps legacy message chatId compat', async () => {
+  const { HostAdapter } = await import('../src/host-adapter.js');
+
+  function makeChatHost(chats) {
+    const state = {
+      character: {
+        name: 'Alpha',
+        chaId: 'char-a',
+        desc: 'd',
+        chatPage: 0,
+        globalLore: [],
+        chats: structuredClone(chats),
+      },
+      chatIndex: 0,
+    };
+    const api = {
+      getCurrentCharacterIndex: async () => 0,
+      getCurrentChatIndex: async () => state.chatIndex,
+      getCharacter: async () => structuredClone(state.character),
+      setCharacter: async (c) => { state.character = structuredClone(c); },
+      getChatFromIndex: async (_ci, ti) => structuredClone(state.character.chats[ti]),
+      setChatToIndex: async (_ci, ti, chat) => { state.character.chats[ti] = structuredClone(chat); },
+    };
+    return { state, api, adapter: new HostAdapter(api) };
+  }
+
+  // 1) Active chat reorder (same index 0 now holds chat-b) -> apply MUST reject!
+  {
+    const { state, adapter } = makeChatHost([
+      { id: 'chat-a', note: 'OLD_A', message: [] },
+      { id: 'chat-b', note: 'OLD_B', message: [] },
+    ]);
+    const prop = { action: 'replace_text', title: 'edit note', content: 'NEW_A' };
+    const target = { targetKind: 'chat_note', fieldKey: 'note' };
+    const prev = await adapter.previewProposal(prop, target);
+    assert.equal(prev.ok, true);
+    assert.equal(prev.hostBinding.chatId, 'chat-a');
+
+    state.character.chats.reverse(); // index 0 is now chat-b!
+    await assert.rejects(
+      () => adapter.applyProposal(prop, prev.target, { hostBinding: prev.hostBinding }),
+      /채팅 순서가 변경되었거나 다른 채팅/
+    );
+    assert.equal(state.character.chats[0].note, 'OLD_B', 'chat-b must remain untouched');
+    assert.equal(state.character.chats[1].note, 'OLD_A', 'chat-a must remain untouched');
+  }
+
+  // 2) Apply to chat-a, reorder chats (chat-b at index 0 ALSO has 'NEW_A'!) -> Undo MUST revert chat-a at index 1 and leave chat-b untouched!
+  {
+    const { state, adapter } = makeChatHost([
+      { id: 'chat-a', note: 'OLD_A', message: [] },
+      { id: 'chat-b', note: 'NEW_A', message: [] },
+    ]);
+    const prop = { action: 'replace_text', title: 'edit note', content: 'NEW_A' };
+    const target = { targetKind: 'chat_note', fieldKey: 'note' };
+    const prev = await adapter.previewProposal(prop, target);
+    const applied = await adapter.applyProposal(prop, prev.target, { hostBinding: prev.hostBinding });
+    assert.equal(state.character.chats[0].note, 'NEW_A');
+
+    state.character.chats.reverse(); // index 0 = chat-b ('NEW_A'), index 1 = chat-a ('NEW_A')
+    const undoRes = await adapter.undo(applied.undoId);
+    assert.equal(undoRes.reverted, 1);
+    assert.equal(state.character.chats[0].id, 'chat-b');
+    assert.equal(state.character.chats[0].note, 'NEW_A', 'chat-b at index 0 must NOT be reverted');
+    assert.equal(state.character.chats[1].id, 'chat-a');
+    assert.equal(state.character.chats[1].note, 'OLD_A', 'chat-a at moved index 1 must be reverted');
+  }
+
+  // 3) Deleted chat or duplicate chat ID -> Undo MUST throw and PRESERVE undo record in stack!
+  {
+    const { state, adapter } = makeChatHost([
+      { id: 'chat-a', note: 'OLD_A', message: [] },
+      { id: 'chat-b', note: 'OLD_B', message: [] },
+    ]);
+    const prop = { action: 'replace_text', title: 'edit note', content: 'NEW_A' };
+    const prev = await adapter.previewProposal(prop, { targetKind: 'chat_note', fieldKey: 'note' });
+    const applied = await adapter.applyProposal(prop, prev.target, { hostBinding: prev.hostBinding });
+
+    // Delete chat-a
+    state.character.chats = [{ id: 'chat-b', note: 'NEW_A', message: [] }];
+    await assert.rejects(() => adapter.undo(applied.undoId), /대상 채팅을 찾을 수 없어/);
+    assert.equal(adapter.undoStack.length, 1, 'undo record must remain preserved when target chat is missing');
+
+    // Duplicate chat-a IDs
+    state.character.chats = [
+      { id: 'chat-a', note: 'NEW_A', message: [] },
+      { id: 'chat-a', note: 'NEW_A', message: [] },
+    ];
+    await assert.rejects(() => adapter.undo(applied.undoId), /중복되어/);
+    assert.equal(adapter.undoStack.length, 1, 'undo record must remain preserved on duplicate chat IDs');
+  }
+
+  // 4) Lazy-loaded _placeholder chat whose real getChatFromIndex ID mismatches -> Undo rejects cleanly
+  {
+    const { state, api, adapter } = makeChatHost([
+      { id: 'chat-a', note: 'OLD_A', message: [] },
+    ]);
+    const prop = { action: 'replace_text', title: 'edit note', content: 'NEW_A' };
+    const prev = await adapter.previewProposal(prop, { targetKind: 'chat_note', fieldKey: 'note' });
+    const applied = await adapter.applyProposal(prop, prev.target, { hostBinding: prev.hostBinding });
+
+    state.character.chats[0] = { id: 'chat-a', _placeholder: true };
+    api.getChatFromIndex = async () => ({ id: 'chat-different', note: 'NEW_A', message: [] });
+    await assert.rejects(() => adapter.undo(applied.undoId), /ID가 일치하지 않아/);
+    assert.equal(adapter.undoStack.length, 1, 'undo record preserved on lazy-load ID mismatch');
+  }
+
+  // 5) Legacy chat_message hostBinding (where chatId held msg.chatId and messageId is undefined) remains compatible
+  {
+    const { state, adapter } = makeChatHost([
+      { id: 'chat-a', note: 'n', message: [{ chatId: 'msg-1', role: 'user', data: 'hello' }] },
+    ]);
+    const legacyBinding = { charIndex: 0, charId: 'char-a', chatIndex: 0, messageIndex: 0, chatId: 'msg-1' };
+    const res = await adapter.applyProposal(
+      { action: 'replace_text', title: 'edit msg', content: 'updated' },
+      { targetKind: 'chat_message', fieldKey: 'data', messageIndex: 0 },
+      { hostBinding: legacyBinding }
+    );
+    assert.ok(res.undoId);
+    assert.equal(state.character.chats[0].message[0].data, 'updated');
+  }
+});

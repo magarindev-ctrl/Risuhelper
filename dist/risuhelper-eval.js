@@ -10932,6 +10932,27 @@ class HostAdapter {
     return { char, charIndex, chatIndex };
   }
 
+  _resolvePinnedChatIndex(chats, preferredIndex, pinnedChatId, actionVerb = '적용') {
+    const list = Array.isArray(chats) ? chats : [];
+    if (pinnedChatId) {
+      const matches = [];
+      for (let i = 0; i < list.length; i++) {
+        if (list[i] && list[i].id === pinnedChatId) matches.push(i);
+      }
+      if (matches.length === 0) {
+        throw new Error(`대상 채팅을 찾을 수 없어 ${actionVerb}을(를) 중단했습니다. (삭제되었거나 채팅 목록이 바뀌었습니다)`);
+      }
+      if (matches.length > 1) {
+        throw new Error(`동일한 ID를 가진 채팅이 중복되어 ${actionVerb}을(를) 중단했습니다. (중복 ${matches.length}건)`);
+      }
+      return matches[0];
+    }
+    if (!Number.isInteger(preferredIndex) || preferredIndex < 0 || preferredIndex >= list.length) {
+      throw new Error(`대상 채팅 #${Number(preferredIndex) + 1}을(를) 찾을 수 없습니다. (총 ${list.length}개)`);
+    }
+    return preferredIndex;
+  }
+
   async _requireSameActiveChat(binding, actionVerb = '적용') {
     const { chat, char, charIndex, chatIndex } = await this.readActiveChat();
     if (!chat) throw new Error('활성 채팅을 찾을 수 없습니다.');
@@ -10941,6 +10962,16 @@ class HostAdapter {
       }
       if (Number.isInteger(binding.chatIndex) && binding.chatIndex !== chatIndex) {
         throw new Error(`다른 채팅으로 전환되어 ${actionVerb}을(를) 중단했습니다. 원래 채팅으로 돌아온 뒤 다시 시도해 주세요.`);
+      }
+      if (binding.chatId) {
+        const isLegacyMessageIdPin =
+          binding.messageId === undefined &&
+          Number.isInteger(binding.messageIndex) &&
+          chat.id !== binding.chatId &&
+          chat.message?.[binding.messageIndex]?.chatId === binding.chatId;
+        if (!isLegacyMessageIdPin && chat.id !== binding.chatId) {
+          throw new Error(`채팅 순서가 변경되었거나 다른 채팅으로 전환되어 ${actionVerb}을(를) 중단했습니다. 원래 채팅을 확인한 뒤 다시 시도해 주세요.`);
+        }
       }
     }
     return { chat, char, charIndex, chatIndex };
@@ -11026,13 +11057,9 @@ class HostAdapter {
           ? binding.chatIndex
           : (!crossCharacter && Number.isInteger(activeChatIndex) ? activeChatIndex : (char.chatPage ?? 0)));
 
-    // Re-locate by pinned chatId if chat list shifted between preview and apply/undo
-    if (binding?.chatId && chats[chatIndex]?.id !== binding.chatId) {
-      const movedIdx = chats.findIndex(c => c && c.id === binding.chatId);
-      if (movedIdx === -1) {
-        throw new Error(`대상 채팅을 찾을 수 없어 ${actionVerb}을(를) 중단했습니다. (삭제되었거나 채팅 목록이 바뀌었습니다)`);
-      }
-      chatIndex = movedIdx;
+    // Re-locate by pinned chatId (enforcing uniqueness; never fall back to stale index)
+    if (binding?.chatId) {
+      chatIndex = this._resolvePinnedChatIndex(chats, chatIndex, binding.chatId, actionVerb);
     }
 
     if (!Number.isInteger(chatIndex) || chatIndex < 0 || chatIndex >= chats.length) {
@@ -11041,6 +11068,9 @@ class HostAdapter {
 
     const chat = await this._readChatAt(charIndex, chatIndex, char);
     if (!chat) throw new Error(`대상 채팅 #${chatIndex + 1}을(를) 읽지 못했습니다.`);
+    if (binding?.chatId && chat.id !== binding.chatId) {
+      throw new Error(`대상 채팅 ID가 일치하지 않아 ${actionVerb}을(를) 중단했습니다. (채팅 목록이 변경되었습니다)`);
+    }
     if (isColdStoredChat(chat)) {
       throw new Error(
         `대상 채팅 #${chatIndex + 1}("${chatName(chat, chatIndex)}")은(는) 콜드 스토리지에 보관 중이라 읽거나 수정할 수 없습니다. RisuAI에서 먼저 열어 복원해 주세요.`
@@ -12123,10 +12153,11 @@ class HostAdapter {
           targetChatIndex = resolved.chatIndex;
           latestChat = resolved.chat;
         } else {
+          let ownerChar = null;
           const { char: activeChar, charIndex: activeIdx } = await this.readActiveCharacter();
           if (activeChar && (!entity.binding || isSameCharacter(activeChar, activeIdx, entity.binding))) {
             targetCharIndex = activeIdx;
-            latestChat = await this._readChatAt(targetCharIndex, targetChatIndex, activeChar);
+            ownerChar = activeChar;
           } else if (
             entity.binding &&
             Number.isInteger(entity.binding.charIndex) &&
@@ -12136,13 +12167,30 @@ class HostAdapter {
             const byIdx = await this._getCharacterAt(entity.binding.charIndex);
             if (byIdx && isSameCharacter(byIdx, entity.binding.charIndex, entity.binding)) {
               targetCharIndex = entity.binding.charIndex;
-              latestChat = await this._readChatAt(targetCharIndex, targetChatIndex, byIdx);
+              ownerChar = byIdx;
             }
           }
-          if (!latestChat) {
+          if (!ownerChar) {
             const fallback = await this._requireSameActiveCharacter(entity.binding, '되돌리기');
             targetCharIndex = fallback.charIndex;
-            latestChat = await this._readChatAt(targetCharIndex, targetChatIndex, fallback.char);
+            ownerChar = fallback.char;
+          }
+          const pinnedChatId = entity.binding?.chatId || null;
+          targetChatIndex = this._resolvePinnedChatIndex(
+            ownerChar.chats,
+            entity.chatIndex,
+            pinnedChatId,
+            '되돌리기'
+          );
+          latestChat = await this._readChatAt(targetCharIndex, targetChatIndex, ownerChar);
+          if (!latestChat) throw new Error('되돌릴 채팅을 찾을 수 없습니다.');
+          if (isColdStoredChat(latestChat)) {
+            throw new Error(
+              `되돌릴 채팅 #${targetChatIndex + 1}("${chatName(latestChat, targetChatIndex)}")은(는) 콜드 스토리지에 보관 중이라 되돌릴 수 없습니다. 먼저 채팅을 열어 복원해 주세요.`
+            );
+          }
+          if (pinnedChatId && latestChat.id !== pinnedChatId) {
+            throw new Error('되돌릴 대상 채팅 ID가 일치하지 않아 되돌리기를 중단했습니다.');
           }
         }
         if (!latestChat) throw new Error('되돌릴 채팅을 찾을 수 없습니다.');
@@ -13261,6 +13309,7 @@ class HostAdapter {
         hostBinding: {
           charIndex,
           chatIndex,
+          chatId: planned.current?.id || char?.chats?.[chatIndex]?.id || null,
           ...getCharIdentity(char),
           sourceChatIndex: source.index,
           sourceChatId: source.id,
