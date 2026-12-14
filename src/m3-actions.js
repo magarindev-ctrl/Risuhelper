@@ -130,7 +130,10 @@ function normalizeBardWikiGrade(raw) {
 }
 
 function clone(v) {
-  return JSON.parse(JSON.stringify(v));
+  if (typeof structuredClone === 'function') {
+    try { return structuredClone(v); } catch {}
+  }
+  return v === undefined ? undefined : JSON.parse(JSON.stringify(v));
 }
 
 function makeUuid() {
@@ -727,7 +730,7 @@ async function planManageChatMessages(adapter, proposal, binding = null) {
   }
 
   const crossPrefix = adapter._formatCrossPrefix({ char, charIndex, chat, chatIndex, crossCharacter, crossChat });
-  const nextChat = clone(chat);
+  let nextChat;
   let label;
   let before;
   let after;
@@ -736,32 +739,56 @@ async function planManageChatMessages(adapter, proposal, binding = null) {
     if (typeof proposal.content !== 'string') {
       return { ok: false, error: '메시지 편집(edit)에는 content 문자열이 필요합니다.' };
     }
+    if (hasOwnNonJsonLosslessField(targetMsg, 'data')) {
+      throw adapter.targetChangedError('메시지 본문 형식이 JSON으로 무손실 복원할 수 없어 편집을 중단했습니다.');
+    }
     before = String(targetMsg.data ?? '');
     after = proposal.content;
-    nextChat.message[msgIdx].data = proposal.content;
+    const nextMessages = messages.map((m, i) => (i === msgIdx ? { ...m, data: proposal.content } : m));
+    nextChat = { ...chat, message: nextMessages };
     label = `${crossPrefix}메시지 #${msgIdx + 1} (${targetMsg.role || 'char'}) 편집`;
   } else if (op === 'toggle_disabled') {
+    if (hasOwnNonJsonLosslessField(targetMsg, 'disabled')) {
+      throw adapter.targetChangedError('메시지 비활성화 속성 형식이 JSON으로 무손실 복원할 수 없어 수정을 중단했습니다.');
+    }
     const nextDisabled = proposal.disabled === 'allBefore'
       ? 'allBefore'
       : (proposal.disabled !== undefined ? Boolean(proposal.disabled) : !Boolean(targetMsg.disabled));
     before = `disabled: ${JSON.stringify(targetMsg.disabled ?? false)}\n내용: ${snippetOf(targetMsg.data)}`;
     after = `disabled: ${JSON.stringify(nextDisabled)}\n내용: ${snippetOf(targetMsg.data)}`;
-    nextChat.message[msgIdx].disabled = nextDisabled;
+    const nextMessages = messages.map((m, i) => (i === msgIdx ? { ...m, disabled: nextDisabled } : m));
+    nextChat = { ...chat, message: nextMessages };
     label = `${crossPrefix}메시지 #${msgIdx + 1} ${nextDisabled ? '비활성화' : '활성화'}`;
   } else if (op === 'bookmark') {
+    if (
+      hasOwnNonJsonLosslessField(targetMsg, 'bookmarked') ||
+      (typeof proposal.bookmarkNote === 'string' && hasOwnNonJsonLosslessField(targetMsg, 'bookmarkNote'))
+    ) {
+      throw adapter.targetChangedError('메시지 북마크 속성 형식이 JSON으로 무손실 복원할 수 없어 수정을 중단했습니다.');
+    }
     const currentBm = Boolean(targetMsg.isComment || targetMsg.bookmarked);
     const nextBm = proposal.bookmarked !== undefined ? Boolean(proposal.bookmarked) : !currentBm;
     before = `bookmarked: ${currentBm}\n내용: ${snippetOf(targetMsg.data)}`;
     after = `bookmarked: ${nextBm}\n내용: ${snippetOf(targetMsg.data)}`;
-    nextChat.message[msgIdx].bookmarked = nextBm;
-    if (typeof proposal.bookmarkNote === 'string') {
-      nextChat.message[msgIdx].bookmarkNote = proposal.bookmarkNote;
-    }
+    const nextMessages = messages.map((m, i) =>
+      i === msgIdx
+        ? {
+            ...m,
+            bookmarked: nextBm,
+            ...(typeof proposal.bookmarkNote === 'string' ? { bookmarkNote: proposal.bookmarkNote } : {}),
+          }
+        : m
+    );
+    nextChat = { ...chat, message: nextMessages };
     label = `${crossPrefix}메시지 #${msgIdx + 1} 북마크 ${nextBm ? '설정' : '해제'}`;
   } else if (op === 'delete') {
+    if (hasNonJsonLosslessValue(targetMsg)) {
+      throw adapter.targetChangedError('메시지 항목에 JSON으로 무손실 복원할 수 없는 특수 데이터가 포함되어 있어 삭제를 중단했습니다.');
+    }
     before = `[#${msgIdx + 1} · ${targetMsg.role || 'char'}${targetMsg.chatId ? ` · id:${targetMsg.chatId}` : ''}]\n${String(targetMsg.data ?? '')}`;
     after = '(메시지 삭제됨 — 되돌리기로 정확히 복원 가능)';
-    nextChat.message.splice(msgIdx, 1);
+    const nextMessages = messages.filter((_, i) => i !== msgIdx);
+    nextChat = { ...chat, message: nextMessages };
     label = `${crossPrefix}메시지 #${msgIdx + 1} 삭제 (${snippetOf(targetMsg.data, 24)})`;
   }
 
@@ -813,32 +840,41 @@ function isPlainMemoryObject(value) {
 
 /**
  * Returns `true` when `value` contains any non-JSON-lossless value (`Map`, `Set`, `Date`,
- * `RegExp`, `BigInt`, `Symbol`, `Function`, `NaN`/`Infinity`, custom class instance, or circular
- * reference) that the JSON-serialisable Undo journal cannot losslessly restore (R26 H3).
+ * `RegExp`, `BigInt`, `Symbol`, `Function`, `NaN`/`Infinity`/`-0`, nested `undefined` properties
+ * or array elements, sparse array holes, custom class instances, or circular references) that the
+ * JSON-serialisable Undo journal cannot losslessly restore (R26 H3, R27).
  */
-function hasNonJsonLosslessValue(value, seen = new Set()) {
-  if (value === null || value === undefined) return false;
+function hasNonJsonLosslessValue(value, seen = new Set(), isRoot = true) {
+  if (value === null) return false;
+  if (value === undefined) return !isRoot;
   const t = typeof value;
   if (t === 'string' || t === 'boolean') return false;
-  if (t === 'number') return !Number.isFinite(value);
+  if (t === 'number') return !Number.isFinite(value) || Object.is(value, -0);
   if (t !== 'object') return true;
   if (seen.has(value)) return true;
   seen.add(value);
   try {
     if (Array.isArray(value)) {
       for (let i = 0; i < value.length; i++) {
-        if (hasNonJsonLosslessValue(value[i], seen)) return true;
+        if (!(i in value)) return true;
+        if (hasNonJsonLosslessValue(value[i], seen, false)) return true;
       }
       return false;
     }
     if (!isPlainMemoryObject(value)) return true;
     for (const k of Object.keys(value)) {
-      if (hasNonJsonLosslessValue(value[k], seen)) return true;
+      if (hasNonJsonLosslessValue(value[k], seen, false)) return true;
     }
     return false;
   } finally {
     seen.delete(value);
   }
+}
+
+function hasOwnNonJsonLosslessField(obj, key) {
+  if (!obj || typeof obj !== 'object') return false;
+  if (!Object.hasOwn(obj, key)) return false;
+  return hasNonJsonLosslessValue(obj[key], new Set(), false);
 }
 
 /**
@@ -892,6 +928,9 @@ async function planUpdateMemory(adapter, proposal, binding = null) {
   if (memoryType === 'supa') {
     if (typeof proposal.text !== 'string') {
       return { ok: false, error: 'supa 메모리 수정에는 text 문자열이 필요합니다.' };
+    }
+    if (hasOwnNonJsonLosslessField(chat, 'supaMemoryData')) {
+      throw adapter.targetChangedError('Supa 메모리 데이터에 JSON으로 무손실 복원할 수 없는 특수 데이터(Map/Set 등)가 포함되어 있어 수정을 중단했습니다.');
     }
     if (binding?.pinnedMemory) {
       adapter.verifyMemoryPin(chat, binding.pinnedMemory, '적용');
@@ -951,13 +990,13 @@ async function planUpdateMemory(adapter, proposal, binding = null) {
         after = `(요약 #${idx + 1} 삭제됨)\n\n${notice}`;
         label = `${crossPrefix}HypaV3 요약 #${idx + 1} 삭제`;
       } else {
-        if (typeof proposal.text === 'string' && hasNonJsonLosslessValue(cur.text)) {
+        if (typeof proposal.text === 'string' && hasOwnNonJsonLosslessField(cur, 'text')) {
           throw adapter.targetChangedError('HypaV3 요약 본문 형식이 JSON으로 무손실 복원할 수 없어 수정을 중단했습니다.');
         }
-        if (proposal.isImportant !== undefined && hasNonJsonLosslessValue(cur.isImportant)) {
+        if (proposal.isImportant !== undefined && hasOwnNonJsonLosslessField(cur, 'isImportant')) {
           throw adapter.targetChangedError('HypaV3 요약 중요도 형식이 JSON으로 무손실 복원할 수 없어 수정을 중단했습니다.');
         }
-        if (Array.isArray(proposal.tags) && hasNonJsonLosslessValue(cur.tags)) {
+        if (Array.isArray(proposal.tags) && hasOwnNonJsonLosslessField(cur, 'tags')) {
           throw adapter.targetChangedError('HypaV3 요약 태그 형식이 JSON으로 무손실 복원할 수 없어 수정을 중단했습니다.');
         }
         before = JSON.stringify(cur, null, 2);
@@ -994,6 +1033,9 @@ async function planUpdateMemory(adapter, proposal, binding = null) {
     }
     pinnedMemory = binding?.pinnedMemory || adapter.buildMemoryPin(chat, 'hypaV2', idx);
     const curChunk = baseChunks[idx];
+    if (!isPlainMemoryObject(curChunk) || hasOwnNonJsonLosslessField(curChunk, 'text')) {
+      throw adapter.targetChangedError('HypaV2 청크 본문에 JSON으로 무손실 복원할 수 없는 특수 데이터(Map/Set 등)가 포함되어 있어 수정을 중단했습니다.');
+    }
     before = String(curChunk?.text ?? '');
     const nextChunks = baseChunks.map((c, i) => (i === idx ? { ...c, text: proposal.text } : c));
     nextChat = { ...chat, hypaV2Data: { ...baseV2, chunks: nextChunks } };
@@ -2761,9 +2803,11 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
           rebaseLive: plan.op === 'delete' && msgPin
             ? (liveChat) => {
                 adapter.verifyMessagePin(liveChat, plan.msgIdx, msgPin, '삭제');
-                const nextLive = clone(liveChat);
-                nextLive.message.splice(plan.msgIdx, 1);
-                return nextLive;
+                const liveMsgs = Array.isArray(liveChat?.message) ? liveChat.message : [];
+                if (hasNonJsonLosslessValue(liveMsgs[plan.msgIdx])) {
+                  throw adapter.targetChangedError('저장 직전 메시지 항목에 JSON으로 무손실 복원할 수 없는 특수 데이터가 포함되어 있어 삭제를 중단했습니다.');
+                }
+                return { ...liveChat, message: liveMsgs.filter((_, i) => i !== plan.msgIdx) };
               }
             : null,
           buildPostMessagePin: plan.op === 'edit' && msgPin
@@ -2822,11 +2866,12 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
                   }
                 : null),
           buildPostMemoryPin: plan.op !== 'remove' && (memPin || (plan.memoryType === 'hypaV3' && plan.op === 'add'))
-            ? (savedChat) => {
+            ? (savedChat, baseChat) => {
                 if (plan.memoryType === 'hypaV3' && plan.op === 'add') {
                   const list = Array.isArray(savedChat?.hypaV3Data?.summaries) ? savedChat.hypaV3Data.summaries : [];
                   const addedIdx = list.length - 1;
-                  return addedIdx >= 0 ? adapter.buildMemoryPin(savedChat, 'hypaV3', addedIdx) : null;
+                  const createdContainer = baseChat?.hypaV3Data === undefined || baseChat?.hypaV3Data === null;
+                  return addedIdx >= 0 ? adapter.buildMemoryPin(savedChat, 'hypaV3', addedIdx, { createdContainer }) : null;
                 }
                 return adapter.buildMemoryPin(savedChat, plan.memoryType, plan.summaryIndex);
               }
@@ -2917,22 +2962,23 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
           rebaseLive: plan.op === 'delete_folder' && pinnedFolderId
             ? (liveChar) => {
                 verifyFolderAndPins(liveChar);
-                const nextLive = clone(liveChar);
-                if (!Array.isArray(nextLive.chatFolders)) nextLive.chatFolders = [];
-                if (!Array.isArray(nextLive.chats)) nextLive.chats = [];
-                nextLive.chatFolders = nextLive.chatFolders.filter(f => f && f.id !== pinnedFolderId);
-                for (let idx = 0; idx < nextLive.chats.length; idx++) {
-                  const lc = nextLive.chats[idx];
-                  if (!lc) continue;
+                const liveFolders = Array.isArray(liveChar?.chatFolders) ? liveChar.chatFolders : [];
+                const liveChats = Array.isArray(liveChar?.chats) ? liveChar.chats : [];
+                const nextFolders = liveFolders.filter(f => f && f.id !== pinnedFolderId);
+                const nextChats = liveChats.map((lc, idx) => {
+                  if (!lc) return lc;
                   if (lc._placeholder) {
                     if (lc.folderId === pinnedFolderId && !plannedPlaceholderIndices.has(idx)) {
                       throw adapter.targetChangedError(`저장 직전 지연 로드된 채팅 #${idx + 1}이(가) 삭제 대상 폴더에 새로 배치되어 중단했습니다. 다시 시도해 주세요.`);
                     }
-                  } else if (lc.folderId === pinnedFolderId) {
-                    lc.folderId = null;
+                    return lc;
                   }
-                }
-                return nextLive;
+                  if (lc.folderId === pinnedFolderId) {
+                    return { ...lc, folderId: null };
+                  }
+                  return lc;
+                });
+                return { ...liveChar, chatFolders: nextFolders, chats: nextChats };
               }
             : null,
         }

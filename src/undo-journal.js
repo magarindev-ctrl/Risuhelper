@@ -37,9 +37,9 @@ function isPlainObject(v) {
 }
 
 function deepEqual(a, b) {
-  if (a === b) return true;
+  if (Object.is(a, b)) return true;
   if (a instanceof Date && b instanceof Date) {
-    return a.getTime() === b.getTime() || (Number.isNaN(a.getTime()) && Number.isNaN(b.getTime()));
+    return Object.is(a.getTime(), b.getTime());
   }
   if (a instanceof RegExp && b instanceof RegExp) {
     return a.source === b.source && a.flags === b.flags;
@@ -62,7 +62,12 @@ function deepEqual(a, b) {
   }
   if (Array.isArray(a) && Array.isArray(b)) {
     if (a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) if (!deepEqual(a[i], b[i])) return false;
+    for (let i = 0; i < a.length; i++) {
+      const hasA = i in a;
+      const hasB = i in b;
+      if (hasA !== hasB) return false;
+      if (hasA && !deepEqual(a[i], b[i])) return false;
+    }
     return true;
   }
   if (isPlainObject(a) && isPlainObject(b)) {
@@ -76,14 +81,95 @@ function deepEqual(a, b) {
 }
 
 /**
+ * Deterministic structural serializer that faithfully distinguishes `Map`, `Set`, `Date`, `RegExp`,
+ * `undefined`, sparse array holes, `-0`, `NaN`, `Infinity`, `BigInt`, typed arrays, and custom
+ * classes so content-pin hashes never collide on non-JSON values (R27).
+ */
+function canonicalSerializeValue(value, seen = new WeakSet()) {
+  if (value === null) return 'null';
+  if (value === undefined) return 'undefined';
+  const t = typeof value;
+  if (t === 'boolean') return `b:${value ? '1' : '0'}`;
+  if (t === 'number') {
+    if (Object.is(value, -0)) return 'n:-0';
+    return `n:${String(value)}`;
+  }
+  if (t === 'string') return `s:${JSON.stringify(value)}`;
+  if (t === 'bigint') return `bi:${value.toString()}`;
+  if (t === 'symbol') return `sym:${String(value)}`;
+  if (t === 'function') return `fn:${value.name || ''}`;
+  if (seen.has(value)) return '<circular>';
+  seen.add(value);
+  try {
+    if (value instanceof Date) {
+      const ms = value.getTime();
+      return `date:${Number.isNaN(ms) ? 'NaN' : value.toISOString()}`;
+    }
+    if (value instanceof RegExp) {
+      return `re:${JSON.stringify(value.source)}/${value.flags}`;
+    }
+    if (value instanceof Set) {
+      const parts = [];
+      for (const el of value) parts.push(canonicalSerializeValue(el, seen));
+      return `set:[${parts.join(',')}]`;
+    }
+    if (value instanceof Map) {
+      const parts = [];
+      for (const [k, v] of value.entries()) {
+        parts.push(`${canonicalSerializeValue(k, seen)}=>${canonicalSerializeValue(v, seen)}`);
+      }
+      return `map:[${parts.join(',')}]`;
+    }
+    if (ArrayBuffer.isView(value)) {
+      const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+      let h1 = 2166136261;
+      let h2 = 2166136261 ^ bytes.length;
+      for (let i = 0; i < bytes.length; i++) {
+        h1 = Math.imul(h1 ^ bytes[i], 16777619) >>> 0;
+        h2 = Math.imul(h2 ^ ((bytes[i] + i) & 0xff), 2246822519) >>> 0;
+      }
+      return `bin:${value.constructor?.name || 'View'}:${bytes.length}:${h1.toString(16)}:${h2.toString(16)}`;
+    }
+    if (value instanceof ArrayBuffer) {
+      const bytes = new Uint8Array(value);
+      let h1 = 2166136261;
+      let h2 = 2166136261 ^ bytes.length;
+      for (let i = 0; i < bytes.length; i++) {
+        h1 = Math.imul(h1 ^ bytes[i], 16777619) >>> 0;
+        h2 = Math.imul(h2 ^ ((bytes[i] + i) & 0xff), 2246822519) >>> 0;
+      }
+      return `ab:${bytes.length}:${h1.toString(16)}:${h2.toString(16)}`;
+    }
+    if (Array.isArray(value)) {
+      const parts = [];
+      for (let i = 0; i < value.length; i++) {
+        parts.push(i in value ? canonicalSerializeValue(value[i], seen) : '<hole>');
+      }
+      return `arr:[${parts.join(',')}]`;
+    }
+    const keys = Object.keys(value).sort();
+    const body = keys.map(k => `${JSON.stringify(k)}:${canonicalSerializeValue(value[k], seen)}`).join(',');
+    if (isPlainObject(value)) return `obj:{${body}}`;
+    return `cls:${value.constructor?.name || 'Object'}{${body}}`;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+/**
  * True while `current` still holds what was written. Objects may have gained extra properties
  * (hosts normalise saved entries), but every written property must be unchanged.
  */
 function matchesWritten(current, written) {
-  if (current === written) return true;
+  if (Object.is(current, written)) return true;
   if (Array.isArray(written)) {
     if (!Array.isArray(current) || current.length !== written.length) return false;
-    for (let i = 0; i < written.length; i++) if (!matchesWritten(current[i], written[i])) return false;
+    for (let i = 0; i < written.length; i++) {
+      const hasC = i in current;
+      const hasW = i in written;
+      if (hasC !== hasW) return false;
+      if (hasW && !matchesWritten(current[i], written[i])) return false;
+    }
     return true;
   }
   if (isPlainObject(written)) {
@@ -774,4 +860,4 @@ function applyOps(current, ops) {
   return { ok: true, value: root, applied, conflicts };
 }
 
-export { diffValues, revertOps, applyOps, deepEqual, matchesWritten };
+export { diffValues, revertOps, applyOps, deepEqual, matchesWritten, canonicalSerializeValue };

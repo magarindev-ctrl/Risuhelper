@@ -13,7 +13,7 @@ import {
   ALLOWED_PERSONA_TEXT_FIELDS,
 } from './version.js';
 import { applyTextEdits } from './text-edits.js';
-import { diffValues, revertOps, applyOps } from './undo-journal.js';
+import { diffValues, revertOps, applyOps, canonicalSerializeValue } from './undo-journal.js';
 import { FREE_EDIT_FIELDS, AUTHOR_NOTE_FIELD, fieldLabel } from './fields.js';
 import { listChats, buildReferenceChat, planChatImport, chatName, isColdStoredChat } from './chat-transfer.js';
 import {
@@ -714,12 +714,13 @@ function normalizeHypaV2ChunkId(chunk) {
   return chunk && chunk.id !== undefined && chunk.id !== null ? chunk.id : null;
 }
 
-function buildMemoryPin(chat, memoryType, summaryIndex = null) {
+function buildMemoryPin(chat, memoryType, summaryIndex = null, opts = {}) {
   if (!chat || typeof chat !== 'object') return null;
   if (memoryType === 'supa') {
     return {
       memoryType: 'supa',
       textHash: hashTextExact(String(chat.supaMemoryData ?? '')),
+      valueHash: hashTextExact(canonicalSerializeValue(chat.supaMemoryData)),
     };
   }
   if (memoryType === 'hypaV3' && Number.isInteger(summaryIndex) && summaryIndex >= 0) {
@@ -727,28 +728,30 @@ function buildMemoryPin(chat, memoryType, summaryIndex = null) {
     const item = list[summaryIndex];
     if (!item) return null;
     const textHash = hashTextExact(String(item.text ?? ''));
+    const entryHash = hashTextExact(canonicalSerializeValue(item));
     const chatMemos = Array.isArray(item.chatMemos) ? item.chatMemos.map(String) : [];
-    const memosKey = JSON.stringify(chatMemos);
     const isImportant = Boolean(item.isImportant);
     const tags = normalizeHypaV3Tags(item.tags);
-    const tagsKey = JSON.stringify(tags);
     const exactMatches = list.filter(
-      s =>
-        s &&
-        hashTextExact(String(s.text ?? '')) === textHash &&
-        JSON.stringify(Array.isArray(s.chatMemos) ? s.chatMemos.map(String) : []) === memosKey &&
-        Boolean(s.isImportant) === isImportant &&
-        JSON.stringify(normalizeHypaV3Tags(s.tags)) === tagsKey
+      s => s && hashTextExact(canonicalSerializeValue(s)) === entryHash
     ).length;
+    const createdContainer = Boolean(opts?.createdContainer);
     return {
       memoryType: 'hypaV3',
       summaryIndex,
       textHash,
+      entryHash,
       chatMemos,
       isImportant,
       tags,
       exactUniqueAtCapture: exactMatches === 1,
       summaryCount: list.length,
+      ...(createdContainer
+        ? {
+            createdContainer: true,
+            containerHash: hashTextExact(canonicalSerializeValue(chat.hypaV3Data)),
+          }
+        : {}),
     };
   }
   if (memoryType === 'hypaV2' && Number.isInteger(summaryIndex) && summaryIndex >= 0) {
@@ -756,15 +759,17 @@ function buildMemoryPin(chat, memoryType, summaryIndex = null) {
     const item = list[summaryIndex];
     if (!item) return null;
     const textHash = hashTextExact(String(item.text ?? ''));
+    const entryHash = hashTextExact(canonicalSerializeValue(item));
     const chunkId = normalizeHypaV2ChunkId(item);
     const exactMatches = list.filter(
-      c => c && normalizeHypaV2ChunkId(c) === chunkId && hashTextExact(String(c.text ?? '')) === textHash
+      c => c && normalizeHypaV2ChunkId(c) === chunkId && hashTextExact(canonicalSerializeValue(c)) === entryHash
     ).length;
     return {
       memoryType: 'hypaV2',
       summaryIndex,
       chunkId,
       textHash,
+      entryHash,
       exactUniqueAtCapture: exactMatches === 1,
       chunkCount: list.length,
     };
@@ -776,12 +781,19 @@ function verifyMemoryPin(chat, pin, actionVerb = '적용', { forUndo = false } =
   if (!pin || typeof pin !== 'object') return;
   if (pin.memoryType === 'supa') {
     const liveHash = hashTextExact(String(chat?.supaMemoryData ?? ''));
-    if (liveHash !== pin.textHash) {
+    const liveValHash = pin.valueHash ? hashTextExact(canonicalSerializeValue(chat?.supaMemoryData)) : null;
+    if (liveHash !== pin.textHash || (pin.valueHash && liveValHash !== pin.valueHash)) {
       throw targetChangedError(`Supa 메모리 원문이 직접 변경되어 ${actionVerb}을(를) 중단했습니다. 변경된 내용을 확인한 뒤 다시 시도해 주세요.`);
     }
     return;
   }
   if (pin.memoryType === 'hypaV3') {
+    if (forUndo && pin.createdContainer && pin.containerHash) {
+      const liveContainerHash = hashTextExact(canonicalSerializeValue(chat?.hypaV3Data));
+      if (liveContainerHash !== pin.containerHash) {
+        throw targetChangedError(`적용 이후 HypaV3 메모리 데이터(metrics 등)가 동시에 변경되어 ${actionVerb}을(를) 중단했습니다.`);
+      }
+    }
     const list = Array.isArray(chat?.hypaV3Data?.summaries) ? chat.hypaV3Data.summaries : [];
     const idx = pin.summaryIndex;
     const item = Number.isInteger(idx) && idx >= 0 ? list[idx] : null;
@@ -791,17 +803,19 @@ function verifyMemoryPin(chat, pin, actionVerb = '적용', { forUndo = false } =
     const memosKey = JSON.stringify(Array.isArray(pin.chatMemos) ? pin.chatMemos.map(String) : []);
     const liveMemosKey = JSON.stringify(Array.isArray(item.chatMemos) ? item.chatMemos.map(String) : []);
     const liveHash = hashTextExact(String(item.text ?? ''));
+    const liveEntryHash = pin.entryHash ? hashTextExact(canonicalSerializeValue(item)) : null;
     const liveImp = Boolean(item.isImportant);
     const hasPinnedTags = Object.hasOwn(pin, 'tags');
     const tagsKey = hasPinnedTags ? JSON.stringify(normalizeHypaV3Tags(pin.tags)) : null;
     const liveTagsKey = hasPinnedTags ? JSON.stringify(normalizeHypaV3Tags(item.tags)) : null;
     if (
       liveHash !== pin.textHash ||
+      (pin.entryHash && liveEntryHash !== pin.entryHash) ||
       liveMemosKey !== memosKey ||
       liveImp !== Boolean(pin.isImportant) ||
       (hasPinnedTags && liveTagsKey !== tagsKey)
     ) {
-      throw targetChangedError(`대상 HypaV3 요약의 순서나 내용(태그 포함)이 변경되어 ${actionVerb}을(를) 중단했습니다.`);
+      throw targetChangedError(`대상 HypaV3 요약의 순서나 내용(태그·속성 포함)이 변경되어 ${actionVerb}을(를) 중단했습니다.`);
     }
     if (pin.exactUniqueAtCapture === false) {
       throw targetChangedError(
@@ -813,8 +827,10 @@ function verifyMemoryPin(chat, pin, actionVerb = '적용', { forUndo = false } =
     const hits = [];
     for (let i = 0; i < list.length; i++) {
       const s = list[i];
-      if (
-        s &&
+      if (!s) continue;
+      if (pin.entryHash) {
+        if (hashTextExact(canonicalSerializeValue(s)) === pin.entryHash) hits.push(i);
+      } else if (
         hashTextExact(String(s.text ?? '')) === pin.textHash &&
         JSON.stringify(Array.isArray(s.chatMemos) ? s.chatMemos.map(String) : []) === memosKey &&
         Boolean(s.isImportant) === Boolean(pin.isImportant) &&
@@ -836,9 +852,10 @@ function verifyMemoryPin(chat, pin, actionVerb = '적용', { forUndo = false } =
       throw targetChangedError(`대상 HypaV2 청크 #${Number(idx) + 1}을(를) 찾을 수 없어 ${actionVerb}을(를) 중단했습니다.`);
     }
     const liveHash = hashTextExact(String(item.text ?? ''));
+    const liveEntryHash = pin.entryHash ? hashTextExact(canonicalSerializeValue(item)) : null;
     const liveId = normalizeHypaV2ChunkId(item);
     const expectedChunkId = pin.chunkId !== undefined && pin.chunkId !== null ? pin.chunkId : null;
-    if (liveId !== expectedChunkId || liveHash !== pin.textHash) {
+    if (liveId !== expectedChunkId || liveHash !== pin.textHash || (pin.entryHash && liveEntryHash !== pin.entryHash)) {
       throw targetChangedError(`대상 HypaV2 청크의 순서나 내용(ID 포함)이 변경되어 ${actionVerb}을(를) 중단했습니다.`);
     }
     if (pin.exactUniqueAtCapture === false) {
@@ -851,7 +868,12 @@ function verifyMemoryPin(chat, pin, actionVerb = '적용', { forUndo = false } =
     const hits = [];
     for (let i = 0; i < list.length; i++) {
       const c = list[i];
-      if (c && normalizeHypaV2ChunkId(c) === expectedChunkId && hashTextExact(String(c.text ?? '')) === pin.textHash) {
+      if (!c) continue;
+      if (pin.entryHash) {
+        if (normalizeHypaV2ChunkId(c) === expectedChunkId && hashTextExact(canonicalSerializeValue(c)) === pin.entryHash) {
+          hits.push(i);
+        }
+      } else if (normalizeHypaV2ChunkId(c) === expectedChunkId && hashTextExact(String(c.text ?? '')) === pin.textHash) {
         hits.push(i);
       }
     }
@@ -2545,8 +2567,8 @@ class HostAdapter {
     return verifyMessagePin(chat, msgIdx, pin, actionVerb, opts);
   }
 
-  buildMemoryPin(chat, memoryType, summaryIndex = null) {
-    return buildMemoryPin(chat, memoryType, summaryIndex);
+  buildMemoryPin(chat, memoryType, summaryIndex = null, opts = {}) {
+    return buildMemoryPin(chat, memoryType, summaryIndex, opts);
   }
 
   verifyMemoryPin(chat, pin, actionVerb = '적용', opts = {}) {
@@ -5352,7 +5374,7 @@ class HostAdapter {
       ? opts.buildPostMessagePin(finalCommittedChat)
       : null;
     const postMemoryPin = typeof opts.buildPostMemoryPin === 'function'
-      ? opts.buildPostMemoryPin(finalCommittedChat)
+      ? opts.buildPostMemoryPin(finalCommittedChat, finalBaseChat)
       : null;
     let postChatIdentity;
     if (finalCommittedChat?.id || finalBaseChat?.id || chat?.id) {
@@ -5732,6 +5754,23 @@ class HostAdapter {
             expectedCharIdentity: entity.binding || null,
             expectedChatBinding: entity.binding || null,
             baseChat: latestChat,
+            verifyLive: (liveSlotChat) => {
+              if (entity.binding?.postMessagePin) {
+                verifyMessagePin(liveSlotChat, entity.binding.postMessagePin.messageIndex, entity.binding.postMessagePin, '되돌리기', {
+                  forUndo: true,
+                });
+              }
+              if (entity.binding?.postMemoryPin) {
+                verifyMemoryPin(liveSlotChat, entity.binding.postMemoryPin, '되돌리기', { forUndo: true });
+              }
+            },
+            rebaseLive: (liveSlotChat) => {
+              const liveRes = revertOps(liveSlotChat, ops);
+              if (liveRes.reverted !== res.reverted || liveRes.conflicts.length > res.conflicts.length) {
+                throw targetChangedError('되돌리기 직전 대상 채팅 내용이 동시에 변경되어 되돌리기를 중단했습니다. 변경된 내용을 확인한 뒤 다시 시도해 주세요.');
+              }
+              return liveRes.value;
+            },
           });
         }
         reverted += res.reverted;
@@ -6124,7 +6163,7 @@ class HostAdapter {
         return Boolean(this._findInFlightItemPin('regex', proposal.regexIndex, { targetKind: 'module_regex', scope: 'module', moduleIndex: rawModIdx }, reqB, itemPinsArg));
       }
       const lp = Array.isArray(lorePinsArg) && lorePinsArg.length > 0 ? lorePinsArg : reqB?.readLorePins;
-      if (Array.isArray(lp) && lp.some(p => p && p.scope === 'module' && (p.moduleIndex === rawModIdx || p.liveModuleIndex === rawModIdx) && p.moduleId)) {
+      if (Array.isArray(lp) && lp.some(p => p && p.scope === 'module' && (p.moduleIndex === rawModIdx || p.liveModuleIndex === rawModIdx || (Array.isArray(p.liveModuleIndices) && p.liveModuleIndices.includes(rawModIdx))) && p.moduleId)) {
         return true;
       }
       return false;
@@ -6638,8 +6677,8 @@ class HostAdapter {
                 if (
                   !liveModuleSlotConflictPin &&
                   Number.isInteger(matchOpts.moduleIndex) &&
-                  Number.isInteger(p.liveModuleIndex) &&
-                  p.liveModuleIndex === matchOpts.moduleIndex
+                  ((Number.isInteger(p.liveModuleIndex) && p.liveModuleIndex === matchOpts.moduleIndex) ||
+                    (Array.isArray(p.liveModuleIndices) && p.liveModuleIndices.includes(matchOpts.moduleIndex)))
                 ) {
                   liveModuleSlotConflictPin = p;
                 }
@@ -6667,8 +6706,8 @@ class HostAdapter {
                 if (
                   !liveModuleSlotConflictPin &&
                   Number.isInteger(matchOpts.moduleIndex) &&
-                  Number.isInteger(p.liveModuleIndex) &&
-                  p.liveModuleIndex === matchOpts.moduleIndex
+                  ((Number.isInteger(p.liveModuleIndex) && p.liveModuleIndex === matchOpts.moduleIndex) ||
+                    (Array.isArray(p.liveModuleIndices) && p.liveModuleIndices.includes(matchOpts.moduleIndex)))
                 ) {
                   liveModuleSlotConflictPin = p;
                 }
@@ -8094,8 +8133,8 @@ class HostAdapter {
               reqModIdForLore &&
               pin.moduleId &&
               pin.moduleId !== reqModIdForLore &&
-              Number.isInteger(pin.liveModuleIndex) &&
-              pin.liveModuleIndex === proposal.moduleIndex
+              ((Number.isInteger(pin.liveModuleIndex) && pin.liveModuleIndex === proposal.moduleIndex) ||
+                (Array.isArray(pin.liveModuleIndices) && pin.liveModuleIndices.includes(proposal.moduleIndex)))
             ) {
               liveModuleSlotLoreConflict = true;
             }

@@ -683,6 +683,68 @@ function resolveBoundModuleForRead(adapter, modules, args, toolContext) {
   return { ok: true, modIdx, mod, originalIndex: hasExplicitIdx ? rawIdx : modIdx };
 }
 
+/**
+ * Maps a live module slot index back to its canonical request-facing `moduleIndex` when
+ * `requestBinding` pins a primary or open module that has relocated (e.g. `[A, B]` -> `[B, A]`),
+ * ensuring discovery tools (`list_items({ kind: 'module' })` and `search_workspace`) never hand
+ * the model a live index that routes proposals to a different bound module (R27).
+ */
+function resolveDiscoveryModuleSlot(adapter, modules, liveIdx, requestBinding) {
+  const mod = Array.isArray(modules) ? modules[liveIdx] : null;
+  if (!mod || !requestBinding || typeof requestBinding !== 'object') {
+    return { reportIdx: liveIdx, liveIdx, relocated: false, collision: false };
+  }
+  const verifyFn = typeof adapter?.verifyPinnedModuleOwnerAt === 'function'
+    ? adapter.verifyPinnedModuleOwnerAt.bind(adapter)
+    : (typeof adapter?.verifyPinnedModuleLuaAt === 'function' ? adapter.verifyPinnedModuleLuaAt.bind(adapter) : null);
+
+  const boundEntries = [];
+  if (Number.isInteger(requestBinding.moduleIndex) && requestBinding.moduleIndex >= 0) {
+    const id = requestBinding.moduleId || null;
+    const ownerPin = requestBinding.pinnedModuleOwner || requestBinding.pinnedModuleLua || null;
+    if (id || ownerPin) {
+      boundEntries.push({ reqIdx: requestBinding.moduleIndex, id, ownerPin });
+    }
+  }
+  if (
+    Number.isInteger(requestBinding.openModuleIndex) &&
+    requestBinding.openModuleIndex >= 0 &&
+    requestBinding.openModuleIndex !== requestBinding.moduleIndex
+  ) {
+    const id = requestBinding.openModuleId || null;
+    const ownerPin = requestBinding.openPinnedModuleOwner || null;
+    if (id || ownerPin) {
+      boundEntries.push({ reqIdx: requestBinding.openModuleIndex, id, ownerPin });
+    }
+  }
+  if (boundEntries.length === 0) {
+    return { reportIdx: liveIdx, liveIdx, relocated: false, collision: false };
+  }
+
+  for (const b of boundEntries) {
+    if (b.id) {
+      if (mod.id === b.id) {
+        const idHits = modules.filter(m => m && m.id === b.id).length;
+        if (idHits === 1) {
+          return { reportIdx: b.reqIdx, liveIdx, relocated: liveIdx !== b.reqIdx, collision: false };
+        }
+        return { reportIdx: null, liveIdx, relocated: liveIdx !== b.reqIdx, collision: true };
+      }
+    } else if (b.ownerPin && !mod.id && verifyFn) {
+      const v = verifyFn(modules, liveIdx, b.ownerPin, '조회');
+      if (v.ok) {
+        return { reportIdx: b.reqIdx, liveIdx, relocated: liveIdx !== b.reqIdx, collision: false };
+      }
+    }
+  }
+
+  const reservedSlots = new Set(boundEntries.map(b => b.reqIdx));
+  if (reservedSlots.has(liveIdx)) {
+    return { reportIdx: null, liveIdx, relocated: false, collision: true };
+  }
+  return { reportIdx: liveIdx, liveIdx, relocated: false, collision: false };
+}
+
 async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
   const rawKind = String(args.kind || '').trim();
   const kind = READ_ITEM_KIND_ALIASES[rawKind.toLowerCase()] || rawKind;
@@ -1033,7 +1095,6 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
         kind,
         scope,
         moduleIndex: originalIndex,
-        ...(modIdx !== originalIndex ? { liveModuleIndex: modIdx } : {}),
         name: mod.name,
         isLua: lua.isLua,
         hasOtherTriggers: lua.hasOtherTriggers,
@@ -1204,7 +1265,6 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
       ok: true,
       kind,
       moduleIndex: originalIndex,
-      ...(modIdx !== originalIndex ? { liveModuleIndex: modIdx } : {}),
       id: mod.id || '',
       name: mod.name || '',
       namespace: mod.namespace || '',
@@ -1416,7 +1476,6 @@ async function runListItems(adapter, args, toolContext = {}) {
       list = Array.isArray(mod.lorebook) ? mod.lorebook : [];
       ownerMeta = {
         moduleIndex: originalIndex,
-        ...(modIdx !== originalIndex ? { liveModuleIndex: modIdx } : {}),
         moduleName: mod.name || '(무제)',
       };
     } else {
@@ -1443,7 +1502,6 @@ async function runListItems(adapter, args, toolContext = {}) {
       list = Array.isArray(mod.regex) ? mod.regex : [];
       ownerMeta = {
         moduleIndex: originalIndex,
-        ...(modIdx !== originalIndex ? { liveModuleIndex: modIdx } : {}),
         moduleName: mod.name || '(무제)',
       };
     } else {
@@ -1477,16 +1535,25 @@ async function runListItems(adapter, args, toolContext = {}) {
   if (kind === 'module') {
     const { modules, enabledModules, permissionDenied } = await adapter.readModules();
     if (permissionDenied) return { ok: false, error: 'DB 읽기 권한이 없습니다.' };
-    const rows = modules.map((m, i) => ({
-      moduleIndex: i,
-      id: m?.id || '',
-      name: m?.name || '(무제)',
-      enabledGlobally: enabledModules.includes(m?.id),
-      loreCount: Array.isArray(m?.lorebook) ? m.lorebook.length : 0,
-      regexCount: Array.isArray(m?.regex) ? m.regex.length : 0,
-      hasLua: extractLuaFromTriggers(m?.trigger).isLua,
-    }));
-    return { ok: true, kind, ...paginate(rows) };
+    const rb = toolContext?.requestBinding || null;
+    const rows = modules.map((m, i) => {
+      const slot = resolveDiscoveryModuleSlot(adapter, modules, i, rb);
+      return {
+        moduleIndex: slot.reportIdx,
+        ...(slot.collision ? { indexCollisionWithBoundSlot: true } : {}),
+        id: m?.id || '',
+        name: m?.name || '(무제)',
+        enabledGlobally: enabledModules.includes(m?.id),
+        loreCount: Array.isArray(m?.lorebook) ? m.lorebook.length : 0,
+        regexCount: Array.isArray(m?.regex) ? m.regex.length : 0,
+        hasLua: extractLuaFromTriggers(m?.trigger).isLua,
+        _sortKey: Number.isInteger(slot.reportIdx) ? slot.reportIdx : Number.MAX_SAFE_INTEGER,
+        _liveOrder: i,
+      };
+    });
+    rows.sort((a, b) => a._sortKey - b._sortKey || a._liveOrder - b._liveOrder);
+    const cleaned = rows.map(({ _sortKey, _liveOrder, ...rest }) => rest);
+    return { ok: true, kind, ...paginate(cleaned) };
   }
 
   if (kind === 'chat') {
@@ -2571,12 +2638,23 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
             moduleSlots = [{ liveIdx: boundMod.modIdx, reportIdx: boundMod.originalIndex }];
           }
         } else {
-          moduleSlots = modules.map((_, i) => ({ liveIdx: i, reportIdx: i }));
+          moduleSlots = modules
+            .map((_, i) => {
+              const slot = resolveDiscoveryModuleSlot(adapter, modules, i, searchRb);
+              return { liveIdx: i, reportIdx: slot.reportIdx, collision: slot.collision };
+            })
+            .sort((a, b) => {
+              const ak = Number.isInteger(a.reportIdx) ? a.reportIdx : Number.MAX_SAFE_INTEGER;
+              const bk = Number.isInteger(b.reportIdx) ? b.reportIdx : Number.MAX_SAFE_INTEGER;
+              return ak - bk || a.liveIdx - b.liveIdx;
+            });
         }
-        for (const { liveIdx, reportIdx } of moduleSlots) {
+        for (const { liveIdx, reportIdx, collision } of moduleSlots) {
           const mod = modules[liveIdx];
           if (!mod) continue;
           const modIdx = reportIdx;
+          const displayModIdx = Number.isInteger(modIdx) ? `#${modIdx + 1}` : `#${liveIdx + 1}`;
+          const collisionMeta = collision ? { indexCollisionWithBoundSlot: true } : {};
           if (want('module')) {
             const modHeader = [mod.name, mod.namespace, mod.description].filter(Boolean).join('\n');
             if (modHeader) {
@@ -2584,9 +2662,10 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
                 kind: 'module_field',
                 scope: 'module',
                 moduleIndex: modIdx,
+                ...collisionMeta,
                 moduleName: mod.name || '',
                 field: 'description',
-                title: `모듈 "${mod.name || `#${modIdx + 1}`}" 정보`,
+                title: `모듈 "${mod.name || displayModIdx}" 정보`,
               });
             }
             for (const f of ALLOWED_MODULE_FIELDS) {
@@ -2596,9 +2675,10 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
                   kind: 'module_field',
                   scope: 'module',
                   moduleIndex: modIdx,
+                  ...collisionMeta,
                   moduleName: mod.name || '',
                   field: f,
-                  title: `모듈 "${mod.name || `#${modIdx + 1}`}" · ${f}`,
+                  title: `모듈 "${mod.name || displayModIdx}" · ${f}`,
                 });
               }
             }
@@ -2611,9 +2691,10 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
                 kind: 'lorebook',
                 scope: 'module',
                 moduleIndex: modIdx,
+                ...collisionMeta,
                 moduleName: mod.name || '',
                 loreIndex: idx,
-                title: `모듈 "${mod.name || modIdx}" · ${entry.comment || `로어북 #${idx + 1}`}`,
+                title: `모듈 "${mod.name || displayModIdx}" · ${entry.comment || `로어북 #${idx + 1}`}`,
                 key: entry.key || '',
               }, headerText);
             });
@@ -2621,13 +2702,13 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
           if (want('module') || want('scripts')) {
             const lua = extractLuaFromTriggers(mod.trigger);
             if (lua.code) {
-              addTarget(lua.code, { kind: 'lua', scope: 'module', moduleIndex: modIdx, moduleName: mod.name || '', title: `모듈 "${mod.name || modIdx}" Lua` });
+              addTarget(lua.code, { kind: 'lua', scope: 'module', moduleIndex: modIdx, ...collisionMeta, moduleName: mod.name || '', title: `모듈 "${mod.name || displayModIdx}" Lua` });
             }
             if (Array.isArray(mod.regex)) {
               mod.regex.forEach((r, idx) => {
                 if (!r) return;
                 const combined = `${r.comment || ''}\nIN: ${r.in || ''}\nOUT: ${r.out || ''}`;
-                addTarget(combined, { kind: 'regex', scope: 'module', moduleIndex: modIdx, moduleName: mod.name || '', regexIndex: idx, title: `모듈 "${mod.name || modIdx}" · ${r.comment || `정규식 #${idx + 1}`}` });
+                addTarget(combined, { kind: 'regex', scope: 'module', moduleIndex: modIdx, ...collisionMeta, moduleName: mod.name || '', regexIndex: idx, title: `모듈 "${mod.name || displayModIdx}" · ${r.comment || `정규식 #${idx + 1}`}` });
               });
             }
           }
@@ -3584,6 +3665,31 @@ function mergeReadItemPins(existingPins, incomingPins, { maxPins = MAX_READ_ITEM
       const hasConflictPrev = sameSlotPrev.some(ep => ep.conflictWithPrior || !sameItemPinEntry(ep, np));
       if (exactIdx !== -1 && !hasConflictPrev && !np.conflictWithPrior) {
         if (np.isFull && !out[exactIdx].isFull) out[exactIdx] = { ...out[exactIdx], isFull: true };
+        if (Number.isInteger(np.liveModuleIndex) || (Array.isArray(np.liveModuleIndices) && np.liveModuleIndices.length > 0)) {
+          const prevLiveSet = new Set();
+          if (Number.isInteger(out[exactIdx].liveModuleIndex)) prevLiveSet.add(out[exactIdx].liveModuleIndex);
+          if (Array.isArray(out[exactIdx].liveModuleIndices)) {
+            for (const li of out[exactIdx].liveModuleIndices) {
+              if (Number.isInteger(li)) prevLiveSet.add(li);
+            }
+          }
+          if (Number.isInteger(np.liveModuleIndex)) prevLiveSet.add(np.liveModuleIndex);
+          if (Array.isArray(np.liveModuleIndices)) {
+            for (const li of np.liveModuleIndices) {
+              if (Number.isInteger(li)) prevLiveSet.add(li);
+            }
+          }
+          if (prevLiveSet.size > 0) {
+            const latestLive = Number.isInteger(np.liveModuleIndex)
+              ? np.liveModuleIndex
+              : (Number.isInteger(out[exactIdx].liveModuleIndex) ? out[exactIdx].liveModuleIndex : [...prevLiveSet].at(-1));
+            out[exactIdx] = {
+              ...out[exactIdx],
+              liveModuleIndex: latestLive,
+              liveModuleIndices: [...prevLiveSet],
+            };
+          }
+        }
         if (np.implicitChatAtCapture && !out[exactIdx].implicitChatAtCapture) {
           out[exactIdx] = { ...out[exactIdx], implicitChatAtCapture: true };
         }

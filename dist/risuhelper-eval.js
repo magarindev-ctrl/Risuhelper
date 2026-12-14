@@ -3522,9 +3522,9 @@ function isPlainObject(v) {
 }
 
 function deepEqual(a, b) {
-  if (a === b) return true;
+  if (Object.is(a, b)) return true;
   if (a instanceof Date && b instanceof Date) {
-    return a.getTime() === b.getTime() || (Number.isNaN(a.getTime()) && Number.isNaN(b.getTime()));
+    return Object.is(a.getTime(), b.getTime());
   }
   if (a instanceof RegExp && b instanceof RegExp) {
     return a.source === b.source && a.flags === b.flags;
@@ -3547,7 +3547,12 @@ function deepEqual(a, b) {
   }
   if (Array.isArray(a) && Array.isArray(b)) {
     if (a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) if (!deepEqual(a[i], b[i])) return false;
+    for (let i = 0; i < a.length; i++) {
+      const hasA = i in a;
+      const hasB = i in b;
+      if (hasA !== hasB) return false;
+      if (hasA && !deepEqual(a[i], b[i])) return false;
+    }
     return true;
   }
   if (isPlainObject(a) && isPlainObject(b)) {
@@ -3561,14 +3566,95 @@ function deepEqual(a, b) {
 }
 
 /**
+ * Deterministic structural serializer that faithfully distinguishes `Map`, `Set`, `Date`, `RegExp`,
+ * `undefined`, sparse array holes, `-0`, `NaN`, `Infinity`, `BigInt`, typed arrays, and custom
+ * classes so content-pin hashes never collide on non-JSON values (R27).
+ */
+function canonicalSerializeValue(value, seen = new WeakSet()) {
+  if (value === null) return 'null';
+  if (value === undefined) return 'undefined';
+  const t = typeof value;
+  if (t === 'boolean') return `b:${value ? '1' : '0'}`;
+  if (t === 'number') {
+    if (Object.is(value, -0)) return 'n:-0';
+    return `n:${String(value)}`;
+  }
+  if (t === 'string') return `s:${JSON.stringify(value)}`;
+  if (t === 'bigint') return `bi:${value.toString()}`;
+  if (t === 'symbol') return `sym:${String(value)}`;
+  if (t === 'function') return `fn:${value.name || ''}`;
+  if (seen.has(value)) return '<circular>';
+  seen.add(value);
+  try {
+    if (value instanceof Date) {
+      const ms = value.getTime();
+      return `date:${Number.isNaN(ms) ? 'NaN' : value.toISOString()}`;
+    }
+    if (value instanceof RegExp) {
+      return `re:${JSON.stringify(value.source)}/${value.flags}`;
+    }
+    if (value instanceof Set) {
+      const parts = [];
+      for (const el of value) parts.push(canonicalSerializeValue(el, seen));
+      return `set:[${parts.join(',')}]`;
+    }
+    if (value instanceof Map) {
+      const parts = [];
+      for (const [k, v] of value.entries()) {
+        parts.push(`${canonicalSerializeValue(k, seen)}=>${canonicalSerializeValue(v, seen)}`);
+      }
+      return `map:[${parts.join(',')}]`;
+    }
+    if (ArrayBuffer.isView(value)) {
+      const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+      let h1 = 2166136261;
+      let h2 = 2166136261 ^ bytes.length;
+      for (let i = 0; i < bytes.length; i++) {
+        h1 = Math.imul(h1 ^ bytes[i], 16777619) >>> 0;
+        h2 = Math.imul(h2 ^ ((bytes[i] + i) & 0xff), 2246822519) >>> 0;
+      }
+      return `bin:${value.constructor?.name || 'View'}:${bytes.length}:${h1.toString(16)}:${h2.toString(16)}`;
+    }
+    if (value instanceof ArrayBuffer) {
+      const bytes = new Uint8Array(value);
+      let h1 = 2166136261;
+      let h2 = 2166136261 ^ bytes.length;
+      for (let i = 0; i < bytes.length; i++) {
+        h1 = Math.imul(h1 ^ bytes[i], 16777619) >>> 0;
+        h2 = Math.imul(h2 ^ ((bytes[i] + i) & 0xff), 2246822519) >>> 0;
+      }
+      return `ab:${bytes.length}:${h1.toString(16)}:${h2.toString(16)}`;
+    }
+    if (Array.isArray(value)) {
+      const parts = [];
+      for (let i = 0; i < value.length; i++) {
+        parts.push(i in value ? canonicalSerializeValue(value[i], seen) : '<hole>');
+      }
+      return `arr:[${parts.join(',')}]`;
+    }
+    const keys = Object.keys(value).sort();
+    const body = keys.map(k => `${JSON.stringify(k)}:${canonicalSerializeValue(value[k], seen)}`).join(',');
+    if (isPlainObject(value)) return `obj:{${body}}`;
+    return `cls:${value.constructor?.name || 'Object'}{${body}}`;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+/**
  * True while `current` still holds what was written. Objects may have gained extra properties
  * (hosts normalise saved entries), but every written property must be unchanged.
  */
 function matchesWritten(current, written) {
-  if (current === written) return true;
+  if (Object.is(current, written)) return true;
   if (Array.isArray(written)) {
     if (!Array.isArray(current) || current.length !== written.length) return false;
-    for (let i = 0; i < written.length; i++) if (!matchesWritten(current[i], written[i])) return false;
+    for (let i = 0; i < written.length; i++) {
+      const hasC = i in current;
+      const hasW = i in written;
+      if (hasC !== hasW) return false;
+      if (hasW && !matchesWritten(current[i], written[i])) return false;
+    }
     return true;
   }
   if (isPlainObject(written)) {
@@ -4264,6 +4350,7 @@ function applyOps(current, ops) {
   __exports.applyOps = applyOps;
   __exports.deepEqual = deepEqual;
   __exports.matchesWritten = matchesWritten;
+  __exports.canonicalSerializeValue = canonicalSerializeValue;
 
   },
   "src/host-capabilities.js"(__require, __exports) {
@@ -6536,7 +6623,10 @@ function normalizeBardWikiGrade(raw) {
 }
 
 function clone(v) {
-  return JSON.parse(JSON.stringify(v));
+  if (typeof structuredClone === 'function') {
+    try { return structuredClone(v); } catch {}
+  }
+  return v === undefined ? undefined : JSON.parse(JSON.stringify(v));
 }
 
 function makeUuid() {
@@ -7133,7 +7223,7 @@ async function planManageChatMessages(adapter, proposal, binding = null) {
   }
 
   const crossPrefix = adapter._formatCrossPrefix({ char, charIndex, chat, chatIndex, crossCharacter, crossChat });
-  const nextChat = clone(chat);
+  let nextChat;
   let label;
   let before;
   let after;
@@ -7142,32 +7232,56 @@ async function planManageChatMessages(adapter, proposal, binding = null) {
     if (typeof proposal.content !== 'string') {
       return { ok: false, error: '메시지 편집(edit)에는 content 문자열이 필요합니다.' };
     }
+    if (hasOwnNonJsonLosslessField(targetMsg, 'data')) {
+      throw adapter.targetChangedError('메시지 본문 형식이 JSON으로 무손실 복원할 수 없어 편집을 중단했습니다.');
+    }
     before = String(targetMsg.data ?? '');
     after = proposal.content;
-    nextChat.message[msgIdx].data = proposal.content;
+    const nextMessages = messages.map((m, i) => (i === msgIdx ? { ...m, data: proposal.content } : m));
+    nextChat = { ...chat, message: nextMessages };
     label = `${crossPrefix}메시지 #${msgIdx + 1} (${targetMsg.role || 'char'}) 편집`;
   } else if (op === 'toggle_disabled') {
+    if (hasOwnNonJsonLosslessField(targetMsg, 'disabled')) {
+      throw adapter.targetChangedError('메시지 비활성화 속성 형식이 JSON으로 무손실 복원할 수 없어 수정을 중단했습니다.');
+    }
     const nextDisabled = proposal.disabled === 'allBefore'
       ? 'allBefore'
       : (proposal.disabled !== undefined ? Boolean(proposal.disabled) : !Boolean(targetMsg.disabled));
     before = `disabled: ${JSON.stringify(targetMsg.disabled ?? false)}\n내용: ${snippetOf(targetMsg.data)}`;
     after = `disabled: ${JSON.stringify(nextDisabled)}\n내용: ${snippetOf(targetMsg.data)}`;
-    nextChat.message[msgIdx].disabled = nextDisabled;
+    const nextMessages = messages.map((m, i) => (i === msgIdx ? { ...m, disabled: nextDisabled } : m));
+    nextChat = { ...chat, message: nextMessages };
     label = `${crossPrefix}메시지 #${msgIdx + 1} ${nextDisabled ? '비활성화' : '활성화'}`;
   } else if (op === 'bookmark') {
+    if (
+      hasOwnNonJsonLosslessField(targetMsg, 'bookmarked') ||
+      (typeof proposal.bookmarkNote === 'string' && hasOwnNonJsonLosslessField(targetMsg, 'bookmarkNote'))
+    ) {
+      throw adapter.targetChangedError('메시지 북마크 속성 형식이 JSON으로 무손실 복원할 수 없어 수정을 중단했습니다.');
+    }
     const currentBm = Boolean(targetMsg.isComment || targetMsg.bookmarked);
     const nextBm = proposal.bookmarked !== undefined ? Boolean(proposal.bookmarked) : !currentBm;
     before = `bookmarked: ${currentBm}\n내용: ${snippetOf(targetMsg.data)}`;
     after = `bookmarked: ${nextBm}\n내용: ${snippetOf(targetMsg.data)}`;
-    nextChat.message[msgIdx].bookmarked = nextBm;
-    if (typeof proposal.bookmarkNote === 'string') {
-      nextChat.message[msgIdx].bookmarkNote = proposal.bookmarkNote;
-    }
+    const nextMessages = messages.map((m, i) =>
+      i === msgIdx
+        ? {
+            ...m,
+            bookmarked: nextBm,
+            ...(typeof proposal.bookmarkNote === 'string' ? { bookmarkNote: proposal.bookmarkNote } : {}),
+          }
+        : m
+    );
+    nextChat = { ...chat, message: nextMessages };
     label = `${crossPrefix}메시지 #${msgIdx + 1} 북마크 ${nextBm ? '설정' : '해제'}`;
   } else if (op === 'delete') {
+    if (hasNonJsonLosslessValue(targetMsg)) {
+      throw adapter.targetChangedError('메시지 항목에 JSON으로 무손실 복원할 수 없는 특수 데이터가 포함되어 있어 삭제를 중단했습니다.');
+    }
     before = `[#${msgIdx + 1} · ${targetMsg.role || 'char'}${targetMsg.chatId ? ` · id:${targetMsg.chatId}` : ''}]\n${String(targetMsg.data ?? '')}`;
     after = '(메시지 삭제됨 — 되돌리기로 정확히 복원 가능)';
-    nextChat.message.splice(msgIdx, 1);
+    const nextMessages = messages.filter((_, i) => i !== msgIdx);
+    nextChat = { ...chat, message: nextMessages };
     label = `${crossPrefix}메시지 #${msgIdx + 1} 삭제 (${snippetOf(targetMsg.data, 24)})`;
   }
 
@@ -7219,32 +7333,41 @@ function isPlainMemoryObject(value) {
 
 /**
  * Returns `true` when `value` contains any non-JSON-lossless value (`Map`, `Set`, `Date`,
- * `RegExp`, `BigInt`, `Symbol`, `Function`, `NaN`/`Infinity`, custom class instance, or circular
- * reference) that the JSON-serialisable Undo journal cannot losslessly restore (R26 H3).
+ * `RegExp`, `BigInt`, `Symbol`, `Function`, `NaN`/`Infinity`/`-0`, nested `undefined` properties
+ * or array elements, sparse array holes, custom class instances, or circular references) that the
+ * JSON-serialisable Undo journal cannot losslessly restore (R26 H3, R27).
  */
-function hasNonJsonLosslessValue(value, seen = new Set()) {
-  if (value === null || value === undefined) return false;
+function hasNonJsonLosslessValue(value, seen = new Set(), isRoot = true) {
+  if (value === null) return false;
+  if (value === undefined) return !isRoot;
   const t = typeof value;
   if (t === 'string' || t === 'boolean') return false;
-  if (t === 'number') return !Number.isFinite(value);
+  if (t === 'number') return !Number.isFinite(value) || Object.is(value, -0);
   if (t !== 'object') return true;
   if (seen.has(value)) return true;
   seen.add(value);
   try {
     if (Array.isArray(value)) {
       for (let i = 0; i < value.length; i++) {
-        if (hasNonJsonLosslessValue(value[i], seen)) return true;
+        if (!(i in value)) return true;
+        if (hasNonJsonLosslessValue(value[i], seen, false)) return true;
       }
       return false;
     }
     if (!isPlainMemoryObject(value)) return true;
     for (const k of Object.keys(value)) {
-      if (hasNonJsonLosslessValue(value[k], seen)) return true;
+      if (hasNonJsonLosslessValue(value[k], seen, false)) return true;
     }
     return false;
   } finally {
     seen.delete(value);
   }
+}
+
+function hasOwnNonJsonLosslessField(obj, key) {
+  if (!obj || typeof obj !== 'object') return false;
+  if (!Object.hasOwn(obj, key)) return false;
+  return hasNonJsonLosslessValue(obj[key], new Set(), false);
 }
 
 /**
@@ -7298,6 +7421,9 @@ async function planUpdateMemory(adapter, proposal, binding = null) {
   if (memoryType === 'supa') {
     if (typeof proposal.text !== 'string') {
       return { ok: false, error: 'supa 메모리 수정에는 text 문자열이 필요합니다.' };
+    }
+    if (hasOwnNonJsonLosslessField(chat, 'supaMemoryData')) {
+      throw adapter.targetChangedError('Supa 메모리 데이터에 JSON으로 무손실 복원할 수 없는 특수 데이터(Map/Set 등)가 포함되어 있어 수정을 중단했습니다.');
     }
     if (binding?.pinnedMemory) {
       adapter.verifyMemoryPin(chat, binding.pinnedMemory, '적용');
@@ -7357,13 +7483,13 @@ async function planUpdateMemory(adapter, proposal, binding = null) {
         after = `(요약 #${idx + 1} 삭제됨)\n\n${notice}`;
         label = `${crossPrefix}HypaV3 요약 #${idx + 1} 삭제`;
       } else {
-        if (typeof proposal.text === 'string' && hasNonJsonLosslessValue(cur.text)) {
+        if (typeof proposal.text === 'string' && hasOwnNonJsonLosslessField(cur, 'text')) {
           throw adapter.targetChangedError('HypaV3 요약 본문 형식이 JSON으로 무손실 복원할 수 없어 수정을 중단했습니다.');
         }
-        if (proposal.isImportant !== undefined && hasNonJsonLosslessValue(cur.isImportant)) {
+        if (proposal.isImportant !== undefined && hasOwnNonJsonLosslessField(cur, 'isImportant')) {
           throw adapter.targetChangedError('HypaV3 요약 중요도 형식이 JSON으로 무손실 복원할 수 없어 수정을 중단했습니다.');
         }
-        if (Array.isArray(proposal.tags) && hasNonJsonLosslessValue(cur.tags)) {
+        if (Array.isArray(proposal.tags) && hasOwnNonJsonLosslessField(cur, 'tags')) {
           throw adapter.targetChangedError('HypaV3 요약 태그 형식이 JSON으로 무손실 복원할 수 없어 수정을 중단했습니다.');
         }
         before = JSON.stringify(cur, null, 2);
@@ -7400,6 +7526,9 @@ async function planUpdateMemory(adapter, proposal, binding = null) {
     }
     pinnedMemory = binding?.pinnedMemory || adapter.buildMemoryPin(chat, 'hypaV2', idx);
     const curChunk = baseChunks[idx];
+    if (!isPlainMemoryObject(curChunk) || hasOwnNonJsonLosslessField(curChunk, 'text')) {
+      throw adapter.targetChangedError('HypaV2 청크 본문에 JSON으로 무손실 복원할 수 없는 특수 데이터(Map/Set 등)가 포함되어 있어 수정을 중단했습니다.');
+    }
     before = String(curChunk?.text ?? '');
     const nextChunks = baseChunks.map((c, i) => (i === idx ? { ...c, text: proposal.text } : c));
     nextChat = { ...chat, hypaV2Data: { ...baseV2, chunks: nextChunks } };
@@ -9167,9 +9296,11 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
           rebaseLive: plan.op === 'delete' && msgPin
             ? (liveChat) => {
                 adapter.verifyMessagePin(liveChat, plan.msgIdx, msgPin, '삭제');
-                const nextLive = clone(liveChat);
-                nextLive.message.splice(plan.msgIdx, 1);
-                return nextLive;
+                const liveMsgs = Array.isArray(liveChat?.message) ? liveChat.message : [];
+                if (hasNonJsonLosslessValue(liveMsgs[plan.msgIdx])) {
+                  throw adapter.targetChangedError('저장 직전 메시지 항목에 JSON으로 무손실 복원할 수 없는 특수 데이터가 포함되어 있어 삭제를 중단했습니다.');
+                }
+                return { ...liveChat, message: liveMsgs.filter((_, i) => i !== plan.msgIdx) };
               }
             : null,
           buildPostMessagePin: plan.op === 'edit' && msgPin
@@ -9228,11 +9359,12 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
                   }
                 : null),
           buildPostMemoryPin: plan.op !== 'remove' && (memPin || (plan.memoryType === 'hypaV3' && plan.op === 'add'))
-            ? (savedChat) => {
+            ? (savedChat, baseChat) => {
                 if (plan.memoryType === 'hypaV3' && plan.op === 'add') {
                   const list = Array.isArray(savedChat?.hypaV3Data?.summaries) ? savedChat.hypaV3Data.summaries : [];
                   const addedIdx = list.length - 1;
-                  return addedIdx >= 0 ? adapter.buildMemoryPin(savedChat, 'hypaV3', addedIdx) : null;
+                  const createdContainer = baseChat?.hypaV3Data === undefined || baseChat?.hypaV3Data === null;
+                  return addedIdx >= 0 ? adapter.buildMemoryPin(savedChat, 'hypaV3', addedIdx, { createdContainer }) : null;
                 }
                 return adapter.buildMemoryPin(savedChat, plan.memoryType, plan.summaryIndex);
               }
@@ -9323,22 +9455,23 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
           rebaseLive: plan.op === 'delete_folder' && pinnedFolderId
             ? (liveChar) => {
                 verifyFolderAndPins(liveChar);
-                const nextLive = clone(liveChar);
-                if (!Array.isArray(nextLive.chatFolders)) nextLive.chatFolders = [];
-                if (!Array.isArray(nextLive.chats)) nextLive.chats = [];
-                nextLive.chatFolders = nextLive.chatFolders.filter(f => f && f.id !== pinnedFolderId);
-                for (let idx = 0; idx < nextLive.chats.length; idx++) {
-                  const lc = nextLive.chats[idx];
-                  if (!lc) continue;
+                const liveFolders = Array.isArray(liveChar?.chatFolders) ? liveChar.chatFolders : [];
+                const liveChats = Array.isArray(liveChar?.chats) ? liveChar.chats : [];
+                const nextFolders = liveFolders.filter(f => f && f.id !== pinnedFolderId);
+                const nextChats = liveChats.map((lc, idx) => {
+                  if (!lc) return lc;
                   if (lc._placeholder) {
                     if (lc.folderId === pinnedFolderId && !plannedPlaceholderIndices.has(idx)) {
                       throw adapter.targetChangedError(`저장 직전 지연 로드된 채팅 #${idx + 1}이(가) 삭제 대상 폴더에 새로 배치되어 중단했습니다. 다시 시도해 주세요.`);
                     }
-                  } else if (lc.folderId === pinnedFolderId) {
-                    lc.folderId = null;
+                    return lc;
                   }
-                }
-                return nextLive;
+                  if (lc.folderId === pinnedFolderId) {
+                    return { ...lc, folderId: null };
+                  }
+                  return lc;
+                });
+                return { ...liveChar, chatFolders: nextFolders, chats: nextChats };
               }
             : null,
         }
@@ -10056,7 +10189,7 @@ async function revertHostApiRecord(adapter, entity, ops) {
   "src/host-adapter.js"(__require, __exports) {
 const { ALLOWED_CONFIG_KEYS, CONFIG_KEY_TYPES, CHAR_FIELD_META, MODULE_FIELD_META, CONFIG_FIELD_META, DEFAULT_MAX_CONTENT_CHARS, DEFAULT_GHOSTWRITE_CHAT_CHARS, DEFAULT_GHOSTWRITE_MAX_MESSAGES, ALLOWED_CHAR_FIELDS, ALLOWED_MODULE_FIELDS, ALLOWED_LORE_TEXT_FIELDS, ALLOWED_PERSONA_TEXT_FIELDS } = __require("src/version.js");
 const { applyTextEdits } = __require("src/text-edits.js");
-const { diffValues, revertOps, applyOps } = __require("src/undo-journal.js");
+const { diffValues, revertOps, applyOps, canonicalSerializeValue } = __require("src/undo-journal.js");
 const { FREE_EDIT_FIELDS, AUTHOR_NOTE_FIELD, fieldLabel } = __require("src/fields.js");
 const { listChats, buildReferenceChat, planChatImport, chatName, isColdStoredChat } = __require("src/chat-transfer.js");
 const { probeHostCapabilities, detectHostFlavorSync } = __require("src/host-capabilities.js");
@@ -10738,12 +10871,13 @@ function normalizeHypaV2ChunkId(chunk) {
   return chunk && chunk.id !== undefined && chunk.id !== null ? chunk.id : null;
 }
 
-function buildMemoryPin(chat, memoryType, summaryIndex = null) {
+function buildMemoryPin(chat, memoryType, summaryIndex = null, opts = {}) {
   if (!chat || typeof chat !== 'object') return null;
   if (memoryType === 'supa') {
     return {
       memoryType: 'supa',
       textHash: hashTextExact(String(chat.supaMemoryData ?? '')),
+      valueHash: hashTextExact(canonicalSerializeValue(chat.supaMemoryData)),
     };
   }
   if (memoryType === 'hypaV3' && Number.isInteger(summaryIndex) && summaryIndex >= 0) {
@@ -10751,28 +10885,30 @@ function buildMemoryPin(chat, memoryType, summaryIndex = null) {
     const item = list[summaryIndex];
     if (!item) return null;
     const textHash = hashTextExact(String(item.text ?? ''));
+    const entryHash = hashTextExact(canonicalSerializeValue(item));
     const chatMemos = Array.isArray(item.chatMemos) ? item.chatMemos.map(String) : [];
-    const memosKey = JSON.stringify(chatMemos);
     const isImportant = Boolean(item.isImportant);
     const tags = normalizeHypaV3Tags(item.tags);
-    const tagsKey = JSON.stringify(tags);
     const exactMatches = list.filter(
-      s =>
-        s &&
-        hashTextExact(String(s.text ?? '')) === textHash &&
-        JSON.stringify(Array.isArray(s.chatMemos) ? s.chatMemos.map(String) : []) === memosKey &&
-        Boolean(s.isImportant) === isImportant &&
-        JSON.stringify(normalizeHypaV3Tags(s.tags)) === tagsKey
+      s => s && hashTextExact(canonicalSerializeValue(s)) === entryHash
     ).length;
+    const createdContainer = Boolean(opts?.createdContainer);
     return {
       memoryType: 'hypaV3',
       summaryIndex,
       textHash,
+      entryHash,
       chatMemos,
       isImportant,
       tags,
       exactUniqueAtCapture: exactMatches === 1,
       summaryCount: list.length,
+      ...(createdContainer
+        ? {
+            createdContainer: true,
+            containerHash: hashTextExact(canonicalSerializeValue(chat.hypaV3Data)),
+          }
+        : {}),
     };
   }
   if (memoryType === 'hypaV2' && Number.isInteger(summaryIndex) && summaryIndex >= 0) {
@@ -10780,15 +10916,17 @@ function buildMemoryPin(chat, memoryType, summaryIndex = null) {
     const item = list[summaryIndex];
     if (!item) return null;
     const textHash = hashTextExact(String(item.text ?? ''));
+    const entryHash = hashTextExact(canonicalSerializeValue(item));
     const chunkId = normalizeHypaV2ChunkId(item);
     const exactMatches = list.filter(
-      c => c && normalizeHypaV2ChunkId(c) === chunkId && hashTextExact(String(c.text ?? '')) === textHash
+      c => c && normalizeHypaV2ChunkId(c) === chunkId && hashTextExact(canonicalSerializeValue(c)) === entryHash
     ).length;
     return {
       memoryType: 'hypaV2',
       summaryIndex,
       chunkId,
       textHash,
+      entryHash,
       exactUniqueAtCapture: exactMatches === 1,
       chunkCount: list.length,
     };
@@ -10800,12 +10938,19 @@ function verifyMemoryPin(chat, pin, actionVerb = '적용', { forUndo = false } =
   if (!pin || typeof pin !== 'object') return;
   if (pin.memoryType === 'supa') {
     const liveHash = hashTextExact(String(chat?.supaMemoryData ?? ''));
-    if (liveHash !== pin.textHash) {
+    const liveValHash = pin.valueHash ? hashTextExact(canonicalSerializeValue(chat?.supaMemoryData)) : null;
+    if (liveHash !== pin.textHash || (pin.valueHash && liveValHash !== pin.valueHash)) {
       throw targetChangedError(`Supa 메모리 원문이 직접 변경되어 ${actionVerb}을(를) 중단했습니다. 변경된 내용을 확인한 뒤 다시 시도해 주세요.`);
     }
     return;
   }
   if (pin.memoryType === 'hypaV3') {
+    if (forUndo && pin.createdContainer && pin.containerHash) {
+      const liveContainerHash = hashTextExact(canonicalSerializeValue(chat?.hypaV3Data));
+      if (liveContainerHash !== pin.containerHash) {
+        throw targetChangedError(`적용 이후 HypaV3 메모리 데이터(metrics 등)가 동시에 변경되어 ${actionVerb}을(를) 중단했습니다.`);
+      }
+    }
     const list = Array.isArray(chat?.hypaV3Data?.summaries) ? chat.hypaV3Data.summaries : [];
     const idx = pin.summaryIndex;
     const item = Number.isInteger(idx) && idx >= 0 ? list[idx] : null;
@@ -10815,17 +10960,19 @@ function verifyMemoryPin(chat, pin, actionVerb = '적용', { forUndo = false } =
     const memosKey = JSON.stringify(Array.isArray(pin.chatMemos) ? pin.chatMemos.map(String) : []);
     const liveMemosKey = JSON.stringify(Array.isArray(item.chatMemos) ? item.chatMemos.map(String) : []);
     const liveHash = hashTextExact(String(item.text ?? ''));
+    const liveEntryHash = pin.entryHash ? hashTextExact(canonicalSerializeValue(item)) : null;
     const liveImp = Boolean(item.isImportant);
     const hasPinnedTags = Object.hasOwn(pin, 'tags');
     const tagsKey = hasPinnedTags ? JSON.stringify(normalizeHypaV3Tags(pin.tags)) : null;
     const liveTagsKey = hasPinnedTags ? JSON.stringify(normalizeHypaV3Tags(item.tags)) : null;
     if (
       liveHash !== pin.textHash ||
+      (pin.entryHash && liveEntryHash !== pin.entryHash) ||
       liveMemosKey !== memosKey ||
       liveImp !== Boolean(pin.isImportant) ||
       (hasPinnedTags && liveTagsKey !== tagsKey)
     ) {
-      throw targetChangedError(`대상 HypaV3 요약의 순서나 내용(태그 포함)이 변경되어 ${actionVerb}을(를) 중단했습니다.`);
+      throw targetChangedError(`대상 HypaV3 요약의 순서나 내용(태그·속성 포함)이 변경되어 ${actionVerb}을(를) 중단했습니다.`);
     }
     if (pin.exactUniqueAtCapture === false) {
       throw targetChangedError(
@@ -10837,8 +10984,10 @@ function verifyMemoryPin(chat, pin, actionVerb = '적용', { forUndo = false } =
     const hits = [];
     for (let i = 0; i < list.length; i++) {
       const s = list[i];
-      if (
-        s &&
+      if (!s) continue;
+      if (pin.entryHash) {
+        if (hashTextExact(canonicalSerializeValue(s)) === pin.entryHash) hits.push(i);
+      } else if (
         hashTextExact(String(s.text ?? '')) === pin.textHash &&
         JSON.stringify(Array.isArray(s.chatMemos) ? s.chatMemos.map(String) : []) === memosKey &&
         Boolean(s.isImportant) === Boolean(pin.isImportant) &&
@@ -10860,9 +11009,10 @@ function verifyMemoryPin(chat, pin, actionVerb = '적용', { forUndo = false } =
       throw targetChangedError(`대상 HypaV2 청크 #${Number(idx) + 1}을(를) 찾을 수 없어 ${actionVerb}을(를) 중단했습니다.`);
     }
     const liveHash = hashTextExact(String(item.text ?? ''));
+    const liveEntryHash = pin.entryHash ? hashTextExact(canonicalSerializeValue(item)) : null;
     const liveId = normalizeHypaV2ChunkId(item);
     const expectedChunkId = pin.chunkId !== undefined && pin.chunkId !== null ? pin.chunkId : null;
-    if (liveId !== expectedChunkId || liveHash !== pin.textHash) {
+    if (liveId !== expectedChunkId || liveHash !== pin.textHash || (pin.entryHash && liveEntryHash !== pin.entryHash)) {
       throw targetChangedError(`대상 HypaV2 청크의 순서나 내용(ID 포함)이 변경되어 ${actionVerb}을(를) 중단했습니다.`);
     }
     if (pin.exactUniqueAtCapture === false) {
@@ -10875,7 +11025,12 @@ function verifyMemoryPin(chat, pin, actionVerb = '적용', { forUndo = false } =
     const hits = [];
     for (let i = 0; i < list.length; i++) {
       const c = list[i];
-      if (c && normalizeHypaV2ChunkId(c) === expectedChunkId && hashTextExact(String(c.text ?? '')) === pin.textHash) {
+      if (!c) continue;
+      if (pin.entryHash) {
+        if (normalizeHypaV2ChunkId(c) === expectedChunkId && hashTextExact(canonicalSerializeValue(c)) === pin.entryHash) {
+          hits.push(i);
+        }
+      } else if (normalizeHypaV2ChunkId(c) === expectedChunkId && hashTextExact(String(c.text ?? '')) === pin.textHash) {
         hits.push(i);
       }
     }
@@ -12569,8 +12724,8 @@ class HostAdapter {
     return verifyMessagePin(chat, msgIdx, pin, actionVerb, opts);
   }
 
-  buildMemoryPin(chat, memoryType, summaryIndex = null) {
-    return buildMemoryPin(chat, memoryType, summaryIndex);
+  buildMemoryPin(chat, memoryType, summaryIndex = null, opts = {}) {
+    return buildMemoryPin(chat, memoryType, summaryIndex, opts);
   }
 
   verifyMemoryPin(chat, pin, actionVerb = '적용', opts = {}) {
@@ -15376,7 +15531,7 @@ class HostAdapter {
       ? opts.buildPostMessagePin(finalCommittedChat)
       : null;
     const postMemoryPin = typeof opts.buildPostMemoryPin === 'function'
-      ? opts.buildPostMemoryPin(finalCommittedChat)
+      ? opts.buildPostMemoryPin(finalCommittedChat, finalBaseChat)
       : null;
     let postChatIdentity;
     if (finalCommittedChat?.id || finalBaseChat?.id || chat?.id) {
@@ -15756,6 +15911,23 @@ class HostAdapter {
             expectedCharIdentity: entity.binding || null,
             expectedChatBinding: entity.binding || null,
             baseChat: latestChat,
+            verifyLive: (liveSlotChat) => {
+              if (entity.binding?.postMessagePin) {
+                verifyMessagePin(liveSlotChat, entity.binding.postMessagePin.messageIndex, entity.binding.postMessagePin, '되돌리기', {
+                  forUndo: true,
+                });
+              }
+              if (entity.binding?.postMemoryPin) {
+                verifyMemoryPin(liveSlotChat, entity.binding.postMemoryPin, '되돌리기', { forUndo: true });
+              }
+            },
+            rebaseLive: (liveSlotChat) => {
+              const liveRes = revertOps(liveSlotChat, ops);
+              if (liveRes.reverted !== res.reverted || liveRes.conflicts.length > res.conflicts.length) {
+                throw targetChangedError('되돌리기 직전 대상 채팅 내용이 동시에 변경되어 되돌리기를 중단했습니다. 변경된 내용을 확인한 뒤 다시 시도해 주세요.');
+              }
+              return liveRes.value;
+            },
           });
         }
         reverted += res.reverted;
@@ -16148,7 +16320,7 @@ class HostAdapter {
         return Boolean(this._findInFlightItemPin('regex', proposal.regexIndex, { targetKind: 'module_regex', scope: 'module', moduleIndex: rawModIdx }, reqB, itemPinsArg));
       }
       const lp = Array.isArray(lorePinsArg) && lorePinsArg.length > 0 ? lorePinsArg : reqB?.readLorePins;
-      if (Array.isArray(lp) && lp.some(p => p && p.scope === 'module' && (p.moduleIndex === rawModIdx || p.liveModuleIndex === rawModIdx) && p.moduleId)) {
+      if (Array.isArray(lp) && lp.some(p => p && p.scope === 'module' && (p.moduleIndex === rawModIdx || p.liveModuleIndex === rawModIdx || (Array.isArray(p.liveModuleIndices) && p.liveModuleIndices.includes(rawModIdx))) && p.moduleId)) {
         return true;
       }
       return false;
@@ -16662,8 +16834,8 @@ class HostAdapter {
                 if (
                   !liveModuleSlotConflictPin &&
                   Number.isInteger(matchOpts.moduleIndex) &&
-                  Number.isInteger(p.liveModuleIndex) &&
-                  p.liveModuleIndex === matchOpts.moduleIndex
+                  ((Number.isInteger(p.liveModuleIndex) && p.liveModuleIndex === matchOpts.moduleIndex) ||
+                    (Array.isArray(p.liveModuleIndices) && p.liveModuleIndices.includes(matchOpts.moduleIndex)))
                 ) {
                   liveModuleSlotConflictPin = p;
                 }
@@ -16691,8 +16863,8 @@ class HostAdapter {
                 if (
                   !liveModuleSlotConflictPin &&
                   Number.isInteger(matchOpts.moduleIndex) &&
-                  Number.isInteger(p.liveModuleIndex) &&
-                  p.liveModuleIndex === matchOpts.moduleIndex
+                  ((Number.isInteger(p.liveModuleIndex) && p.liveModuleIndex === matchOpts.moduleIndex) ||
+                    (Array.isArray(p.liveModuleIndices) && p.liveModuleIndices.includes(matchOpts.moduleIndex)))
                 ) {
                   liveModuleSlotConflictPin = p;
                 }
@@ -18118,8 +18290,8 @@ class HostAdapter {
               reqModIdForLore &&
               pin.moduleId &&
               pin.moduleId !== reqModIdForLore &&
-              Number.isInteger(pin.liveModuleIndex) &&
-              pin.liveModuleIndex === proposal.moduleIndex
+              ((Number.isInteger(pin.liveModuleIndex) && pin.liveModuleIndex === proposal.moduleIndex) ||
+                (Array.isArray(pin.liveModuleIndices) && pin.liveModuleIndices.includes(proposal.moduleIndex)))
             ) {
               liveModuleSlotLoreConflict = true;
             }
@@ -23291,6 +23463,68 @@ function resolveBoundModuleForRead(adapter, modules, args, toolContext) {
   return { ok: true, modIdx, mod, originalIndex: hasExplicitIdx ? rawIdx : modIdx };
 }
 
+/**
+ * Maps a live module slot index back to its canonical request-facing `moduleIndex` when
+ * `requestBinding` pins a primary or open module that has relocated (e.g. `[A, B]` -> `[B, A]`),
+ * ensuring discovery tools (`list_items({ kind: 'module' })` and `search_workspace`) never hand
+ * the model a live index that routes proposals to a different bound module (R27).
+ */
+function resolveDiscoveryModuleSlot(adapter, modules, liveIdx, requestBinding) {
+  const mod = Array.isArray(modules) ? modules[liveIdx] : null;
+  if (!mod || !requestBinding || typeof requestBinding !== 'object') {
+    return { reportIdx: liveIdx, liveIdx, relocated: false, collision: false };
+  }
+  const verifyFn = typeof adapter?.verifyPinnedModuleOwnerAt === 'function'
+    ? adapter.verifyPinnedModuleOwnerAt.bind(adapter)
+    : (typeof adapter?.verifyPinnedModuleLuaAt === 'function' ? adapter.verifyPinnedModuleLuaAt.bind(adapter) : null);
+
+  const boundEntries = [];
+  if (Number.isInteger(requestBinding.moduleIndex) && requestBinding.moduleIndex >= 0) {
+    const id = requestBinding.moduleId || null;
+    const ownerPin = requestBinding.pinnedModuleOwner || requestBinding.pinnedModuleLua || null;
+    if (id || ownerPin) {
+      boundEntries.push({ reqIdx: requestBinding.moduleIndex, id, ownerPin });
+    }
+  }
+  if (
+    Number.isInteger(requestBinding.openModuleIndex) &&
+    requestBinding.openModuleIndex >= 0 &&
+    requestBinding.openModuleIndex !== requestBinding.moduleIndex
+  ) {
+    const id = requestBinding.openModuleId || null;
+    const ownerPin = requestBinding.openPinnedModuleOwner || null;
+    if (id || ownerPin) {
+      boundEntries.push({ reqIdx: requestBinding.openModuleIndex, id, ownerPin });
+    }
+  }
+  if (boundEntries.length === 0) {
+    return { reportIdx: liveIdx, liveIdx, relocated: false, collision: false };
+  }
+
+  for (const b of boundEntries) {
+    if (b.id) {
+      if (mod.id === b.id) {
+        const idHits = modules.filter(m => m && m.id === b.id).length;
+        if (idHits === 1) {
+          return { reportIdx: b.reqIdx, liveIdx, relocated: liveIdx !== b.reqIdx, collision: false };
+        }
+        return { reportIdx: null, liveIdx, relocated: liveIdx !== b.reqIdx, collision: true };
+      }
+    } else if (b.ownerPin && !mod.id && verifyFn) {
+      const v = verifyFn(modules, liveIdx, b.ownerPin, '조회');
+      if (v.ok) {
+        return { reportIdx: b.reqIdx, liveIdx, relocated: liveIdx !== b.reqIdx, collision: false };
+      }
+    }
+  }
+
+  const reservedSlots = new Set(boundEntries.map(b => b.reqIdx));
+  if (reservedSlots.has(liveIdx)) {
+    return { reportIdx: null, liveIdx, relocated: false, collision: true };
+  }
+  return { reportIdx: liveIdx, liveIdx, relocated: false, collision: false };
+}
+
 async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
   const rawKind = String(args.kind || '').trim();
   const kind = READ_ITEM_KIND_ALIASES[rawKind.toLowerCase()] || rawKind;
@@ -23641,7 +23875,6 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
         kind,
         scope,
         moduleIndex: originalIndex,
-        ...(modIdx !== originalIndex ? { liveModuleIndex: modIdx } : {}),
         name: mod.name,
         isLua: lua.isLua,
         hasOtherTriggers: lua.hasOtherTriggers,
@@ -23812,7 +24045,6 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
       ok: true,
       kind,
       moduleIndex: originalIndex,
-      ...(modIdx !== originalIndex ? { liveModuleIndex: modIdx } : {}),
       id: mod.id || '',
       name: mod.name || '',
       namespace: mod.namespace || '',
@@ -24024,7 +24256,6 @@ async function runListItems(adapter, args, toolContext = {}) {
       list = Array.isArray(mod.lorebook) ? mod.lorebook : [];
       ownerMeta = {
         moduleIndex: originalIndex,
-        ...(modIdx !== originalIndex ? { liveModuleIndex: modIdx } : {}),
         moduleName: mod.name || '(무제)',
       };
     } else {
@@ -24051,7 +24282,6 @@ async function runListItems(adapter, args, toolContext = {}) {
       list = Array.isArray(mod.regex) ? mod.regex : [];
       ownerMeta = {
         moduleIndex: originalIndex,
-        ...(modIdx !== originalIndex ? { liveModuleIndex: modIdx } : {}),
         moduleName: mod.name || '(무제)',
       };
     } else {
@@ -24085,16 +24315,25 @@ async function runListItems(adapter, args, toolContext = {}) {
   if (kind === 'module') {
     const { modules, enabledModules, permissionDenied } = await adapter.readModules();
     if (permissionDenied) return { ok: false, error: 'DB 읽기 권한이 없습니다.' };
-    const rows = modules.map((m, i) => ({
-      moduleIndex: i,
-      id: m?.id || '',
-      name: m?.name || '(무제)',
-      enabledGlobally: enabledModules.includes(m?.id),
-      loreCount: Array.isArray(m?.lorebook) ? m.lorebook.length : 0,
-      regexCount: Array.isArray(m?.regex) ? m.regex.length : 0,
-      hasLua: extractLuaFromTriggers(m?.trigger).isLua,
-    }));
-    return { ok: true, kind, ...paginate(rows) };
+    const rb = toolContext?.requestBinding || null;
+    const rows = modules.map((m, i) => {
+      const slot = resolveDiscoveryModuleSlot(adapter, modules, i, rb);
+      return {
+        moduleIndex: slot.reportIdx,
+        ...(slot.collision ? { indexCollisionWithBoundSlot: true } : {}),
+        id: m?.id || '',
+        name: m?.name || '(무제)',
+        enabledGlobally: enabledModules.includes(m?.id),
+        loreCount: Array.isArray(m?.lorebook) ? m.lorebook.length : 0,
+        regexCount: Array.isArray(m?.regex) ? m.regex.length : 0,
+        hasLua: extractLuaFromTriggers(m?.trigger).isLua,
+        _sortKey: Number.isInteger(slot.reportIdx) ? slot.reportIdx : Number.MAX_SAFE_INTEGER,
+        _liveOrder: i,
+      };
+    });
+    rows.sort((a, b) => a._sortKey - b._sortKey || a._liveOrder - b._liveOrder);
+    const cleaned = rows.map(({ _sortKey, _liveOrder, ...rest }) => rest);
+    return { ok: true, kind, ...paginate(cleaned) };
   }
 
   if (kind === 'chat') {
@@ -25179,12 +25418,23 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
             moduleSlots = [{ liveIdx: boundMod.modIdx, reportIdx: boundMod.originalIndex }];
           }
         } else {
-          moduleSlots = modules.map((_, i) => ({ liveIdx: i, reportIdx: i }));
+          moduleSlots = modules
+            .map((_, i) => {
+              const slot = resolveDiscoveryModuleSlot(adapter, modules, i, searchRb);
+              return { liveIdx: i, reportIdx: slot.reportIdx, collision: slot.collision };
+            })
+            .sort((a, b) => {
+              const ak = Number.isInteger(a.reportIdx) ? a.reportIdx : Number.MAX_SAFE_INTEGER;
+              const bk = Number.isInteger(b.reportIdx) ? b.reportIdx : Number.MAX_SAFE_INTEGER;
+              return ak - bk || a.liveIdx - b.liveIdx;
+            });
         }
-        for (const { liveIdx, reportIdx } of moduleSlots) {
+        for (const { liveIdx, reportIdx, collision } of moduleSlots) {
           const mod = modules[liveIdx];
           if (!mod) continue;
           const modIdx = reportIdx;
+          const displayModIdx = Number.isInteger(modIdx) ? `#${modIdx + 1}` : `#${liveIdx + 1}`;
+          const collisionMeta = collision ? { indexCollisionWithBoundSlot: true } : {};
           if (want('module')) {
             const modHeader = [mod.name, mod.namespace, mod.description].filter(Boolean).join('\n');
             if (modHeader) {
@@ -25192,9 +25442,10 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
                 kind: 'module_field',
                 scope: 'module',
                 moduleIndex: modIdx,
+                ...collisionMeta,
                 moduleName: mod.name || '',
                 field: 'description',
-                title: `모듈 "${mod.name || `#${modIdx + 1}`}" 정보`,
+                title: `모듈 "${mod.name || displayModIdx}" 정보`,
               });
             }
             for (const f of ALLOWED_MODULE_FIELDS) {
@@ -25204,9 +25455,10 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
                   kind: 'module_field',
                   scope: 'module',
                   moduleIndex: modIdx,
+                  ...collisionMeta,
                   moduleName: mod.name || '',
                   field: f,
-                  title: `모듈 "${mod.name || `#${modIdx + 1}`}" · ${f}`,
+                  title: `모듈 "${mod.name || displayModIdx}" · ${f}`,
                 });
               }
             }
@@ -25219,9 +25471,10 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
                 kind: 'lorebook',
                 scope: 'module',
                 moduleIndex: modIdx,
+                ...collisionMeta,
                 moduleName: mod.name || '',
                 loreIndex: idx,
-                title: `모듈 "${mod.name || modIdx}" · ${entry.comment || `로어북 #${idx + 1}`}`,
+                title: `모듈 "${mod.name || displayModIdx}" · ${entry.comment || `로어북 #${idx + 1}`}`,
                 key: entry.key || '',
               }, headerText);
             });
@@ -25229,13 +25482,13 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
           if (want('module') || want('scripts')) {
             const lua = extractLuaFromTriggers(mod.trigger);
             if (lua.code) {
-              addTarget(lua.code, { kind: 'lua', scope: 'module', moduleIndex: modIdx, moduleName: mod.name || '', title: `모듈 "${mod.name || modIdx}" Lua` });
+              addTarget(lua.code, { kind: 'lua', scope: 'module', moduleIndex: modIdx, ...collisionMeta, moduleName: mod.name || '', title: `모듈 "${mod.name || displayModIdx}" Lua` });
             }
             if (Array.isArray(mod.regex)) {
               mod.regex.forEach((r, idx) => {
                 if (!r) return;
                 const combined = `${r.comment || ''}\nIN: ${r.in || ''}\nOUT: ${r.out || ''}`;
-                addTarget(combined, { kind: 'regex', scope: 'module', moduleIndex: modIdx, moduleName: mod.name || '', regexIndex: idx, title: `모듈 "${mod.name || modIdx}" · ${r.comment || `정규식 #${idx + 1}`}` });
+                addTarget(combined, { kind: 'regex', scope: 'module', moduleIndex: modIdx, ...collisionMeta, moduleName: mod.name || '', regexIndex: idx, title: `모듈 "${mod.name || displayModIdx}" · ${r.comment || `정규식 #${idx + 1}`}` });
               });
             }
           }
@@ -26192,6 +26445,31 @@ function mergeReadItemPins(existingPins, incomingPins, { maxPins = MAX_READ_ITEM
       const hasConflictPrev = sameSlotPrev.some(ep => ep.conflictWithPrior || !sameItemPinEntry(ep, np));
       if (exactIdx !== -1 && !hasConflictPrev && !np.conflictWithPrior) {
         if (np.isFull && !out[exactIdx].isFull) out[exactIdx] = { ...out[exactIdx], isFull: true };
+        if (Number.isInteger(np.liveModuleIndex) || (Array.isArray(np.liveModuleIndices) && np.liveModuleIndices.length > 0)) {
+          const prevLiveSet = new Set();
+          if (Number.isInteger(out[exactIdx].liveModuleIndex)) prevLiveSet.add(out[exactIdx].liveModuleIndex);
+          if (Array.isArray(out[exactIdx].liveModuleIndices)) {
+            for (const li of out[exactIdx].liveModuleIndices) {
+              if (Number.isInteger(li)) prevLiveSet.add(li);
+            }
+          }
+          if (Number.isInteger(np.liveModuleIndex)) prevLiveSet.add(np.liveModuleIndex);
+          if (Array.isArray(np.liveModuleIndices)) {
+            for (const li of np.liveModuleIndices) {
+              if (Number.isInteger(li)) prevLiveSet.add(li);
+            }
+          }
+          if (prevLiveSet.size > 0) {
+            const latestLive = Number.isInteger(np.liveModuleIndex)
+              ? np.liveModuleIndex
+              : (Number.isInteger(out[exactIdx].liveModuleIndex) ? out[exactIdx].liveModuleIndex : [...prevLiveSet].at(-1));
+            out[exactIdx] = {
+              ...out[exactIdx],
+              liveModuleIndex: latestLive,
+              liveModuleIndices: [...prevLiveSet],
+            };
+          }
+        }
         if (np.implicitChatAtCapture && !out[exactIdx].implicitChatAtCapture) {
           out[exactIdx] = { ...out[exactIdx], implicitChatAtCapture: true };
         }
