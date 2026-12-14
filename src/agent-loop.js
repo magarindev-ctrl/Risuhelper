@@ -39,6 +39,24 @@ function normalizeMaxCalls(v) {
   return Math.max(1, Math.min(MAX_AGENT_CALLS, Math.round(n)));
 }
 
+function mergeUnlockEvidence(base, incoming) {
+  const out = {
+    fields: { ...(base?.fields || {}) },
+    greetings: { ...(base?.greetings || {}) },
+    items: { ...(base?.items || {}) },
+  };
+  if (!incoming || typeof incoming !== 'object') return out;
+  for (const bucket of ['fields', 'greetings', 'items']) {
+    const src = incoming[bucket];
+    if (!src || typeof src !== 'object') continue;
+    for (const [k, specs] of Object.entries(src)) {
+      if (!Array.isArray(specs) || specs.length === 0) continue;
+      out[bucket][k] = [...(out[bucket][k] || []), ...specs];
+    }
+  }
+  return out;
+}
+
 function measureMessagesChars(messages) {
   let total = 0;
   for (const m of messages || []) {
@@ -183,6 +201,7 @@ async function runAgentLoop({
   const fieldsShownFull = new Set(Array.isArray(livePinnedCtx.fieldsShownFull) ? livePinnedCtx.fieldsShownFull : []);
   const greetingsShownFull = new Set(Array.isArray(livePinnedCtx.greetingsShownFull) ? livePinnedCtx.greetingsShownFull : []);
   const itemsShownFull = new Set(Array.isArray(livePinnedCtx.itemsShownFull) ? livePinnedCtx.itemsShownFull : []);
+  let liveUnlockEvidence = mergeUnlockEvidence(null, unlockEvidence);
 
   let totalPromptChars = Number(_resumeMeta?.totalPromptChars) || 0;
   let budgetTrimmedNotes = Array.isArray(_resumeMeta?.budgetTrimmedNotes) ? [..._resumeMeta.budgetTrimmedNotes] : [];
@@ -239,7 +258,7 @@ async function runAgentLoop({
         fieldsShownFull: [...fieldsShownFull],
         greetingsShownFull: [...greetingsShownFull],
         itemsShownFull: [...itemsShownFull],
-        unlockEvidence,
+        unlockEvidence: liveUnlockEvidence,
         activeSnapshotText: typeof currentSourceExcerpt === 'string' ? currentSourceExcerpt : '',
         activeUnlock: livePinnedCtx._activeUnlock || null,
         contentTruncated: Boolean(livePinnedCtx.contentTruncated),
@@ -450,6 +469,9 @@ async function runAgentLoop({
       for (const f of batch.fieldsShownFull || []) fieldsShownFull.add(f);
       for (const g of batch.greetingsShownFull || []) greetingsShownFull.add(g);
       for (const k of batch.itemsShownFull || []) itemsShownFull.add(k);
+      if (batch.unlockEvidence) {
+        liveUnlockEvidence = mergeUnlockEvidence(liveUnlockEvidence, batch.unlockEvidence);
+      }
       livePinnedCtx.fieldsShownFull = [...fieldsShownFull];
       livePinnedCtx.greetingsShownFull = [...greetingsShownFull];
       livePinnedCtx.itemsShownFull = [...itemsShownFull];
@@ -650,7 +672,7 @@ async function runAgentLoop({
           fieldsShownFull: [...fieldsShownFull],
           greetingsShownFull: [...greetingsShownFull],
           itemsShownFull: [...itemsShownFull],
-          unlockEvidence: unlockEvidence || null,
+          unlockEvidence: liveUnlockEvidence,
           lastSourceExcerpt,
           callsUsed: displayCall,
           maxCalls: displayMaxCalls,
@@ -733,6 +755,7 @@ async function continueAgentLoop({
   const fieldsShownFull = new Set(Array.isArray(continuation.fieldsShownFull) ? continuation.fieldsShownFull : []);
   const greetingsShownFull = new Set(Array.isArray(continuation.greetingsShownFull) ? continuation.greetingsShownFull : []);
   const itemsShownFull = new Set(Array.isArray(continuation.itemsShownFull) ? continuation.itemsShownFull : []);
+  let contUnlockEvidence = mergeUnlockEvidence(null, continuation.unlockEvidence);
   const steps = Array.isArray(continuation.steps) ? [...continuation.steps] : [];
   const toolRuns = Array.isArray(continuation.toolRuns) ? [...continuation.toolRuns] : [];
   const repairHistory = Array.isArray(continuation.repairHistory) ? [...continuation.repairHistory] : [];
@@ -776,6 +799,9 @@ async function continueAgentLoop({
     for (const f of batch.fieldsShownFull || []) fieldsShownFull.add(f);
     for (const g of batch.greetingsShownFull || []) greetingsShownFull.add(g);
     for (const k of batch.itemsShownFull || []) itemsShownFull.add(k);
+    if (batch.unlockEvidence) {
+      contUnlockEvidence = mergeUnlockEvidence(contUnlockEvidence, batch.unlockEvidence);
+    }
     livePinnedCtx.fieldsShownFull = [...fieldsShownFull];
     livePinnedCtx.greetingsShownFull = [...greetingsShownFull];
     livePinnedCtx.itemsShownFull = [...itemsShownFull];
@@ -854,7 +880,7 @@ async function continueAgentLoop({
     job,
     pinnedCtx: livePinnedCtx,
     currentSourceExcerpt: lastSourceExcerpt,
-    unlockEvidence: continuation.unlockEvidence || null,
+    unlockEvidence: contUnlockEvidence,
     maxCalls: extra,
     maxRequestChars,
     initialLoadedSkillIds: initialSkillIds,

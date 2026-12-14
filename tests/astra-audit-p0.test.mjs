@@ -215,7 +215,9 @@ test('H-04: preset mode preserves user message under leading 42K system preset, 
         if (callNo === 1) {
           return '```risuhelper-tool\n[{"tool":"list_items","args":{"kind":"lorebook","scope":"character","limit":40}}]\n```';
         }
-        call2HasDesc = JSON.stringify(req.messages).includes('-ENDING_B');
+        if (callNo === 2) {
+          call2HasDesc = JSON.stringify(req.messages).includes('-ENDING_B');
+        }
         return proposalBlock(
           mode === 'char_field'
             ? { action: 'replace_text', title: 'evicted replace', content: 'OVERWRITTEN' }
@@ -228,7 +230,7 @@ test('H-04: preset mode preserves user message under leading 42K system preset, 
       ? { targetKind: 'char_field', fieldKey: 'desc' }
       : { targetKind: 'general', freeTalk: true };
     app.settings.maxRequestChars = 48000;
-    app.settings.maxCalls = 2;
+    app._maxCallsOverride = 2;
     app.presetState = {
       ...newPresetState(),
       mode: 'preset',
@@ -243,6 +245,7 @@ test('H-04: preset mode preserves user message under leading 42K system preset, 
     };
 
     await app.sendMessage('캐릭터 설명 desc 전체 수정');
+    assert.equal(callNo, 2, `${mode}: must stop at exact call cap 2 without extra repair call`);
     assert.equal(call2HasDesc, false, `${mode}: call 2 must have evicted desc from prompt`);
     const lastMsg = app.messages.at(-1);
     assert.equal(lastMsg.proposals.length, 1, `${mode}: proposal emitted`);
@@ -1169,5 +1172,174 @@ test('P0 residual hardening: persona/module char identity, read_item aliases, no
       await assert.rejects(() => ad.applyProposal(repl, cfgPrev.target, { hostBinding: cfgPrev.hostBinding }), /직접 수정/);
       await app.destroy();
     }
+  }
+
+  // 8) P0 boundary cases from Astra final verification:
+  // 8a) H-03: explicit targetCharIndex:0, delete_lorebook, and between-read TOCTOU reorder still pin L1 (never touch L2)
+  for (const mode of ['explicit-char', 'delete', 'between-replace', 'between-update']) {
+    const { state, api, app, ad } = makeDualHost();
+    state.chars[0].globalLore.push({ id: 'L2', comment: 'lore2', content: 'NOT_A' });
+    app.manualTarget = { targetKind: 'char_lorebook', loreIndex: 0, fieldKey: 'content' };
+    app._maxCallsOverride = 2;
+    const prop = mode === 'explicit-char'
+      ? { action: 'update_lorebook', scope: 'character', loreIndex: 0, targetCharIndex: 0, content: 'NEW_L1' }
+      : mode === 'delete'
+        ? { action: 'delete_lorebook', scope: 'character', loreIndex: 0 }
+        : mode === 'between-update'
+          ? { action: 'update_lorebook', scope: 'character', loreIndex: 0, content: 'NEW_L1' }
+          : { action: 'replace_text', title: 'rep', content: 'NEW_L1' };
+    let reads = 0;
+    api.runLLMModel = async () => {
+      if (mode.startsWith('between-')) {
+        api.getCharacter = async () => {
+          if (++reads === 2) state.chars[0].globalLore.reverse();
+          return structuredClone(state.chars[state.ci]);
+        };
+      } else {
+        state.chars[0].globalLore.reverse();
+      }
+      return proposalBlock(prop);
+    };
+    await app.sendMessage('update or delete first lore');
+    const item = app.messages.at(-1).proposals[0];
+    assert.equal(item.preview.ok, true, `${mode}: preview must succeed on pinned L1`);
+    await ad.applyProposal(item.proposal, item.pinnedTarget, { hostBinding: item.hostBinding });
+    if (mode === 'delete') {
+      assert.deepEqual(state.chars[0].globalLore.map(e => e.id), ['L2'], 'delete_lorebook must delete L1 and keep L2');
+    } else {
+      const l2 = state.chars[0].globalLore.find(e => e.id === 'L2');
+      const l1 = state.chars[0].globalLore.find(e => e.id === 'L1');
+      assert.equal(l2.content, 'NOT_A', `${mode}: L2 must remain untouched`);
+      assert.equal(l1.content, 'NEW_L1', `${mode}: L1 must receive the edit`);
+    }
+    await app.destroy();
+  }
+
+  // 8b) H-04: comment-focus must NOT unlock unseen 21K content overwrite, and mode:'folder' must block wiping truncated content
+  for (const mode of ['comment-wipe', 'folder-wipe']) {
+    const { state, api, app } = makeDualHost();
+    const unseenBody = 'UNSEEN-' + 'z'.repeat(21500) + '-TAIL';
+    state.chars[0].globalLore[0].content = unseenBody;
+    app.manualTarget = mode === 'comment-wipe'
+      ? { targetKind: 'char_lorebook', loreIndex: 0, fieldKey: 'comment' }
+      : { targetKind: 'char_lorebook', loreIndex: 0, fieldKey: 'content' };
+    app._maxCallsOverride = 2;
+    let hasFullBody = false;
+    api.runLLMModel = async (req) => {
+      if (req.messages.some(m => String(m.content || '').includes(unseenBody))) hasFullBody = true;
+      return proposalBlock(
+        mode === 'comment-wipe'
+          ? { action: 'update_lorebook', scope: 'character', loreIndex: 0, content: 'WIPED' }
+          : { action: 'update_lorebook', scope: 'character', loreIndex: 0, mode: 'folder' }
+      );
+    };
+    await app.sendMessage('edit lore');
+    assert.equal(hasFullBody, false, `${mode}: 21K body must NOT have been sent in full to the model`);
+    const item = app.messages.at(-1).proposals[0];
+    if (mode === 'folder-wipe') {
+      assert.equal(item.pinnedTarget.contentTruncated, true, 'folder-wipe: 21K body must be flagged contentTruncated');
+    }
+    assert.equal(item.preview.ok, false, `${mode}: must block overwriting/wiping unseen 21K lorebook content`);
+    await app.destroy();
+  }
+
+  // 8c) H-01: test_regex_cbs({}) and list_items({ kind: 'lorebooks', scope: 'chat' }) block chat switch with zero leak
+  for (const [toolName, args] of [['test_regex_cbs', {}], ['list_items', { kind: 'lorebooks', scope: 'chat' }]]) {
+    const { state, api, app } = makeDualHost();
+    app.manualTarget = { targetKind: 'chat_note', fieldKey: 'note' };
+    let calls = 0;
+    api.runLLMModel = async () => {
+      calls++;
+      state.ti = 1;
+      state.chars[0].chatPage = 1;
+      return toolBlock(toolName, args);
+    };
+    await app.sendMessage('inspect chat');
+    assert.equal(calls, 1, `${toolName}(${JSON.stringify(args)}): must abort before leaking switched chat into call 2`);
+    assert.match(app.messages.at(-1).error, /다른 채팅으로 전환/);
+    await app.destroy();
+  }
+
+  // 8d) H-04: read_item tool-acquired full-text unlock is revoked if evicted from context by later budget trimming
+  {
+    const { state, api, app } = makeDualHost();
+    const body = 'TOOL_LORE_BEGIN_' + 'v'.repeat(11000) + '_TOOL_LORE_END';
+    state.chars[0].globalLore[0].content = body;
+    state.chars[0].globalLore.push(
+      ...Array.from({ length: 60 }, (_, i) => ({
+        id: `XX${i}`,
+        comment: `entry${i}${'x'.repeat(200)}`,
+        key: `k${i}`,
+        content: 'abc'.repeat(300),
+      }))
+    );
+    app.manualTarget = { targetKind: 'general', freeTalk: true };
+    app.settings.maxRequestChars = 48000;
+    app._maxCallsOverride = 4;
+    app.presetState = {
+      ...newPresetState(),
+      mode: 'preset',
+      preset: normalizePreset({
+        name: 'EvictToolPreset',
+        promptTemplate: [
+          { type: 'plain', name: 'system', role: 'system', text: 'a'.repeat(30000) },
+          { type: 'chat', rangeStart: 0, rangeEnd: 'end' },
+          { type: 'plain', name: 'end', role: 'system', text: 'END' },
+        ],
+      }),
+    };
+    let n = 0;
+    let call4HasBody = true;
+    api.runLLMModel = async (req) => {
+      n++;
+      if (n === 1) return toolBlock('read_item', { kind: 'lorebook', scope: 'character', loreIndex: 0 });
+      if (n === 2) return toolBlock('list_items', { kind: 'lorebook', scope: 'character', limit: 50 });
+      if (n === 3) return toolBlock('list_items', { kind: 'lorebook', scope: 'character', offset: 10, limit: 50 });
+      call4HasBody = req.messages.some(m => String(m.content || '').includes('TOOL_LORE_END'));
+      return proposalBlock({ action: 'update_lorebook', scope: 'character', loreIndex: 0, content: 'WIPED' });
+    };
+    await app.sendMessage('edit lore');
+    assert.equal(call4HasBody, false, 'call 4 must have evicted read_item lorebook body');
+    const item = app.messages.at(-1).proposals[0];
+    assert.equal(item.preview.ok, false, 'evicted tool-acquired lorebook full overwrite must be blocked');
+    await app.destroy();
+  }
+
+  // 8e) H-03 (Medium): mixed update_persona (name + edits) blocks manual name edit while allowing edits on personaPrompt
+  {
+    const { db, app, ad } = makeDualHost();
+    const mixed = {
+      action: 'update_persona',
+      personaIndex: 0,
+      name: 'Renamed',
+      edits: [{ before: 'orig', after: 'patched' }],
+    };
+    const prev = await ad.previewProposal(mixed, { targetKind: 'persona', personaIndex: 0, fieldKey: 'personaPrompt' });
+    assert.equal(prev.ok, true);
+    db.personas[0].name = 'USER_MANUAL_NAME';
+    await assert.rejects(
+      () => ad.applyProposal(mixed, prev.target, { hostBinding: prev.hostBinding }),
+      /직접 수정/
+    );
+    assert.equal(db.personas[0].name, 'USER_MANUAL_NAME');
+    await app.destroy();
+  }
+
+  // 8f) H-03 (Medium): config re-read TOCTOU between read #1 and _applyUpdateConfig read #2 is blocked
+  {
+    const { db, api, app, ad } = makeDualHost();
+    const repl = { action: 'replace_text', title: 'css', content: 'NEW_CSS' };
+    const prev = await ad.previewProposal(repl, { targetKind: 'config', fieldKey: 'customCSS' });
+    let readCount = 0;
+    api.getDatabase = async () => {
+      if (++readCount === 2) db.customCSS = 'MANUAL_RACE_CSS';
+      return structuredClone(db);
+    };
+    await assert.rejects(
+      () => ad.applyProposal(repl, prev.target, { hostBinding: prev.hostBinding }),
+      /직접 수정/
+    );
+    assert.equal(db.customCSS, 'MANUAL_RACE_CSS');
+    await app.destroy();
   }
 });

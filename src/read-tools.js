@@ -512,10 +512,25 @@ function resolveChatIndexArg(args = {}) {
   return raw === 'current' ? undefined : optionalInt(raw);
 }
 
-function addPendingUnlock(pending, bucket, value) {
+function addPendingUnlock(pending, bucket, value, evidenceText = undefined) {
   if (!pending) return;
   if (!pending[bucket]) pending[bucket] = [];
   if (!pending[bucket].includes(value)) pending[bucket].push(value);
+  if (evidenceText !== undefined && value !== undefined && value !== null && value !== '') {
+    const evBucket = bucket === 'fieldsShownFull'
+      ? 'fields'
+      : bucket === 'greetingsShownFull'
+        ? 'greetings'
+        : bucket === 'itemsShownFull'
+          ? 'items'
+          : null;
+    if (evBucket) {
+      if (!pending.evidence) pending.evidence = { fields: {}, greetings: {}, items: {} };
+      const k = String(value);
+      if (!pending.evidence[evBucket][k]) pending.evidence[evBucket][k] = [];
+      pending.evidence[evBucket][k].push({ text: String(evidenceText), format: 'json' });
+    }
+  }
 }
 
 async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
@@ -540,10 +555,10 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     const raw = field === 'depthPrompt' ? String(char.depth_prompt?.prompt ?? '') : String(char[field] ?? '');
     const win = buildReadWindowPayload(raw, args, 'char_field', maxChars, 'content');
     if (win.isFull) {
-      addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('char_field', { field, charIndex }));
+      addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('char_field', { field, charIndex }), raw);
       if (!crossCharacter) {
-        addPendingUnlock(pendingUnlocks, 'fieldsShownFull', field);
-        addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('char_field', { field }));
+        addPendingUnlock(pendingUnlocks, 'fieldsShownFull', field, raw);
+        addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('char_field', { field }), raw);
       }
     }
     return {
@@ -558,12 +573,13 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
 
   if (kind === 'authorNote' || kind === 'chat_note') {
     const { chat, char, charIndex, chatIndex, crossCharacter, crossChat } = await adapter._resolveTargetChat(chatHint, null, '조회');
-    const win = buildReadWindowPayload(String(chat.note ?? ''), args, 'authorNote', maxChars, 'content');
+    const rawNote = String(chat.note ?? '');
+    const win = buildReadWindowPayload(rawNote, args, 'authorNote', maxChars, 'content');
     if (win.isFull) {
-      addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('authorNote', { charIndex, chatIndex }));
+      addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('authorNote', { charIndex, chatIndex }), rawNote);
       if (!crossCharacter && !crossChat) {
-        addPendingUnlock(pendingUnlocks, 'fieldsShownFull', AUTHOR_NOTE_FIELD);
-        addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('authorNote', {}));
+        addPendingUnlock(pendingUnlocks, 'fieldsShownFull', AUTHOR_NOTE_FIELD, rawNote);
+        addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('authorNote', {}), rawNote);
       }
     }
     return {
@@ -593,10 +609,10 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     }
     const win = buildReadWindowPayload(raw, args, 'greeting', maxChars, 'content');
     if (win.isFull) {
-      addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('greeting', { greetingIndex: idx, charIndex }));
+      addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('greeting', { greetingIndex: idx, charIndex }), raw);
       if (!crossCharacter) {
-        addPendingUnlock(pendingUnlocks, 'greetingsShownFull', idx);
-        addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('greeting', { greetingIndex: idx }));
+        addPendingUnlock(pendingUnlocks, 'greetingsShownFull', idx, raw);
+        addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('greeting', { greetingIndex: idx }), raw);
       }
     }
     return {
@@ -643,11 +659,12 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     }
     const entry = list[loreIndex];
     if (!entry) return { ok: false, error: `${ownerLabel} 로어북 #${loreIndex + 1}을(를) 찾을 수 없습니다. (총 ${list.length}개)` };
-    const win = buildReadWindowPayload(String(entry.content ?? ''), args, 'lorebook', maxChars, 'content');
+    const rawLore = String(entry.content ?? '');
+    const win = buildReadWindowPayload(rawLore, args, 'lorebook', maxChars, 'content');
     if (win.isFull) {
-      addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('lorebook', unlockKeyOpts));
+      addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('lorebook', unlockKeyOpts), rawLore);
       if (isCurrentOwner && scope !== 'module') {
-        addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('lorebook', { scope, loreIndex }));
+        addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('lorebook', { scope, loreIndex }), rawLore);
       }
     }
     return {
@@ -680,7 +697,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
       const lua = extractLuaFromTriggers(mod.trigger);
       const win = buildReadWindowPayload(lua.code, args, 'lua', maxChars, 'code');
       if (win.isFull) {
-        addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('lua', { scope: 'module', moduleIndex: modIdx }));
+        addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('lua', { scope: 'module', moduleIndex: modIdx }), lua.code);
       }
       return { ok: true, kind, scope, moduleIndex: modIdx, name: mod.name, isLua: lua.isLua, hasOtherTriggers: lua.hasOtherTriggers, ...win.fields };
     }
@@ -688,9 +705,9 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     const lua = extractLuaFromTriggers(char.triggerscript);
     const win = buildReadWindowPayload(lua.code, args, 'lua', maxChars, 'code');
     if (win.isFull) {
-      addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('lua', { scope: 'character', charIndex }));
+      addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('lua', { scope: 'character', charIndex }), lua.code);
       if (!crossCharacter) {
-        addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('lua', { scope: 'character' }));
+        addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('lua', { scope: 'character' }), lua.code);
       }
     }
     return { ok: true, kind, scope: 'character', charIndex, charName: char.name || '(무제)', isLua: lua.isLua, hasOtherTriggers: lua.hasOtherTriggers, ...win.fields };
@@ -721,11 +738,12 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     }
     const entry = list[regexIndex];
     if (!entry) return { ok: false, error: `정규식 #${regexIndex + 1}을(를) 찾을 수 없습니다. (총 ${list.length}개)` };
-    const win = buildReadWindowPayload(String(entry.out ?? ''), args, 'regex', maxChars, 'out');
+    const rawOut = String(entry.out ?? '');
+    const win = buildReadWindowPayload(rawOut, args, 'regex', maxChars, 'out');
     if (win.isFull) {
-      addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('regex', unlockKeyOpts));
+      addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('regex', unlockKeyOpts), rawOut);
       if (isCurrentOwner && scope !== 'module') {
-        addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('regex', { scope: 'character', regexIndex }));
+        addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('regex', { scope: 'character', regexIndex }), rawOut);
       }
     }
     return {
@@ -748,9 +766,10 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     const idx = Number.isInteger(args.personaIndex) ? args.personaIndex : selectedPersona;
     const p = personas[idx];
     if (!p) return { ok: false, error: `페르소나 #${idx + 1}을(를) 찾을 수 없습니다. (총 ${personas.length}개)` };
-    const win = buildReadWindowPayload(String(p.personaPrompt ?? ''), args, 'persona', maxChars, 'personaPrompt');
+    const rawPrompt = String(p.personaPrompt ?? '');
+    const win = buildReadWindowPayload(rawPrompt, args, 'persona', maxChars, 'personaPrompt');
     if (win.isFull) {
-      addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('persona', { personaIndex: idx }));
+      addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('persona', { personaIndex: idx }), rawPrompt);
     }
     return {
       ok: true,
@@ -2507,6 +2526,17 @@ function commitPendingUnlocks(pending, unlocks) {
   for (const f of pending.fieldsShownFull || []) unlocks.fieldsShownFull?.add?.(f);
   for (const g of pending.greetingsShownFull || []) unlocks.greetingsShownFull?.add?.(g);
   for (const k of pending.itemsShownFull || []) unlocks.itemsShownFull?.add?.(k);
+  if (pending.evidence && unlocks.evidence) {
+    for (const bucket of ['fields', 'greetings', 'items']) {
+      const src = pending.evidence[bucket];
+      if (!src) continue;
+      if (!unlocks.evidence[bucket]) unlocks.evidence[bucket] = {};
+      for (const [k, specs] of Object.entries(src)) {
+        if (!Array.isArray(specs) || specs.length === 0) continue;
+        unlocks.evidence[bucket][k] = [...(unlocks.evidence[bucket][k] || []), ...specs];
+      }
+    }
+  }
 }
 
 /**
@@ -2543,6 +2573,7 @@ async function executeReadTool(adapter, call, toolContext = {}, unlocks = null, 
     fieldsShownFull: [],
     greetingsShownFull: [],
     itemsShownFull: [],
+    evidence: { fields: {}, greetings: {}, items: {} },
   };
 
   try {
@@ -2644,6 +2675,7 @@ async function executeReadToolBatch(adapter, calls = [], toolContext = {}) {
     fieldsShownFull: new Set(),
     greetingsShownFull: new Set(),
     itemsShownFull: new Set(),
+    evidence: { fields: {}, greetings: {}, items: {} },
   };
 
   const runs = await Promise.all(
@@ -2688,13 +2720,13 @@ async function executeReadToolBatch(adapter, calls = [], toolContext = {}) {
     fieldsShownFull: [...unlocks.fieldsShownFull],
     greetingsShownFull: [...unlocks.greetingsShownFull],
     itemsShownFull: [...unlocks.itemsShownFull],
+    unlockEvidence: unlocks.evidence,
     droppedCount: Math.max(0, (Array.isArray(calls) ? calls.length : 0) - limited.length),
   };
 }
 
 const GLOBAL_INDEPENDENT_READ_TOOLS = new Set([
   'load_skill',
-  'test_regex_cbs',
   'read_fetch_log',
   'host_info',
   'search_translation',
@@ -2729,12 +2761,22 @@ function inferReadToolBindingScope(toolCalls, requestBinding = null) {
     const explicitChar = hasExplicitIndexArg(args, 'targetCharIndex', 'charIndex', 'sourceCharIndex');
     if (explicitChar) continue;
 
+    if (name === 'test_regex_cbs') {
+      const readsActiveChat = (!args.text && args.sampleFromChat !== false) || Boolean(args.cbs);
+      if (!readsActiveChat) continue;
+      if (hasChatPin) return 'chat';
+      needsChar = true;
+      continue;
+    }
+
     const explicitChat = hasExplicitIndexArg(args, 'targetChatIndex', 'chatIndex', 'sourceChatIndex');
     const scope = String(args.scope || '').trim().toLowerCase();
     const rawKind = String(args.kind || '').trim();
     let kind = name === 'read_item'
       ? (READ_ITEM_KIND_ALIASES[rawKind.toLowerCase()] || rawKind)
-      : rawKind;
+      : name === 'list_items'
+        ? (LIST_ITEM_KIND_ALIASES[rawKind.toLowerCase()] || rawKind)
+        : rawKind;
     if (name === 'read_item' && kind === 'char_field' && String(args.field || 'desc') === AUTHOR_NOTE_FIELD) {
       kind = 'authorNote';
     }
@@ -2757,7 +2799,6 @@ function inferReadToolBindingScope(toolCalls, requestBinding = null) {
       name === 'active_lorebook' ||
       name === 'read_chat' ||
       name === 'read_vars' ||
-      (name === 'test_regex_cbs' && (!args.text && args.sampleFromChat !== false)) ||
       (name === 'read_item' && (
         kind === 'authorNote' ||
         kind === 'chat_note' ||

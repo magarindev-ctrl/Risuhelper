@@ -2316,11 +2316,17 @@ class RisuHelperApp {
           addFullGreeting(st.greetingIndex);
           addActiveItem(buildShownItemKey('greeting', { greetingIndex: st.greetingIndex }));
         } else if (st?.targetKind === 'char_lorebook' && Number.isInteger(st.loreIndex)) {
-          addActiveItem(buildShownItemKey('lorebook', { scope: 'character', loreIndex: st.loreIndex }));
+          if (!st.fieldKey || st.fieldKey === 'content') {
+            addActiveItem(buildShownItemKey('lorebook', { scope: 'character', loreIndex: st.loreIndex }));
+          }
         } else if (st?.targetKind === 'chat_lorebook' && Number.isInteger(st.loreIndex)) {
-          addActiveItem(buildShownItemKey('lorebook', { scope: 'chat', loreIndex: st.loreIndex }));
+          if (!st.fieldKey || st.fieldKey === 'content') {
+            addActiveItem(buildShownItemKey('lorebook', { scope: 'chat', loreIndex: st.loreIndex }));
+          }
         } else if (st?.targetKind === 'module_lorebook' && Number.isInteger(st.loreIndex)) {
-          addActiveItem(buildShownItemKey('lorebook', { scope: 'module', moduleIndex: st.moduleIndex, loreIndex: st.loreIndex }));
+          if (!st.fieldKey || st.fieldKey === 'content') {
+            addActiveItem(buildShownItemKey('lorebook', { scope: 'module', moduleIndex: st.moduleIndex, loreIndex: st.loreIndex }));
+          }
         } else if (st?.targetKind === 'char_lua') {
           addActiveItem(buildShownItemKey('lua', { scope: 'character' }));
         } else if (st?.targetKind === 'module_lua') {
