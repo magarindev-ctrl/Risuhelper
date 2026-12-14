@@ -758,3 +758,112 @@ test('H-02: chat reorder blocks active apply on different chatId, re-locates Und
     assert.equal(state.character.chats[0].message[0].data, 'updated');
   }
 });
+
+test('H-03: lorebook reorder re-identifies by ID or fingerprint, rejects duplicate/deleted, blocks post-preview manual edit overwrites, while allowing non-overlapping patch_text and metadata-only edits', async () => {
+  const { HostAdapter } = await import('../src/host-adapter.js');
+
+  function makeLoreHost(globalLore, desc = 'LINE1\nLINE2\nLINE3') {
+    const state = {
+      character: {
+        name: 'Alpha',
+        chaId: 'char-a',
+        desc,
+        chatPage: 0,
+        globalLore: structuredClone(globalLore),
+        chats: [{ id: 'chat-a', note: '', message: [] }],
+      },
+    };
+    const api = {
+      getCurrentCharacterIndex: async () => 0,
+      getCurrentChatIndex: async () => 0,
+      getCharacter: async () => structuredClone(state.character),
+      setCharacter: async (c) => { state.character = structuredClone(c); },
+    };
+    return { state, adapter: new HostAdapter(api) };
+  }
+
+  // 1) Reordered lorebooks with IDs: replace_text and update_lorebook follow the pinned entry, NOT the stale index!
+  {
+    const { state, adapter } = makeLoreHost([
+      { id: 'lore-a', comment: 'A', key: 'ka', content: 'CONTENT_A' },
+      { id: 'lore-b', comment: 'B', key: 'kb', content: 'CONTENT_B' },
+    ]);
+    const prop = { action: 'replace_text', title: 'edit A', content: 'NEW_A' };
+    const target = { targetKind: 'char_lorebook', loreIndex: 0, fieldKey: 'content' };
+    const prev = await adapter.previewProposal(prop, target);
+    assert.equal(prev.ok, true);
+
+    state.character.globalLore.reverse(); // index 0 is now lore-b, index 1 is lore-a
+    await adapter.applyProposal(prop, prev.target, { hostBinding: prev.hostBinding });
+    assert.equal(state.character.globalLore[0].id, 'lore-b');
+    assert.equal(state.character.globalLore[0].content, 'CONTENT_B', 'lore-b at index 0 must remain untouched');
+    assert.equal(state.character.globalLore[1].id, 'lore-a');
+    assert.equal(state.character.globalLore[1].content, 'NEW_A', 'lore-a at moved index 1 must be updated');
+  }
+
+  // 2) ID-less lorebook reorder: update_lorebook re-identifies uniquely by fingerprint, rejects duplicates
+  {
+    const { state, adapter } = makeLoreHost([
+      { comment: 'A', key: 'ka', content: 'CONTENT_A' },
+      { comment: 'B', key: 'kb', content: 'CONTENT_B' },
+    ]);
+    const prop = { action: 'update_lorebook', scope: 'character', loreIndex: 0, content: 'NEW_A' };
+    const target = { targetKind: 'char_lorebook', loreIndex: 0, fieldKey: 'content' };
+    const prev = await adapter.previewProposal(prop, target);
+    assert.equal(prev.ok, true);
+
+    state.character.globalLore.reverse();
+    await adapter.applyProposal(prop, prev.target, { hostBinding: prev.hostBinding });
+    assert.equal(state.character.globalLore[0].content, 'CONTENT_B');
+    assert.equal(state.character.globalLore[1].content, 'NEW_A');
+
+    // Duplicate IDs reject loudly
+    const { state: dupState, adapter: dupAd } = makeLoreHost([
+      { id: 'dup', comment: 'A', key: 'ka', content: 'CONTENT_A' },
+      { id: 'other', comment: 'B', key: 'kb', content: 'CONTENT_B' },
+    ]);
+    const dupPrev = await dupAd.previewProposal(prop, target);
+    dupState.character.globalLore[1].id = 'dup';
+    await assert.rejects(
+      () => dupAd.applyProposal(prop, dupPrev.target, { hostBinding: dupPrev.hostBinding }),
+      /중복되어/
+    );
+  }
+
+  // 3) Post-preview manual edit on char_field blocks replace_text, while non-overlapping patch_text succeeds!
+  {
+    const { state, adapter } = makeLoreHost([], 'LINE1\nLINE2\nLINE3');
+    const target = { targetKind: 'char_field', fieldKey: 'desc' };
+
+    const replaceProp = { action: 'replace_text', title: 'overwrite desc', content: 'WHOLE_NEW' };
+    const replacePrev = await adapter.previewProposal(replaceProp, target);
+    state.character.desc = 'LINE1\nUSER_MANUAL_EDIT\nLINE3';
+    await assert.rejects(
+      () => adapter.applyProposal(replaceProp, replacePrev.target, { hostBinding: replacePrev.hostBinding }),
+      /직접 수정해 덮어쓰기를 중단/
+    );
+    assert.equal(state.character.desc, 'LINE1\nUSER_MANUAL_EDIT\nLINE3', 'manual edit must NOT be overwritten');
+
+    // Non-overlapping patch_text preserves user's manual edit on LINE2 while editing LINE1
+    const patchProp = { action: 'patch_text', title: 'patch line1', edits: [{ before: 'LINE1', after: 'LINE1_PATCHED' }] };
+    const patchPrev = await adapter.previewProposal(patchProp, target);
+    state.character.desc = 'LINE1\nUSER_MANUAL_EDIT_2\nLINE3';
+    await adapter.applyProposal(patchProp, patchPrev.target, { hostBinding: patchPrev.hostBinding });
+    assert.equal(state.character.desc, 'LINE1_PATCHED\nUSER_MANUAL_EDIT_2\nLINE3');
+  }
+
+  // 4) Metadata-only update_lorebook preserves user's manual content edit made after preview!
+  {
+    const { state, adapter } = makeLoreHost([
+      { id: 'lore-a', comment: 'OldTitle', key: 'ka', content: 'ORIGINAL_BODY' },
+    ]);
+    const prop = { action: 'update_lorebook', scope: 'character', loreIndex: 0, comment: 'NewTitle' };
+    const prev = await adapter.previewProposal(prop, { targetKind: 'char_lorebook', loreIndex: 0, fieldKey: 'content' });
+    assert.equal(prev.ok, true);
+
+    state.character.globalLore[0].content = 'USER_EDITED_BODY';
+    await adapter.applyProposal(prop, prev.target, { hostBinding: prev.hostBinding });
+    assert.equal(state.character.globalLore[0].comment, 'NewTitle');
+    assert.equal(state.character.globalLore[0].content, 'USER_EDITED_BODY', 'user manual content edit must be preserved on metadata-only update');
+  }
+});

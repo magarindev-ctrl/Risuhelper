@@ -9181,6 +9181,166 @@ function makeUuid() {
   return 'rh-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
 }
 
+function hashTextExact(value) {
+  const s = String(value ?? '');
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+  }
+  return `${s.length}:${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+function snapshotFieldToken(value) {
+  if (value === undefined) return 'u:';
+  if (value === null) return 'null:';
+  if (typeof value === 'boolean') return `b:${value ? '1' : '0'}`;
+  if (typeof value === 'number') return `n:${Number.isFinite(value) ? String(value) : 'NaN'}`;
+  return `s:${hashTextExact(String(value))}`;
+}
+
+function buildPinnedLoreIdentity(entry, originalIndex) {
+  if (!entry || typeof entry !== 'object') return null;
+  return {
+    id: entry.id ? String(entry.id) : null,
+    originalIndex: Number.isInteger(originalIndex) ? originalIndex : null,
+    fingerprint: {
+      mode: String(entry.mode || 'normal'),
+      comment: String(entry.comment ?? ''),
+      key: String(entry.key ?? ''),
+      secondkey: String(entry.secondkey ?? ''),
+      folder: entry.folder ? String(entry.folder) : '',
+      contentHash: hashTextExact(entry.content ?? ''),
+    },
+  };
+}
+
+function matchesLoreEditIdentity(entry, fp, { includeContent = true, ignoreFields = null } = {}) {
+  if (!entry || typeof entry !== 'object' || !fp) return false;
+  const skip = ignoreFields instanceof Set ? ignoreFields : new Set();
+  if (!skip.has('mode') && String(entry.mode || 'normal') !== fp.mode) return false;
+  if (!skip.has('comment') && String(entry.comment ?? '') !== fp.comment) return false;
+  if (!skip.has('key') && String(entry.key ?? '') !== fp.key) return false;
+  if (!skip.has('secondkey') && String(entry.secondkey ?? '') !== fp.secondkey) return false;
+  if (!skip.has('folder') && (entry.folder ? String(entry.folder) : '') !== fp.folder) return false;
+  if (includeContent && !skip.has('content') && hashTextExact(entry.content ?? '') !== fp.contentHash) return false;
+  return true;
+}
+
+/**
+ * Resolves the live index of a pinned lorebook entry before updating it.
+ * Checks uniqueness across the entire list (never short-circuiting on rawIndex) so duplicates
+ * and reordered/deleted entries never silently write to the wrong lorebook item.
+ */
+function resolvePinnedLoreIndex(list, rawIndex, pinnedLore, { actionVerb = '수정', ignoreFields = null } = {}) {
+  const arr = Array.isArray(list) ? list : [];
+  if (!pinnedLore || typeof pinnedLore !== 'object') {
+    if (!Number.isInteger(rawIndex) || rawIndex < 0 || rawIndex >= arr.length || !arr[rawIndex]) {
+      return { ok: false, error: `수정할 로어북 항목(#${Number(rawIndex) + 1})을 찾을 수 없습니다. (현재 ${arr.length}개)` };
+    }
+    return { ok: true, index: rawIndex };
+  }
+
+  if (pinnedLore.id) {
+    const idHits = [];
+    for (let i = 0; i < arr.length; i++) {
+      if (arr[i] && String(arr[i].id || '') === pinnedLore.id) idHits.push(i);
+    }
+    if (idHits.length === 1) return { ok: true, index: idHits[0] };
+    if (idHits.length > 1) {
+      return {
+        ok: false,
+        error: `동일한 ID를 가진 로어북 항목이 중복되어 ${actionVerb}을(를) 중단했습니다. (중복 ${idHits.length}건)`,
+      };
+    }
+    return {
+      ok: false,
+      error: `대상 로어북 항목이 삭제되었거나 찾을 수 없어 ${actionVerb}을(를) 중단했습니다. 다시 요청해 주세요.`,
+    };
+  }
+
+  const fp = pinnedLore.fingerprint;
+  if (!fp) {
+    if (!Number.isInteger(rawIndex) || rawIndex < 0 || rawIndex >= arr.length || !arr[rawIndex]) {
+      return { ok: false, error: `수정할 로어북 항목(#${Number(rawIndex) + 1})을 찾을 수 없습니다.` };
+    }
+    return { ok: true, index: rawIndex };
+  }
+
+  const exactHits = [];
+  for (let i = 0; i < arr.length; i++) {
+    if (matchesLoreEditIdentity(arr[i], fp, { includeContent: true })) exactHits.push(i);
+  }
+  if (exactHits.length === 1) return { ok: true, index: exactHits[0] };
+  if (exactHits.length > 1) {
+    return {
+      ok: false,
+      error: `동일한 로어북 항목이 여러 개 존재해 안전하게 특정할 수 없어 ${actionVerb}을(를) 중단했습니다. 다시 요청해 주세요.`,
+    };
+  }
+
+  // Fallback for ID-less entry whose unrelated field (e.g., content during metadata-only edit,
+  // or text edited non-overlappingly before patch_text) changed since preview.
+  const relaxedHits = [];
+  for (let i = 0; i < arr.length; i++) {
+    if (matchesLoreEditIdentity(arr[i], fp, { includeContent: false, ignoreFields })) relaxedHits.push(i);
+  }
+  if (relaxedHits.length === 1) return { ok: true, index: relaxedHits[0] };
+  if (relaxedHits.length > 1) {
+    return {
+      ok: false,
+      error: `로어북 목록이 변경되었고 유사 항목이 여러 개여서 안전하게 특정할 수 없습니다. 다시 요청해 주세요.`,
+    };
+  }
+  return {
+    ok: false,
+    error: `대상 로어북 항목이 삭제되었거나 크게 변경되어 ${actionVerb}을(를) 중단했습니다. 다시 요청해 주세요.`,
+  };
+}
+
+function collectLoreBeforeFields(proposal, entry, fieldKey) {
+  const beforeFields = {};
+  if (!entry || typeof entry !== 'object') return beforeFields;
+  const isFullFieldOverwrite = !proposal.edits &&
+    (proposal[fieldKey] !== undefined || (fieldKey === 'content' && proposal.content !== undefined));
+  if (isFullFieldOverwrite) {
+    beforeFields[fieldKey] = snapshotFieldToken(String(entry[fieldKey] ?? ''));
+  }
+  const metaKeys = ['comment', 'key', 'secondkey', 'insertorder', 'alwaysActive', 'selective', 'useRegex', 'mode'];
+  for (const k of metaKeys) {
+    if (k === fieldKey && proposal.edits) continue;
+    if (proposal[k] !== undefined) {
+      beforeFields[k] = snapshotFieldToken(entry[k]);
+    }
+  }
+  if (proposal.folder !== undefined || proposal.folderName !== undefined || proposal.removeFolder) {
+    beforeFields.folder = snapshotFieldToken(entry.folder ? String(entry.folder) : '');
+  }
+  return beforeFields;
+}
+
+function assertBeforeFieldsUnchanged(holder, beforeFields, label, { stringKeys = null } = {}) {
+  if (!beforeFields || typeof beforeFields !== 'object') return;
+  const strSet = stringKeys instanceof Set ? stringKeys : new Set();
+  for (const [k, expectedToken] of Object.entries(beforeFields)) {
+    if (expectedToken === undefined || expectedToken === null) continue;
+    let currentVal = holder ? holder[k] : undefined;
+    if (k === 'folder') {
+      currentVal = currentVal ? String(currentVal) : '';
+    } else if (strSet.has(k)) {
+      currentVal = String(currentVal ?? '');
+    }
+    const actualToken = snapshotFieldToken(currentVal);
+    if (actualToken !== expectedToken) {
+      throw new Error(
+        `미리보기 이후 사용자가 "${label}"의 "${k}" 내용을 직접 수정해 덮어쓰기를 중단했습니다. 변경된 원문을 기준으로 다시 요청해 주세요.`
+      );
+    }
+  }
+}
+
 function loreDeleteFingerprint(entry) {
   if (!entry || typeof entry !== 'object') return null;
   return {
@@ -12821,13 +12981,22 @@ class HostAdapter {
         const destructiveWarning = isLuaTarget && snap.hasOtherTriggers
           ? buildLuaDestructiveWarning(snap.otherTriggerCount)
           : null;
+        const isLoreTarget = kind === 'char_lorebook' || kind === 'chat_lorebook' || kind === 'module_lorebook';
+        const bindingOut = snap.hostBinding ? { ...snap.hostBinding } : {};
+        if (isLoreTarget && snap.entry) {
+          bindingOut.pinnedLore = buildPinnedLoreIdentity(snap.entry, snap.target?.loreIndex);
+        }
+        if (proposal.action === 'replace_text') {
+          const fk = snap.target?.fieldKey || 'content';
+          bindingOut.beforeFields = { [fk]: snapshotFieldToken(String(before ?? '')) };
+        }
         return {
           ok: true,
           before,
           after,
           label: snap.label,
           target: this._propagateTargetGuards(snap.target, target),
-          hostBinding: snap.hostBinding || null,
+          hostBinding: Object.keys(bindingOut).length > 0 ? bindingOut : null,
           destructiveWarning,
           requiresConfirm: Boolean(destructiveWarning),
           confirmLabel: destructiveWarning ? '기존 V1/V2 트리거가 삭제되고 Lua로 대체됨을 확인했습니다' : null,
@@ -12949,6 +13118,11 @@ class HostAdapter {
       }
       const after = String(nextEntry[fieldKey] ?? '');
       const metaChanges = computeLoreMetaChanges(snap.entry, nextEntry, loaded.list, fieldKey);
+      const loreBinding = {
+        ...(snap.hostBinding || {}),
+        pinnedLore: buildPinnedLoreIdentity(snap.entry, loreIndex),
+        beforeFields: collectLoreBeforeFields(proposal, snap.entry, fieldKey),
+      };
       return {
         ok: true,
         before,
@@ -12956,7 +13130,7 @@ class HostAdapter {
         metaChanges,
         label: snap.label,
         target: this._propagateTargetGuards(snap.target, target),
-        hostBinding: snap.hostBinding || null,
+        hostBinding: loreBinding,
       };
     }
 
@@ -13217,13 +13391,19 @@ class HostAdapter {
         const after = Array.isArray(proposal.edits) && proposal.edits.length > 0
           ? applyTextEdits(before, proposal.edits, snap.label)
           : String(proposal.content ?? '');
+        const isFullOverwrite = !(Array.isArray(proposal.edits) && proposal.edits.length > 0);
+        const fieldBinding = snap.hostBinding ? { ...snap.hostBinding } : {};
+        if (isFullOverwrite) {
+          const fk = snap.target?.fieldKey || proposal.field;
+          fieldBinding.beforeFields = { [fk]: snapshotFieldToken(before) };
+        }
         return {
           ok: true,
           before,
           after,
           label: snap.label,
           target: this._propagateTargetGuards(snap.target, target),
-          hostBinding: snap.hostBinding,
+          hostBinding: Object.keys(fieldBinding).length > 0 ? fieldBinding : null,
           warning: proposal.field === 'firstMessage' && !snap.hostBinding?.crossCharacter ? await this._greetingScopeNotice(-1) : null,
         };
       } catch (err) {
@@ -13881,11 +14061,21 @@ class HostAdapter {
 
     // --- kinds that rewrite exactly one text slot of the character, the chat or a module ---
     // `locate(root)` returns where the text lives on the cloned entity: { holder, key, label,
-    // summary, numeric?, after? }. Reading, writing and undo are shared by every kind.
+    // summary, numeric?, after?, beforeFieldKey? }. Reading, writing and undo are shared by every kind.
     const writeSlot = async (scope, locate) => {
       const opened = await this._openScope(scope, proposal, target, options);
       const slot = locate(opened.root, opened);
-      const nextStr = compute(String(slot.holder[slot.key] ?? ''), slot.label);
+      const currentStr = String(slot.holder[slot.key] ?? '');
+      if (proposal.action === 'replace_text' && options.hostBinding?.beforeFields) {
+        const checkKey = slot.beforeFieldKey || target.fieldKey || String(slot.key);
+        const expectedTok = options.hostBinding.beforeFields[checkKey];
+        if (expectedTok !== undefined && snapshotFieldToken(currentStr) !== expectedTok) {
+          throw new Error(
+            `미리보기 이후 사용자가 "${slot.label}" 내용을 직접 수정해 덮어쓰기를 중단했습니다. 변경된 원문을 기준으로 다시 요청해 주세요.`
+          );
+        }
+      }
+      const nextStr = compute(currentStr, slot.label);
       if (slot.numeric) {
         const num = Number(nextStr.trim());
         if (!Number.isFinite(num)) throw new Error('배치 순서(insertorder)는 유한한 숫자여야 합니다.');
@@ -13900,13 +14090,20 @@ class HostAdapter {
 
     const loreSlot = (scopeName, listKey) => (root) => {
       const fieldKey = target.fieldKey || 'content';
-      const idx = target.loreIndex;
-      if (!Number.isInteger(idx) || !root[listKey]?.[idx]) {
-        throw new Error(`수정할 ${scopeName} 로어북 인덱스가 올바르지 않습니다.`);
+      const resolvedLore = resolvePinnedLoreIndex(
+        root[listKey],
+        target.loreIndex,
+        options.hostBinding?.pinnedLore || null,
+        { actionVerb: '수정' }
+      );
+      if (!resolvedLore.ok) {
+        throw new Error(resolvedLore.error);
       }
+      const idx = resolvedLore.index;
       return {
         holder: root[listKey][idx],
         key: fieldKey,
+        beforeFieldKey: fieldKey,
         numeric: fieldKey === 'insertorder',
         label: `${scopeName} 로어북 #${idx + 1}`,
         summary: `${scopeName} 로어북 #${idx + 1}의 ${fieldKey}을(를) 수정했습니다.`,
@@ -14634,14 +14831,34 @@ class HostAdapter {
 
     const opened = await this._openScope(this._loreScopeOf(proposal, target), proposal, target, options);
     const list = this._scopeList(opened, 'lore');
-    const existing = list[loreIndex];
-    if (!existing) throw new Error(`${opened.name} 로어북 #${loreIndex + 1}을(를) 찾을 수 없습니다.`);
+    const resolvedLore = resolvePinnedLoreIndex(
+      list,
+      loreIndex,
+      options.hostBinding?.pinnedLore || null,
+      { actionVerb: '수정' }
+    );
+    if (!resolvedLore.ok) throw new Error(resolvedLore.error);
+    const resolvedIndex = resolvedLore.index;
+    const existing = list[resolvedIndex];
+    if (!existing) throw new Error(`${opened.name} 로어북 #${resolvedIndex + 1}을(를) 찾을 수 없습니다.`);
+
+    if (options.hostBinding?.beforeFields) {
+      assertBeforeFieldsUnchanged(
+        existing,
+        options.hostBinding.beforeFields,
+        `${opened.name} 로어북 #${resolvedIndex + 1}`,
+        { stringKeys: new Set([fieldKey]) }
+      );
+    }
 
     if (!proposal.edits && (proposal[fieldKey] !== undefined || (fieldKey === 'content' && proposal.content !== undefined))) {
       const targetKind = opened.scope === 'chat' ? 'chat_lorebook' : opened.scope === 'module' ? 'module_lorebook' : 'char_lorebook';
+      const guardLoreIndex = options.hostBinding?.pinnedLore && Number.isInteger(options.hostBinding.pinnedLore.originalIndex)
+        ? options.hostBinding.pinnedLore.originalIndex
+        : resolvedIndex;
       const loreKeys = this._candidateItemKeys('lorebook', {
         scope: opened.scope,
-        loreIndex,
+        loreIndex: guardLoreIndex,
         moduleIndex: opened.moduleIndex,
         charIndex: opened.charIndex,
         chatIndex: opened.chatIndex,
@@ -14649,7 +14866,7 @@ class HostAdapter {
         crossChat: opened.crossChat,
       });
       const isDirectFocus = target.targetKind === targetKind &&
-        target.loreIndex === loreIndex &&
+        target.loreIndex === guardLoreIndex &&
         !opened.crossCharacter &&
         !opened.crossChat &&
         (opened.scope !== 'module' || target.moduleIndex === opened.moduleIndex);
@@ -14672,10 +14889,10 @@ class HostAdapter {
         next[fieldKey] = nextStr;
       }
     }
-    list[loreIndex] = next;
+    list[resolvedIndex] = next;
 
-    const undoId = await opened.commit(`${opened.name} 로어북 #${loreIndex + 1} 수정`);
-    return { ok: true, undoId, summary: `${opened.name} 로어북 #${loreIndex + 1}을(를) 수정했습니다.` };
+    const undoId = await opened.commit(`${opened.name} 로어북 #${resolvedIndex + 1} 수정`);
+    return { ok: true, undoId, summary: `${opened.name} 로어북 #${resolvedIndex + 1}을(를) 수정했습니다.` };
   }
 
   async _applyOrganizeLorebook(proposal, target, options = {}) {
