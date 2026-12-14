@@ -16016,6 +16016,36 @@ class HostAdapter {
   }
 
   /**
+   * Checks whether a live module lorebook/regex entry represents the same logical entry as a captured pin
+   * (allowing content/out text drift on the same entry while rejecting different entries after delete/reorder).
+   */
+  matchesModuleEntryIdentity(entry, pin, targetKind) {
+    if (!entry || typeof entry !== 'object' || !pin || typeof pin !== 'object') return false;
+    if (targetKind === 'module_lorebook') {
+      if (pin.id || entry.id) {
+        return Boolean(pin.id && entry.id && String(entry.id) === String(pin.id));
+      }
+      if (!pin.fingerprint) return false;
+      return matchesLoreEditIdentity(entry, pin.fingerprint, { includeContent: false });
+    }
+    if (targetKind === 'module_regex') {
+      const fp = pin.fingerprint;
+      if (!fp) return false;
+      const inOk = fp.inHash !== undefined
+        ? hashTextExact(String(entry.in ?? '')) === fp.inHash
+        : String(entry.in ?? '') === String(fp.in ?? '');
+      return (
+        String(entry.comment ?? '') === fp.comment &&
+        inOk &&
+        String(entry.type || 'editdisplay') === fp.type &&
+        String(entry.flag ?? '') === fp.flag &&
+        Boolean(entry.ableFlag) === fp.ableFlag
+      );
+    }
+    return true;
+  }
+
+  /**
    * Resolves and identity-verifies the exact committed text for open module editor DOM sync
    * (Apply, Undo, and manual refill). Refuses to sync whenever an entry moved, was deleted,
    * or no longer matches the pinned entry at the original `[data-risu-idx]` editor slot.
@@ -44583,6 +44613,9 @@ function serializeProposalForStorage(item) {
     ...(item.moduleSyncMeta ? { moduleSyncMeta: JSON.parse(JSON.stringify(item.moduleSyncMeta)) } : {}),
     applied: Boolean(item.applied),
     ...(item.partialApplied ? { partialApplied: true } : {}),
+    ...(item.moduleDbSaved ? { moduleDbSaved: true } : {}),
+    ...(item.moduleDomSynced ? { moduleDomSynced: true } : {}),
+    ...(item.moduleSyncNotice ? { moduleSyncNotice: String(item.moduleSyncNotice) } : {}),
     sent: Boolean(item.sent),
     undoId: item.undoId || null,
     bindToCurrentChat: Boolean(item.bindToCurrentChat),
@@ -44611,6 +44644,9 @@ function deserializeProposalFromStorage(raw, nextCardKey) {
       : {}),
     applied: Boolean(raw.applied),
     partialApplied: Boolean(raw.partialApplied),
+    moduleDbSaved: Boolean(raw.moduleDbSaved || (raw.applied && raw.moduleSyncMeta)),
+    moduleDomSynced: Boolean(raw.moduleDomSynced),
+    ...(raw.moduleSyncNotice ? { moduleSyncNotice: String(raw.moduleSyncNotice) } : {}),
     sent: Boolean(raw.sent),
     undoId: raw.undoId || null,
     bindToCurrentChat: Boolean(raw.bindToCurrentChat),
@@ -47474,6 +47510,7 @@ class RisuHelperApp {
       this.activeSnapshot = { ok: false, reason: err.message, content: '' };
     }
     this.moduleHintSnapshot = await this._readModuleHintSnapshot(ctx);
+    this._syncOpenModuleEditorBinding();
     this._mentionCatalogAt = 0;
     await this.refreshChatList({ force: forceChatList });
   }
@@ -47577,6 +47614,226 @@ class RisuHelperApp {
       return this.activeSnapshot;
     }
     return this.moduleHintSnapshot || null;
+  }
+
+  _moduleEditorScopeKey(target, hostBinding = null, moduleIdOverride = null) {
+    const kind = target?.targetKind || '';
+    const modId = moduleIdOverride || hostBinding?.moduleId || null;
+    const modKey = modId
+      ? `id:${modId}`
+      : Number.isInteger(target?.moduleIndex)
+        ? `idx:${target.moduleIndex}`
+        : Number.isInteger(hostBinding?.moduleIndex)
+          ? `idx:${hostBinding.moduleIndex}`
+          : '';
+    return `${modKey}|${kind}`;
+  }
+
+  _moduleEditorSlotIndex(target) {
+    if (target?.targetKind === 'module_lorebook' && Number.isInteger(target.loreIndex)) return target.loreIndex;
+    if (target?.targetKind === 'module_regex' && Number.isInteger(target.regexIndex)) return target.regexIndex;
+    return null;
+  }
+
+  _moduleEditorListLength(snap) {
+    if (!snap?.module) return null;
+    if (snap.target?.targetKind === 'module_lorebook') {
+      return Array.isArray(snap.module.lorebook) ? snap.module.lorebook.length : 0;
+    }
+    if (snap.target?.targetKind === 'module_regex') {
+      return Array.isArray(snap.module.regex) ? snap.module.regex.length : 0;
+    }
+    return null;
+  }
+
+  _moduleEditorPinFromBinding(targetKind, hostBinding) {
+    if (!hostBinding || typeof hostBinding !== 'object') return null;
+    if (targetKind === 'module_lorebook') return hostBinding.pinnedLore || null;
+    if (targetKind === 'module_regex') return hostBinding.pinnedRegex || null;
+    return null;
+  }
+
+  _isModulePreviewConsistentWithDb(dbText) {
+    const norm = (s) => String(s || '').replace(/\r\n/g, '\n').trim();
+    const livePreview = norm(this.detectedContext?.liveTextPreview || this.detectedContext?.moduleDomHints?.textPreview || '');
+    const dbContent = norm(dbText);
+    if (!livePreview) return true;
+    const dbPrefix = dbContent.slice(0, Math.min(dbContent.length, 600)).trim();
+    const livePrefix = livePreview.slice(0, Math.min(livePreview.length, 600)).trim();
+    return dbPrefix.startsWith(livePrefix) || livePrefix.startsWith(dbPrefix);
+  }
+
+  /**
+   * Tracks the logical entry currently open in RisuAI's tempModule DOM editor independently of
+   * subsequent DB mutations so deletes/reorders invalidate DOM fill across EVERY caller (proposal
+   * card, autofill, context mismatch banner, and fresh updates at shifted indices).
+   */
+  _syncOpenModuleEditorBinding() {
+    if (!this.detectedContext || this.detectedContext.screen !== 'module') {
+      this._openModuleEditorBinding = null;
+      return;
+    }
+    const snap = this._moduleSyncSnapshot();
+    const kind = snap?.target?.targetKind || '';
+    if (!snap || (kind !== 'module_lorebook' && kind !== 'module_regex')) {
+      if (this._openModuleEditorBinding && this._openModuleEditorBinding.targetKind !== kind) {
+        this._openModuleEditorBinding = null;
+      }
+      return;
+    }
+
+    const scopeKey = this._moduleEditorScopeKey(snap.target, snap.hostBinding);
+    const slotIndex = this._moduleEditorSlotIndex(snap.target);
+    const livePin = this._moduleEditorPinFromBinding(kind, snap.hostBinding);
+    const listLength = this._moduleEditorListLength(snap);
+    const cur = this._openModuleEditorBinding;
+
+    if (!cur || cur.scopeKey !== scopeKey) {
+      const previewMatches = this._isModulePreviewConsistentWithDb(this._moduleSyncText(snap));
+      this._openModuleEditorBinding = {
+        scopeKey,
+        moduleId: snap.hostBinding?.moduleId || null,
+        targetKind: kind,
+        slotIndex,
+        entryPin: livePin,
+        listLength,
+        invalidated: !previewMatches || !snap.entry,
+        invalidReason: !previewMatches || !snap.entry
+          ? '열려 있는 모듈 입력칸의 항목과 현재 DB 항목이 일치하지 않아 다른 항목 덮어쓰기를 막기 위해 채우기를 중단했습니다. 다른 설정 탭을 다녀와 모듈을 다시 열어 주세요.'
+          : null,
+      };
+      return;
+    }
+
+    if (cur.invalidated) {
+      return;
+    }
+
+    // If list length shrank (deletion), indices in tempModule no longer match DB
+    if (cur.listLength !== null && listLength !== null && listLength < cur.listLength) {
+      cur.invalidated = true;
+      cur.invalidReason = '모듈 항목이 삭제되어 열려 있는 입력칸 위치가 DB와 일치하지 않습니다. 다른 설정 탭을 다녀와 모듈을 다시 열어 주세요.';
+      return;
+    }
+
+    // User expanded a different entry slot in the same valid tab
+    if (cur.slotIndex !== slotIndex) {
+      const previewMatches = this._isModulePreviewConsistentWithDb(this._moduleSyncText(snap));
+      this._openModuleEditorBinding = {
+        scopeKey,
+        moduleId: snap.hostBinding?.moduleId || null,
+        targetKind: kind,
+        slotIndex,
+        entryPin: livePin,
+        listLength,
+        invalidated: !previewMatches || !snap.entry,
+        invalidReason: !previewMatches || !snap.entry
+          ? '열려 있는 모듈 입력칸의 항목과 현재 DB 항목이 일치하지 않아 채우기를 중단했습니다. 다른 설정 탭을 다녀와 모듈을 다시 열어 주세요.'
+          : null,
+      };
+      return;
+    }
+
+    if (!snap.entry || (cur.entryPin && typeof this.adapter?.matchesModuleEntryIdentity === 'function' && !this.adapter.matchesModuleEntryIdentity(snap.entry, cur.entryPin, kind))) {
+      cur.invalidated = true;
+      cur.invalidReason = '열려 있는 모듈 입력칸의 대상 항목이 삭제되었거나 순서가 변경되어 다른 항목 덮어쓰기를 막기 위해 채우기를 중단했습니다. 다른 설정 탭을 다녀와 모듈을 다시 열어 주세요.';
+      return;
+    }
+    if (listLength !== null) cur.listLength = listLength;
+    if (livePin) cur.entryPin = livePin;
+  }
+
+  _invalidateOpenModuleEditor(target, hostBinding, reason) {
+    const kind = target?.targetKind || '';
+    if (kind !== 'module_lorebook' && kind !== 'module_regex') return;
+    const scopeKey = this._moduleEditorScopeKey(target, hostBinding);
+    const cur = this._openModuleEditorBinding;
+    if (cur && cur.scopeKey === scopeKey) {
+      cur.invalidated = true;
+      cur.invalidReason = reason;
+    } else {
+      this._openModuleEditorBinding = {
+        scopeKey,
+        moduleId: hostBinding?.moduleId || null,
+        targetKind: kind,
+        slotIndex: this._moduleEditorSlotIndex(target),
+        entryPin: this._moduleEditorPinFromBinding(kind, hostBinding),
+        listLength: null,
+        invalidated: true,
+        invalidReason: reason,
+      };
+    }
+  }
+
+  _recordModuleEditorMutation(target, proposal, hostBinding, syncMeta = null, { forUndo = false } = {}) {
+    const kind = target?.targetKind || '';
+    if (kind !== 'module_lorebook' && kind !== 'module_regex') return;
+    const action = proposal?.action || '';
+    const isStructural =
+      action === 'delete_lorebook' ||
+      action === 'delete_regex' ||
+      action === 'create_lorebook' ||
+      action === 'organize_lorebook' ||
+      (action === 'upsert_regex' && syncMeta?.isUpdate === false);
+    if (isStructural) {
+      this._invalidateOpenModuleEditor(
+        target,
+        hostBinding,
+        '모듈 항목 구성이 변경(삭제/추가/정리)되어 열려 있는 입력칸 위치가 DB와 일치하지 않습니다. 다른 설정 탭을 다녀와 모듈을 다시 열어 주세요.'
+      );
+      return;
+    }
+    const slotIndex = this._moduleEditorSlotIndex(target);
+    if (syncMeta && Number.isInteger(syncMeta.resolvedIndex) && slotIndex !== null && syncMeta.resolvedIndex !== slotIndex) {
+      this._invalidateOpenModuleEditor(
+        target,
+        hostBinding,
+        '대상 모듈 항목의 순서가 변경되어 열려 있는 입력칸 위치를 안전하게 특정할 수 없습니다. 다른 설정 탭을 다녀와 모듈을 다시 열어 주세요.'
+      );
+      return;
+    }
+    const scopeKey = this._moduleEditorScopeKey(target, hostBinding);
+    const cur = this._openModuleEditorBinding;
+    const prevPin = forUndo
+      ? (syncMeta?.committedPin || null)
+      : this._moduleEditorPinFromBinding(kind, hostBinding);
+    const nextPin = forUndo
+      ? this._moduleEditorPinFromBinding(kind, hostBinding)
+      : (syncMeta?.committedPin || null);
+    if (cur && cur.scopeKey === scopeKey) {
+      if (cur.invalidated) return;
+      if (cur.slotIndex === slotIndex) {
+        // Verify this mutation actually targets the same entry open in this slot
+        if (cur.entryPin && prevPin && cur.entryPin.id && prevPin.id && cur.entryPin.id !== prevPin.id) {
+          cur.invalidated = true;
+          cur.invalidReason = '열려 있는 모듈 입력칸의 항목과 수정한 항목이 달라 입력칸 채우기를 중단했습니다. 다른 설정 탭을 다녀와 모듈을 다시 열어 주세요.';
+          return;
+        }
+        if (nextPin) cur.entryPin = nextPin;
+      }
+    } else if (!cur && nextPin && this.detectedContext?.screen === 'module') {
+      this._openModuleEditorBinding = {
+        scopeKey,
+        moduleId: hostBinding?.moduleId || null,
+        targetKind: kind,
+        slotIndex,
+        entryPin: nextPin,
+        listLength: null,
+        invalidated: false,
+        invalidReason: null,
+      };
+    }
+  }
+
+  _isOpenModuleEditorInvalidated(target = null, hostBinding = null, moduleIdOverride = null) {
+    const cur = this._openModuleEditorBinding;
+    if (!cur || !cur.invalidated) return false;
+    if (!target) {
+      const snap = this._moduleSyncSnapshot();
+      if (!snap) return true;
+      return cur.scopeKey === this._moduleEditorScopeKey(snap.target, snap.hostBinding);
+    }
+    return cur.scopeKey === this._moduleEditorScopeKey(target, hostBinding, moduleIdOverride);
   }
 
   /** Resolves and verifies the exact committed text from the concrete proposal-bound module target (never unrelated entries or activeSnapshot). */
@@ -50105,7 +50362,7 @@ class RisuHelperApp {
     return !dbPrefix.startsWith(livePrefix) && !livePrefix.startsWith(dbPrefix);
   }
 
-  async syncOpenModuleEditor(target, text, { moduleId = null } = {}) {
+  async syncOpenModuleEditor(target, text, { moduleId = null, hostBinding = null, expectedEntryPin = null } = {}) {
     if (!this.tracker?.enabled) {
       return { ok: false, reason: 'mainDom 권한이 없어 화면 입력칸에 채울 수 없습니다.' };
     }
@@ -50114,6 +50371,43 @@ class RisuHelperApp {
         ok: false,
         reason: '이 필드는 <input>/<textarea> 형식이라 Plugin v3 권한으로 직접 채울 수 없습니다. 하단 "모듈 수정" 버튼을 누르지 말고 다른 설정 탭을 다녀와 다시 열어 주세요.',
       };
+    }
+
+    // Shared open-editor safety boundary: refuse DOM writes whenever the open module list editor
+    // was invalidated by deletion/reordering or belongs to a different entry than `expectedEntryPin`.
+    const kind = target.targetKind;
+    if (kind === 'module_lorebook' || kind === 'module_regex') {
+      const scopeKey = this._moduleEditorScopeKey(target, hostBinding, moduleId);
+      const bound = this._openModuleEditorBinding;
+      if (bound && bound.scopeKey === scopeKey) {
+        if (bound.invalidated) {
+          return {
+            ok: false,
+            reason: bound.invalidReason || '모듈 항목이 삭제되었거나 순서가 변경되어 다른 항목 덮어쓰기를 막기 위해 입력칸 채우기를 중단했습니다. 다른 설정 탭을 다녀와 모듈을 다시 열어 주세요.',
+          };
+        }
+        const slotIndex = this._moduleEditorSlotIndex(target);
+        if (expectedEntryPin && bound.entryPin && bound.slotIndex === slotIndex) {
+          const sameId = bound.entryPin.id || expectedEntryPin.id
+            ? Boolean(bound.entryPin.id && expectedEntryPin.id && String(bound.entryPin.id) === String(expectedEntryPin.id))
+            : true;
+          const sameFp = !bound.entryPin.id && !expectedEntryPin.id && bound.entryPin.fingerprint && expectedEntryPin.fingerprint
+            ? (kind === 'module_lorebook'
+                ? (bound.entryPin.fingerprint.comment === expectedEntryPin.fingerprint.comment &&
+                   bound.entryPin.fingerprint.key === expectedEntryPin.fingerprint.key &&
+                   bound.entryPin.fingerprint.mode === expectedEntryPin.fingerprint.mode)
+                : (bound.entryPin.fingerprint.comment === expectedEntryPin.fingerprint.comment &&
+                   bound.entryPin.fingerprint.inHash === expectedEntryPin.fingerprint.inHash &&
+                   bound.entryPin.fingerprint.type === expectedEntryPin.fingerprint.type))
+            : true;
+          if (!sameId || !sameFp) {
+            return {
+              ok: false,
+              reason: '열려 있는 모듈 입력칸의 항목과 채우려는 대상 항목이 달라 입력칸 채우기를 중단했습니다. 다른 설정 탭을 다녀와 모듈을 다시 열어 주세요.',
+            };
+          }
+        }
+      }
     }
 
     // Prevent filling into a different module if the user manually picked another module
@@ -50309,9 +50603,12 @@ class RisuHelperApp {
       if (item.proposal?.action === 'create_lorebook' || item.proposal?.action === 'organize_lorebook') {
         await this._repreviewSiblingProposals(item);
       }
+      const isModuleEdit = this._isModuleTarget(pinnedTarget, item.proposal);
+      if (isModuleEdit) {
+        this._recordModuleEditorMutation(pinnedTarget, item.proposal, hostBinding, res?._moduleSyncMeta || null, { forUndo: false });
+      }
       await this.refreshContextSnapshot();
 
-      const isModuleEdit = this._isModuleTarget(pinnedTarget, item.proposal);
       if (isModuleEdit) {
         item.moduleDbSaved = true;
         item.moduleDomSynced = false;
@@ -50325,6 +50622,8 @@ class RisuHelperApp {
           if (syncTextRes.ok) {
             const syncRes = await this.syncOpenModuleEditor(pinnedTarget, syncTextRes.text, {
               moduleId: hostBinding?.moduleId || this.activeSnapshot?.hostBinding?.moduleId || null,
+              hostBinding,
+              expectedEntryPin: item.moduleSyncMeta?.committedPin || this._moduleEditorPinFromBinding(pinnedTarget?.targetKind, hostBinding),
             });
             if (syncRes.ok) {
               item.moduleDomSynced = true;
@@ -50385,13 +50684,18 @@ class RisuHelperApp {
       if (fullyReverted) {
         item.statusMessage = `되돌림 완료 (${res.label})`;
       }
+      const undoPinnedTarget = item.pinnedTarget || item.preview?.target;
+      const undoHostBinding = item.hostBinding || item.preview?.hostBinding || null;
+      if (fullyReverted && item.moduleDbSaved) {
+        this._recordModuleEditorMutation(undoPinnedTarget, item.proposal, undoHostBinding, item.moduleSyncMeta || null, { forUndo: true });
+      }
       await this.refreshContextSnapshot();
 
       if (fullyReverted && item.moduleDbSaved) {
         item.moduleDbSaved = false;
         item.moduleDomSynced = false;
-        const pinnedTarget = item.pinnedTarget || item.preview?.target;
-        const hostBinding = item.hostBinding || item.preview?.hostBinding || null;
+        const pinnedTarget = undoPinnedTarget;
+        const hostBinding = undoHostBinding;
         if (this.settings.autoFillModuleEditor && this.tracker?.enabled && this._isModuleDomFillable(pinnedTarget, item.proposal)) {
           const restoredRes = await this._resolveCommittedModuleSyncText(pinnedTarget, hostBinding, {
             syncMeta: item.moduleSyncMeta || null,
@@ -50400,6 +50704,8 @@ class RisuHelperApp {
           if (restoredRes.ok) {
             const syncRes = await this.syncOpenModuleEditor(pinnedTarget, restoredRes.text, {
               moduleId: hostBinding?.moduleId || this.activeSnapshot?.hostBinding?.moduleId || null,
+              hostBinding,
+              expectedEntryPin: this._moduleEditorPinFromBinding(pinnedTarget?.targetKind, hostBinding),
             });
             item.moduleSyncNotice = syncRes.ok
               ? syncRes.message
@@ -50966,7 +51272,11 @@ class RisuHelperApp {
               const syncRes = await this.syncOpenModuleEditor(
                 syncTarget,
                 refillRes.text,
-                { moduleId: refillBinding?.moduleId || null }
+                {
+                  moduleId: refillBinding?.moduleId || null,
+                  hostBinding: refillBinding,
+                  expectedEntryPin: item.moduleSyncMeta?.committedPin || this._moduleEditorPinFromBinding(syncTarget?.targetKind, refillBinding),
+                }
               );
               if (syncRes.ok) {
                 item.moduleDomSynced = true;
@@ -52953,25 +53263,34 @@ class RisuHelperApp {
     }
 
     if (this._hasModuleDomMismatch()) {
+      const editorInvalid = this._isOpenModuleEditorInvalidated();
       contextBarChildren.push(
         h(doc, 'div', { class: 'rh-banner', style: 'display:flex;flex-direction:column;gap:6px;' },
-          h(doc, 'div', {}, '⚠️ DB와 열려 있는 "모듈 수정" 화면(tempModule) 내용이 다릅니다. 하단 "모듈 수정" 버튼을 누르면 이전 값으로 덮어써지니 누르지 말고 다른 탭을 다녀오거나 아래 버튼으로 입력칸을 채워 주세요.'),
-          h(doc, 'div', { class: 'rh-row' },
-            h(doc, 'button', {
-              class: 'rh-btn',
-              onclick: async () => {
-                const syncSnap = this._moduleSyncSnapshot();
-                if (!syncSnap) return;
-                const syncRes = await this.syncOpenModuleEditor(
-                  syncSnap.target,
-                  this._moduleSyncText(syncSnap),
-                  { moduleId: syncSnap.hostBinding?.moduleId || null }
-                );
-                this.showToast(syncRes.ok ? syncRes.message : syncRes.reason);
-                this.render();
-              },
-            }, '📝 DB 최신본을 입력칸에 채우기')
-          )
+          h(doc, 'div', {}, editorInvalid
+            ? '⚠️ 모듈 항목이 삭제되었거나 순서가 변경되어 열려 있는 "모듈 수정" 화면(tempModule)과 DB 항목 위치가 일치하지 않습니다. 다른 항목 덮어쓰기를 막기 위해 자동 채우기가 중단되었습니다. 하단 "모듈 수정" 버튼을 누르지 말고 다른 탭을 다녀와 모듈을 다시 열어 주세요.'
+            : '⚠️ DB와 열려 있는 "모듈 수정" 화면(tempModule) 내용이 다릅니다. 하단 "모듈 수정" 버튼을 누르면 이전 값으로 덮어써지니 누르지 말고 다른 탭을 다녀오거나 아래 버튼으로 입력칸을 채워 주세요.'),
+          ...(editorInvalid ? [] : [
+            h(doc, 'div', { class: 'rh-row' },
+              h(doc, 'button', {
+                class: 'rh-btn',
+                onclick: async () => {
+                  const syncSnap = this._moduleSyncSnapshot();
+                  if (!syncSnap) return;
+                  const syncRes = await this.syncOpenModuleEditor(
+                    syncSnap.target,
+                    this._moduleSyncText(syncSnap),
+                    {
+                      moduleId: syncSnap.hostBinding?.moduleId || null,
+                      hostBinding: syncSnap.hostBinding || null,
+                      expectedEntryPin: this._moduleEditorPinFromBinding(syncSnap.target?.targetKind, syncSnap.hostBinding),
+                    }
+                  );
+                  this.showToast(syncRes.ok ? syncRes.message : syncRes.reason);
+                  this.render();
+                },
+              }, '📝 DB 최신본을 입력칸에 채우기')
+            ),
+          ])
         )
       );
     }

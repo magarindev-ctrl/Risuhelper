@@ -1001,3 +1001,201 @@ test('P1-10 (Review #3 regressions): module editor sync protects deleted/reorder
     await app.destroy();
   }
 });
+
+test('P1-11 (Review #4 regressions): shared syncOpenModuleEditor boundary blocks context banner and post-delete index-0 updates, and reload preserves moduleDbSaved for Undo/refill', async () => {
+  const { createE2eState, createSimulatedForkApi } = await import('../tools/e2e/hosts.mjs');
+  const { parseOpeningTagAttrs } = await import('../src/focus-detector.js');
+  const makeSim = () => {
+    const state = createE2eState();
+    const api = createSimulatedForkApi('risuai', state, {
+      storage: createMemoryStorage(),
+      registeredButtons: [],
+      onUnloadRef: {},
+      runLLMModel: async () => ({ type: 'success', result: 'ok' }),
+    });
+    const app = new RisuHelperApp(api, createMockDocument());
+    return { state, api, app, ad: app.adapter, db: state.db };
+  };
+  const makeSyncNode = ({ tag, outerHtml = '', text = '', className = '', children = [] }) => {
+    const resolvedOuter = outerHtml || `<${tag.toLowerCase()}${className ? ` class="${className}"` : ''}></${tag.toLowerCase()}>`;
+    const node = {
+      _tag: tag.toLowerCase(),
+      _outerHtml: resolvedOuter,
+      _className: className,
+      _text: text,
+      _parent: null,
+      _children: children,
+      async getOuterHTML() { return node._outerHtml; },
+      async nodeName() { return tag.toUpperCase(); },
+      async textContent() { return node._text; },
+      async innerText() { return node._text; },
+      async setTextContent(v) { node._text = String(v); },
+      async focus() {},
+      async getClassName() { return node._className; },
+      async getParent() { return node._parent; },
+      async querySelectorAll(sel) {
+        const parts = sel.split(',').map(s => s.trim()).filter(Boolean);
+        const out = [];
+        const walk = (cur) => {
+          for (const c of cur._children) {
+            const attrs = parseOpeningTagAttrs(c._outerHtml);
+            const hit = parts.some(p => {
+              if (p === 'h2') return c._tag === 'h2';
+              if (p === '[role="tab"]') return attrs.role === 'tab';
+              if (p === '[role="tab"][aria-selected="true"]') return attrs.role === 'tab' && attrs['aria-selected'] === 'true';
+              if (p === '[data-risu-idx]') return attrs['data-risu-idx'] !== undefined;
+              if (p === '[contenteditable="true"]') return attrs.contenteditable === 'true';
+              if (p === '[contenteditable=""]') return attrs.contenteditable === '';
+              return false;
+            });
+            if (hit) out.push(c);
+            walk(c);
+          }
+        };
+        walk(node);
+        return { async length() { return out.length; }, async at(i) { return out[i] || null; } };
+      },
+      async querySelector(sel) {
+        const list = await node.querySelectorAll(sel);
+        return (await list.length()) > 0 ? await list.at(0) : null;
+      },
+    };
+    for (const c of children) c._parent = node;
+    return node;
+  };
+  const walkUi = (n) => [n, ...(n?.children || []).flatMap(walkUi)];
+
+  const makeFixture = async (action, { auto = false, free = false, withIds = true } = {}) => {
+    const { app, ad, db } = makeSim();
+    const isRegex = action.endsWith('regex');
+    const tab = isRegex ? '정규식 스크립트' : '로어북';
+    const kind = isRegex ? 'module_regex' : 'module_lorebook';
+    const listKey = isRegex ? 'regex' : 'lorebook';
+    const entryA = { id: 'entryA', key: 'aa', comment: 'Alpha', content: 'Text A', in: 'alpha', out: 'Text A', type: 'editoutput' };
+    const entryB = { id: 'entryB', key: 'bb', comment: 'Beta', content: 'Text B', in: 'beta', out: 'Text B', type: 'editoutput' };
+    if (!withIds) { delete entryA.id; delete entryB.id; }
+    db.modules = [{ id: 'A', name: 'ModA', lorebook: [], assets: [], regex: [], trigger: [], [listKey]: [entryA, entryB] }];
+
+    const proposal = {
+      action,
+      scope: 'module',
+      moduleIndex: 0,
+      ...(isRegex ? { regexIndex: 0 } : { loreIndex: 0 }),
+      ...(action.startsWith('delete') ? {} : isRegex ? { out: 'New A' } : { content: 'New A' }),
+    };
+    const pre = await ad.previewProposal(proposal, { targetKind: 'general' });
+    assert.equal(pre.ok, true);
+    const item = { proposal, preview: pre, pinnedTarget: pre.target, hostBinding: pre.hostBinding };
+
+    app.settings.autoFillModuleEditor = auto;
+    app.tracker.enabled = true;
+    app.askConfirm = async () => true;
+    const editor = makeSyncNode({ tag: 'div', outerHtml: '<div contenteditable="true"></div>', text: 'Text A' });
+    const tabBtn = makeSyncNode({ tag: 'button', outerHtml: `<button role="tab" aria-selected="true">${tab}</button>`, text: tab });
+    app.tracker.rootDoc = makeSyncNode({
+      tag: 'html',
+      children: [
+        makeSyncNode({
+          tag: 'div',
+          children: [
+            makeSyncNode({ tag: 'h2', text: '모듈 수정' }),
+            tabBtn,
+            makeSyncNode({ tag: 'div', outerHtml: '<div data-risu-idx="0"></div>', children: [editor] }),
+          ],
+        }),
+      ],
+    });
+    app.detectedContext = {
+      screen: 'module',
+      targetKind: free ? 'general' : kind,
+      ...(free ? { freeTalk: true } : { moduleIndex: 0, fieldKey: isRegex ? 'out' : 'content', loreIndex: 0, regexIndex: 0 }),
+      liveTextPreview: 'Text A',
+      moduleDomHints: { tab: listKey, name: 'ModA', openIdx: 0, textPreview: 'Text A' },
+    };
+    app.messages = [{ role: 'user', content: 'change' }, { role: 'assistant', content: 'done', proposals: [item] }];
+    await app.refreshContextSnapshot();
+    app.render();
+
+    const findBannerFillBtn = () =>
+      walkUi(app.doc.body).find(x => x?.tagName === 'BUTTON' && x?.listeners?.get('click') && x.textContent.includes('DB 최신본을 입력칸에 채우기'));
+    const findCardRefillBtn = (it = item) =>
+      walkUi(app.renderProposalCard(it)).find(x => x?.tagName === 'BUTTON' && x?.listeners?.get('click') && /다시 채우기|입력칸에 채우기/.test(x.textContent));
+    const cleanup = async () => { app.tracker.rootDoc = null; await app.destroy(); };
+    return { app, ad, db, item, editor, listKey, kind, findBannerFillBtn, findCardRefillBtn, cleanup };
+  };
+
+  // H1 (context banner + shared syncOpenModuleEditor guard across direct/freeTalk and ID/ID-less)
+  for (const free of [false, true]) {
+    for (const withIds of [true, false]) {
+      for (const action of ['delete_lorebook', 'delete_regex', 'update_lorebook', 'upsert_regex']) {
+        const { app, db, item, editor, listKey, findBannerFillBtn, cleanup } = await makeFixture(action, { auto: false, free, withIds });
+        if (!action.startsWith('delete')) {
+          db.modules[0][listKey].reverse();
+        }
+        await app.applyProposalItem(item);
+        assert.equal(item.applied, true);
+        assert.equal(findBannerFillBtn(), undefined, `H1 (${action}/free=${free}/id=${withIds}): banner must NOT offer DB fill button after delete/reorder`);
+
+        // Even calling syncOpenModuleEditor directly must be refused at the shared boundary
+        const snap = app._moduleSyncSnapshot();
+        if (snap) {
+          const directRes = await app.syncOpenModuleEditor(snap.target, app._moduleSyncText(snap), {
+            moduleId: snap.hostBinding?.moduleId || null,
+            hostBinding: snap.hostBinding || null,
+          });
+          assert.equal(directRes.ok, false, `H1 (${action}/free=${free}/id=${withIds}): direct syncOpenModuleEditor must refuse invalidated editor`);
+        }
+        assert.equal(editor._text, 'Text A', `H1 (${action}/free=${free}/id=${withIds}): A's editor must never be overwritten with B's text`);
+        await cleanup();
+      }
+    }
+  }
+
+  // H1 (delete A, then apply fresh update to B at new index 0 with autofill ON -> must NOT overwrite A's still-open editor)
+  for (const isRegex of [false, true]) {
+    const deleteAction = isRegex ? 'delete_regex' : 'delete_lorebook';
+    const updateAction = isRegex ? 'upsert_regex' : 'update_lorebook';
+    const { app, ad, db, item, editor, listKey, cleanup } = await makeFixture(deleteAction, { auto: true, free: false, withIds: true });
+    await app.applyProposalItem(item);
+    assert.equal(db.modules[0][listKey].length, 1);
+    assert.equal(editor._text, 'Text A');
+
+    const pB = {
+      action: updateAction,
+      scope: 'module',
+      moduleIndex: 0,
+      ...(isRegex ? { regexIndex: 0, out: 'New B' } : { loreIndex: 0, content: 'New B' }),
+    };
+    const preB = await ad.previewProposal(pB, { targetKind: 'general' });
+    assert.equal(preB.ok, true);
+    const itemB = { proposal: pB, preview: preB, pinnedTarget: preB.target, hostBinding: preB.hostBinding };
+    await app.applyProposalItem(itemB);
+    assert.equal(itemB.applied, true);
+    assert.equal(db.modules[0][listKey][0][isRegex ? 'out' : 'content'], 'New B', 'DB B update succeeds');
+    assert.equal(itemB.moduleDomSynced, false, 'H1 (delete A -> update B@0): must refuse writing New B into A still-open editor');
+    assert.equal(editor._text, 'Text A', 'H1 (delete A -> update B@0): A still-open editor must stay Text A');
+    await cleanup();
+  }
+
+  // M2 (conversation reload preserves moduleDbSaved so proposal card refill and Undo DOM sync continue to work)
+  for (const action of ['update_lorebook', 'upsert_regex']) {
+    const isRegex = action === 'upsert_regex';
+    const { app, db, item, editor, listKey, findCardRefillBtn, cleanup } = await makeFixture(action, { auto: true, free: false, withIds: true });
+    await app.applyProposalItem(item);
+    assert.equal(editor._text, 'New A');
+    assert.equal(item.moduleDbSaved, true);
+
+    const store = upsertConversation(createEmptyStore(), createConversation({ messages: app.messages }));
+    const reloaded = JSON.parse(exportConversationStore(store)).conversations[0];
+    app._hydrateConversationRecord(reloaded);
+    const hydratedItem = app.messages.at(-1).proposals[0];
+    assert.equal(hydratedItem.moduleDbSaved, true, `M2 (${action}): moduleDbSaved must survive conversation reload`);
+    assert.ok(findCardRefillBtn(hydratedItem), `M2 (${action}): proposal card refill button must remain available after reload`);
+
+    await app.undoProposalItem(hydratedItem);
+    assert.equal(db.modules[0][listKey][0][isRegex ? 'out' : 'content'], 'Text A', `M2 (${action}): DB must restore Text A on Undo`);
+    assert.equal(editor._text, 'Text A', `M2 (${action}): open editor must restore Text A on Undo after reload`);
+    assert.ok(hydratedItem.moduleSyncNotice, `M2 (${action}): Undo must record moduleSyncNotice after reload`);
+    await cleanup();
+  }
+});

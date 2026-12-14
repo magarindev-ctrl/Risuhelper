@@ -5206,6 +5206,36 @@ class HostAdapter {
   }
 
   /**
+   * Checks whether a live module lorebook/regex entry represents the same logical entry as a captured pin
+   * (allowing content/out text drift on the same entry while rejecting different entries after delete/reorder).
+   */
+  matchesModuleEntryIdentity(entry, pin, targetKind) {
+    if (!entry || typeof entry !== 'object' || !pin || typeof pin !== 'object') return false;
+    if (targetKind === 'module_lorebook') {
+      if (pin.id || entry.id) {
+        return Boolean(pin.id && entry.id && String(entry.id) === String(pin.id));
+      }
+      if (!pin.fingerprint) return false;
+      return matchesLoreEditIdentity(entry, pin.fingerprint, { includeContent: false });
+    }
+    if (targetKind === 'module_regex') {
+      const fp = pin.fingerprint;
+      if (!fp) return false;
+      const inOk = fp.inHash !== undefined
+        ? hashTextExact(String(entry.in ?? '')) === fp.inHash
+        : String(entry.in ?? '') === String(fp.in ?? '');
+      return (
+        String(entry.comment ?? '') === fp.comment &&
+        inOk &&
+        String(entry.type || 'editdisplay') === fp.type &&
+        String(entry.flag ?? '') === fp.flag &&
+        Boolean(entry.ableFlag) === fp.ableFlag
+      );
+    }
+    return true;
+  }
+
+  /**
    * Resolves and identity-verifies the exact committed text for open module editor DOM sync
    * (Apply, Undo, and manual refill). Refuses to sync whenever an entry moved, was deleted,
    * or no longer matches the pinned entry at the original `[data-risu-idx]` editor slot.
