@@ -220,7 +220,13 @@ function scanRegexTokens(src, rules) {
   return tokens;
 }
 
-function renderCodeCard(doc, code, lang, { onCopy, meta } = {}) {
+/**
+ * @param {any} doc
+ * @param {string} code
+ * @param {string} lang
+ * @param {{ onCopy?: Function, meta?: string }} [options]
+ */
+function renderCodeCard(doc, code, lang, { onCopy = undefined, meta = undefined } = {}) {
   const norm = normalizeLang(lang);
   const displayLang = norm === 'proposal' ? 'PROPOSAL' : (norm || 'text').toUpperCase();
   const card = el(doc, 'div', 'rh-code-card');

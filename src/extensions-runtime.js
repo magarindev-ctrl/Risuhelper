@@ -208,6 +208,8 @@ function makeExtensionId(type, name = '') {
 /**
  * Validates and normalizes a declarative extension rule.
  * Returns `{ ok: true, rule }` or `{ ok: false, error }`.
+ * @param {any} raw
+ * @returns {{ ok: boolean, error?: string, rule?: ExtensionRule }}
  */
 function validateExtensionRule(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {

@@ -25,6 +25,10 @@ jobs:
         run: git diff --exit-code dist/risuhelper.js dist/risuhelper-eval.js
       - name: Verify plugin version is bumped when the bundle changes
         run: node tools/check-version-bump.mjs "${{ github.event.pull_request.base.sha || github.event.before }}"
+      - name: Install dev dependencies and run static typecheck (checkJs)
+        run: |
+          npm ci
+          npm run typecheck
 
   windows-crlf-check:
     runs-on: windows-latest

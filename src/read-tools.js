@@ -2021,6 +2021,7 @@ async function runTestRegexCbs(adapter, args, toolContext = {}) {
       if (reqBinding && typeof adapter?.validateRequestBinding === 'function') {
         const check = await adapter.validateRequestBinding(reqBinding, cbsScope, 'CBS 미리보기');
         if (!check.ok) {
+          /** @type {CodedError} */
           const err = new Error(check.error || '요청 처리 중 대상이 변경되어 CBS 미리보기를 중단했습니다.');
           err.code = check.code || 'TARGET_CHANGED';
           throw err;
@@ -2030,6 +2031,7 @@ async function runTestRegexCbs(adapter, args, toolContext = {}) {
       if (reqBinding && typeof adapter?.validateRequestBinding === 'function') {
         const postCheck = await adapter.validateRequestBinding(reqBinding, cbsScope, 'CBS 미리보기');
         if (!postCheck.ok) {
+          /** @type {CodedError} */
           const err = new Error(postCheck.error || '요청 처리 중 대상이 변경되어 CBS 미리보기를 중단했습니다.');
           err.code = postCheck.code || 'TARGET_CHANGED';
           throw err;
@@ -2052,6 +2054,7 @@ async function runActiveLorebook(adapter, toolContext = {}) {
   if (reqBinding && typeof adapter.validateRequestBinding === 'function') {
     const pre = await adapter.validateRequestBinding(reqBinding, checkScope, '활성 로어북 조회');
     if (!pre?.ok) {
+      /** @type {CodedError} */
       const err = new Error(pre?.error || '요청 처리 중 대상이 변경되어 활성 로어북 조회를 중단했습니다.');
       err.code = 'TARGET_CHANGED';
       throw err;
@@ -2061,6 +2064,7 @@ async function runActiveLorebook(adapter, toolContext = {}) {
   if (reqBinding && typeof adapter.validateRequestBinding === 'function') {
     const post = await adapter.validateRequestBinding(reqBinding, checkScope, '활성 로어북 조회');
     if (!post?.ok) {
+      /** @type {CodedError} */
       const err = new Error(post?.error || '요청 처리 중 대상이 변경되어 활성 로어북 조회를 중단했습니다.');
       err.code = 'TARGET_CHANGED';
       throw err;
@@ -3476,6 +3480,7 @@ async function executeReadTool(adapter, call, toolContext = {}, unlocks = null, 
         result = { ok: false, error: `지원하지 않는 도구입니다: ${tool}` };
     }
     if (result && result.ok === false && result.code === 'TARGET_CHANGED') {
+      /** @type {CodedError} */
       const err = new Error(result.error || '요청 처리 중 대상이 변경되어 조회를 중단했습니다.');
       err.code = 'TARGET_CHANGED';
       throw err;

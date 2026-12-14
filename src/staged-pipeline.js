@@ -371,6 +371,7 @@ function inferPlanBindingChecks(plan, pinnedCtx = {}) {
  *   - `itemKeys`: canonical ShownFull/verifiedRewrite keys
  *   - `buildProposal(nextText, { partialEdits?, titleSuffix? })`: constructs the atomic proposal
  */
+/** @returns {Promise<HostActionResult>} */
 async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, goal = '', readLorePins = [], readItemPins = []) {
   const norm = normalizePlanTarget(planTarget);
   if (!norm.ok) return { ok: false, error: norm.error };
@@ -1041,6 +1042,7 @@ function buildPlanOverview({ plan, targetInfo, step2Count, step3Count, limits, i
  *   - Prompts user confirmation (`onConfirmPlan`) whenever total planned calls >= `confirmThresholdCalls` (default 4).
  *   - Evicts previous raw chunks between every Step 2 and Step 3 call, carrying ONLY a fixed-budget `rollingSummary` (<= 3,000 chars) + 8-line continuity boundary.
  *   - Preserves completed chunks/proposals cleanly if cancelled or an error occurs mid-flight.
+ * @param {Record<string, any>} params
  */
 async function runStagedPipeline({
   api,
@@ -1076,6 +1078,7 @@ async function runStagedPipeline({
     readItemPins: initialReadItemPins,
   });
 
+  /** @type {PipelineLogEvent[]} */
   const steps = [{ call: step1CallCount, phase: 'plan', promptChars: step1PromptChars, mode: plan.mode, goal: plan.goal }];
   const toolRuns = [];
   let callsUsed = step1CallCount;

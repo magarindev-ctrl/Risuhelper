@@ -89,6 +89,7 @@ async function assertInFlightBinding(adapter, pinnedCtx, scopeOrChecks, actionVe
       : {};
     const check = await adapter.validateRequestBinding(binding, item.scope, actionVerb, opts);
     if (!check?.ok) {
+      /** @type {CodedError} */
       const err = new Error(check?.error || `요청 처리 중 대상이 변경되어 ${actionVerb}을(를) 중단했습니다.`);
       err.code = check?.code || 'TARGET_CHANGED';
       throw err;
@@ -168,6 +169,7 @@ function collectMissingRepairSkillHint(adapter, failedProposals, parseErrors, kn
  * - Optional 2-Tier submodel discovery -> main model final synthesis (with auto-fallback)
  * - Optional handoff to the dynamic 3-stage planned pipeline (`risuhelper-plan`)
  * - Continuation snapshot when call cap is hit with pending tools or unresolved repair
+ * @param {Record<string, any>} params
  */
 async function runAgentLoop({
   api,
@@ -760,6 +762,7 @@ async function runAgentLoop({
  * executing any pending Read-Only tool calls (or feeding unresolved repair diagnostics)
  * without re-running earlier turns.
  */
+/** @param {Record<string, any>} params */
 async function continueAgentLoop({
   api,
   adapter,

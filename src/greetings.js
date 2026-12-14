@@ -27,7 +27,7 @@ function planGreetingContext(char, chat, { includeFullText = false, budget = GRE
   ];
 
   // The greeting the current chat uses gets the budget first, then the rest in order.
-  const order = [...entries].sort((a, b) => (b.index === activeIndex) - (a.index === activeIndex));
+  const order = [...entries].sort((a, b) => Number(b.index === activeIndex) - Number(a.index === activeIndex));
   const showFull = new Set();
   let remaining = Math.max(0, Number(budget) || 0);
   for (const entry of order) {

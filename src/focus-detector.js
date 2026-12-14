@@ -1546,7 +1546,10 @@ function clampEdgeTop(top, chipH, viewH) {
   return Math.max(8, Math.min(maxTop, Math.round(top)));
 }
 
-function shouldSnapToRightWall({ rawLeft, chipW, pointerX, viewW, dx = 0, startedDocked = false } = {}) {
+/**
+ * @param {{ rawLeft?: number, chipW?: number, pointerX?: number, viewW?: number, dx?: number, startedDocked?: boolean }} [params]
+ */
+function shouldSnapToRightWall({ rawLeft = undefined, chipW = undefined, pointerX = undefined, viewW = undefined, dx = 0, startedDocked = false } = {}) {
   if (!Number.isFinite(viewW) || viewW <= 0) return false;
   const w = chipW > 0 ? chipW : 140;
   const rightGap = viewW - (rawLeft + w);
@@ -1711,6 +1714,7 @@ class FocusTracker {
     this._hostToastTimer = null;
     this.lastContext = null;
     this.enabled = false;
+    this.diagnostics = false;
     this.panelMode = 'closed';
     this.freeTalkGraceMs = 5000;
     this._pendingFreeTalk = null;
@@ -2227,7 +2231,10 @@ class FocusTracker {
     } catch (err) { noteDetectError(err); }
   }
 
-  queueFloatingWidgetRect({ left, top, width = null, height = null } = {}) {
+  /**
+   * @param {{ left?: number, top?: number, width?: number | null, height?: number | null }} [params]
+   */
+  queueFloatingWidgetRect({ left = undefined, top = undefined, width = null, height = null } = {}) {
     if (!this._isQuickFloating || !this._dockFrame) return null;
     const view = this._cachedViewport || {
       width: this._floatingRect?.viewW || 1024,
@@ -2261,7 +2268,10 @@ class FocusTracker {
     }
   }
 
-  async commitFloatingWidgetRect({ left, top, width = null, height = null } = {}) {
+  /**
+   * @param {{ left?: number, top?: number, width?: number | null, height?: number | null }} [params]
+   */
+  async commitFloatingWidgetRect({ left = undefined, top = undefined, width = null, height = null } = {}) {
     if (!this._isQuickFloating || !this._dockFrame) return null;
     const view = this._cachedViewport || await this._getViewportSize();
     const next = clampQuickWidgetRect({
@@ -3037,8 +3047,10 @@ const MODULE_EDIT_ONLY_HEADINGS = ['모듈 수정', 'edit module', '모듈 생�
  * Note: Plugin API v3 SafeElement does not expose `dispatchEvent()` or `<input>.value`,
  * so Svelte's `bind:textContent` (`tempModule`) only syncs after the user triggers an `input`
  * event (e.g. Space+Backspace) or re-opens the module without clicking the bottom save button.
+ * @param {RisuRootDocument | null | undefined} rootDoc
+ * @param {{ targetKind?: string, fieldKey?: string, loreIndex?: number, regexIndex?: number, text?: string }} [options]
  */
-async function syncModuleEditorDom(rootDoc, { targetKind, fieldKey, loreIndex, regexIndex, text } = {}) {
+async function syncModuleEditorDom(rootDoc, { targetKind = undefined, fieldKey = undefined, loreIndex = undefined, regexIndex = undefined, text = undefined } = {}) {
   if (!rootDoc || typeof rootDoc.querySelectorAll !== 'function') {
     return { ok: false, reason: 'mainDom 권한이 없어 화면 입력칸에 접근할 수 없습니다.' };
   }

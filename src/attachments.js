@@ -532,7 +532,7 @@ async function readBlobToBytes(fileLike) {
   if (typeof FileReader !== 'undefined') {
     return await new Promise((resolve, reject) => {
       const reader = new FileReader();
-      reader.onload = () => resolve(new Uint8Array(reader.result || new ArrayBuffer(0)));
+      reader.onload = () => resolve(new Uint8Array(reader.result instanceof ArrayBuffer ? reader.result : new ArrayBuffer(0)));
       reader.onerror = () => reject(reader.error || new Error('파일을 읽지 못했습니다.'));
       reader.readAsArrayBuffer(fileLike);
     });
@@ -540,6 +540,11 @@ async function readBlobToBytes(fileLike) {
   throw new Error('이 환경에서 파일 데이터를 읽을 수 없습니다.');
 }
 
+/**
+ * @param {any} fileLike
+ * @param {{ doc?: any, source?: string }} [options]
+ * @returns {Promise<{ ok: boolean, error?: string, attachment?: AttachmentRecord }>}
+ */
 async function processFileLike(fileLike, { doc = null, source = 'file' } = {}) {
   if (!fileLike) return { ok: false, error: '유효하지 않은 파일입니다.' };
   const name = String(fileLike.name || '').trim();

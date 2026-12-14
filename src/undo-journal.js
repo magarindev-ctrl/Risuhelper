@@ -111,7 +111,7 @@ function cloneStructuredFallback(value, seen = new WeakMap()) {
       out = new DataView(clonedBuf, value.byteOffset, value.byteLength);
     } else if (typeof LocalCtor === 'function') {
       try {
-        out = new LocalCtor(clonedBuf, value.byteOffset, value.length);
+        out = new LocalCtor(clonedBuf, value.byteOffset, /** @type {any} */ (value).length);
       } catch {
         out = new Uint8Array(clonedBuf, value.byteOffset, value.byteLength);
       }
@@ -1054,7 +1054,7 @@ function applyOps(current, ops) {
       return { ok: false, value: root, applied, conflicts };
     }
     const hasOwnKey = Array.isArray(slot.parent)
-      ? slot.key >= 0 && slot.key < slot.parent.length
+      ? typeof slot.key === 'number' && slot.key >= 0 && slot.key < slot.parent.length
       : Object.hasOwn(slot.parent, slot.key);
     const exists = Array.isArray(slot.parent)
       ? hasOwnKey

@@ -216,7 +216,10 @@ class RisuHelperApp {
     this.doc = doc;
     this.adapter = new HostAdapter(api);
     this.notifier = new CompletionNotifier({ win: doc?.defaultView || null });
+    /** @type {RisuHelperSettings} */
     this.settings = { ...DEFAULT_SETTINGS };
+    /** @type {number | null} */
+    this._maxCallsOverride = null;
     this.tracker = new FocusTracker(api, {
       showFloatingChip: this.settings.showFloatingChip,
       chipPos: this.settings.floatingChipPos,
@@ -2867,6 +2870,7 @@ class RisuHelperApp {
             requestBinding ? { requestBinding } : {}
           );
           if (!snap.ok && snap.code === 'TARGET_CHANGED') {
+            /** @type {CodedError} */
             const err = new Error(snap.reason || '요청 처리 중 대상 채팅이 변경되어 중단했습니다.');
             err.code = 'TARGET_CHANGED';
             throw err;

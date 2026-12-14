@@ -106,8 +106,11 @@ function validatePresetState(raw) {
 
 function toggleDefinitions(preset, modules = []) {
   const items = [];
+  /** @type {PresetToggleItem[]} */
   const definitions = [];
+  /** @type {Map<string, PresetToggleItem>} */
   const known = new Map();
+  /** @type {Array<{ name: string, text: any, preset?: boolean }>} */
   const sources = [
     { name: '프리셋', text: preset?.customPromptTemplateToggle ?? '', preset: true },
     ...modules.map(m => ({ name: m.name, text: m.customModuleToggle })),
@@ -117,7 +120,9 @@ function toggleDefinitions(preset, modules = []) {
     const tree = parseToggleTree(source.text);
     const names = new Set();
     const duplicates = new Set();
-    for (const d of tree.definitions) {
+    for (const rawDef of tree.definitions) {
+      /** @type {PresetToggleItem} */
+      const d = rawDef;
       assert(!names.has(d.key), `중복 토글 키: ${d.rawKey} (${source.name})`);
       names.add(d.key);
       assert(!/[{}\r\n]/.test(d.key) && !d.key.includes('::'), '토글 키에 중괄호·줄바꿈·::를 사용할 수 없습니다.');
@@ -492,6 +497,7 @@ function assembleRisuHelperMessages({
   };
 
   const directHistSlice = directMessages.length > 2 ? directMessages.slice(1, -1) : [];
+  /** @type {PresetPromptMessage[]} */
   const validHistory = (history || [])
     .filter(m => !m.error && (m.role === 'user' || m.role === 'assistant'))
     .map(m => ({ role: m.role, content: m.rawText || m.content }));

@@ -442,6 +442,7 @@ function planChatPanel(adapter, proposal) {
 // 3. register_asset
 // ---------------------------------------------------------------------------
 
+/** @returns {Promise<HostActionResult>} */
 async function planRegisterAsset(adapter, proposal, target, binding = null, options = {}) {
   const mode = String(proposal.mode || 'character_asset').trim();
   const name = String(proposal.name || '').trim();
@@ -1003,6 +1004,7 @@ function assertValidHypaV2Container(chatObj, adapter, contextLabel = '') {
   }
 }
 
+/** @returns {Promise<HostActionResult>} */
 async function planUpdateMemory(adapter, proposal, binding = null) {
   const memoryType = String(proposal.memoryType || 'supa').trim();
   if (!['supa', 'hypaV3', 'hypaV2'].includes(memoryType)) {
@@ -2958,6 +2960,7 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
             const recoveryHint = partialUndoId
               ? '남은 변경은 되돌리기로 재시도할 수 있습니다.'
               : '적용 전 상태를 확보하지 못해 자동 되돌리기를 생성할 수 없으니 RisuAI 설정에서 수동 복원해 주세요.';
+            /** @type {CodedError} */
             const wrapped = new Error(
               `테마 적용 중 오류가 발생했고 일부 자동 복구에 실패했습니다(${rb.failedRollbacks.join(', ')}). ${recoveryHint} 원인: ${err?.message || err}`
             );
@@ -3011,6 +3014,7 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
                   `${label} (부분 적용)`
                 )
               : null;
+            /** @type {CodedError} */
             const wrapped = new Error(
               `테마 DB 스타일 저장에 실패했고 앞선 테마 일부 자동 복구에 실패했습니다(${rb.failedRollbacks.join(', ')}): ${dbErr?.message || dbErr}`
             );
@@ -3462,6 +3466,7 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
               throw err;
             }
             const remainingUndoId = checkLiveUndoId();
+            /** @type {CodedError} */
             const partialErr = new Error(
               remainingUndoId
                 ? `${err?.message || '채팅 폴더 저장 실패'} (선행 변경이 먼저 적용되었으나 자동 롤백에 충돌이 발생했습니다. Undo ID: ${remainingUndoId})`
@@ -3473,6 +3478,7 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
           } catch (rbErr) {
             if (rbErr === err || rbErr?.partialApplied) throw rbErr;
             const remainingUndoId = checkLiveUndoId();
+            /** @type {CodedError} */
             const partialErr = new Error(
               remainingUndoId
                 ? `${err?.message || '채팅 폴더 저장 실패'} (선행 변경 자동 롤백 실패: ${rbErr?.message || rbErr}. Undo ID: ${remainingUndoId})`

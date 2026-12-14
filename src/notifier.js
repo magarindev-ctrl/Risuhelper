@@ -180,7 +180,10 @@ class CompletionNotifier {
     }
   }
 
-  showBrowserNotification({ title, body, silent = true, onClick = null, autoCloseMs = 6000 } = {}) {
+  /**
+   * @param {{ title?: string, body?: string, silent?: boolean, onClick?: (() => any) | null, autoCloseMs?: number }} [options]
+   */
+  showBrowserNotification({ title = undefined, body = undefined, silent = true, onClick = null, autoCloseMs = 6000 } = {}) {
     if (this._disposed) return { shown: false, reason: 'disposed' };
     const Notif = this._getNotificationCtor();
     if (!Notif) return { shown: false, reason: 'unsupported' };

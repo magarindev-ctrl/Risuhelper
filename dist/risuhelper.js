@@ -4235,7 +4235,10 @@ function clampEdgeTop(top, chipH, viewH) {
   return Math.max(8, Math.min(maxTop, Math.round(top)));
 }
 
-function shouldSnapToRightWall({ rawLeft, chipW, pointerX, viewW, dx = 0, startedDocked = false } = {}) {
+/**
+ * @param {{ rawLeft?: number, chipW?: number, pointerX?: number, viewW?: number, dx?: number, startedDocked?: boolean }} [params]
+ */
+function shouldSnapToRightWall({ rawLeft = undefined, chipW = undefined, pointerX = undefined, viewW = undefined, dx = 0, startedDocked = false } = {}) {
   if (!Number.isFinite(viewW) || viewW <= 0) return false;
   const w = chipW > 0 ? chipW : 140;
   const rightGap = viewW - (rawLeft + w);
@@ -4400,6 +4403,7 @@ class FocusTracker {
     this._hostToastTimer = null;
     this.lastContext = null;
     this.enabled = false;
+    this.diagnostics = false;
     this.panelMode = 'closed';
     this.freeTalkGraceMs = 5000;
     this._pendingFreeTalk = null;
@@ -4916,7 +4920,10 @@ class FocusTracker {
     } catch (err) { noteDetectError(err); }
   }
 
-  queueFloatingWidgetRect({ left, top, width = null, height = null } = {}) {
+  /**
+   * @param {{ left?: number, top?: number, width?: number | null, height?: number | null }} [params]
+   */
+  queueFloatingWidgetRect({ left = undefined, top = undefined, width = null, height = null } = {}) {
     if (!this._isQuickFloating || !this._dockFrame) return null;
     const view = this._cachedViewport || {
       width: this._floatingRect?.viewW || 1024,
@@ -4950,7 +4957,10 @@ class FocusTracker {
     }
   }
 
-  async commitFloatingWidgetRect({ left, top, width = null, height = null } = {}) {
+  /**
+   * @param {{ left?: number, top?: number, width?: number | null, height?: number | null }} [params]
+   */
+  async commitFloatingWidgetRect({ left = undefined, top = undefined, width = null, height = null } = {}) {
     if (!this._isQuickFloating || !this._dockFrame) return null;
     const view = this._cachedViewport || await this._getViewportSize();
     const next = clampQuickWidgetRect({
@@ -5726,8 +5736,10 @@ const MODULE_EDIT_ONLY_HEADINGS = ['모듈 수정', 'edit module', '모듈 생�
  * Note: Plugin API v3 SafeElement does not expose `dispatchEvent()` or `<input>.value`,
  * so Svelte's `bind:textContent` (`tempModule`) only syncs after the user triggers an `input`
  * event (e.g. Space+Backspace) or re-opens the module without clicking the bottom save button.
+ * @param {RisuRootDocument | null | undefined} rootDoc
+ * @param {{ targetKind?: string, fieldKey?: string, loreIndex?: number, regexIndex?: number, text?: string }} [options]
  */
-async function syncModuleEditorDom(rootDoc, { targetKind, fieldKey, loreIndex, regexIndex, text } = {}) {
+async function syncModuleEditorDom(rootDoc, { targetKind = undefined, fieldKey = undefined, loreIndex = undefined, regexIndex = undefined, text = undefined } = {}) {
   if (!rootDoc || typeof rootDoc.querySelectorAll !== 'function') {
     return { ok: false, reason: 'mainDom 권한이 없어 화면 입력칸에 접근할 수 없습니다.' };
   }
@@ -6565,7 +6577,7 @@ function cloneStructuredFallback(value, seen = new WeakMap()) {
       out = new DataView(clonedBuf, value.byteOffset, value.byteLength);
     } else if (typeof LocalCtor === 'function') {
       try {
-        out = new LocalCtor(clonedBuf, value.byteOffset, value.length);
+        out = new LocalCtor(clonedBuf, value.byteOffset, /** @type {any} */ (value).length);
       } catch {
         out = new Uint8Array(clonedBuf, value.byteOffset, value.byteLength);
       }
@@ -7508,7 +7520,7 @@ function applyOps(current, ops) {
       return { ok: false, value: root, applied, conflicts };
     }
     const hasOwnKey = Array.isArray(slot.parent)
-      ? slot.key >= 0 && slot.key < slot.parent.length
+      ? typeof slot.key === 'number' && slot.key >= 0 && slot.key < slot.parent.length
       : Object.hasOwn(slot.parent, slot.key);
     const exists = Array.isArray(slot.parent)
       ? hasOwnKey
@@ -7623,7 +7635,7 @@ function planFieldContext(char, chat, { userInput = '', budget = FIELD_CONTEXT_B
 
   // Mentioned fields get the budget first, in list order.
   const showFull = new Set();
-  for (const entry of [...entries].sort((a, b) => wanted.has(b.field) - wanted.has(a.field))) {
+  for (const entry of [...entries].sort((a, b) => Number(wanted.has(b.field)) - Number(wanted.has(a.field)))) {
     if (entry.full.length <= FIELD_PREVIEW_CHARS) {
       showFull.add(entry.field);
     } else if (wanted.has(entry.field) && entry.full.length <= remaining) {
@@ -7822,8 +7834,10 @@ function memoryTexts(chat) {
  * What the model is shown of another chat. The transcript keeps the newest messages that fit
  * `budget` characters; when older ones are left out, summaries the host's memory feature already
  * made (HypaV3 / HypaV2 / SupaMemory) are passed along to cover them.
+ * @param {RisuChat | null | undefined} chat
+ * @param {{ index?: number, budget?: number, maxMessages?: number }} [options]
  */
-function buildReferenceChat(chat, { index, budget = 60000, maxMessages = 0 } = {}) {
+function buildReferenceChat(chat, { index = undefined, budget = 60000, maxMessages = 0 } = {}) {
   const limit = Math.max(200, Number(budget) || 0);
   const msgLimit = Number.isInteger(maxMessages) && maxMessages > 0 ? maxMessages : 0;
   const messages = Array.isArray(chat?.message) ? chat.message : [];
@@ -9410,6 +9424,9 @@ function makeChatUuid() {
 /**
  * Builds a complete blank RisuAI character object matching upstream `createBlankChar()`,
  * plus a UUID on `chats[0].id` required by PocketRisu/RisuBard persistence and RisuNest validation.
+ * @param {string} chaId
+ * @param {string} [firstChatId]
+ * @returns {RisuCharacter}
  */
 function buildBlankCharacterSkeleton(chaId, firstChatId = '') {
   return {
@@ -9641,8 +9658,17 @@ function planCharSettingsUpdate(char, proposal) {
 
 /**
  * Deterministically plans porting lorebook / regex / Lua from `sourceChar` to `targetChar`.
+ * @param {RisuCharacter} sourceChar
+ * @param {RisuCharacter} targetChar
+ * @param {{
+ *   items?: string[],
+ *   loreIndices?: number[] | null,
+ *   regexIndices?: number[] | null,
+ *   extractLua?: Function,
+ *   buildLuaTriggers?: Function,
+ * }} [options]
  */
-function planCharacterPort(sourceChar, targetChar, { items = [], loreIndices = null, regexIndices = null, extractLua, buildLuaTriggers } = {}) {
+function planCharacterPort(sourceChar, targetChar, { items = [], loreIndices = null, regexIndices = null, extractLua = undefined, buildLuaTriggers = undefined } = {}) {
   const next = cloneJson(targetChar);
   const copied = [];
   const skipped = [];
@@ -10042,6 +10068,8 @@ function makeExtensionId(type, name = '') {
 /**
  * Validates and normalizes a declarative extension rule.
  * Returns `{ ok: true, rule }` or `{ ok: false, error }`.
+ * @param {any} raw
+ * @returns {{ ok: boolean, error?: string, rule?: ExtensionRule }}
  */
 function validateExtensionRule(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -11371,6 +11399,7 @@ function planChatPanel(adapter, proposal) {
 // 3. register_asset
 // ---------------------------------------------------------------------------
 
+/** @returns {Promise<HostActionResult>} */
 async function planRegisterAsset(adapter, proposal, target, binding = null, options = {}) {
   const mode = String(proposal.mode || 'character_asset').trim();
   const name = String(proposal.name || '').trim();
@@ -11932,6 +11961,7 @@ function assertValidHypaV2Container(chatObj, adapter, contextLabel = '') {
   }
 }
 
+/** @returns {Promise<HostActionResult>} */
 async function planUpdateMemory(adapter, proposal, binding = null) {
   const memoryType = String(proposal.memoryType || 'supa').trim();
   if (!['supa', 'hypaV3', 'hypaV2'].includes(memoryType)) {
@@ -13887,6 +13917,7 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
             const recoveryHint = partialUndoId
               ? '남은 변경은 되돌리기로 재시도할 수 있습니다.'
               : '적용 전 상태를 확보하지 못해 자동 되돌리기를 생성할 수 없으니 RisuAI 설정에서 수동 복원해 주세요.';
+            /** @type {CodedError} */
             const wrapped = new Error(
               `테마 적용 중 오류가 발생했고 일부 자동 복구에 실패했습니다(${rb.failedRollbacks.join(', ')}). ${recoveryHint} 원인: ${err?.message || err}`
             );
@@ -13940,6 +13971,7 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
                   `${label} (부분 적용)`
                 )
               : null;
+            /** @type {CodedError} */
             const wrapped = new Error(
               `테마 DB 스타일 저장에 실패했고 앞선 테마 일부 자동 복구에 실패했습니다(${rb.failedRollbacks.join(', ')}): ${dbErr?.message || dbErr}`
             );
@@ -14391,6 +14423,7 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
               throw err;
             }
             const remainingUndoId = checkLiveUndoId();
+            /** @type {CodedError} */
             const partialErr = new Error(
               remainingUndoId
                 ? `${err?.message || '채팅 폴더 저장 실패'} (선행 변경이 먼저 적용되었으나 자동 롤백에 충돌이 발생했습니다. Undo ID: ${remainingUndoId})`
@@ -14402,6 +14435,7 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
           } catch (rbErr) {
             if (rbErr === err || rbErr?.partialApplied) throw rbErr;
             const remainingUndoId = checkLiveUndoId();
+            /** @type {CodedError} */
             const partialErr = new Error(
               remainingUndoId
                 ? `${err?.message || '채팅 폴더 저장 실패'} (선행 변경 자동 롤백 실패: ${rbErr?.message || rbErr}. Undo ID: ${remainingUndoId})`
@@ -15131,7 +15165,12 @@ function snapshotFieldToken(value) {
   return `s:${hashTextExact(String(value))}`;
 }
 
+/**
+ * @param {string} message
+ * @returns {CodedError}
+ */
 function targetChangedError(message) {
+  /** @type {CodedError} */
   const err = new Error(message);
   err.code = 'TARGET_CHANGED';
   return err;
@@ -15242,6 +15281,12 @@ function matchesChatFingerprint(chat, fp, index = 0) {
   );
 }
 
+/**
+ * @param {RisuChat | null | undefined} chat
+ * @param {number} chatIndex
+ * @param {RisuCharacter | null} [char]
+ * @returns {HostBinding}
+ */
 function getChatBindingIdentity(chat, chatIndex, char = null) {
   if (!chat || typeof chat !== 'object') return { chatId: null };
   if (chat.id) return { chatId: chat.id };
@@ -17000,8 +17045,10 @@ function computeLoreMetaChanges(beforeObj, afterObj, list, skipKey = null) {
 /**
  * Resolves a folder reference (`folderIndex`, `folder` key/canonical key/name, or `folderName`)
  * against the real `mode === 'folder'` entries in `list`, blocking writes to nonexistent folder keys.
+ * @param {any[]} list
+ * @param {{ folder?: any, folderName?: any, folderIndex?: any }} [ref]
  */
-function resolveFolderRef(list, { folder, folderName, folderIndex } = {}) {
+function resolveFolderRef(list, { folder = undefined, folderName = undefined, folderIndex = undefined } = {}) {
   const folders = [];
   if (Array.isArray(list)) {
     for (let i = 0; i < list.length; i++) {
@@ -17875,8 +17922,9 @@ class HostAdapter {
   /**
    * Re-checks `da_interop:dusk` in `pluginStorage` dynamically (handles Dusk Atelier starting
    * after RisuHelper, turning off/uninstalling, or toggling long-term memory / custom addons).
+   * @param {{ forceProbe?: boolean, verifyLiveness?: boolean, timeoutMs?: number }} [options]
    */
-  async refreshDuskCapability({ forceProbe = false, verifyLiveness = false, timeoutMs } = {}) {
+  async refreshDuskCapability({ forceProbe = false, verifyLiveness = false, timeoutMs = undefined } = {}) {
     let manifest = await this.dusk.getManifest({ force: forceProbe });
     if (verifyLiveness && manifest?.present && !manifest.blocked && (manifest.available || forceProbe)) {
       const probe = await this.dusk.probeLiveness({
@@ -18155,8 +18203,17 @@ class HostAdapter {
   /**
    * Reads another chat of the active character as reference material for the model: its note,
    * variables, lorebook names and as much of the transcript as fits `budget`. Read-only.
+   * @param {number} index
+   * @param {{
+   *   budget?: number,
+   *   requestBinding?: HostBinding | null,
+   *   expectedChatId?: string | null,
+   *   expectedChatName?: string | null,
+   *   expectedChatFingerprint?: Record<string, any> | null,
+   * }} [options]
+   * @returns {Promise<HostActionResult>}
    */
-  async readReferenceChat(index, { budget, requestBinding = null, expectedChatId = null, expectedChatName = null, expectedChatFingerprint = null } = {}) {
+  async readReferenceChat(index, { budget = undefined, requestBinding = null, expectedChatId = null, expectedChatName = null, expectedChatFingerprint = null } = {}) {
     let char, charIndex, chatIndex;
     if (requestBinding) {
       const bound = await this._requireSameActiveCharacter(requestBinding, '참조 채팅 조회');
@@ -18486,6 +18543,10 @@ class HostAdapter {
     };
   }
 
+  /**
+   * @param {{ includePersona?: boolean }} [options]
+   * @returns {Promise<HostBinding | null>}
+   */
   async captureActiveRequestBinding({ includePersona = true } = {}) {
     try {
       const { char, charIndex, chatIndex } = await this.readActiveCharacter();
@@ -18989,7 +19050,17 @@ class HostAdapter {
     return { chat, char, charIndex, chatIndex };
   }
 
-  _formatCrossPrefix({ char, charIndex, chat = null, chatIndex = null, crossCharacter = false, crossChat = false } = {}) {
+  /**
+   * @param {{
+   *   char?: RisuCharacter | null,
+   *   charIndex?: number | null,
+   *   chat?: RisuChat | null,
+   *   chatIndex?: number | null,
+   *   crossCharacter?: boolean,
+   *   crossChat?: boolean,
+   * }} [params]
+   */
+  _formatCrossPrefix({ char = null, charIndex = null, chat = null, chatIndex = null, crossCharacter = false, crossChat = false } = {}) {
     const charLabel = char?.name || (Number.isInteger(charIndex) ? `#${charIndex + 1}` : '무제');
     if (crossCharacter && chat) {
       return `[다른 캐릭터: ${charLabel} · 채팅: ${chatName(chat, chatIndex ?? 0)}] `;
@@ -19508,6 +19579,7 @@ class HostAdapter {
     const t = target || { targetKind: 'general' };
     const reqBinding = options?.requestBinding || t?.requestBinding || null;
 
+    /** @returns {Promise<HostActionResult>} */
     const resolveCharSnap = async () => {
       try {
         const effBinding = this._effectiveReadBinding(t, reqBinding, { isChat: false });
@@ -19516,6 +19588,7 @@ class HostAdapter {
         return { ok: false, ...(err?.code ? { code: err.code } : {}), reason: err.message };
       }
     };
+    /** @returns {Promise<HostActionResult>} */
     const resolveChatSnap = async () => {
       try {
         const effBinding = this._effectiveReadBinding(t, reqBinding, { isChat: true });
@@ -21300,6 +21373,7 @@ class HostAdapter {
       if (removedAny) this._emitUndoChange({});
     }
     if (reverted === 0 && conflicts.length > 0) {
+      /** @type {CodedError} */
       const err = new Error(
         `되돌리지 않았습니다: 적용 이후 값이 다시 변경되어 덮어쓰지 않았습니다 (${conflicts.slice(0, 3).map(c => c.path).join(', ')}). 이 기록은 목록에서 제거했습니다.`
       );
@@ -21369,6 +21443,7 @@ class HostAdapter {
     return this.undoStack.length;
   }
 
+  /** @returns {Promise<HostActionResult>} */
   async _loadLorebookForPreview(scope, proposal, target, binding = null, pinOpts = null) {
     const crossHint = {
       targetCharIndex: proposal?.targetCharIndex ?? target?.targetCharIndex,
@@ -21552,6 +21627,7 @@ class HostAdapter {
       return modulesCache;
     };
 
+    /** @returns {Promise<HostActionResult>} */
     const loadTargetChar = async () => {
       try {
         const res = await this._resolveTargetCharacter(
@@ -21979,6 +22055,10 @@ class HostAdapter {
    * Computes the preview for a proposal. The returned `target` is what the card pins and later
    * passes back to applyProposal, so it must describe the item the proposal changes — not carry
    * over the field of whatever was under the cursor (e.g. `fieldKey: 'desc'` on a lorebook target).
+   * @param {Record<string, any>} proposal
+   * @param {Record<string, any>} activeTarget
+   * @param {Record<string, any>} [options]
+   * @returns {Promise<HostActionResult>}
    */
   async previewProposal(proposal, activeTarget, options = {}) {
     const res = await this._previewProposalInner(proposal, activeTarget, options);
@@ -22728,6 +22808,8 @@ class HostAdapter {
    * Unified owner resolver for all character-owned in-flight pins (`char_field`, `authorNote`,
    * `greeting`, `regex`). Enforces BOTH ID-bearing uniqueness AND ID-less absence/name identity
    * so inserting an ID-bearing intruder ahead of an ID-less character can never hijack any pin.
+   * @param {any} pin
+   * @param {{ hasExplicitCrossChar?: boolean, proposalOrMeta?: Record<string, any>, requestBinding?: HostBinding | null, actionVerb?: string }} [options]
    */
   async _resolvePinnedCharacterOwner(pin, { hasExplicitCrossChar = false, proposalOrMeta = {}, requestBinding = null, actionVerb = '미리보기' } = {}) {
     if (hasExplicitCrossChar && pin?.charId) {
@@ -22785,6 +22867,7 @@ class HostAdapter {
    * Resolves a `char_field` (including `firstMessage` / `greetingIndex: -1`) through its in-flight
    * read_item pin so cross-character reorders (`[A,B] -> [A,C,B]`) or deletions never silently
    * read or overwrite the wrong character in `update_field`, `update_greeting(-1)`, or `chunked_rewrite`.
+   * @param {Record<string, any>} params
    */
   async _resolvePinnedCharFieldTarget({ field, proposalOrMeta = {}, target = {}, requestBinding = null, readItemPins = null, actionVerb = '미리보기' }) {
     const hasExplicitCrossChar = Number.isInteger(proposalOrMeta?.targetCharIndex) && proposalOrMeta.targetCharIndex >= 0;
@@ -22860,6 +22943,7 @@ class HostAdapter {
   /**
    * Resolves an `authorNote` target through its in-flight read_item pin so chat/character reorders
    * never read or overwrite another chat's note in `update_field(authorNote)` or `chunked_rewrite`.
+   * @param {Record<string, any>} params
    */
   async _resolvePinnedAuthorNoteTarget({ proposalOrMeta = {}, target = {}, requestBinding = null, readItemPins = null, actionVerb = '미리보기' }) {
     const hasExplicitCrossChar = Number.isInteger(proposalOrMeta?.targetCharIndex) && proposalOrMeta.targetCharIndex >= 0;
@@ -23083,6 +23167,7 @@ class HostAdapter {
    * Resolves a `lua` target (`scope: 'module' | 'character'`) through its in-flight `read_item(lua)`
    * pin or pinned `openModuleId` / `moduleId` slot so reordering modules or cross-characters never
    * reads or overwrites the wrong Lua script in `update_lua` or `chunked_rewrite(lua)`.
+   * @param {Record<string, any>} params
    */
   async _resolvePinnedLuaTarget({ scope = 'character', proposalOrMeta = {}, target = {}, requestBinding = null, readItemPins = null, readLorePins = null, actionVerb = '미리보기' }) {
     if (scope === 'module') {
@@ -23323,6 +23408,10 @@ class HostAdapter {
    * inside that single snapshot, preventing cross-module / cross-character mis-deletes on reorder,
    * and always regenerates the preview label from the resolved entry.
    */
+  /**
+   * @param {Record<string, any>} params
+   * @returns {Promise<HostActionResult>}
+   */
   async _loadPinnedRegexTarget({
     scope,
     targetKind,
@@ -23334,6 +23423,7 @@ class HostAdapter {
     readLorePins = null,
     actionVerb = '미리보기',
   }) {
+    /** @type {HostActionResult} */
     let snap;
     let fullList = [];
     let prefix = '';
@@ -23887,6 +23977,12 @@ class HostAdapter {
     };
   }
 
+  /**
+   * @param {Record<string, any>} proposal
+   * @param {Record<string, any>} activeTarget
+   * @param {Record<string, any>} [options]
+   * @returns {Promise<HostActionResult>}
+   */
   async _previewProposalInner(proposal, activeTarget, options = {}) {
     let target;
     try {
@@ -24415,6 +24511,7 @@ class HostAdapter {
         originalLoreIndex = rawLoreIndex;
       }
       const entry = Number.isInteger(loreIndex) ? loaded.list[loreIndex] : null;
+      /** @type {Record<string, any>} */
       const snapTarget = {
         ...loaded.target,
         loreIndex: Number.isInteger(loreIndex) ? loreIndex : null,
@@ -24754,6 +24851,7 @@ class HostAdapter {
       const warning = isSelected && !flavor.activePersonaAutoSyncs && !proposal.bindToCurrentChat
         ? '원본 RisuAI/PocketRisu/RisuBard에서는 현재 선택된 전역 페르소나 UI가 즉시 갱신되지 않을 수 있습니다. "현재 채팅에 바인딩"을 체크하면 즉시 반영됩니다.'
         : null;
+      /** @type {HostBinding} */
       const personaBinding = { ...snap.hostBinding };
       const chatBind = requestBinding || await this.captureActiveRequestBinding({ includePersona: false });
       if (chatBind) personaBinding.chatBinding = JSON.parse(JSON.stringify(chatBind));
@@ -25890,6 +25988,7 @@ class HostAdapter {
     const target = this._resolveSafeTarget(proposal, activeTarget);
     const referenceError = await this._findReferenceError(proposal, target, options);
     if (referenceError) {
+      /** @type {CodedError} */
       const err = new Error(typeof referenceError === 'object' ? referenceError.error : referenceError);
       if (typeof referenceError === 'object' && referenceError.code) err.code = referenceError.code;
       throw err;
@@ -26670,6 +26769,7 @@ class HostAdapter {
       ...(hasExplicitFm ? { fmIndex: proposal.fmIndex } : {}),
     };
 
+    /** @type {Array<{ key?: string, label: string, before: any, after: any }>} */
     const metaChanges = [
       { key: 'name', label: '새 채팅 이름', before: '(신규)', after: name },
     ];
@@ -29639,11 +29739,20 @@ function hasContextTrigger(def, extraContext, { isFreeTalk, isChatInput, text })
 /**
  * Deterministically selects the subset of internal skills (full knowledge + rules + schemas)
  * based on declarative `SKILL_DEFS` triggers, recent conversation context, and L2 `extraSkillIds`.
+ * @param {{
+ *   context?: Record<string, any> | null,
+ *   snapshot?: Record<string, any> | null,
+ *   userInput?: string,
+ *   history?: any[],
+ *   extraContext?: Record<string, any>,
+ *   extraSkillIds?: string[],
+ *   capabilities?: Record<string, any> | null,
+ * }} [params]
  * @returns {string[]} ordered list of active skill IDs
  */
 function selectSkills({
-  context,
-  snapshot,
+  context = undefined,
+  snapshot = undefined,
   userInput = '',
   history = [],
   extraContext = {},
@@ -29660,6 +29769,7 @@ function selectSkills({
 
   // 1. Declarative screen / target / field / context / keyword triggers
   for (const def of SKILL_DEFS) {
+    /** @type {Record<string, any>} */
     const tr = def.triggers || {};
 
     if (def.id === 'core_text') {
@@ -29727,9 +29837,20 @@ function selectSkills({
     .map(s => s.id);
 }
 
+/**
+ * @param {{
+ *   context?: Record<string, any> | null,
+ *   snapshot?: Record<string, any> | null,
+ *   userInput?: string,
+ *   history?: any[],
+ *   extraContext?: Record<string, any>,
+ *   extraSkillIds?: string[],
+ *   capabilities?: Record<string, any> | null,
+ * }} [params]
+ */
 function buildSkillPromptSections({
-  context,
-  snapshot,
+  context = undefined,
+  snapshot = undefined,
   userInput = '',
   history = [],
   extraContext = {},
@@ -31833,6 +31954,7 @@ async function runTestRegexCbs(adapter, args, toolContext = {}) {
       if (reqBinding && typeof adapter?.validateRequestBinding === 'function') {
         const check = await adapter.validateRequestBinding(reqBinding, cbsScope, 'CBS 미리보기');
         if (!check.ok) {
+          /** @type {CodedError} */
           const err = new Error(check.error || '요청 처리 중 대상이 변경되어 CBS 미리보기를 중단했습니다.');
           err.code = check.code || 'TARGET_CHANGED';
           throw err;
@@ -31842,6 +31964,7 @@ async function runTestRegexCbs(adapter, args, toolContext = {}) {
       if (reqBinding && typeof adapter?.validateRequestBinding === 'function') {
         const postCheck = await adapter.validateRequestBinding(reqBinding, cbsScope, 'CBS 미리보기');
         if (!postCheck.ok) {
+          /** @type {CodedError} */
           const err = new Error(postCheck.error || '요청 처리 중 대상이 변경되어 CBS 미리보기를 중단했습니다.');
           err.code = postCheck.code || 'TARGET_CHANGED';
           throw err;
@@ -31864,6 +31987,7 @@ async function runActiveLorebook(adapter, toolContext = {}) {
   if (reqBinding && typeof adapter.validateRequestBinding === 'function') {
     const pre = await adapter.validateRequestBinding(reqBinding, checkScope, '활성 로어북 조회');
     if (!pre?.ok) {
+      /** @type {CodedError} */
       const err = new Error(pre?.error || '요청 처리 중 대상이 변경되어 활성 로어북 조회를 중단했습니다.');
       err.code = 'TARGET_CHANGED';
       throw err;
@@ -31873,6 +31997,7 @@ async function runActiveLorebook(adapter, toolContext = {}) {
   if (reqBinding && typeof adapter.validateRequestBinding === 'function') {
     const post = await adapter.validateRequestBinding(reqBinding, checkScope, '활성 로어북 조회');
     if (!post?.ok) {
+      /** @type {CodedError} */
       const err = new Error(post?.error || '요청 처리 중 대상이 변경되어 활성 로어북 조회를 중단했습니다.');
       err.code = 'TARGET_CHANGED';
       throw err;
@@ -33288,6 +33413,7 @@ async function executeReadTool(adapter, call, toolContext = {}, unlocks = null, 
         result = { ok: false, error: `지원하지 않는 도구입니다: ${tool}` };
     }
     if (result && result.ok === false && result.code === 'TARGET_CHANGED') {
+      /** @type {CodedError} */
       const err = new Error(result.error || '요청 처리 중 대상이 변경되어 조회를 중단했습니다.');
       err.code = 'TARGET_CHANGED';
       throw err;
@@ -34832,7 +34958,7 @@ async function readBlobToBytes(fileLike) {
   if (typeof FileReader !== 'undefined') {
     return await new Promise((resolve, reject) => {
       const reader = new FileReader();
-      reader.onload = () => resolve(new Uint8Array(reader.result || new ArrayBuffer(0)));
+      reader.onload = () => resolve(new Uint8Array(reader.result instanceof ArrayBuffer ? reader.result : new ArrayBuffer(0)));
       reader.onerror = () => reject(reader.error || new Error('파일을 읽지 못했습니다.'));
       reader.readAsArrayBuffer(fileLike);
     });
@@ -34840,6 +34966,11 @@ async function readBlobToBytes(fileLike) {
   throw new Error('이 환경에서 파일 데이터를 읽을 수 없습니다.');
 }
 
+/**
+ * @param {any} fileLike
+ * @param {{ doc?: any, source?: string }} [options]
+ * @returns {Promise<{ ok: boolean, error?: string, attachment?: AttachmentRecord }>}
+ */
 async function processFileLike(fileLike, { doc = null, source = 'file' } = {}) {
   if (!fileLike) return { ok: false, error: '유효하지 않은 파일입니다.' };
   const name = String(fileLike.name || '').trim();
@@ -37930,6 +38061,7 @@ function inferPlanBindingChecks(plan, pinnedCtx = {}) {
  *   - `itemKeys`: canonical ShownFull/verifiedRewrite keys
  *   - `buildProposal(nextText, { partialEdits?, titleSuffix? })`: constructs the atomic proposal
  */
+/** @returns {Promise<HostActionResult>} */
 async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, goal = '', readLorePins = [], readItemPins = []) {
   const norm = normalizePlanTarget(planTarget);
   if (!norm.ok) return { ok: false, error: norm.error };
@@ -38600,6 +38732,7 @@ function buildPlanOverview({ plan, targetInfo, step2Count, step3Count, limits, i
  *   - Prompts user confirmation (`onConfirmPlan`) whenever total planned calls >= `confirmThresholdCalls` (default 4).
  *   - Evicts previous raw chunks between every Step 2 and Step 3 call, carrying ONLY a fixed-budget `rollingSummary` (<= 3,000 chars) + 8-line continuity boundary.
  *   - Preserves completed chunks/proposals cleanly if cancelled or an error occurs mid-flight.
+ * @param {Record<string, any>} params
  */
 async function runStagedPipeline({
   api,
@@ -38635,6 +38768,7 @@ async function runStagedPipeline({
     readItemPins: initialReadItemPins,
   });
 
+  /** @type {PipelineLogEvent[]} */
   const steps = [{ call: step1CallCount, phase: 'plan', promptChars: step1PromptChars, mode: plan.mode, goal: plan.goal }];
   const toolRuns = [];
   let callsUsed = step1CallCount;
@@ -39579,6 +39713,7 @@ async function assertInFlightBinding(adapter, pinnedCtx, scopeOrChecks, actionVe
       : {};
     const check = await adapter.validateRequestBinding(binding, item.scope, actionVerb, opts);
     if (!check?.ok) {
+      /** @type {CodedError} */
       const err = new Error(check?.error || `요청 처리 중 대상이 변경되어 ${actionVerb}을(를) 중단했습니다.`);
       err.code = check?.code || 'TARGET_CHANGED';
       throw err;
@@ -39658,6 +39793,7 @@ function collectMissingRepairSkillHint(adapter, failedProposals, parseErrors, kn
  * - Optional 2-Tier submodel discovery -> main model final synthesis (with auto-fallback)
  * - Optional handoff to the dynamic 3-stage planned pipeline (`risuhelper-plan`)
  * - Continuation snapshot when call cap is hit with pending tools or unresolved repair
+ * @param {Record<string, any>} params
  */
 async function runAgentLoop({
   api,
@@ -40250,6 +40386,7 @@ async function runAgentLoop({
  * executing any pending Read-Only tool calls (or feeding unresolved repair diagnostics)
  * without re-running earlier turns.
  */
+/** @param {Record<string, any>} params */
 async function continueAgentLoop({
   api,
   adapter,
@@ -40600,6 +40737,7 @@ function decodeMsgpack(input) {
 async function expandCompressed(data) {
   assert(typeof DecompressionStream === 'function', '이 환경은 DecompressionStream을 지원하지 않습니다.');
 
+  /** @type {CompressionFormat[]} */
   const formats = [];
   if (data.length >= 2 && data[0] === 0x1f && data[1] === 0x8b) {
     formats.push('gzip', 'deflate', 'deflate-raw');
@@ -41355,8 +41493,11 @@ function validatePresetState(raw) {
 
 function toggleDefinitions(preset, modules = []) {
   const items = [];
+  /** @type {PresetToggleItem[]} */
   const definitions = [];
+  /** @type {Map<string, PresetToggleItem>} */
   const known = new Map();
+  /** @type {Array<{ name: string, text: any, preset?: boolean }>} */
   const sources = [
     { name: '프리셋', text: preset?.customPromptTemplateToggle ?? '', preset: true },
     ...modules.map(m => ({ name: m.name, text: m.customModuleToggle })),
@@ -41366,7 +41507,9 @@ function toggleDefinitions(preset, modules = []) {
     const tree = parseToggleTree(source.text);
     const names = new Set();
     const duplicates = new Set();
-    for (const d of tree.definitions) {
+    for (const rawDef of tree.definitions) {
+      /** @type {PresetToggleItem} */
+      const d = rawDef;
       assert(!names.has(d.key), `중복 토글 키: ${d.rawKey} (${source.name})`);
       names.add(d.key);
       assert(!/[{}\r\n]/.test(d.key) && !d.key.includes('::'), '토글 키에 중괄호·줄바꿈·::를 사용할 수 없습니다.');
@@ -41741,6 +41884,7 @@ function assembleRisuHelperMessages({
   };
 
   const directHistSlice = directMessages.length > 2 ? directMessages.slice(1, -1) : [];
+  /** @type {PresetPromptMessage[]} */
   const validHistory = (history || [])
     .filter(m => !m.error && (m.role === 'user' || m.role === 'assistant'))
     .map(m => ({ role: m.role, content: m.rawText || m.content }));
@@ -42712,7 +42856,13 @@ function scanRegexTokens(src, rules) {
   return tokens;
 }
 
-function renderCodeCard(doc, code, lang, { onCopy, meta } = {}) {
+/**
+ * @param {any} doc
+ * @param {string} code
+ * @param {string} lang
+ * @param {{ onCopy?: Function, meta?: string }} [options]
+ */
+function renderCodeCard(doc, code, lang, { onCopy = undefined, meta = undefined } = {}) {
   const norm = normalizeLang(lang);
   const displayLang = norm === 'proposal' ? 'PROPOSAL' : (norm || 'text').toUpperCase();
   const card = el(doc, 'div', 'rh-code-card');
@@ -43315,7 +43465,7 @@ function planGreetingContext(char, chat, { includeFullText = false, budget = GRE
   ];
 
   // The greeting the current chat uses gets the budget first, then the rest in order.
-  const order = [...entries].sort((a, b) => (b.index === activeIndex) - (a.index === activeIndex));
+  const order = [...entries].sort((a, b) => Number(b.index === activeIndex) - Number(a.index === activeIndex));
   const showFull = new Set();
   let remaining = Math.max(0, Number(budget) || 0);
   for (const entry of order) {
@@ -44668,6 +44818,7 @@ function serializeMessageForStorage(msg) {
   const role = msg.role === 'assistant' ? 'assistant' : 'user';
   const storedContent = clipForStorage(msg.content ?? '');
   const storedRaw = clipForStorage(msg.rawText ?? msg.content ?? '');
+  /** @type {ConversationMessage} */
   const out = {
     role,
     content: storedContent,
@@ -45167,9 +45318,17 @@ function measureUncompactedMessages(messages, compactedCount = 0) {
 /**
  * Decides whether the active conversation has grown long enough to trigger automatic compaction
  * before the next user request, leaving the newest `keepRecent` messages verbatim.
+ * @param {{
+ *   messages?: any[],
+ *   compactedCount?: number,
+ *   enabled?: boolean,
+ *   thresholdChars?: number,
+ *   thresholdMessages?: number,
+ *   keepRecent?: number,
+ * }} [params]
  */
 function shouldAutoCompact({
-  messages,
+  messages = undefined,
   compactedCount = 0,
   enabled = DEFAULT_AUTO_COMPACT,
   thresholdChars = DEFAULT_COMPACT_THRESHOLD_CHARS,
@@ -45377,9 +45536,20 @@ function buildLocalFallbackSummary(opts = {}) {
 /**
  * Compacts `messages[compactedCount .. messages.length - keepRecent)` into a single rolling summary
  * using the user's configured RisuAI model (with safe deterministic fallback if the LLM call fails).
+ * @param {{
+ *   api?: RisuaiApi,
+ *   callModel?: Function,
+ *   modelOptions?: Record<string, any>,
+ *   job?: any,
+ *   messages?: any[],
+ *   compactedCount?: number,
+ *   existingSummary?: string,
+ *   keepRecent?: number,
+ *   title?: string,
+ * }} [params]
  */
 async function compactConversationMessages({
-  api,
+  api = undefined,
   callModel = callRisuModel,
   modelOptions = {},
   job = null,
@@ -45676,7 +45846,10 @@ class CompletionNotifier {
     }
   }
 
-  showBrowserNotification({ title, body, silent = true, onClick = null, autoCloseMs = 6000 } = {}) {
+  /**
+   * @param {{ title?: string, body?: string, silent?: boolean, onClick?: (() => any) | null, autoCloseMs?: number }} [options]
+   */
+  showBrowserNotification({ title = undefined, body = undefined, silent = true, onClick = null, autoCloseMs = 6000 } = {}) {
     if (this._disposed) return { shown: false, reason: 'disposed' };
     const Notif = this._getNotificationCtor();
     if (!Notif) return { shown: false, reason: 'unsupported' };
@@ -45859,7 +46032,10 @@ class RisuHelperApp {
     this.doc = doc;
     this.adapter = new HostAdapter(api);
     this.notifier = new CompletionNotifier({ win: doc?.defaultView || null });
+    /** @type {RisuHelperSettings} */
     this.settings = { ...DEFAULT_SETTINGS };
+    /** @type {number | null} */
+    this._maxCallsOverride = null;
     this.tracker = new FocusTracker(api, {
       showFloatingChip: this.settings.showFloatingChip,
       chipPos: this.settings.floatingChipPos,
@@ -48510,6 +48686,7 @@ class RisuHelperApp {
             requestBinding ? { requestBinding } : {}
           );
           if (!snap.ok && snap.code === 'TARGET_CHANGED') {
+            /** @type {CodedError} */
             const err = new Error(snap.reason || '요청 처리 중 대상 채팅이 변경되어 중단했습니다.');
             err.code = 'TARGET_CHANGED';
             throw err;

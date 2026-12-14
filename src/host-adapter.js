@@ -103,7 +103,12 @@ function snapshotFieldToken(value) {
   return `s:${hashTextExact(String(value))}`;
 }
 
+/**
+ * @param {string} message
+ * @returns {CodedError}
+ */
 function targetChangedError(message) {
+  /** @type {CodedError} */
   const err = new Error(message);
   err.code = 'TARGET_CHANGED';
   return err;
@@ -214,6 +219,12 @@ function matchesChatFingerprint(chat, fp, index = 0) {
   );
 }
 
+/**
+ * @param {RisuChat | null | undefined} chat
+ * @param {number} chatIndex
+ * @param {RisuCharacter | null} [char]
+ * @returns {HostBinding}
+ */
 function getChatBindingIdentity(chat, chatIndex, char = null) {
   if (!chat || typeof chat !== 'object') return { chatId: null };
   if (chat.id) return { chatId: chat.id };
@@ -1972,8 +1983,10 @@ function computeLoreMetaChanges(beforeObj, afterObj, list, skipKey = null) {
 /**
  * Resolves a folder reference (`folderIndex`, `folder` key/canonical key/name, or `folderName`)
  * against the real `mode === 'folder'` entries in `list`, blocking writes to nonexistent folder keys.
+ * @param {any[]} list
+ * @param {{ folder?: any, folderName?: any, folderIndex?: any }} [ref]
  */
-function resolveFolderRef(list, { folder, folderName, folderIndex } = {}) {
+function resolveFolderRef(list, { folder = undefined, folderName = undefined, folderIndex = undefined } = {}) {
   const folders = [];
   if (Array.isArray(list)) {
     for (let i = 0; i < list.length; i++) {
@@ -2847,8 +2860,9 @@ class HostAdapter {
   /**
    * Re-checks `da_interop:dusk` in `pluginStorage` dynamically (handles Dusk Atelier starting
    * after RisuHelper, turning off/uninstalling, or toggling long-term memory / custom addons).
+   * @param {{ forceProbe?: boolean, verifyLiveness?: boolean, timeoutMs?: number }} [options]
    */
-  async refreshDuskCapability({ forceProbe = false, verifyLiveness = false, timeoutMs } = {}) {
+  async refreshDuskCapability({ forceProbe = false, verifyLiveness = false, timeoutMs = undefined } = {}) {
     let manifest = await this.dusk.getManifest({ force: forceProbe });
     if (verifyLiveness && manifest?.present && !manifest.blocked && (manifest.available || forceProbe)) {
       const probe = await this.dusk.probeLiveness({
@@ -3127,8 +3141,17 @@ class HostAdapter {
   /**
    * Reads another chat of the active character as reference material for the model: its note,
    * variables, lorebook names and as much of the transcript as fits `budget`. Read-only.
+   * @param {number} index
+   * @param {{
+   *   budget?: number,
+   *   requestBinding?: HostBinding | null,
+   *   expectedChatId?: string | null,
+   *   expectedChatName?: string | null,
+   *   expectedChatFingerprint?: Record<string, any> | null,
+   * }} [options]
+   * @returns {Promise<HostActionResult>}
    */
-  async readReferenceChat(index, { budget, requestBinding = null, expectedChatId = null, expectedChatName = null, expectedChatFingerprint = null } = {}) {
+  async readReferenceChat(index, { budget = undefined, requestBinding = null, expectedChatId = null, expectedChatName = null, expectedChatFingerprint = null } = {}) {
     let char, charIndex, chatIndex;
     if (requestBinding) {
       const bound = await this._requireSameActiveCharacter(requestBinding, '참조 채팅 조회');
@@ -3458,6 +3481,10 @@ class HostAdapter {
     };
   }
 
+  /**
+   * @param {{ includePersona?: boolean }} [options]
+   * @returns {Promise<HostBinding | null>}
+   */
   async captureActiveRequestBinding({ includePersona = true } = {}) {
     try {
       const { char, charIndex, chatIndex } = await this.readActiveCharacter();
@@ -3961,7 +3988,17 @@ class HostAdapter {
     return { chat, char, charIndex, chatIndex };
   }
 
-  _formatCrossPrefix({ char, charIndex, chat = null, chatIndex = null, crossCharacter = false, crossChat = false } = {}) {
+  /**
+   * @param {{
+   *   char?: RisuCharacter | null,
+   *   charIndex?: number | null,
+   *   chat?: RisuChat | null,
+   *   chatIndex?: number | null,
+   *   crossCharacter?: boolean,
+   *   crossChat?: boolean,
+   * }} [params]
+   */
+  _formatCrossPrefix({ char = null, charIndex = null, chat = null, chatIndex = null, crossCharacter = false, crossChat = false } = {}) {
     const charLabel = char?.name || (Number.isInteger(charIndex) ? `#${charIndex + 1}` : '무제');
     if (crossCharacter && chat) {
       return `[다른 캐릭터: ${charLabel} · 채팅: ${chatName(chat, chatIndex ?? 0)}] `;
@@ -4480,6 +4517,7 @@ class HostAdapter {
     const t = target || { targetKind: 'general' };
     const reqBinding = options?.requestBinding || t?.requestBinding || null;
 
+    /** @returns {Promise<HostActionResult>} */
     const resolveCharSnap = async () => {
       try {
         const effBinding = this._effectiveReadBinding(t, reqBinding, { isChat: false });
@@ -4488,6 +4526,7 @@ class HostAdapter {
         return { ok: false, ...(err?.code ? { code: err.code } : {}), reason: err.message };
       }
     };
+    /** @returns {Promise<HostActionResult>} */
     const resolveChatSnap = async () => {
       try {
         const effBinding = this._effectiveReadBinding(t, reqBinding, { isChat: true });
@@ -6272,6 +6311,7 @@ class HostAdapter {
       if (removedAny) this._emitUndoChange({});
     }
     if (reverted === 0 && conflicts.length > 0) {
+      /** @type {CodedError} */
       const err = new Error(
         `되돌리지 않았습니다: 적용 이후 값이 다시 변경되어 덮어쓰지 않았습니다 (${conflicts.slice(0, 3).map(c => c.path).join(', ')}). 이 기록은 목록에서 제거했습니다.`
       );
@@ -6341,6 +6381,7 @@ class HostAdapter {
     return this.undoStack.length;
   }
 
+  /** @returns {Promise<HostActionResult>} */
   async _loadLorebookForPreview(scope, proposal, target, binding = null, pinOpts = null) {
     const crossHint = {
       targetCharIndex: proposal?.targetCharIndex ?? target?.targetCharIndex,
@@ -6524,6 +6565,7 @@ class HostAdapter {
       return modulesCache;
     };
 
+    /** @returns {Promise<HostActionResult>} */
     const loadTargetChar = async () => {
       try {
         const res = await this._resolveTargetCharacter(
@@ -6951,6 +6993,10 @@ class HostAdapter {
    * Computes the preview for a proposal. The returned `target` is what the card pins and later
    * passes back to applyProposal, so it must describe the item the proposal changes — not carry
    * over the field of whatever was under the cursor (e.g. `fieldKey: 'desc'` on a lorebook target).
+   * @param {Record<string, any>} proposal
+   * @param {Record<string, any>} activeTarget
+   * @param {Record<string, any>} [options]
+   * @returns {Promise<HostActionResult>}
    */
   async previewProposal(proposal, activeTarget, options = {}) {
     const res = await this._previewProposalInner(proposal, activeTarget, options);
@@ -7700,6 +7746,8 @@ class HostAdapter {
    * Unified owner resolver for all character-owned in-flight pins (`char_field`, `authorNote`,
    * `greeting`, `regex`). Enforces BOTH ID-bearing uniqueness AND ID-less absence/name identity
    * so inserting an ID-bearing intruder ahead of an ID-less character can never hijack any pin.
+   * @param {any} pin
+   * @param {{ hasExplicitCrossChar?: boolean, proposalOrMeta?: Record<string, any>, requestBinding?: HostBinding | null, actionVerb?: string }} [options]
    */
   async _resolvePinnedCharacterOwner(pin, { hasExplicitCrossChar = false, proposalOrMeta = {}, requestBinding = null, actionVerb = '미리보기' } = {}) {
     if (hasExplicitCrossChar && pin?.charId) {
@@ -7757,6 +7805,7 @@ class HostAdapter {
    * Resolves a `char_field` (including `firstMessage` / `greetingIndex: -1`) through its in-flight
    * read_item pin so cross-character reorders (`[A,B] -> [A,C,B]`) or deletions never silently
    * read or overwrite the wrong character in `update_field`, `update_greeting(-1)`, or `chunked_rewrite`.
+   * @param {Record<string, any>} params
    */
   async _resolvePinnedCharFieldTarget({ field, proposalOrMeta = {}, target = {}, requestBinding = null, readItemPins = null, actionVerb = '미리보기' }) {
     const hasExplicitCrossChar = Number.isInteger(proposalOrMeta?.targetCharIndex) && proposalOrMeta.targetCharIndex >= 0;
@@ -7832,6 +7881,7 @@ class HostAdapter {
   /**
    * Resolves an `authorNote` target through its in-flight read_item pin so chat/character reorders
    * never read or overwrite another chat's note in `update_field(authorNote)` or `chunked_rewrite`.
+   * @param {Record<string, any>} params
    */
   async _resolvePinnedAuthorNoteTarget({ proposalOrMeta = {}, target = {}, requestBinding = null, readItemPins = null, actionVerb = '미리보기' }) {
     const hasExplicitCrossChar = Number.isInteger(proposalOrMeta?.targetCharIndex) && proposalOrMeta.targetCharIndex >= 0;
@@ -8055,6 +8105,7 @@ class HostAdapter {
    * Resolves a `lua` target (`scope: 'module' | 'character'`) through its in-flight `read_item(lua)`
    * pin or pinned `openModuleId` / `moduleId` slot so reordering modules or cross-characters never
    * reads or overwrites the wrong Lua script in `update_lua` or `chunked_rewrite(lua)`.
+   * @param {Record<string, any>} params
    */
   async _resolvePinnedLuaTarget({ scope = 'character', proposalOrMeta = {}, target = {}, requestBinding = null, readItemPins = null, readLorePins = null, actionVerb = '미리보기' }) {
     if (scope === 'module') {
@@ -8295,6 +8346,10 @@ class HostAdapter {
    * inside that single snapshot, preventing cross-module / cross-character mis-deletes on reorder,
    * and always regenerates the preview label from the resolved entry.
    */
+  /**
+   * @param {Record<string, any>} params
+   * @returns {Promise<HostActionResult>}
+   */
   async _loadPinnedRegexTarget({
     scope,
     targetKind,
@@ -8306,6 +8361,7 @@ class HostAdapter {
     readLorePins = null,
     actionVerb = '미리보기',
   }) {
+    /** @type {HostActionResult} */
     let snap;
     let fullList = [];
     let prefix = '';
@@ -8859,6 +8915,12 @@ class HostAdapter {
     };
   }
 
+  /**
+   * @param {Record<string, any>} proposal
+   * @param {Record<string, any>} activeTarget
+   * @param {Record<string, any>} [options]
+   * @returns {Promise<HostActionResult>}
+   */
   async _previewProposalInner(proposal, activeTarget, options = {}) {
     let target;
     try {
@@ -9387,6 +9449,7 @@ class HostAdapter {
         originalLoreIndex = rawLoreIndex;
       }
       const entry = Number.isInteger(loreIndex) ? loaded.list[loreIndex] : null;
+      /** @type {Record<string, any>} */
       const snapTarget = {
         ...loaded.target,
         loreIndex: Number.isInteger(loreIndex) ? loreIndex : null,
@@ -9726,6 +9789,7 @@ class HostAdapter {
       const warning = isSelected && !flavor.activePersonaAutoSyncs && !proposal.bindToCurrentChat
         ? '원본 RisuAI/PocketRisu/RisuBard에서는 현재 선택된 전역 페르소나 UI가 즉시 갱신되지 않을 수 있습니다. "현재 채팅에 바인딩"을 체크하면 즉시 반영됩니다.'
         : null;
+      /** @type {HostBinding} */
       const personaBinding = { ...snap.hostBinding };
       const chatBind = requestBinding || await this.captureActiveRequestBinding({ includePersona: false });
       if (chatBind) personaBinding.chatBinding = JSON.parse(JSON.stringify(chatBind));
@@ -10862,6 +10926,7 @@ class HostAdapter {
     const target = this._resolveSafeTarget(proposal, activeTarget);
     const referenceError = await this._findReferenceError(proposal, target, options);
     if (referenceError) {
+      /** @type {CodedError} */
       const err = new Error(typeof referenceError === 'object' ? referenceError.error : referenceError);
       if (typeof referenceError === 'object' && referenceError.code) err.code = referenceError.code;
       throw err;
@@ -11642,6 +11707,7 @@ class HostAdapter {
       ...(hasExplicitFm ? { fmIndex: proposal.fmIndex } : {}),
     };
 
+    /** @type {Array<{ key?: string, label: string, before: any, after: any }>} */
     const metaChanges = [
       { key: 'name', label: '새 채팅 이름', before: '(신규)', after: name },
     ];

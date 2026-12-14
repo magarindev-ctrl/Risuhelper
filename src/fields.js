@@ -80,7 +80,7 @@ function planFieldContext(char, chat, { userInput = '', budget = FIELD_CONTEXT_B
 
   // Mentioned fields get the budget first, in list order.
   const showFull = new Set();
-  for (const entry of [...entries].sort((a, b) => wanted.has(b.field) - wanted.has(a.field))) {
+  for (const entry of [...entries].sort((a, b) => Number(wanted.has(b.field)) - Number(wanted.has(a.field)))) {
     if (entry.full.length <= FIELD_PREVIEW_CHARS) {
       showFull.add(entry.field);
     } else if (wanted.has(entry.field) && entry.full.length <= remaining) {

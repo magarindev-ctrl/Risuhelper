@@ -276,6 +276,9 @@ function makeChatUuid() {
 /**
  * Builds a complete blank RisuAI character object matching upstream `createBlankChar()`,
  * plus a UUID on `chats[0].id` required by PocketRisu/RisuBard persistence and RisuNest validation.
+ * @param {string} chaId
+ * @param {string} [firstChatId]
+ * @returns {RisuCharacter}
  */
 function buildBlankCharacterSkeleton(chaId, firstChatId = '') {
   return {
@@ -507,8 +510,17 @@ function planCharSettingsUpdate(char, proposal) {
 
 /**
  * Deterministically plans porting lorebook / regex / Lua from `sourceChar` to `targetChar`.
+ * @param {RisuCharacter} sourceChar
+ * @param {RisuCharacter} targetChar
+ * @param {{
+ *   items?: string[],
+ *   loreIndices?: number[] | null,
+ *   regexIndices?: number[] | null,
+ *   extractLua?: Function,
+ *   buildLuaTriggers?: Function,
+ * }} [options]
  */
-function planCharacterPort(sourceChar, targetChar, { items = [], loreIndices = null, regexIndices = null, extractLua, buildLuaTriggers } = {}) {
+function planCharacterPort(sourceChar, targetChar, { items = [], loreIndices = null, regexIndices = null, extractLua = undefined, buildLuaTriggers = undefined } = {}) {
   const next = cloneJson(targetChar);
   const copied = [];
   const skipped = [];

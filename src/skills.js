@@ -994,11 +994,20 @@ function hasContextTrigger(def, extraContext, { isFreeTalk, isChatInput, text })
 /**
  * Deterministically selects the subset of internal skills (full knowledge + rules + schemas)
  * based on declarative `SKILL_DEFS` triggers, recent conversation context, and L2 `extraSkillIds`.
+ * @param {{
+ *   context?: Record<string, any> | null,
+ *   snapshot?: Record<string, any> | null,
+ *   userInput?: string,
+ *   history?: any[],
+ *   extraContext?: Record<string, any>,
+ *   extraSkillIds?: string[],
+ *   capabilities?: Record<string, any> | null,
+ * }} [params]
  * @returns {string[]} ordered list of active skill IDs
  */
 function selectSkills({
-  context,
-  snapshot,
+  context = undefined,
+  snapshot = undefined,
   userInput = '',
   history = [],
   extraContext = {},
@@ -1015,6 +1024,7 @@ function selectSkills({
 
   // 1. Declarative screen / target / field / context / keyword triggers
   for (const def of SKILL_DEFS) {
+    /** @type {Record<string, any>} */
     const tr = def.triggers || {};
 
     if (def.id === 'core_text') {
@@ -1082,9 +1092,20 @@ function selectSkills({
     .map(s => s.id);
 }
 
+/**
+ * @param {{
+ *   context?: Record<string, any> | null,
+ *   snapshot?: Record<string, any> | null,
+ *   userInput?: string,
+ *   history?: any[],
+ *   extraContext?: Record<string, any>,
+ *   extraSkillIds?: string[],
+ *   capabilities?: Record<string, any> | null,
+ * }} [params]
+ */
 function buildSkillPromptSections({
-  context,
-  snapshot,
+  context = undefined,
+  snapshot = undefined,
   userInput = '',
   history = [],
   extraContext = {},

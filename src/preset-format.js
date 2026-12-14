@@ -133,6 +133,7 @@ function decodeMsgpack(input) {
 async function expandCompressed(data) {
   assert(typeof DecompressionStream === 'function', '이 환경은 DecompressionStream을 지원하지 않습니다.');
 
+  /** @type {CompressionFormat[]} */
   const formats = [];
   if (data.length >= 2 && data[0] === 0x1f && data[1] === 0x8b) {
     formats.push('gzip', 'deflate', 'deflate-raw');

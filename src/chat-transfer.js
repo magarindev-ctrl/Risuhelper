@@ -164,8 +164,10 @@ function memoryTexts(chat) {
  * What the model is shown of another chat. The transcript keeps the newest messages that fit
  * `budget` characters; when older ones are left out, summaries the host's memory feature already
  * made (HypaV3 / HypaV2 / SupaMemory) are passed along to cover them.
+ * @param {RisuChat | null | undefined} chat
+ * @param {{ index?: number, budget?: number, maxMessages?: number }} [options]
  */
-function buildReferenceChat(chat, { index, budget = 60000, maxMessages = 0 } = {}) {
+function buildReferenceChat(chat, { index = undefined, budget = 60000, maxMessages = 0 } = {}) {
   const limit = Math.max(200, Number(budget) || 0);
   const msgLimit = Number.isInteger(maxMessages) && maxMessages > 0 ? maxMessages : 0;
   const messages = Array.isArray(chat?.message) ? chat.message : [];

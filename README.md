@@ -135,11 +135,12 @@ RisuAI 및 공개 포크(`PocketRisu`, `RisuBard`, `HaejeokRisuai`, `RisuNest`, 
 외부 런타임 의존성 없이 순수 Node.js(>=20)로 빌드하고 테스트합니다.
 
 ```bash
-npm run build            # src/ -> dist/risuhelper.js 단일 번들 생성 및 문법 검증
+npm run build             # src/ -> dist/risuhelper.js 단일 번들 생성 및 문법 검증
 npm run build:eval-plugin # 평가용 번들 dist/risuhelper-eval.js 생성 및 검증
-npm test                 # 단위·통합·보안·회귀 테스트 전체 실행
-npm run check            # build + test 일괄 실행
-npm run e2e:sim          # 6개 호스트 엄격 시그니처 시뮬레이션 E2E 실행 (60/60)
+npm test                  # 단위·통합·보안·회귀 테스트 전체 실행
+npm run typecheck         # JSDoc + TypeScript checkJs(noEmit) 정적 타입 검사 (devDependency: typescript)
+npm run check             # build + test 일괄 실행
+npm run e2e:sim           # 6개 호스트 엄격 시그니처 시뮬레이션 E2E 실행 (60/60)
 node tools/eval-real-model.mjs --golden # 74문항 평가 하네스 무결성 검증
 ```
 

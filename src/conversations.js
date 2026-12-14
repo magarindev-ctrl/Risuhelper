@@ -356,6 +356,7 @@ function serializeMessageForStorage(msg) {
   const role = msg.role === 'assistant' ? 'assistant' : 'user';
   const storedContent = clipForStorage(msg.content ?? '');
   const storedRaw = clipForStorage(msg.rawText ?? msg.content ?? '');
+  /** @type {ConversationMessage} */
   const out = {
     role,
     content: storedContent,
@@ -855,9 +856,17 @@ function measureUncompactedMessages(messages, compactedCount = 0) {
 /**
  * Decides whether the active conversation has grown long enough to trigger automatic compaction
  * before the next user request, leaving the newest `keepRecent` messages verbatim.
+ * @param {{
+ *   messages?: any[],
+ *   compactedCount?: number,
+ *   enabled?: boolean,
+ *   thresholdChars?: number,
+ *   thresholdMessages?: number,
+ *   keepRecent?: number,
+ * }} [params]
  */
 function shouldAutoCompact({
-  messages,
+  messages = undefined,
   compactedCount = 0,
   enabled = DEFAULT_AUTO_COMPACT,
   thresholdChars = DEFAULT_COMPACT_THRESHOLD_CHARS,
@@ -1065,9 +1074,20 @@ function buildLocalFallbackSummary(opts = {}) {
 /**
  * Compacts `messages[compactedCount .. messages.length - keepRecent)` into a single rolling summary
  * using the user's configured RisuAI model (with safe deterministic fallback if the LLM call fails).
+ * @param {{
+ *   api?: RisuaiApi,
+ *   callModel?: Function,
+ *   modelOptions?: Record<string, any>,
+ *   job?: any,
+ *   messages?: any[],
+ *   compactedCount?: number,
+ *   existingSummary?: string,
+ *   keepRecent?: number,
+ *   title?: string,
+ * }} [params]
  */
 async function compactConversationMessages({
-  api,
+  api = undefined,
   callModel = callRisuModel,
   modelOptions = {},
   job = null,
