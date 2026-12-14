@@ -20,6 +20,7 @@ import {
   validateDuskStorageKey,
   getValueAtPath,
 } from './dusk-interop.js';
+import { cloneDeep } from './undo-journal.js';
 
 const M3_ACTIONS = new Set([
   'update_theme',
@@ -130,10 +131,15 @@ function normalizeBardWikiGrade(raw) {
 }
 
 function clone(v) {
-  if (typeof structuredClone === 'function') {
-    try { return structuredClone(v); } catch {}
+  return cloneDeep(v);
+}
+
+function hasSparseHole(arr) {
+  if (!Array.isArray(arr)) return false;
+  for (let i = 0; i < arr.length; i++) {
+    if (!(i in arr)) return true;
   }
-  return v === undefined ? undefined : JSON.parse(JSON.stringify(v));
+  return false;
 }
 
 function makeUuid() {
@@ -714,11 +720,20 @@ async function planManageChatMessages(adapter, proposal, binding = null) {
   if (chat?._placeholder || (Array.isArray(chat?.message) && chat.message.length === 1 && chat.message[0]?.data === '[Cold Storage]')) {
     return { ok: false, error: '콜드 스토리지에 보관된 채팅 메시지는 RisuAI에서 먼저 해당 채팅을 연 뒤 수정하세요.' };
   }
+  if (chat && Object.hasOwn(chat, 'message') && chat.message === undefined) {
+    throw adapter.targetChangedError('채팅 메시지 목록이 JSON으로 무손실 복원할 수 없는 undefined 속성이라 작업을 중단했습니다.');
+  }
+  if (hasSparseHole(chat?.message)) {
+    throw adapter.targetChangedError('채팅 메시지 목록에 희소 배열 빈 슬롯(sparse hole)이 포함되어 있어 무손실 복원을 보장할 수 없어 작업을 중단했습니다.');
+  }
   const messages = Array.isArray(chat?.message) ? chat.message : [];
   if (msgIdx >= messages.length) {
     return { ok: false, error: `메시지 #${msgIdx + 1}을(를) 찾을 수 없습니다(총 ${messages.length}개).` };
   }
   const targetMsg = messages[msgIdx];
+  if (!targetMsg || typeof targetMsg !== 'object') {
+    throw adapter.targetChangedError(`메시지 #${msgIdx + 1} 항목 형식이 호환되지 않아 작업을 중단했습니다.`);
+  }
   if (binding?.pinnedMessage) {
     adapter.verifyMessagePin(chat, msgIdx, binding.pinnedMessage, '적용');
   }
@@ -882,6 +897,13 @@ function hasOwnNonJsonLosslessField(obj, key) {
  * are rejected with `TARGET_CHANGED` before any cloning or mutation can erase them (R25 H3).
  */
 function assertValidHypaV3Container(chatObj, adapter, contextLabel = '') {
+  if (chatObj && Object.hasOwn(chatObj, 'hypaV3Data') && chatObj.hypaV3Data === undefined) {
+    throw adapter.targetChangedError(
+      contextLabel
+        ? `${contextLabel} HypaV3 메모리 속성이 undefined로 설정되어 무손실 복원을 보장할 수 없어 작업을 중단했습니다.`
+        : 'HypaV3 메모리 속성이 undefined로 설정되어 무손실 복원을 보장할 수 없어 작업을 중단했습니다.'
+    );
+  }
   const data = chatObj?.hypaV3Data;
   if (data === undefined || data === null) return;
   if (!isPlainMemoryObject(data)) {
@@ -891,12 +913,66 @@ function assertValidHypaV3Container(chatObj, adapter, contextLabel = '') {
         : 'HypaV3 메모리 데이터 형식이 호환되지 않아 작업을 중단했습니다.'
     );
   }
+  if (Object.hasOwn(data, 'summaries') && data.summaries === undefined) {
+    throw adapter.targetChangedError(
+      contextLabel
+        ? `${contextLabel} HypaV3 요약 목록 속성이 undefined로 설정되어 무손실 복원을 보장할 수 없어 작업을 중단했습니다.`
+        : 'HypaV3 요약 목록 속성이 undefined로 설정되어 무손실 복원을 보장할 수 없어 작업을 중단했습니다.'
+    );
+  }
   const summaries = data.summaries;
   if (summaries !== undefined && summaries !== null && !Array.isArray(summaries)) {
     throw adapter.targetChangedError(
       contextLabel
         ? `${contextLabel} HypaV3 요약 목록 형식이 변경되거나 호환되지 않아 작업을 중단했습니다. 다시 시도해 주세요.`
         : 'HypaV3 요약 목록 형식이 호환되지 않아 작업을 중단했습니다.'
+    );
+  }
+  if (Array.isArray(summaries) && hasSparseHole(summaries)) {
+    throw adapter.targetChangedError(
+      contextLabel
+        ? `${contextLabel} HypaV3 요약 목록에 희소 배열 빈 슬롯(sparse hole)이 포함되어 있어 무손실 복원을 보장할 수 없어 작업을 중단했습니다.`
+        : 'HypaV3 요약 목록에 희소 배열 빈 슬롯(sparse hole)이 포함되어 있어 무손실 복원을 보장할 수 없어 작업을 중단했습니다.'
+    );
+  }
+}
+
+function assertValidHypaV2Container(chatObj, adapter, contextLabel = '') {
+  if (chatObj && Object.hasOwn(chatObj, 'hypaV2Data') && chatObj.hypaV2Data === undefined) {
+    throw adapter.targetChangedError(
+      contextLabel
+        ? `${contextLabel} HypaV2 메모리 속성이 undefined로 설정되어 무손실 복원을 보장할 수 없어 작업을 중단했습니다.`
+        : 'HypaV2 메모리 속성이 undefined로 설정되어 무손실 복원을 보장할 수 없어 작업을 중단했습니다.'
+    );
+  }
+  const rawV2 = chatObj?.hypaV2Data;
+  if (rawV2 === undefined || rawV2 === null) return;
+  if (!isPlainMemoryObject(rawV2)) {
+    throw adapter.targetChangedError(
+      contextLabel
+        ? `${contextLabel} HypaV2 메모리 데이터 형식이 변경되거나 호환되지 않아 작업을 중단했습니다.`
+        : 'HypaV2 메모리 데이터 형식이 호환되지 않아 작업을 중단했습니다.'
+    );
+  }
+  if (Object.hasOwn(rawV2, 'chunks') && rawV2.chunks === undefined) {
+    throw adapter.targetChangedError(
+      contextLabel
+        ? `${contextLabel} HypaV2 청크 목록 속성이 undefined로 설정되어 무손실 복원을 보장할 수 없어 작업을 중단했습니다.`
+        : 'HypaV2 청크 목록 속성이 undefined로 설정되어 무손실 복원을 보장할 수 없어 작업을 중단했습니다.'
+    );
+  }
+  if (rawV2.chunks !== undefined && rawV2.chunks !== null && !Array.isArray(rawV2.chunks)) {
+    throw adapter.targetChangedError(
+      contextLabel
+        ? `${contextLabel} HypaV2 청크 목록 형식이 변경되거나 호환되지 않아 작업을 중단했습니다.`
+        : 'HypaV2 청크 목록 형식이 호환되지 않아 작업을 중단했습니다.'
+    );
+  }
+  if (Array.isArray(rawV2.chunks) && hasSparseHole(rawV2.chunks)) {
+    throw adapter.targetChangedError(
+      contextLabel
+        ? `${contextLabel} HypaV2 청크 목록에 희소 배열 빈 슬롯(sparse hole)이 포함되어 있어 무손실 복원을 보장할 수 없어 작업을 중단했습니다.`
+        : 'HypaV2 청크 목록에 희소 배열 빈 슬롯(sparse hole)이 포함되어 있어 무손실 복원을 보장할 수 없어 작업을 중단했습니다.'
     );
   }
 }
@@ -1014,10 +1090,8 @@ async function planUpdateMemory(adapter, proposal, binding = null) {
     }
   } else if (memoryType === 'hypaV2') {
     notice = '⚠️ HypaV2 임베딩 안내: 청크 본문만 수정되며 임베딩 벡터는 재계산되지 않아 검색 결과와 일시적으로 어긋날 수 있습니다.';
+    assertValidHypaV2Container(chat, adapter);
     const rawV2 = chat.hypaV2Data;
-    if (rawV2 !== undefined && rawV2 !== null && !isPlainMemoryObject(rawV2)) {
-      throw adapter.targetChangedError('HypaV2 메모리 데이터 형식이 호환되지 않아 작업을 중단했습니다.');
-    }
     const baseV2 = rawV2 ?? { chunks: [], mainChunks: [], lastMainChunkID: 0 };
     const baseChunks = Array.isArray(baseV2.chunks) ? baseV2.chunks : [];
     const idx = proposal.summaryIndex;
@@ -1264,10 +1338,25 @@ async function planOrganizeChatFolders(adapter, proposal, binding = null) {
   }
   const resolved = await adapter._resolveTargetCharacter(proposal, binding, '적용');
   const { char, charIndex, crossCharacter } = resolved;
+  if (char && Object.hasOwn(char, 'chatFolders') && char.chatFolders === undefined) {
+    throw adapter.targetChangedError('채팅 폴더 목록 속성이 undefined로 설정되어 무손실 복원을 보장할 수 없어 작업을 중단했습니다.');
+  }
+  if (char && Object.hasOwn(char, 'chats') && char.chats === undefined) {
+    throw adapter.targetChangedError('채팅 목록 속성이 undefined로 설정되어 무손실 복원을 보장할 수 없어 작업을 중단했습니다.');
+  }
+  if (hasSparseHole(char?.chatFolders) || hasSparseHole(char?.chats)) {
+    throw adapter.targetChangedError('채팅 또는 폴더 목록에 희소 배열 빈 슬롯(sparse hole)이 포함되어 있어 무손실 복원을 보장할 수 없어 작업을 중단했습니다.');
+  }
   const crossPrefix = adapter._formatCrossPrefix({ char, charIndex, crossCharacter });
-  const nextChar = clone(char);
-  if (!Array.isArray(nextChar.chatFolders)) nextChar.chatFolders = [];
-  if (!Array.isArray(nextChar.chats)) nextChar.chats = [];
+  // Targeted spine copy preserves untouched chat objects and structured values (`Map`/`Set`/`TypedArray`)
+  // by exact reference so unrelated fields never trigger false rebase conflicts (R28 M2).
+  const nextChar = {
+    ...char,
+    chatFolders: Array.isArray(char.chatFolders)
+      ? char.chatFolders.map(f => (f && typeof f === 'object' ? { ...f } : f))
+      : [],
+    chats: Array.isArray(char.chats) ? [...char.chats] : [],
+  };
 
   const findFolder = () => {
     if (binding?.pinnedFolderId) {
@@ -1405,7 +1494,7 @@ async function planOrganizeChatFolders(adapter, proposal, binding = null) {
         pin,
       });
     } else {
-      nextChar.chats[idx].folderId = targetFolderId;
+      nextChar.chats[idx] = { ...nextChar.chats[idx], folderId: targetFolderId };
     }
   };
 
@@ -1460,7 +1549,7 @@ async function planOrganizeChatFolders(adapter, proposal, binding = null) {
         }
       } else if (c.folderId === folder.id) {
         await captureOrVerifyMovedChat(idx);
-        c.folderId = null;
+        nextChar.chats[idx] = { ...c, folderId: null };
       }
     }
     // Re-verify any pinned chats from preview even if their slot changed or no longer matched `folder.id` (M2).
@@ -2799,9 +2888,23 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
           crossCharacter: plan.crossCharacter,
           crossChat: plan.crossChat,
           expectedChatBinding: plan.hostBinding,
-          verifyLive: msgPin ? (liveChat) => adapter.verifyMessagePin(liveChat, plan.msgIdx, msgPin, '저장') : null,
+          verifyLive: (liveChat) => {
+            if (liveChat && Object.hasOwn(liveChat, 'message') && liveChat.message === undefined) {
+              throw adapter.targetChangedError('저장 직전 채팅 메시지 목록이 undefined 속성으로 변경되어 중단했습니다.');
+            }
+            if (hasSparseHole(liveChat?.message)) {
+              throw adapter.targetChangedError('저장 직전 채팅 메시지 목록에 희소 배열 빈 슬롯이 포함되어 중단했습니다.');
+            }
+            if (msgPin) adapter.verifyMessagePin(liveChat, plan.msgIdx, msgPin, '저장');
+          },
           rebaseLive: plan.op === 'delete' && msgPin
             ? (liveChat) => {
+                if (liveChat && Object.hasOwn(liveChat, 'message') && liveChat.message === undefined) {
+                  throw adapter.targetChangedError('저장 직전 채팅 메시지 목록이 undefined 속성으로 변경되어 삭제를 중단했습니다.');
+                }
+                if (hasSparseHole(liveChat?.message)) {
+                  throw adapter.targetChangedError('저장 직전 채팅 메시지 목록에 희소 배열 빈 슬롯이 포함되어 삭제를 중단했습니다.');
+                }
                 adapter.verifyMessagePin(liveChat, plan.msgIdx, msgPin, '삭제');
                 const liveMsgs = Array.isArray(liveChat?.message) ? liveChat.message : [];
                 if (hasNonJsonLosslessValue(liveMsgs[plan.msgIdx])) {
@@ -2810,7 +2913,7 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
                 return { ...liveChat, message: liveMsgs.filter((_, i) => i !== plan.msgIdx) };
               }
             : null,
-          buildPostMessagePin: plan.op === 'edit' && msgPin
+          buildPostMessagePin: plan.op !== 'delete' && msgPin
             ? (savedChat) => adapter.buildMessagePin(savedChat, plan.msgIdx)
             : null,
         }
@@ -2836,6 +2939,8 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
           verifyLive: (liveChat) => {
             if (plan.memoryType === 'hypaV3') {
               assertValidHypaV3Container(liveChat, adapter, '저장 직전');
+            } else if (plan.memoryType === 'hypaV2') {
+              assertValidHypaV2Container(liveChat, adapter, '저장 직전');
             }
             if (memPin) {
               adapter.verifyMemoryPin(liveChat, memPin, '저장');

@@ -921,12 +921,22 @@ function validateProposal(item) {
       return 'targetChatIndex는 0 이상의 정수여야 합니다.';
     }
   }
+  if (Object.hasOwn(item, 'moduleIndex') && item.moduleIndex !== undefined) {
+    if (!Number.isInteger(item.moduleIndex) || item.moduleIndex < 0) {
+      return 'moduleIndex는 0 이상의 정수여야 합니다.';
+    }
+  }
   if (item.target !== undefined) {
     if (!item.target || typeof item.target !== 'object' || Array.isArray(item.target)) {
       return 'target은 JSON 객체여야 합니다.';
     }
     for (const key of Object.keys(item.target)) {
       if (BAD_KEYS.has(key)) return `허용되지 않는 target 키입니다: ${key}`;
+    }
+    if (Object.hasOwn(item.target, 'moduleIndex') && item.target.moduleIndex !== undefined) {
+      if (!Number.isInteger(item.target.moduleIndex) || item.target.moduleIndex < 0) {
+        return 'target.moduleIndex는 0 이상의 정수여야 합니다.';
+      }
     }
     const targetFieldErr = validateFieldKeyForKind(item.target.targetKind, item.target.fieldKey);
     if (targetFieldErr) return targetFieldErr;
@@ -1738,6 +1748,7 @@ function reconcileTrackingStateForMessages(tracking, pinnedCtx, outgoingMessages
   const rawPins = Array.isArray(tracking?.readLorePins) ? tracking.readLorePins : [];
   const effectiveReadLorePins = rawPins.map(pin => {
     if (!pin || typeof pin !== 'object') return pin;
+    if (pin.truncatedOverflow) return { ...pin };
     if (!pin.isFull) return { ...pin, isFull: false };
     const keys = Array.isArray(pin.unlockKeys) ? pin.unlockKeys : [];
     const survived = pin.entryUnlockKey

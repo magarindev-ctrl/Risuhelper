@@ -13,7 +13,7 @@ import {
   ALLOWED_PERSONA_TEXT_FIELDS,
 } from './version.js';
 import { applyTextEdits } from './text-edits.js';
-import { diffValues, revertOps, applyOps, canonicalSerializeValue } from './undo-journal.js';
+import { diffValues, revertOps, applyOps, canonicalSerializeValue, cloneDeep } from './undo-journal.js';
 import { FREE_EDIT_FIELDS, AUTHOR_NOTE_FIELD, fieldLabel } from './fields.js';
 import { listChats, buildReferenceChat, planChatImport, chatName, isColdStoredChat } from './chat-transfer.js';
 import {
@@ -73,10 +73,7 @@ const REGEX_META_SPECS = [
 ];
 
 function clone(value) {
-  if (typeof structuredClone === 'function') {
-    try { return structuredClone(value); } catch {}
-  }
-  return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+  return cloneDeep(value);
 }
 
 function makeUuid() {
@@ -409,16 +406,22 @@ function matchesModuleOwnerPin(cand, pin) {
   return true;
 }
 
+function formatInvalidModuleIndex(raw) {
+  return Number.isInteger(raw) ? `#${raw + 1}` : `"${String(raw)}"`;
+}
+
 /**
  * Canonical explicit module index resolver shared across snapshot, lorebook/regex/Lua previews,
- * scope inference, reference checks, binding validation, and writes (H1).
+ * scope inference, reference checks, binding validation, and writes (H1, R28 H1).
+ * Explicitly supplied `moduleIndex: null` (e.g. from a discovery slot collision) is treated as
+ * an invalid explicit index (`hasExplicit: true, valid: false`) rather than an omitted index!
  */
 function resolveEffectiveExplicitModuleIndex(proposal = null, target = null) {
-  if (proposal && proposal.moduleIndex !== undefined && proposal.moduleIndex !== null) {
+  if (proposal && Object.hasOwn(proposal, 'moduleIndex') && proposal.moduleIndex !== undefined) {
     const valid = Number.isInteger(proposal.moduleIndex) && proposal.moduleIndex >= 0;
     return { hasExplicit: true, valid, index: valid ? proposal.moduleIndex : null, raw: proposal.moduleIndex };
   }
-  if (target && target.moduleIndex !== undefined && target.moduleIndex !== null) {
+  if (target && Object.hasOwn(target, 'moduleIndex') && target.moduleIndex !== undefined) {
     const valid = Number.isInteger(target.moduleIndex) && target.moduleIndex >= 0;
     return { hasExplicit: true, valid, index: valid ? target.moduleIndex : null, raw: target.moduleIndex };
   }
@@ -1013,6 +1016,15 @@ function sameItemPinEntry(a, b) {
       if (!a.charId && !b.charId && a.charName !== undefined && b.charName !== undefined && a.charName !== b.charName) return false;
     }
     return Boolean(a.contentHash !== undefined && b.contentHash !== undefined && a.contentHash === b.contentHash);
+  }
+  if (a.kind === 'module_discovery') {
+    if (a.moduleId || b.moduleId) return Boolean(a.moduleId && b.moduleId && a.moduleId === b.moduleId);
+    const pa = a.pinnedModuleOwner || null;
+    const pb = b.pinnedModuleOwner || null;
+    if (pa && pb) {
+      return REQUIRED_MODULE_OWNER_PIN_FIELDS.every(k => pa[k] === pb[k]);
+    }
+    return a.moduleName === b.moduleName;
   }
   return false;
 }
@@ -2618,10 +2630,13 @@ class HostAdapter {
   }
 
   _resolveWriteModuleIndex(modules, proposal, target, options = {}) {
-    const hasExplicitProposalMod = proposal?.moduleIndex !== undefined && proposal?.moduleIndex !== null;
+    const hasExplicitProposalMod = Boolean(proposal && Object.hasOwn(proposal, 'moduleIndex') && proposal.moduleIndex !== undefined);
     const effMod = resolveEffectiveExplicitModuleIndex(proposal, target);
     if (effMod.hasExplicit && !effMod.valid) {
-      throw new Error(`대상 모듈 #${Number(effMod.raw) + 1}을(를) 찾을 수 없습니다. (설치된 모듈 ${modules.length}개)`);
+      if (effMod.raw === null) {
+        throw targetChangedError('제안의 moduleIndex가 null이어서 대상 모듈을 안전하게 특정할 수 없어 적용을 중단했습니다. (목록 재정렬로 인한 슬롯 충돌)');
+      }
+      throw new Error(`대상 모듈 ${formatInvalidModuleIndex(effMod.raw)}을(를) 찾을 수 없습니다. (설치된 모듈 ${modules.length}개)`);
     }
     const reqB = options?.requestBinding || target?.requestBinding || null;
     const hbSel = selectEffectiveModuleBinding(options?.hostBinding || null, null);
@@ -3397,7 +3412,7 @@ class HostAdapter {
       (explicitChatIdx !== null && (!Number.isInteger(requestBinding?.chatIndex) || explicitChatIdx !== requestBinding.chatIndex));
 
     const effMod = resolveEffectiveExplicitModuleIndex(proposal, target);
-    const modPinApplies = Boolean(selectEffectiveModuleBinding(requestBinding, effMod.index));
+    const modPinApplies = !(effMod.hasExplicit && !effMod.valid) && Boolean(selectEffectiveModuleBinding(requestBinding, effMod.index));
 
     // Lorebook actions resolve effective scope via _loreScopeOf (so omitted scope on chat_lorebook => 'chat')
     if (
@@ -4820,7 +4835,10 @@ class HostAdapter {
       if (effMod.hasExplicit && !effMod.valid) {
         return {
           ok: false,
-          reason: `대상 모듈 #${Number(effMod.raw) + 1}을(를) 찾을 수 없습니다. (설치된 모듈 ${modules.length}개)`,
+          ...(effMod.raw === null ? { code: 'TARGET_CHANGED' } : {}),
+          reason: effMod.raw === null
+            ? '대상 모듈 인덱스(moduleIndex)가 null이어서 안전하게 특정할 수 없어 중단했습니다. (목록 재정렬로 인한 슬롯 충돌)'
+            : `대상 모듈 ${formatInvalidModuleIndex(effMod.raw)}을(를) 찾을 수 없습니다. (설치된 모듈 ${modules.length}개)`,
           content: '',
         };
       }
@@ -5766,7 +5784,16 @@ class HostAdapter {
             },
             rebaseLive: (liveSlotChat) => {
               const liveRes = revertOps(liveSlotChat, ops);
-              if (liveRes.reverted !== res.reverted || liveRes.conflicts.length > res.conflicts.length) {
+              const baseConflictIds = Array.isArray(res.conflictIdentities)
+                ? res.conflictIdentities
+                : res.conflicts.map(c => JSON.stringify([c?.path ?? '', c?.reason ?? '']));
+              const liveConflictIds = Array.isArray(liveRes.conflictIdentities)
+                ? liveRes.conflictIdentities
+                : liveRes.conflicts.map(c => JSON.stringify([c?.path ?? '', c?.reason ?? '']));
+              const conflictSetChanged =
+                liveConflictIds.length !== baseConflictIds.length ||
+                liveConflictIds.some((id, idx) => id !== baseConflictIds[idx]);
+              if (liveRes.reverted !== res.reverted || conflictSetChanged) {
                 throw targetChangedError('되돌리기 직전 대상 채팅 내용이 동시에 변경되어 되돌리기를 중단했습니다. 변경된 내용을 확인한 뒤 다시 시도해 주세요.');
               }
               return liveRes.value;
@@ -5993,16 +6020,24 @@ class HostAdapter {
     if (scope === 'module') {
       const { modules, permissionDenied } = await this.readModules();
       if (permissionDenied) return { ok: false, permissionDenied: true, error: DB_PERMISSION_ERROR };
+      const hasExplicitPropMod = Boolean(proposal && Object.hasOwn(proposal, 'moduleIndex') && proposal.moduleIndex !== undefined);
       const modTarget = {
         ...target,
         targetKind: 'module_lorebook',
-        moduleIndex: proposal.moduleIndex ?? target.moduleIndex,
-        moduleDomHints: proposal.moduleIndex === undefined ? target.moduleDomHints : undefined,
+        moduleIndex: hasExplicitPropMod ? proposal.moduleIndex : target.moduleIndex,
+        moduleDomHints: !hasExplicitPropMod ? target.moduleDomHints : undefined,
       };
       let modIdx = null;
       const effMod = resolveEffectiveExplicitModuleIndex(proposal, target);
       if (effMod.hasExplicit && !effMod.valid) {
-        return { ok: false, error: `제안이 가리키는 모듈(#${Number(effMod.raw) + 1})이 올바르지 않습니다.`, target: modTarget };
+        return {
+          ok: false,
+          ...(effMod.raw === null ? { code: 'TARGET_CHANGED' } : {}),
+          error: effMod.raw === null
+            ? '제안의 moduleIndex가 null이어서 대상 모듈을 안전하게 특정할 수 없어 미리보기를 중단했습니다. (목록 재정렬로 인한 슬롯 충돌)'
+            : `제안이 가리키는 모듈(${formatInvalidModuleIndex(effMod.raw)})이 올바르지 않습니다.`,
+          target: modTarget,
+        };
       }
       const modSel = selectEffectiveModuleBinding(binding, effMod.index);
       let verifiedOwnerPin = null;
@@ -6205,8 +6240,14 @@ class HostAdapter {
       }
     }
 
-    if (proposal.moduleIndex !== undefined && proposal.moduleIndex !== null) {
+    if (Object.hasOwn(proposal, 'moduleIndex') && proposal.moduleIndex !== undefined) {
       if (!Number.isInteger(proposal.moduleIndex) || proposal.moduleIndex < 0) {
+        if (proposal.moduleIndex === null) {
+          return {
+            code: 'TARGET_CHANGED',
+            error: '제안의 moduleIndex가 null이어서 대상 모듈을 안전하게 특정할 수 없어 중단했습니다. (목록 재정렬로 인한 슬롯 충돌)',
+          };
+        }
         return `제안이 가리키는 모듈 인덱스(${formatBadIndex(proposal.moduleIndex)})가 올바르지 않습니다.`;
       }
       const { modules, permissionDenied } = await loadModules();
@@ -6365,6 +6406,12 @@ class HostAdapter {
       const targetKind = scope === 'module' ? 'module_regex' : 'char_regex';
       const effMod = resolveEffectiveExplicitModuleIndex(proposal, target);
       if (scope === 'module' && effMod.hasExplicit && !effMod.valid) {
+        if (effMod.raw === null) {
+          return {
+            code: 'TARGET_CHANGED',
+            error: '제안의 moduleIndex가 null이어서 대상 모듈을 안전하게 특정할 수 없어 중단했습니다. (목록 재정렬로 인한 슬롯 충돌)',
+          };
+        }
         return `제안이 가리키는 모듈 인덱스(${formatBadIndex(effMod.raw)})가 올바르지 않습니다.`;
       }
       const reqModSelForPin = scope === 'module' ? selectEffectiveModuleBinding(reqB, effMod.index) : null;
@@ -6451,7 +6498,7 @@ class HostAdapter {
       let loaded;
       let resolvedIdx;
       if (!options?.hostBinding?.deleteLore && (reqBinding?.pinnedLore || options?.readLorePins?.length || reqBinding?.readLorePins?.length)) {
-        const inFlight = await this._resolveInFlightPinnedLore(targetKind, proposal.loreIndex, proposal, target, reqBinding, options?.readLorePins || null);
+        const inFlight = await this._resolveInFlightPinnedLore(targetKind, proposal.loreIndex, proposal, target, reqBinding, options?.readLorePins || null, options?.readItemPins || null);
         if (inFlight.used) {
           if (!inFlight.ok) return { code: inFlight.code || 'TARGET_CHANGED', error: inFlight.error };
           loaded = inFlight.loaded;
@@ -6763,6 +6810,26 @@ class HostAdapter {
     if (matchedPin?.conflictWithPrior) return matchedPin;
     if (focusPin && matchedPin && !sameItemPinEntry(focusPin, matchedPin)) {
       return { ...matchedPin, conflictWithPrior: true };
+    }
+    if (
+      (kind === 'lua' || kind === 'regex') &&
+      matchOpts.scope === 'module' &&
+      Array.isArray(pins) &&
+      pins.length > 0
+    ) {
+      const checkSlot = Number.isInteger(matchedPin?.moduleIndex)
+        ? matchedPin.moduleIndex
+        : (Number.isInteger(matchOpts.moduleIndex) ? matchOpts.moduleIndex : null);
+      if (Number.isInteger(checkSlot)) {
+        const expectedId = matchedPin ? (matchedPin.moduleId || null) : (matchOpts.moduleId || null);
+        const expectedOwner = matchedPin ? (matchedPin.pinnedModuleOwner || matchedPin.pinnedModuleLua || null) : null;
+        const hasDiscConflict = this._hasConflictingModuleDiscoveryPin(pins, checkSlot, expectedId, expectedOwner);
+        if (hasDiscConflict && (matchedPin || expectedId)) {
+          return matchedPin
+            ? { ...matchedPin, conflictWithPrior: true }
+            : { kind, scope: 'module', moduleIndex: checkSlot, conflictWithPrior: true };
+        }
+      }
     }
     if (matchedPin) return matchedPin;
     if (liveModuleSlotConflictPin && !focusPin) {
@@ -7550,6 +7617,31 @@ class HostAdapter {
     };
   }
 
+  _hasConflictingModuleDiscoveryPin(itemPins, slotIndex, expectedModuleId, expectedOwnerPin = null, liveMod = null) {
+    if (!Array.isArray(itemPins) || itemPins.length === 0 || !Number.isInteger(slotIndex) || slotIndex < 0) {
+      return false;
+    }
+    for (const p of itemPins) {
+      if (!p || p.kind !== 'module_discovery' || p.truncatedOverflow) continue;
+      if (p.moduleIndex !== slotIndex) continue;
+      if (p.conflictWithPrior) return true;
+      if (expectedModuleId || p.moduleId) {
+        if (p.moduleId !== expectedModuleId) return true;
+        continue;
+      }
+      if (p.pinnedModuleOwner) {
+        if (expectedOwnerPin && isCompleteModuleOwnerPin(expectedOwnerPin)) {
+          if (REQUIRED_MODULE_OWNER_PIN_FIELDS.some(k => p.pinnedModuleOwner[k] !== expectedOwnerPin[k])) {
+            return true;
+          }
+        } else if (liveMod && !matchesModuleOwnerPin(liveMod, p.pinnedModuleOwner)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   /**
    * Resolves a `lua` target (`scope: 'module' | 'character'`) through its in-flight `read_item(lua)`
    * pin or pinned `openModuleId` / `moduleId` slot so reordering modules or cross-characters never
@@ -7559,7 +7651,14 @@ class HostAdapter {
     if (scope === 'module') {
       const effMod = resolveEffectiveExplicitModuleIndex(proposalOrMeta, target);
       if (effMod.hasExplicit && !effMod.valid) {
-        return { used: true, ok: false, error: `제안이 가리키는 모듈 인덱스(#${Number(effMod.raw) + 1})가 올바르지 않습니다.` };
+        return {
+          used: true,
+          ok: false,
+          ...(effMod.raw === null ? { code: 'TARGET_CHANGED' } : {}),
+          error: effMod.raw === null
+            ? `제안의 moduleIndex가 null이어서 대상 모듈을 안전하게 특정할 수 없어 ${actionVerb}을(를) 중단했습니다. (목록 재정렬로 인한 슬롯 충돌)`
+            : `제안이 가리키는 모듈 인덱스(${formatInvalidModuleIndex(effMod.raw)})가 올바르지 않습니다.`,
+        };
       }
       const reqModSel = selectEffectiveModuleBinding(requestBinding, effMod.index);
       const rawModIdx = effMod.hasExplicit
@@ -7801,7 +7900,13 @@ class HostAdapter {
 
       const effMod = resolveEffectiveExplicitModuleIndex(proposal, target);
       if (effMod.hasExplicit && !effMod.valid) {
-        return { ok: false, error: `제안이 가리키는 모듈 인덱스(#${Number(effMod.raw) + 1})가 올바르지 않습니다.` };
+        return {
+          ok: false,
+          ...(effMod.raw === null ? { code: 'TARGET_CHANGED' } : {}),
+          error: effMod.raw === null
+            ? `제안의 moduleIndex가 null이어서 대상 모듈을 안전하게 특정할 수 없어 ${actionVerb}을(를) 중단했습니다. (목록 재정렬로 인한 슬롯 충돌)`
+            : `제안이 가리키는 모듈 인덱스(${formatInvalidModuleIndex(effMod.raw)})가 올바르지 않습니다.`,
+        };
       }
       const reqModSel = selectEffectiveModuleBinding(requestBinding, effMod.index);
       let lookupModIdx = effMod.hasExplicit
@@ -8035,16 +8140,32 @@ class HostAdapter {
     return { ok: true, snap, fullList, idx, existing, baseLabel };
   }
 
-  async _resolveInFlightPinnedLore(targetKind, rawLoreIndex, proposal, target, requestBinding, extraReadLorePins = null) {
+  async _resolveInFlightPinnedLore(targetKind, rawLoreIndex, proposal, target, requestBinding, extraReadLorePins = null, extraReadItemPins = null) {
     const readLorePins = Array.isArray(extraReadLorePins) && extraReadLorePins.length > 0
       ? extraReadLorePins
       : (Array.isArray(requestBinding?.readLorePins) ? requestBinding.readLorePins : null);
+    const readItemPins = Array.isArray(extraReadItemPins) && extraReadItemPins.length > 0
+      ? extraReadItemPins
+      : (Array.isArray(requestBinding?.readItemPins) ? requestBinding.readItemPins : null);
     if ((!requestBinding || typeof requestBinding !== 'object') && !readLorePins?.length) {
       return { used: false };
     }
     const isCharOrChat = targetKind === 'char_lorebook' || targetKind === 'chat_lorebook';
     const isChatOnly = targetKind === 'chat_lorebook';
     const isModuleOnly = targetKind === 'module_lorebook';
+    if (isModuleOnly) {
+      const effMod = resolveEffectiveExplicitModuleIndex(proposal, target);
+      if (effMod.hasExplicit && !effMod.valid) {
+        return {
+          used: true,
+          ok: false,
+          code: 'TARGET_CHANGED',
+          error: effMod.raw === null
+            ? '제안의 moduleIndex가 null이어서 대상 모듈을 안전하게 특정할 수 없어 미리보기를 중단했습니다. (목록 재정렬로 인한 슬롯 충돌)'
+            : `제안이 가리키는 모듈 인덱스(${formatInvalidModuleIndex(effMod.raw)})가 올바르지 않습니다.`,
+        };
+      }
+    }
 
     const matchesOwnerHints = (pinOwner) => {
       if (isCharOrChat && proposal?.targetCharIndex !== undefined && proposal?.targetCharIndex !== null) {
@@ -8123,7 +8244,19 @@ class HostAdapter {
       if (readLorePins && readLorePins.length > 0) {
         for (let i = readLorePins.length - 1; i >= 0; i--) {
           const pin = readLorePins[i];
-          if (!pin || pin.targetKind !== targetKind || !pin.pinnedLore) continue;
+          if (!pin || pin.targetKind !== targetKind) continue;
+          if (pin.truncatedOverflow) {
+            if (
+              isModuleOnly &&
+              Number.isInteger(proposal?.moduleIndex) &&
+              Array.isArray(pin.evictedLiveModuleIndices) &&
+              pin.evictedLiveModuleIndices.includes(proposal.moduleIndex)
+            ) {
+              liveModuleSlotLoreConflict = true;
+            }
+            continue;
+          }
+          if (!pin.pinnedLore) continue;
           const origIdx = pin.pinnedLore.originalIndex;
           const idxMatches = Number.isInteger(rawLoreIndex) && Number.isInteger(origIdx) && rawLoreIndex === origIdx;
           if (!idxMatches) continue;
@@ -8187,6 +8320,28 @@ class HostAdapter {
 
     if (!selectedPinnedLore) {
       return { used: false };
+    }
+
+    if (isModuleOnly && readItemPins && readItemPins.length > 0) {
+      const checkSlot = Number.isInteger(selectedOwnerBinding?.moduleIndex)
+        ? selectedOwnerBinding.moduleIndex
+        : resolveEffectiveExplicitModuleIndex(proposal, target).index;
+      if (
+        Number.isInteger(checkSlot) &&
+        this._hasConflictingModuleDiscoveryPin(
+          readItemPins,
+          checkSlot,
+          selectedOwnerBinding?.moduleId || null,
+          selectedOwnerBinding?.pinnedModuleOwner || null
+        )
+      ) {
+        return {
+          used: true,
+          ok: false,
+          code: 'TARGET_CHANGED',
+          error: '이전 로어북 조회와 이후 목록 탐색 사이에 같은 모듈 인덱스가 서로 다른 모듈을 가리켜 미리보기를 중단했습니다. 목록 상태를 다시 확인한 뒤 요청해 주세요.',
+        };
+      }
     }
 
     const scope = isChatOnly ? 'chat' : isModuleOnly ? 'module' : 'character';
@@ -8297,7 +8452,7 @@ class HostAdapter {
         (target.targetKind === 'char_lorebook' || target.targetKind === 'chat_lorebook' || target.targetKind === 'module_lorebook') &&
         (requestBinding?.pinnedLore || options?.readLorePins?.length || requestBinding?.readLorePins?.length)
       ) {
-        inFlightLore = await this._resolveInFlightPinnedLore(target.targetKind, target.loreIndex, proposal, target, requestBinding, options?.readLorePins || null);
+        inFlightLore = await this._resolveInFlightPinnedLore(target.targetKind, target.loreIndex, proposal, target, requestBinding, options?.readLorePins || null, options?.readItemPins || null);
         if (inFlightLore.used && !inFlightLore.ok) {
           return {
             ok: false,
@@ -8629,10 +8784,11 @@ class HostAdapter {
         )
           ? options.expectedChunkSource.sourceHostBinding
           : requestBinding;
+        const hasExplicitLuaMod = Boolean(proposal && Object.hasOwn(proposal, 'moduleIndex') && proposal.moduleIndex !== undefined);
         snap = await this.readTargetSnapshot({
           targetKind: scope,
-          moduleIndex: proposal.moduleIndex ?? target.moduleIndex,
-          moduleDomHints: proposal.moduleIndex === undefined ? target.moduleDomHints : undefined,
+          moduleIndex: hasExplicitLuaMod ? proposal.moduleIndex : target.moduleIndex,
+          moduleDomHints: !hasExplicitLuaMod ? target.moduleDomHints : undefined,
           ...(proposal.targetCharIndex !== undefined ? { targetCharIndex: proposal.targetCharIndex } : {}),
         }, luaSnapBinding ? { requestBinding: luaSnapBinding } : {});
       }
@@ -8717,7 +8873,7 @@ class HostAdapter {
       const fieldKey = proposal.fieldKey || 'content';
       const fieldErr = validateAllowedFieldKey(targetKind, fieldKey);
       if (fieldErr) return { ok: false, error: fieldErr };
-      const inFlightLore = await this._resolveInFlightPinnedLore(targetKind, rawLoreIndex, proposal, target, requestBinding, options?.readLorePins || null);
+      const inFlightLore = await this._resolveInFlightPinnedLore(targetKind, rawLoreIndex, proposal, target, requestBinding, options?.readLorePins || null, options?.readItemPins || null);
       if (inFlightLore.used && !inFlightLore.ok) {
         return {
           ok: false,
@@ -9775,7 +9931,7 @@ class HostAdapter {
     if (proposal.action === 'delete_lorebook') {
       const scope = this._loreScopeOf(proposal, target);
       const targetKind = scope === 'chat' ? 'chat_lorebook' : scope === 'module' ? 'module_lorebook' : 'char_lorebook';
-      const inFlightLore = await this._resolveInFlightPinnedLore(targetKind, proposal.loreIndex, proposal, target, requestBinding, options?.readLorePins || null);
+      const inFlightLore = await this._resolveInFlightPinnedLore(targetKind, proposal.loreIndex, proposal, target, requestBinding, options?.readLorePins || null, options?.readItemPins || null);
       if (inFlightLore.used && !inFlightLore.ok) {
         return {
           ok: false,

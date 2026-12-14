@@ -1324,6 +1324,8 @@ async function runStagedPipeline({
         const batch = await executeReadToolBatch(adapter, task.readCalls, {
           ...(toolContext || {}),
           requestBinding: livePinnedCtx?.requestBinding || toolContext?.requestBinding || null,
+          readItemPins: tracking.readItemPins,
+          readLorePins: tracking.readLorePins,
         });
         applyReadBatchToTrackingState(tracking, batch, livePinnedCtx);
         for (const run of batch.runs || []) {
@@ -1706,6 +1708,8 @@ async function runStagedPipeline({
           const batch = await executeReadToolBatch(adapter, task.readCalls, {
             ...(toolContext || {}),
             requestBinding: livePinnedCtx?.requestBinding || toolContext?.requestBinding || null,
+            readItemPins: tracking.readItemPins,
+            readLorePins: tracking.readLorePins,
           });
           applyReadBatchToTrackingState(tracking, batch, livePinnedCtx);
           for (const run of batch.runs || []) {

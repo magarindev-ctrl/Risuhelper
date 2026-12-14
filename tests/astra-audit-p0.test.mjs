@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import vm from 'node:vm';
 import { bootBundle, createMemoryStorage, proposalBlock } from './helpers/boot-bundle.mjs';
 import { createMockDocument } from './helpers/mock-document.mjs';
 import { RisuHelperApp } from '../src/ui.js';
@@ -7,10 +8,14 @@ import {
   executeReadTool,
   executeReadToolBatch,
   mergeReadItemPins,
+  applyLoreReadPins,
+  createReadTrackingState,
+  applyReadBatchToTrackingState,
   inferReadToolBindingScope,
   inferReadToolBindingChecks,
 } from '../src/read-tools.js';
-import { diffValues, revertOps } from '../src/undo-journal.js';
+import { diffValues, revertOps, deepEqual, canonicalSerializeValue, cloneDeep } from '../src/undo-journal.js';
+import { parseAssistantReply, validateProposal } from '../src/llm.js';
 import { runStagedPipeline } from '../src/staged-pipeline.js';
 import { runAgentLoop, continueAgentLoop } from '../src/agent-loop.js';
 import { newPresetState } from '../src/preset-engine.js';
@@ -21,6 +26,8 @@ import {
   upsertConversation,
   togglePinConversation,
   normalizeConversationStore,
+  serializeMessageForStorage,
+  deserializeMessageFromStorage,
 } from '../src/conversations.js';
 
 function makeBaseState() {
@@ -10251,8 +10258,8 @@ test('31) Review #27: swapped module discovery indices, multi-read liveModuleInd
     }
   }
 
-  // 31d) Mid-undo concurrent mutation under `_setChat` fallback rebases `remove` cleanly
-  // while failing closed on concurrent `edit` / `add` mutations
+  // 31d) Mid-undo concurrent mutation strictly inside `_setChat` final fallback read rebases `remove` cleanly
+  // while failing closed on concurrent `edit` mutations (fires AFTER `_revertRecord` owner verification & `revertOps`)
   {
     const { state, api, app, ad } = makeHost(undefined, { noSetCurrentChat: true });
     const prop = { action: 'update_memory', memoryType: 'hypaV3', operation: 'remove', summaryIndex: 0 };
@@ -10260,41 +10267,60 @@ test('31) Review #27: swapped module discovery indices, multi-read liveModuleInd
     const appRes = await ad.applyProposal(prop, { targetKind: 'chat_memory' }, { hostBinding: pre.hostBinding });
     assert.equal(appRes.ok, true);
 
+    const origSetChat = ad._setChat.bind(ad);
     const origGetCharIdx = api.getCharacterFromIndex;
     const origGetChar = api.getChar;
-    let reads = 0;
-    const withRace = (fn) => async (...a) => {
-      reads++;
-      if (reads === 2) {
+    const origGetCharacter = api.getCharacter;
+
+    let inFallbackSetChat = false;
+    let removeRaceFired = false;
+    ad._setChat = async (...args) => {
+      inFallbackSetChat = true;
+      try {
+        return await origSetChat(...args);
+      } finally {
+        inFallbackSetChat = false;
+      }
+    };
+    const withRemoveFallbackRace = (fn) => async (...a) => {
+      if (inFallbackSetChat && !removeRaceFired) {
+        removeRaceFired = true;
         state.chars[0].chats[0].hypaV3Data.summaries[0].tags = ['someone-else'];
       }
       return fn(...a);
     };
-    api.getCharacterFromIndex = withRace(origGetCharIdx);
-    api.getChar = withRace(origGetChar);
+    api.getCharacterFromIndex = withRemoveFallbackRace(origGetCharIdx);
+    api.getChar = withRemoveFallbackRace(origGetChar);
+    api.getCharacter = withRemoveFallbackRace(origGetCharacter);
     const undoRes = await ad.undo(appRes.undoId);
     api.getCharacterFromIndex = origGetCharIdx;
     api.getChar = origGetChar;
+    api.getCharacter = origGetCharacter;
+    assert.equal(removeRaceFired, true, '31d: remove race must fire strictly inside _setChat fallback read');
     assert.equal(undoRes.ok, true);
     assert.deepEqual(state.chars[0].chats[0].hypaV3Data.summaries[0].tags, ['original']);
     assert.deepEqual(state.chars[0].chats[0].hypaV3Data.summaries[1].tags, ['someone-else']);
 
-    // Concurrent edit mid-undo must fail closed
+    // Concurrent edit strictly inside `_setChat` final fallback read must fail closed
     const pEdit = await ad.previewProposal({ action: 'update_memory', memoryType: 'hypaV3', operation: 'edit', summaryIndex: 0, text: 'first-edited' }, { targetKind: 'chat_memory' });
     const aEdit = await ad.applyProposal({ action: 'update_memory', memoryType: 'hypaV3', operation: 'edit', summaryIndex: 0, text: 'first-edited' }, { targetKind: 'chat_memory' }, { hostBinding: pEdit.hostBinding });
-    let editReads = 0;
-    const withEditRace = (fn) => async (...a) => {
-      editReads++;
-      if (editReads === 2) {
+    let editRaceFired = false;
+    const withEditFallbackRace = (fn) => async (...a) => {
+      if (inFallbackSetChat && !editRaceFired) {
+        editRaceFired = true;
         state.chars[0].chats[0].hypaV3Data.summaries[0].text = 'manual-override';
       }
       return fn(...a);
     };
-    api.getCharacterFromIndex = withEditRace(origGetCharIdx);
-    api.getChar = withEditRace(origGetChar);
+    api.getCharacterFromIndex = withEditFallbackRace(origGetCharIdx);
+    api.getChar = withEditFallbackRace(origGetChar);
+    api.getCharacter = withEditFallbackRace(origGetCharacter);
     await assert.rejects(() => ad.undo(aEdit.undoId), (err) => err?.code === 'TARGET_CHANGED');
+    ad._setChat = origSetChat;
     api.getCharacterFromIndex = origGetCharIdx;
     api.getChar = origGetChar;
+    api.getCharacter = origGetCharacter;
+    assert.equal(editRaceFired, true, '31d: edit race must fire strictly inside _setChat fallback read');
     assert.equal(state.chars[0].chats[0].hypaV3Data.summaries[0].text, 'manual-override');
     await app.destroy();
   }
@@ -10332,5 +10358,821 @@ test('31) Review #27: swapped module discovery indices, multi-read liveModuleInd
       (err) => err?.code === 'TARGET_CHANGED'
     );
     await app.destroy();
+  }
+});
+
+test('32) Review #28: explicit null moduleIndex rejection, read-pin-aware discovery, cross-realm VM Set/Map & TypedArray pins/moves, non-delete fallback Undo pins, 33+ lore pin retention, sparse/undefined guards, conflict identity check, and structured clone fallback', async () => {
+  const mkMod = (id, name, needle) => ({
+    id,
+    name,
+    namespace: `ns_${id}`,
+    description: `Desc ${needle}`,
+    lorebook: [{ comment: `Lore_${id}`, key: `k_${id}`, content: `Lore ${needle} shared_line` }],
+    regex: [{ comment: `Rx_${id}`, in: `in_${id}`, out: `out_${id} shared_line`, type: 'editoutput' }],
+    trigger: [{ type: 'start', effect: [{ type: 'triggerlua', code: `-- ${needle} lua\nlocal shared_line = 1` }] }],
+  });
+
+  const makeHost = (modules = [mkMod('A', 'ModA', 'Alpha'), mkMod('B', 'ModB', 'Beta'), mkMod('C', 'ModC', 'Gamma')], opts = {}) => {
+    const state = {
+      ci: 0,
+      chars: [
+        {
+          chaId: 'CHAR_32',
+          name: 'Char32',
+          chatPage: 0,
+          globalLore: Array.from({ length: 40 }, (_, i) => ({
+            id: `GL_${i}`,
+            comment: `GLore_${i}`,
+            key: `gk_${i}`,
+            content: `Global lore body ${i}`,
+          })),
+          chatFolders: [
+            { id: 'f1', name: 'Folder1', folded: false },
+            { id: 'f2', name: 'Folder2', folded: false },
+          ],
+          chats: [
+            {
+              id: 'CHAT_32',
+              name: 'Main32',
+              folderId: 'f1',
+              message: [
+                { role: 'user', data: 'msg-first-unique', disabled: false, bookmarked: false },
+                { role: 'user', data: 'msg-second-unique', disabled: true, bookmarked: true },
+              ],
+              hypaV3Data: {
+                summaries: [
+                  { text: 'first', chatMemos: ['m1'], tags: ['orig'] },
+                  { text: 'second', chatMemos: ['m2'], tags: ['orig'] },
+                ],
+                metrics: { lastImportantSummaries: [] },
+              },
+              hypaV2Data: {
+                chunks: [{ id: 1, text: 'chunk1' }],
+                mainChunks: [],
+                lastMainChunkID: 1,
+              },
+            },
+          ],
+        },
+      ],
+      modules: structuredClone(modules),
+    };
+    const api = {
+      getDatabase: async () => ({ characters: state.chars, modules: state.modules, enabledModules: [] }),
+      setDatabase: async (patch) => {
+        if (patch.modules) state.modules = patch.modules;
+        if (patch.characters) state.chars = patch.characters;
+      },
+      setDatabaseLite: async (patch) => {
+        if (patch.modules) state.modules = patch.modules;
+        if (patch.characters) state.chars = patch.characters;
+      },
+      getCurrentCharacterIndex: async () => state.ci,
+      getCurrentChatIndex: async () => state.chars[state.ci].chatPage,
+      getCharacter: async () => state.chars[state.ci],
+      getChar: async () => state.chars[state.ci],
+      setCharacter: async (c) => { state.chars[state.ci] = c; },
+      setChar: async (c) => { state.chars[state.ci] = c; },
+      getCharacterFromIndex: async (i) => state.chars[i] || null,
+      setCharacterToIndex: async (i, c) => { state.chars[i] = c; },
+      getChat: async () => state.chars[state.ci].chats[state.chars[state.ci].chatPage],
+      getCurrentChat: async () => state.chars[state.ci].chats[state.chars[state.ci].chatPage],
+      ...(opts.noSetCurrentChat
+        ? {}
+        : {
+            setChat: async (c) => { state.chars[state.ci].chats[state.chars[state.ci].chatPage] = c; },
+            setCurrentChat: async (c) => { state.chars[state.ci].chats[state.chars[state.ci].chatPage] = c; },
+            setChatToIndex: async (ci, ch, c) => { state.chars[ci].chats[ch] = c; },
+          }),
+      getChatFromIndex: async (ci, ch) => state.chars[ci]?.chats?.[ch] || null,
+      getPersona: async () => null,
+      getPlugins: async () => [],
+      requestPluginPermission: async () => true,
+      pluginStorage: createMemoryStorage(),
+    };
+    const app = new RisuHelperApp(api, createMockDocument());
+    app.adapter._dbWritePermission = true;
+    return { state, api, app, ad: app.adapter };
+  };
+
+  // 32a) H1: Explicitly supplied `moduleIndex: null` (from discovery collision) fails closed on
+  // reads, parser validation, runAgentLoop, preview, and apply — never redirecting to focused A,
+  // while genuinely omitted `moduleIndex` still selects focused A.
+  {
+    const { state, app, ad } = makeHost([mkMod('A', 'ModA', 'Alpha'), mkMod('B', 'ModB', 'Beta')]);
+    const rb = {
+      charIndex: 0,
+      charId: 'CHAR_32',
+      chatIndex: 0,
+      chatId: 'CHAT_32',
+      moduleIndex: 0,
+      moduleId: 'A',
+      openModuleIndex: 1,
+      openModuleId: 'B',
+    };
+    state.modules = [mkMod('C', 'ModC', 'Gamma'), state.modules[1], state.modules[0]]; // [C, B, A]
+
+    const listRes = await executeReadToolBatch(ad, [{ tool: 'list_items', args: { kind: 'module' } }], { requestBinding: rb });
+    const modC = listRes.runs[0].result.items.find(m => m.id === 'C');
+    assert.equal(modC.moduleIndex, null);
+    assert.equal(modC.indexCollisionWithBoundSlot, true);
+
+    // Parser validation rejects explicit moduleIndex: null and target.moduleIndex: null
+    assert.ok(validateProposal({ action: 'update_lua', scope: 'module', moduleIndex: null, code: '-- x' }));
+    assert.ok(validateProposal({ action: 'update_lua', scope: 'module', target: { targetKind: 'module_lua', moduleIndex: null }, code: '-- x' }));
+    const parsedNull = parseAssistantReply(proposalBlock({
+      action: 'update_lua',
+      scope: 'module',
+      moduleIndex: null,
+      edits: [{ before: 'local shared_line = 1', after: 'local shared_line = 999' }],
+    }));
+    assert.equal(parsedNull.proposals.length, 0);
+    assert.ok(parsedNull.errors.length >= 1);
+
+    // Read tools reject explicit moduleIndex: null with TARGET_CHANGED
+    for (const [tool, args] of [
+      ['read_item', { kind: 'module', moduleIndex: null }],
+      ['read_item', { kind: 'lua', scope: 'module', moduleIndex: null }],
+      ['read_item', { kind: 'lorebook', scope: 'module', moduleIndex: null, loreIndex: 0 }],
+      ['read_item', { kind: 'regex', scope: 'module', moduleIndex: null, regexIndex: 0 }],
+      ['list_items', { kind: 'lorebook', scope: 'module', moduleIndex: null }],
+      ['search_workspace', { scope: 'module', query: 'Alpha', moduleIndex: null }],
+      ['audit_workspace', { scope: 'module', moduleIndex: null }],
+      ['inspect_assets', { scope: 'module', moduleIndex: null }],
+    ]) {
+      await assert.rejects(
+        () => executeReadToolBatch(ad, [{ tool, args }], { requestBinding: rb }),
+        (err) => err?.code === 'TARGET_CHANGED',
+        `32a: ${tool}(${JSON.stringify(args)}) must reject moduleIndex:null with TARGET_CHANGED`
+      );
+    }
+
+    // Direct previewProposal & applyProposal reject explicit moduleIndex: null for lua, regex, and lorebook
+    for (const [prop, tgt] of [
+      [{ action: 'update_lua', scope: 'module', moduleIndex: null, edits: [{ before: 'local shared_line = 1', after: 'local shared_line = 2' }] }, { targetKind: 'module_lua', moduleIndex: 0 }],
+      [{ action: 'upsert_regex', scope: 'module', moduleIndex: null, regexIndex: 0, in: 'in_A', out: 'bad', comment: 'Rx_A', type: 'editoutput' }, { targetKind: 'module_regex', moduleIndex: 0, regexIndex: 0 }],
+      [{ action: 'update_lorebook', scope: 'module', moduleIndex: null, loreIndex: 0, edits: [{ before: 'shared_line', after: 'BAD' }] }, { targetKind: 'module_lorebook', moduleIndex: 0, loreIndex: 0 }],
+      [{ action: 'patch_text', edits: [{ before: 'local shared_line = 1', after: 'local shared_line = 2' }] }, { targetKind: 'module_lua', moduleIndex: null }],
+    ]) {
+      const pre = await ad.previewProposal(prop, tgt, { requestBinding: rb });
+      assert.equal(pre.ok, false, `32a: preview with null moduleIndex must fail (${prop.action})`);
+      assert.equal(pre.code, 'TARGET_CHANGED', `32a: preview with null moduleIndex must return TARGET_CHANGED (${prop.action})`);
+      await assert.rejects(
+        () => ad.applyProposal(prop, tgt, { requestBinding: rb }),
+        (err) => err?.code === 'TARGET_CHANGED',
+        `32a: apply with null moduleIndex must reject TARGET_CHANGED (${prop.action})`
+      );
+    }
+
+    // runAgentLoop with strict entry binding does NOT modify A or C when reusing C's moduleIndex: null
+    let calls = 0;
+    const loopRes = await runAgentLoop({
+      api: app.api,
+      adapter: ad,
+      messages: [{ role: 'user', content: 'edit Gamma lua' }],
+      maxCalls: 3,
+      callModel: async () => {
+        calls++;
+        if (calls === 1) {
+          return '```risuhelper-tool\n{"tool":"search_workspace","args":{"scope":"all","query":"Gamma"}}\n```';
+        }
+        return proposalBlock({
+          action: 'update_lua',
+          scope: 'module',
+          moduleIndex: null,
+          edits: [{ before: 'local shared_line = 1', after: 'local shared_line = 777' }],
+        });
+      },
+      pinnedCtx: { targetKind: 'module_lua', moduleIndex: 0, requestBinding: rb },
+      toolContext: { requestBinding: rb },
+    });
+    assert.equal(loopRes.previewedProposals.length, 0, '32a: runAgentLoop must reject moduleIndex:null proposal');
+    assert.ok(state.modules[2].trigger[0].effect[0].code.includes('local shared_line = 1'), '32a: focused A must stay untouched');
+    assert.ok(state.modules[0].trigger[0].effect[0].code.includes('local shared_line = 1'), '32a: C must stay untouched');
+
+    // Genuinely omitted moduleIndex (key absent) still resolves implicitly to focused A
+    const preOmitted = await ad.previewProposal(
+      { action: 'update_lua', scope: 'module', edits: [{ before: 'local shared_line = 1', after: 'local shared_line = 42' }] },
+      { targetKind: 'module_lua' },
+      { requestBinding: rb }
+    );
+    assert.equal(preOmitted.ok, true, `32a: omitted moduleIndex must still target focused A: ${preOmitted.error}`);
+    assert.equal(preOmitted.hostBinding.moduleId, 'A');
+    await app.destroy();
+  }
+
+  // 32b) H2: Discovery includes module identities from earlier readItemPins/readLorePins, AND
+  // conflicting discovery pins reject direct adapter lua/regex/lorebook proposals fail-closed.
+  {
+    const { state, app, ad } = makeHost();
+    const rb = { moduleIndex: 2, moduleId: 'C' };
+    let step = 0;
+    let observedItems = null;
+    const loopRes = await runAgentLoop({
+      api: app.api,
+      adapter: ad,
+      messages: [{ role: 'user', content: 'read A then discover B' }],
+      maxCalls: 4,
+      callModel: async (a, msgs) => {
+        step++;
+        if (step === 1) {
+          return '```risuhelper-tool\n{"tool":"read_item","args":{"kind":"lua","scope":"module","moduleIndex":0}}\n```';
+        }
+        if (step === 2) {
+          // Reorder [A, B, C] -> [B, A, C] before list_items
+          state.modules = [state.modules[1], state.modules[0], state.modules[2]];
+          return '```risuhelper-tool\n{"tool":"list_items","args":{"kind":"module"}}\n```';
+        }
+        const lastUser = msgs[msgs.length - 1]?.content || '';
+        const sectionStart = lastUser.indexOf('{\n  "ok": true');
+        if (sectionStart !== -1) {
+          let depth = 0;
+          let inStr = false;
+          let esc = false;
+          let endPos = -1;
+          for (let ci = sectionStart; ci < lastUser.length; ci++) {
+            const ch = lastUser[ci];
+            if (inStr) {
+              if (esc) { esc = false; continue; }
+              if (ch === '\\') { esc = true; continue; }
+              if (ch === '"') inStr = false;
+              continue;
+            }
+            if (ch === '"') { inStr = true; continue; }
+            if (ch === '{') depth++;
+            else if (ch === '}') {
+              depth--;
+              if (depth === 0) { endPos = ci + 1; break; }
+            }
+          }
+          if (endPos > sectionStart) {
+            observedItems = JSON.parse(lastUser.slice(sectionStart, endPos)).items;
+          }
+        }
+        const bRow = observedItems?.find(x => x.id === 'B');
+        return proposalBlock({
+          action: 'update_lua',
+          scope: 'module',
+          moduleIndex: bRow ? bRow.moduleIndex : null,
+          edits: [{ before: 'local shared_line = 1', after: 'local shared_line = 888' }],
+        });
+      },
+      pinnedCtx: { targetKind: 'module_lua', moduleIndex: 2, requestBinding: rb },
+      toolContext: { requestBinding: rb },
+    });
+    assert.ok(Array.isArray(observedItems), '32b: list_items must return items');
+    assert.equal(observedItems.find(x => x.id === 'A').moduleIndex, 0, '32b: A must keep canonical index 0');
+    assert.equal(observedItems.find(x => x.id === 'B').moduleIndex, null, '32b: B colliding at slot 0 must report null');
+    assert.equal(observedItems.find(x => x.id === 'B').indexCollisionWithBoundSlot, true);
+    assert.equal(observedItems.find(x => x.id === 'C').moduleIndex, 2);
+    assert.equal(loopRes.previewedProposals.length, 0, '32b: B collision edit must not slip through to A');
+    assert.ok(state.modules[1].trigger[0].effect[0].code.includes('local shared_line = 1'), '32b: A must remain untouched');
+    await app.destroy();
+
+    // Direct adapter tests for lua, regex, and lorebook (both passed-pins discovery & unpassed-pins conflict)
+    for (const kind of ['lua', 'regex', 'lorebook']) {
+      const h = makeHost();
+      const readArgs = kind === 'lua'
+        ? { kind: 'lua', scope: 'module', moduleIndex: 0 }
+        : kind === 'regex'
+          ? { kind: 'regex', scope: 'module', moduleIndex: 0, regexIndex: 0 }
+          : { kind: 'lorebook', scope: 'module', moduleIndex: 0, loreIndex: 0 };
+      const r1 = await executeReadToolBatch(h.ad, [{ tool: 'read_item', args: readArgs }], { requestBinding: rb });
+      const tracking = createReadTrackingState({ pinnedCtx: { requestBinding: rb } });
+      applyReadBatchToTrackingState(tracking, r1, { requestBinding: rb });
+
+      h.state.modules = [h.state.modules[1], h.state.modules[0], h.state.modules[2]]; // [B, A, C]
+
+      // 1) Discovery with tracking pins reports B as moduleIndex: null (collision) and A as 0
+      const dWithPins = await executeReadToolBatch(
+        h.ad,
+        [{ tool: 'list_items', args: { kind: 'module' } }],
+        { requestBinding: rb, readItemPins: tracking.readItemPins, readLorePins: tracking.readLorePins }
+      );
+      const bItem = dWithPins.runs[0].result.items.find(x => x.id === 'B');
+      assert.equal(bItem.moduleIndex, null, `32b (${kind}): B must report null when prior pins passed`);
+      assert.equal(bItem.indexCollisionWithBoundSlot, true);
+
+      // 2) Even if discovery ran WITHOUT prior pins and merged into tracking, conflicting index-0 proposal rejects with TARGET_CHANGED
+      const dWithoutPins = await executeReadToolBatch(
+        h.ad,
+        [{ tool: 'list_items', args: { kind: 'module' } }],
+        { requestBinding: rb }
+      );
+      applyReadBatchToTrackingState(tracking, dWithoutPins, { requestBinding: rb });
+      const prop = kind === 'lua'
+        ? { action: 'update_lua', scope: 'module', moduleIndex: 0, edits: [{ before: 'local shared_line = 1', after: 'local shared_line = 5' }] }
+        : kind === 'regex'
+          ? { action: 'upsert_regex', scope: 'module', moduleIndex: 0, regexIndex: 0, comment: 'Rx_B', in: 'in_B', out: 'changed', type: 'editoutput' }
+          : { action: 'update_lorebook', scope: 'module', moduleIndex: 0, loreIndex: 0, edits: [{ before: 'shared_line', after: 'CHANGED' }] };
+      const tgt = kind === 'lua'
+        ? { targetKind: 'module_lua', moduleIndex: 0 }
+        : kind === 'regex'
+          ? { targetKind: 'module_regex', moduleIndex: 0, regexIndex: 0 }
+          : { targetKind: 'module_lorebook', moduleIndex: 0, loreIndex: 0 };
+      const pre = await h.ad.previewProposal(prop, tgt, {
+        requestBinding: rb,
+        readItemPins: tracking.readItemPins,
+        readLorePins: tracking.readLorePins,
+      });
+      assert.equal(pre.ok, false, `32b (${kind}): conflicting discovery vs read pin must reject`);
+      assert.equal(pre.code, 'TARGET_CHANGED', `32b (${kind}): conflict must fail with TARGET_CHANGED`);
+      await h.app.destroy();
+    }
+  }
+
+  // 32c & 32f) H3 & M2: Cross-realm VM (`bootBundle` executing committed `dist/risuhelper.js`)
+  // detects Set/Map mutations on HypaV3 Apply AND Undo, AND allows move_chats with host-realm Map & Uint8Array!
+  {
+    // Direct cross-realm unit verification for canonicalSerializeValue & deepEqual
+    const fSet1 = vm.runInNewContext("new Set(['m1'])");
+    const fSet2 = vm.runInNewContext("new Set(['m2'])");
+    const fMap1 = vm.runInNewContext("new Map([['score', 42]])");
+    const fMap2 = vm.runInNewContext("new Map([['score', 43]])");
+    const fArr1 = vm.runInNewContext("new Uint8Array([1, 2, 3])");
+    const fArr2 = vm.runInNewContext("new Uint8Array([1, 2, 4])");
+    assert.notEqual(canonicalSerializeValue(fSet1), canonicalSerializeValue(fSet2));
+    assert.notEqual(canonicalSerializeValue(fMap1), canonicalSerializeValue(fMap2));
+    assert.equal(deepEqual(fMap1, new Map([['score', 42]])), true);
+    assert.equal(deepEqual(fArr1, new Uint8Array([1, 2, 3])), true);
+    assert.equal(deepEqual(fArr1, fArr2), false);
+
+    // Bundled VM test 1 (H3 Apply rejection on host-created Set mutation)
+    {
+      const state = {
+        charIndex: 0,
+        chatIndex: 0,
+        character: {
+          chaId: 'VM_CHAR_1',
+          name: 'VmChar1',
+          chatPage: 0,
+          chatFolders: [
+            { id: 'f1', name: 'Folder1', folded: false },
+            { id: 'f2', name: 'Folder2', folded: false },
+          ],
+          chats: [
+            {
+              id: 'VM_CHAT_1',
+              name: 'MainVM',
+              folderId: 'f1',
+              message: [{ role: 'user', data: 'hi' }],
+              hypaV3Data: {
+                summaries: [{ text: 'orig-v3', chatMemos: new Set(['m1']), tags: ['t'] }],
+                metrics: new Map([['score', 42]]),
+              },
+            },
+          ],
+        },
+      };
+      const ui = await bootBundle({
+        state,
+        runLLMModel: async () => ({
+          type: 'success',
+          result: proposalBlock({
+            action: 'update_memory',
+            memoryType: 'hypaV3',
+            operation: 'edit',
+            summaryIndex: 0,
+            text: 'edited-v3',
+          }),
+        }),
+      });
+      await ui.settle();
+      await ui.send('edit memory');
+      await ui.waitFor(() => ui.buttons('적용').length > 0, 'H3 apply button');
+      // Mutate host-realm Set between Preview and Apply
+      state.character.chats[0].hypaV3Data.summaries[0].chatMemos = new Set(['m2']);
+      await ui.click('적용');
+      await ui.waitFor(() => /변경|중단/.test(ui.bodyText()), 'H3 apply TARGET_CHANGED notice');
+      assert.equal(state.character.chats[0].hypaV3Data.summaries[0].text, 'orig-v3', '32c: cross-realm Set mutation must block Apply');
+      assert.deepEqual([...state.character.chats[0].hypaV3Data.summaries[0].chatMemos], ['m2']);
+      await ui.unload();
+    }
+
+    // Bundled VM test 2 (H3 Undo rejection on host-created Set mutation after Apply)
+    {
+      const state = {
+        charIndex: 0,
+        chatIndex: 0,
+        character: {
+          chaId: 'VM_CHAR_2',
+          name: 'VmChar2',
+          chatPage: 0,
+          chats: [
+            {
+              id: 'VM_CHAT_2',
+              name: 'MainVM2',
+              message: [{ role: 'user', data: 'hi' }],
+              hypaV3Data: {
+                summaries: [{ text: 'orig-v3', chatMemos: new Set(['m1']), tags: ['t'] }],
+                metrics: new Map([['score', 42]]),
+              },
+            },
+          ],
+        },
+      };
+      const ui = await bootBundle({
+        state,
+        runLLMModel: async () => ({
+          type: 'success',
+          result: proposalBlock({
+            action: 'update_memory',
+            memoryType: 'hypaV3',
+            operation: 'edit',
+            summaryIndex: 0,
+            text: 'edited-v3',
+          }),
+        }),
+      });
+      await ui.settle();
+      await ui.send('edit memory');
+      await ui.waitFor(() => ui.buttons('적용').length > 0, 'H3 undo-case apply button');
+      await ui.click('적용');
+      await ui.waitFor(() => state.character.chats[0].hypaV3Data.summaries[0].text === 'edited-v3', 'H3 apply succeeded');
+      // Mutate host-realm Set after Apply, then attempt Undo via confirmation dialog
+      state.character.chats[0].hypaV3Data.summaries[0].chatMemos = new Set(['m2']);
+      await ui.waitFor(() => ui.buttons('되돌리기').length > 0, 'H3 undo button');
+      await ui.clickConfirm('되돌리기');
+      await ui.waitFor(() => /되돌리기.*중단|변경되어|실패/.test(ui.bodyText()), 'H3 undo TARGET_CHANGED notice');
+      assert.equal(state.character.chats[0].hypaV3Data.summaries[0].text, 'edited-v3', '32c: cross-realm Set mutation must block Undo');
+      assert.deepEqual([...state.character.chats[0].hypaV3Data.summaries[0].chatMemos], ['m2']);
+      await ui.unload();
+    }
+
+    // Bundled VM test 3 (M2: move_chats succeeds cleanly with host-created Map AND Uint8Array metrics)
+    for (const metricsVal of [new Map([['score', 42]]), new Uint8Array([1, 2, 3])]) {
+      const state = {
+        charIndex: 0,
+        chatIndex: 0,
+        character: {
+          chaId: 'VM_CHAR_M2',
+          name: 'VmCharM2',
+          chatPage: 0,
+          chatFolders: [
+            { id: 'f1', name: 'Folder1', folded: false },
+            { id: 'f2', name: 'Folder2', folded: false },
+          ],
+          chats: [
+            {
+              id: 'VM_CHAT_M2',
+              name: 'MainM2',
+              folderId: 'f1',
+              message: [{ role: 'user', data: 'hi' }],
+              hypaV3Data: { summaries: [], metrics: metricsVal },
+            },
+          ],
+        },
+      };
+      const ui = await bootBundle({
+        state,
+        runLLMModel: async () => ({
+          type: 'success',
+          result: proposalBlock({
+            action: 'organize_chat_folders',
+            operation: 'move_chats',
+            folderId: 'f2',
+            chatIndices: [0],
+          }),
+        }),
+      });
+      await ui.settle();
+      await ui.send('move chat');
+      await ui.waitFor(() => ui.buttons('적용').length > 0, 'M2 apply button');
+      await ui.click('적용');
+      await ui.waitFor(() => state.character.chats[0].folderId === 'f2', 'M2 move_chats applied');
+      assert.equal(state.character.chats[0].folderId, 'f2');
+      await ui.waitFor(() => ui.buttons('되돌리기').length > 0, 'M2 undo button');
+      await ui.clickConfirm('되돌리기');
+      await ui.waitFor(() => state.character.chats[0].folderId === 'f1', 'M2 move_chats undone');
+      assert.equal(state.character.chats[0].folderId, 'f1');
+      if (metricsVal instanceof Map) {
+        assert.equal(state.character.chats[0].hypaV3Data.metrics.get('score'), 42);
+      } else {
+        assert.deepEqual([...state.character.chats[0].hypaV3Data.metrics], [1, 2, 3]);
+      }
+      await ui.unload();
+    }
+  }
+
+  // 32d) H4: Fallback Undo on `toggle_disabled` & `bookmark` rejects when same-role ID-less messages
+  // are reversed strictly during `_setChat` final fallback character read.
+  for (const [op, fields, fieldKey, expectedBefore] of [
+    ['toggle_disabled', { disabled: true }, 'disabled', false],
+    ['bookmark', { bookmarked: true }, 'bookmarked', false],
+  ]) {
+    const { state, api, app, ad } = makeHost(undefined, { noSetCurrentChat: true });
+    const prop = { action: 'manage_chat_messages', operation: op, messageIndex: 0, ...fields };
+    const pre = await ad.previewProposal(prop, { targetKind: 'chat_messages' });
+    assert.equal(pre.ok, true);
+    const appRes = await ad.applyProposal(prop, { targetKind: 'chat_messages' }, { hostBinding: pre.hostBinding });
+    assert.equal(appRes.ok, true);
+    assert.equal(state.chars[0].chats[0].message[0][fieldKey], true);
+    assert.equal(state.chars[0].chats[0].message[1][fieldKey], true);
+
+    const origSetChat = ad._setChat.bind(ad);
+    const origGetChar = api.getChar;
+    const origGetCharacter = api.getCharacter;
+    let inSetChat = false;
+    let swapped = false;
+    ad._setChat = async (...args) => {
+      inSetChat = true;
+      try {
+        return await origSetChat(...args);
+      } finally {
+        inSetChat = false;
+      }
+    };
+    const withSwap = (fn) => async (...a) => {
+      if (inSetChat && !swapped) {
+        swapped = true;
+        state.chars[0].chats[0].message.reverse();
+      }
+      return fn(...a);
+    };
+    api.getChar = withSwap(origGetChar);
+    api.getCharacter = withSwap(origGetCharacter);
+    await assert.rejects(
+      () => ad.undo(appRes.undoId),
+      (err) => err?.code === 'TARGET_CHANGED',
+      `32d (${op}): reversed ID-less messages during fallback Undo must throw TARGET_CHANGED`
+    );
+    ad._setChat = origSetChat;
+    api.getChar = origGetChar;
+    api.getCharacter = origGetCharacter;
+    assert.equal(swapped, true);
+    // Original second (now at index 0) must remain true, original first (now at index 1) stays true
+    assert.equal(state.chars[0].chats[0].message[0].data, 'msg-second-unique');
+    assert.equal(state.chars[0].chats[0].message[0][fieldKey], true, `32d (${op}): original second must NOT be flipped`);
+    assert.equal(state.chars[0].chats[0].message[1].data, 'msg-first-unique');
+    assert.equal(state.chars[0].chats[0].message[1][fieldKey], true, `32d (${op}): original first remains untouched on rejected Undo`);
+    assert.notEqual(expectedBefore, true);
+    await app.destroy();
+  }
+
+  // 32e) M1: Relocated module lore pin survives 35+ subsequent lore reads via continueAgentLoop AND
+  // conversation storage clamp, keeping index-1 conflict guard active.
+  {
+    const { state, app, ad } = makeHost([mkMod('A', 'ModA', 'Alpha'), mkMod('B', 'ModB', 'Beta')]);
+    const rb = {
+      charIndex: 0,
+      charId: 'CHAR_32',
+      chatIndex: 0,
+      chatId: 'CHAT_32',
+      moduleIndex: 0,
+      moduleId: 'A',
+      openModuleIndex: 1,
+      openModuleId: 'B',
+    };
+    state.modules = [state.modules[1], state.modules[0]]; // [B, A] -> A is at live slot 1
+
+    let loreReadNum = 0;
+    let loopRes = await runAgentLoop({
+      api: app.api,
+      adapter: ad,
+      messages: [{ role: 'user', content: 'read relocated A lore then many other lore entries' }],
+      maxCalls: 2,
+      callModel: async () => {
+        if (loreReadNum === 0) {
+          loreReadNum++;
+          return '```risuhelper-tool\n{"tool":"read_item","args":{"kind":"lorebook","scope":"module","moduleIndex":0,"loreIndex":0}}\n```';
+        }
+        return '```risuhelper-tool\n{"tool":"read_item","args":{"kind":"lorebook","scope":"character","loreIndex":0}}\n```';
+      },
+      pinnedCtx: { targetKind: 'module_lorebook', moduleIndex: 0, loreIndex: 0, requestBinding: rb },
+      toolContext: { requestBinding: rb },
+    });
+
+    // Swap back to [A, B] and accumulate 35 subsequent lore reads via continueAgentLoop (36 total!)
+    state.modules = [state.modules[1], state.modules[0]]; // [A, B]
+    let nextCharLore = 1;
+    while (nextCharLore <= 35 && loopRes.continuation) {
+      loopRes = await continueAgentLoop({
+        api: app.api,
+        adapter: ad,
+        continuation: loopRes.continuation,
+        additionalCalls: 2,
+        callModel: async () => {
+          if (nextCharLore <= 35) {
+            const batchTools = [];
+            for (let k = 0; k < 5 && nextCharLore <= 35; k++, nextCharLore++) {
+              batchTools.push({ tool: 'read_item', args: { kind: 'lorebook', scope: 'character', loreIndex: nextCharLore } });
+            }
+            return '```risuhelper-tool\n' + JSON.stringify(batchTools) + '\n```';
+          }
+          return proposalBlock({
+            action: 'update_lorebook',
+            scope: 'module',
+            moduleIndex: 1,
+            loreIndex: 0,
+            edits: [{ before: 'shared_line', after: 'CORRUPTED_B' }],
+          });
+        },
+        toolContext: { requestBinding: rb },
+      });
+    }
+    if (loopRes.continuation) {
+      loopRes = await continueAgentLoop({
+        api: app.api,
+        adapter: ad,
+        continuation: loopRes.continuation,
+        additionalCalls: 2,
+        callModel: async () => proposalBlock({
+          action: 'update_lorebook',
+          scope: 'module',
+          moduleIndex: 1,
+          loreIndex: 0,
+          edits: [{ before: 'shared_line', after: 'CORRUPTED_B' }],
+        }),
+        toolContext: { requestBinding: rb },
+      });
+    }
+    assert.ok(loopRes.readLorePins.length >= 36, `32e: expected >=36 accumulated lore pins, got ${loopRes.readLorePins.length}`);
+    const badProp = loopRes.previewedProposals[0];
+    assert.ok(badProp, '32e: proposal card must be returned');
+    assert.equal(badProp.preview.ok, false, '32e: relocated A liveModuleIndex:1 pin must survive 35+ lore reads and reject index-1 B edit');
+    assert.equal(badProp.preview.code, 'TARGET_CHANGED');
+    assert.ok(state.modules[1].lorebook[0].content.includes('Beta'), '32e: B lorebook must stay untouched');
+
+    // Also verify conversation storage round-trip preserves relocated pin across 36+ pins
+    const serializedMsg = serializeMessageForStorage({
+      role: 'assistant',
+      content: 'test',
+      _readLorePins: loopRes.readLorePins,
+      proposals: [],
+    });
+    const deserializedMsg = deserializeMessageFromStorage(JSON.parse(JSON.stringify(serializedMsg)));
+    const reloadedPins = deserializedMsg._readLorePins;
+    assert.ok(
+      Array.isArray(reloadedPins) && reloadedPins.some(p => p.moduleId === 'A' && p.liveModuleIndices?.includes(1)),
+      '32e: conversation persistence must preserve relocated A liveModuleIndex:1 pin'
+    );
+    await app.destroy();
+  }
+
+  // 32g) M3: Sparse arrays and own `undefined` container properties fail closed with TARGET_CHANGED
+  {
+    // Sparse chat.message
+    for (const op of ['delete', 'edit', 'toggle_disabled', 'bookmark']) {
+      const h = makeHost();
+      const m = h.state.chars[0].chats[0].message;
+      h.state.chars[0].chats[0].message = [m[0], , m[1]];
+      const prop = {
+        action: 'manage_chat_messages',
+        operation: op,
+        messageIndex: 0,
+        ...(op === 'edit' ? { content: 'x' } : {}),
+      };
+      await assert.rejects(
+        () => h.ad.previewProposal(prop, { targetKind: 'chat_messages' }),
+        (err) => err?.code === 'TARGET_CHANGED',
+        `32g: sparse chat.message must reject ${op}`
+      );
+      await h.app.destroy();
+    }
+
+    // Sparse hypaV3Data.summaries
+    for (const op of ['add', 'edit', 'remove']) {
+      const h = makeHost();
+      const s = h.state.chars[0].chats[0].hypaV3Data.summaries;
+      h.state.chars[0].chats[0].hypaV3Data.summaries = [s[0], , s[1]];
+      const prop = {
+        action: 'update_memory',
+        memoryType: 'hypaV3',
+        operation: op,
+        ...(op === 'add' ? { text: 'new' } : { summaryIndex: 0, ...(op === 'edit' ? { text: 'ed' } : {}) }),
+      };
+      await assert.rejects(
+        () => h.ad.previewProposal(prop, { targetKind: 'chat_memory' }),
+        (err) => err?.code === 'TARGET_CHANGED',
+        `32g: sparse hypaV3Data.summaries must reject ${op}`
+      );
+      await h.app.destroy();
+    }
+
+    // Own `hypaV3Data: undefined`, `hypaV3Data.summaries: undefined`, `hypaV2Data: undefined`, `message: undefined`
+    {
+      const h = makeHost();
+      h.state.chars[0].chats[0].hypaV3Data = undefined;
+      assert.equal(Object.hasOwn(h.state.chars[0].chats[0], 'hypaV3Data'), true);
+      await assert.rejects(
+        () => h.ad.previewProposal({ action: 'update_memory', memoryType: 'hypaV3', operation: 'add', text: 'first' }, { targetKind: 'chat_memory' }),
+        (err) => err?.code === 'TARGET_CHANGED',
+        '32g: own hypaV3Data: undefined must reject'
+      );
+      h.state.chars[0].chats[0].hypaV3Data = { summaries: undefined, metrics: {} };
+      await assert.rejects(
+        () => h.ad.previewProposal({ action: 'update_memory', memoryType: 'hypaV3', operation: 'add', text: 'first' }, { targetKind: 'chat_memory' }),
+        (err) => err?.code === 'TARGET_CHANGED',
+        '32g: own hypaV3Data.summaries: undefined must reject'
+      );
+      h.state.chars[0].chats[0].hypaV2Data = undefined;
+      await assert.rejects(
+        () => h.ad.previewProposal({ action: 'update_memory', memoryType: 'hypaV2', summaryIndex: 0, text: 'x' }, { targetKind: 'chat_memory' }),
+        (err) => err?.code === 'TARGET_CHANGED',
+        '32g: own hypaV2Data: undefined must reject'
+      );
+      h.state.chars[0].chats[0].message = undefined;
+      await assert.rejects(
+        () => h.ad.previewProposal({ action: 'manage_chat_messages', operation: 'edit', messageIndex: 0, content: 'x' }, { targetKind: 'chat_messages' }),
+        (err) => err?.code === 'TARGET_CHANGED',
+        '32g: own message: undefined must reject'
+      );
+      await h.app.destroy();
+    }
+  }
+
+  // 32h) M4: Fallback Undo compares exact conflict operation identities (not just conflict counts)
+  {
+    const { state, api, app, ad } = makeHost(undefined, { noSetCurrentChat: true });
+    const prop = {
+      action: 'manage_chat_messages',
+      operation: 'bookmark',
+      messageIndex: 0,
+      bookmarked: true,
+      bookmarkNote: 'note-orig',
+    };
+    const pre = await ad.previewProposal(prop, { targetKind: 'chat_messages' });
+    const appRes = await ad.applyProposal(prop, { targetKind: 'chat_messages' }, { hostBinding: pre.hostBinding });
+    assert.equal(appRes.ok, true);
+    // Change bookmarkNote before Undo -> initial revertOps has 1 revert (bookmarked) + 1 conflict (bookmarkNote)
+    state.chars[0].chats[0].message[0].bookmarkNote = 'note-changed';
+
+    const origSetChat = ad._setChat.bind(ad);
+    const origGetChar = api.getChar;
+    const origGetCharacter = api.getCharacter;
+    let inSetChat = false;
+    let swappedConflict = false;
+    ad._setChat = async (...args) => {
+      inSetChat = true;
+      try {
+        return await origSetChat(...args);
+      } finally {
+        inSetChat = false;
+      }
+    };
+    const withConflictSwap = (fn) => async (...a) => {
+      if (inSetChat && !swappedConflict) {
+        swappedConflict = true;
+        // Restore bookmarkNote and change bookmarked -> SAME conflict count (1) & reverted count (1), DIFFERENT field!
+        state.chars[0].chats[0].message[0].bookmarkNote = 'note-orig';
+        state.chars[0].chats[0].message[0].bookmarked = false;
+      }
+      return fn(...a);
+    };
+    api.getChar = withConflictSwap(origGetChar);
+    api.getCharacter = withConflictSwap(origGetCharacter);
+    await assert.rejects(
+      () => ad.undo(appRes.undoId),
+      (err) => err?.code === 'TARGET_CHANGED',
+      '32h: swapped conflict field during fallback Undo must fail closed with TARGET_CHANGED'
+    );
+    ad._setChat = origSetChat;
+    api.getChar = origGetChar;
+    api.getCharacter = origGetCharacter;
+    assert.equal(swappedConflict, true);
+    assert.equal(state.chars[0].chats[0].message[0].bookmarkNote, 'note-orig', '32h: bookmarkNote must not be overwritten');
+    assert.equal(state.chars[0].chats[0].message[0].bookmarked, false);
+    await app.destroy();
+  }
+
+  // 32i) M5: With `structuredClone` unavailable, structured fallback preserves Map/Set/Uint8Array across Apply & Undo
+  {
+    const { state, app, ad } = makeHost();
+    state.chars[0].chats[0].hypaV3Data.metrics = new Map([['score', 42]]);
+    const savedStructuredClone = globalThis.structuredClone;
+    try {
+      globalThis.structuredClone = undefined;
+      const clonedSample = cloneDeep({
+        m: new Map([['k', new Set([1, 2])]]),
+        b: new Uint8Array([9, 8, 7]),
+        d: new Date(1700000000000),
+        r: /abc/gi,
+      });
+      assert.ok(clonedSample.m instanceof Map);
+      assert.ok(clonedSample.m.get('k') instanceof Set);
+      assert.ok(clonedSample.b instanceof Uint8Array);
+      assert.deepEqual([...clonedSample.b], [9, 8, 7]);
+      assert.ok(clonedSample.d instanceof Date);
+      assert.ok(clonedSample.r instanceof RegExp);
+
+      for (const prop of [
+        { action: 'manage_chat_messages', operation: 'edit', messageIndex: 0, content: 'no-sc-edited' },
+        { action: 'manage_chat_messages', operation: 'delete', messageIndex: 1 },
+      ]) {
+        const pre = await ad.previewProposal(prop, { targetKind: 'chat_messages' });
+        assert.equal(pre.ok, true);
+        const wr = await ad.applyProposal(prop, { targetKind: 'chat_messages' }, { hostBinding: pre.hostBinding });
+        assert.equal(wr.ok, true);
+        assert.ok(state.chars[0].chats[0].hypaV3Data.metrics instanceof Map, `32i (${prop.operation}): Apply must preserve Map without structuredClone`);
+        assert.equal(state.chars[0].chats[0].hypaV3Data.metrics.get('score'), 42);
+        const u = await ad.undo(wr.undoId);
+        assert.equal(u.ok, true);
+        assert.ok(state.chars[0].chats[0].hypaV3Data.metrics instanceof Map, `32i (${prop.operation}): Undo must preserve Map without structuredClone`);
+        assert.equal(state.chars[0].chats[0].hypaV3Data.metrics.get('score'), 42);
+      }
+    } finally {
+      globalThis.structuredClone = savedStructuredClone;
+      await app.destroy();
+    }
   }
 });

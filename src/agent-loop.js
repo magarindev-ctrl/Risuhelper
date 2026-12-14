@@ -476,7 +476,11 @@ async function runAgentLoop({
         inferReadToolBindingChecks(parsed.toolCalls, livePinnedCtx?.requestBinding),
         '읽기 도구 조회'
       );
-      const batch = await executeReadToolBatch(adapter, parsed.toolCalls, loopToolContext);
+      const batch = await executeReadToolBatch(adapter, parsed.toolCalls, {
+        ...loopToolContext,
+        readItemPins: tracking.readItemPins,
+        readLorePins: tracking.readLorePins,
+      });
       throwIfCancelled(job);
 
       for (const id of batch.loadedSkillIds || []) {
@@ -823,7 +827,11 @@ async function continueAgentLoop({
       inferReadToolBindingChecks(continuation.pendingToolCalls, livePinnedCtx?.requestBinding),
       '이어서 조회'
     );
-    const batch = await executeReadToolBatch(adapter, continuation.pendingToolCalls, contToolContext);
+    const batch = await executeReadToolBatch(adapter, continuation.pendingToolCalls, {
+      ...contToolContext,
+      readItemPins: contTracking.readItemPins,
+      readLorePins: contTracking.readLorePins,
+    });
     throwIfCancelled(job);
 
     for (const id of batch.loadedSkillIds || []) {

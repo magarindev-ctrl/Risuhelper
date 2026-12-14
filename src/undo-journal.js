@@ -10,17 +10,140 @@ const ID_KEYS = ['id', 'chatId', 'chaId'];
 const ANCHOR_KEYS = ['comment', 'key', 'name', 'title', 'role', 'in', 'type'];
 const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
+const toObjectTag = (v) => Object.prototype.toString.call(v);
+const arrayBufferByteLengthGetter = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')?.get || null;
+const sharedArrayBufferByteLengthGetter = typeof SharedArrayBuffer === 'function'
+  ? (Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength')?.get || null)
+  : null;
+const regExpSourceGetter = Object.getOwnPropertyDescriptor(RegExp.prototype, 'source')?.get || null;
+const regExpFlagsGetter = Object.getOwnPropertyDescriptor(RegExp.prototype, 'flags')?.get || null;
+
+function isDateValue(v) {
+  if (!v || typeof v !== 'object' || toObjectTag(v) !== '[object Date]') return false;
+  try { Date.prototype.getTime.call(v); return true; } catch { return false; }
+}
+
+function isRegExpValue(v) {
+  if (!v || typeof v !== 'object' || toObjectTag(v) !== '[object RegExp]') return false;
+  if (regExpSourceGetter) {
+    try { regExpSourceGetter.call(v); return true; } catch { return false; }
+  }
+  return true;
+}
+
+function isSetValue(v) {
+  if (!v || typeof v !== 'object' || toObjectTag(v) !== '[object Set]') return false;
+  try { Set.prototype.has.call(v, undefined); return true; } catch { return false; }
+}
+
+function isMapValue(v) {
+  if (!v || typeof v !== 'object' || toObjectTag(v) !== '[object Map]') return false;
+  try { Map.prototype.has.call(v, undefined); return true; } catch { return false; }
+}
+
+function isArrayBufferValue(v) {
+  if (!v || typeof v !== 'object') return false;
+  const tag = toObjectTag(v);
+  if (tag !== '[object ArrayBuffer]' && tag !== '[object SharedArrayBuffer]') return false;
+  if (tag === '[object ArrayBuffer]' && arrayBufferByteLengthGetter) {
+    try { arrayBufferByteLengthGetter.call(v); return true; } catch { return false; }
+  }
+  if (tag === '[object SharedArrayBuffer]' && sharedArrayBufferByteLengthGetter) {
+    try { sharedArrayBufferByteLengthGetter.call(v); return true; } catch { return false; }
+  }
+  return true;
+}
+
 function cloneJson(value) {
   return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
 }
 
-// The live entity is cloned structurally (keeps values JSON cannot represent); recorded operation
+function cloneStructuredFallback(value, seen = new WeakMap()) {
+  if (value === null || typeof value !== 'object') return value;
+  if (seen.has(value)) return seen.get(value);
+  if (isDateValue(value)) {
+    return new Date(Date.prototype.getTime.call(value));
+  }
+  if (isRegExpValue(value)) {
+    const src = regExpSourceGetter ? regExpSourceGetter.call(value) : value.source;
+    const flags = regExpFlagsGetter ? regExpFlagsGetter.call(value) : value.flags;
+    const re = new RegExp(src, flags);
+    re.lastIndex = value.lastIndex;
+    return re;
+  }
+  if (isSetValue(value)) {
+    const out = new Set();
+    seen.set(value, out);
+    Set.prototype.forEach.call(value, (el) => {
+      out.add(cloneStructuredFallback(el, seen));
+    });
+    return out;
+  }
+  if (isMapValue(value)) {
+    const out = new Map();
+    seen.set(value, out);
+    Map.prototype.forEach.call(value, (val, key) => {
+      out.set(cloneStructuredFallback(key, seen), cloneStructuredFallback(val, seen));
+    });
+    return out;
+  }
+  if (isArrayBufferValue(value)) {
+    const bytes = new Uint8Array(value);
+    const out = new ArrayBuffer(bytes.byteLength);
+    new Uint8Array(out).set(bytes);
+    return out;
+  }
+  if (ArrayBuffer.isView(value)) {
+    const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    const ab = new ArrayBuffer(bytes.byteLength);
+    new Uint8Array(ab).set(bytes);
+    const tag = toObjectTag(value);
+    const ctorName = tag.slice(8, -1);
+    const LocalCtor = typeof globalThis[ctorName] === 'function' ? globalThis[ctorName] : value.constructor;
+    if (ctorName === 'DataView') return new DataView(ab);
+    if (typeof LocalCtor === 'function') {
+      try { return new LocalCtor(ab); } catch {}
+    }
+    return new Uint8Array(ab);
+  }
+  if (Array.isArray(value)) {
+    const out = new Array(value.length);
+    seen.set(value, out);
+    for (let i = 0; i < value.length; i++) {
+      if (i in value) out[i] = cloneStructuredFallback(value[i], seen);
+    }
+    return out;
+  }
+  if (isPlainObject(value)) {
+    const out = Object.getPrototypeOf(value) === null ? Object.create(null) : {};
+    seen.set(value, out);
+    for (const k of Object.keys(value)) {
+      if (BAD_KEYS.has(k)) continue;
+      out[k] = cloneStructuredFallback(value[k], seen);
+    }
+    return out;
+  }
+  try {
+    const out = Object.create(Object.getPrototypeOf(value));
+    seen.set(value, out);
+    for (const k of Object.keys(value)) {
+      if (BAD_KEYS.has(k)) continue;
+      out[k] = cloneStructuredFallback(value[k], seen);
+    }
+    return out;
+  } catch {
+    return value;
+  }
+}
+
+// The live entity is cloned structurally (keeps values JSON cannot represent, including when
+// `structuredClone` is unavailable or fails on non-cloneable sibling fields); recorded operation
 // values are always JSON.
 function cloneDeep(value) {
   if (typeof structuredClone === 'function') {
     try { return structuredClone(value); } catch {}
   }
-  return cloneJson(value);
+  return cloneStructuredFallback(value);
 }
 
 function isPlainObject(v) {
@@ -38,26 +161,49 @@ function isPlainObject(v) {
 
 function deepEqual(a, b) {
   if (Object.is(a, b)) return true;
-  if (a instanceof Date && b instanceof Date) {
-    return Object.is(a.getTime(), b.getTime());
+  if (isDateValue(a) && isDateValue(b)) {
+    return Object.is(Date.prototype.getTime.call(a), Date.prototype.getTime.call(b));
   }
-  if (a instanceof RegExp && b instanceof RegExp) {
-    return a.source === b.source && a.flags === b.flags;
+  if (isRegExpValue(a) && isRegExpValue(b)) {
+    const srcA = regExpSourceGetter ? regExpSourceGetter.call(a) : a.source;
+    const srcB = regExpSourceGetter ? regExpSourceGetter.call(b) : b.source;
+    const flA = regExpFlagsGetter ? regExpFlagsGetter.call(a) : a.flags;
+    const flB = regExpFlagsGetter ? regExpFlagsGetter.call(b) : b.flags;
+    return srcA === srcB && flA === flB;
   }
-  if (a instanceof Set && b instanceof Set) {
-    if (a.size !== b.size) return false;
-    const arrA = [...a];
-    const arrB = [...b];
+  if (isSetValue(a) && isSetValue(b)) {
+    const arrA = [];
+    const arrB = [];
+    Set.prototype.forEach.call(a, el => arrA.push(el));
+    Set.prototype.forEach.call(b, el => arrB.push(el));
+    if (arrA.length !== arrB.length) return false;
     for (let i = 0; i < arrA.length; i++) if (!deepEqual(arrA[i], arrB[i])) return false;
     return true;
   }
-  if (a instanceof Map && b instanceof Map) {
-    if (a.size !== b.size) return false;
-    const entA = [...a.entries()];
-    const entB = [...b.entries()];
+  if (isMapValue(a) && isMapValue(b)) {
+    const entA = [];
+    const entB = [];
+    Map.prototype.forEach.call(a, (v, k) => entA.push([k, v]));
+    Map.prototype.forEach.call(b, (v, k) => entB.push([k, v]));
+    if (entA.length !== entB.length) return false;
     for (let i = 0; i < entA.length; i++) {
       if (!deepEqual(entA[i][0], entB[i][0]) || !deepEqual(entA[i][1], entB[i][1])) return false;
     }
+    return true;
+  }
+  if (ArrayBuffer.isView(a) && ArrayBuffer.isView(b)) {
+    if (toObjectTag(a) !== toObjectTag(b) || a.byteLength !== b.byteLength) return false;
+    const ba = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+    const bb = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+    for (let i = 0; i < ba.length; i++) if (ba[i] !== bb[i]) return false;
+    return true;
+  }
+  if (isArrayBufferValue(a) && isArrayBufferValue(b)) {
+    if (toObjectTag(a) !== toObjectTag(b)) return false;
+    const ba = new Uint8Array(a);
+    const bb = new Uint8Array(b);
+    if (ba.length !== bb.length) return false;
+    for (let i = 0; i < ba.length; i++) if (ba[i] !== bb[i]) return false;
     return true;
   }
   if (Array.isArray(a) && Array.isArray(b)) {
@@ -83,7 +229,7 @@ function deepEqual(a, b) {
 /**
  * Deterministic structural serializer that faithfully distinguishes `Map`, `Set`, `Date`, `RegExp`,
  * `undefined`, sparse array holes, `-0`, `NaN`, `Infinity`, `BigInt`, typed arrays, and custom
- * classes so content-pin hashes never collide on non-JSON values (R27).
+ * classes across JS realms so content-pin hashes never collide on non-JSON values (R27, R28).
  */
 function canonicalSerializeValue(value, seen = new WeakSet()) {
   if (value === null) return 'null';
@@ -101,23 +247,27 @@ function canonicalSerializeValue(value, seen = new WeakSet()) {
   if (seen.has(value)) return '<circular>';
   seen.add(value);
   try {
-    if (value instanceof Date) {
-      const ms = value.getTime();
-      return `date:${Number.isNaN(ms) ? 'NaN' : value.toISOString()}`;
+    if (isDateValue(value)) {
+      const ms = Date.prototype.getTime.call(value);
+      return `date:${Number.isNaN(ms) ? 'NaN' : Date.prototype.toISOString.call(value)}`;
     }
-    if (value instanceof RegExp) {
-      return `re:${JSON.stringify(value.source)}/${value.flags}`;
+    if (isRegExpValue(value)) {
+      const src = regExpSourceGetter ? regExpSourceGetter.call(value) : value.source;
+      const fl = regExpFlagsGetter ? regExpFlagsGetter.call(value) : value.flags;
+      return `re:${JSON.stringify(src)}/${fl}`;
     }
-    if (value instanceof Set) {
+    if (isSetValue(value)) {
       const parts = [];
-      for (const el of value) parts.push(canonicalSerializeValue(el, seen));
+      Set.prototype.forEach.call(value, (el) => {
+        parts.push(canonicalSerializeValue(el, seen));
+      });
       return `set:[${parts.join(',')}]`;
     }
-    if (value instanceof Map) {
+    if (isMapValue(value)) {
       const parts = [];
-      for (const [k, v] of value.entries()) {
+      Map.prototype.forEach.call(value, (v, k) => {
         parts.push(`${canonicalSerializeValue(k, seen)}=>${canonicalSerializeValue(v, seen)}`);
-      }
+      });
       return `map:[${parts.join(',')}]`;
     }
     if (ArrayBuffer.isView(value)) {
@@ -128,9 +278,10 @@ function canonicalSerializeValue(value, seen = new WeakSet()) {
         h1 = Math.imul(h1 ^ bytes[i], 16777619) >>> 0;
         h2 = Math.imul(h2 ^ ((bytes[i] + i) & 0xff), 2246822519) >>> 0;
       }
-      return `bin:${value.constructor?.name || 'View'}:${bytes.length}:${h1.toString(16)}:${h2.toString(16)}`;
+      const viewName = toObjectTag(value).slice(8, -1) || value.constructor?.name || 'View';
+      return `bin:${viewName}:${bytes.length}:${h1.toString(16)}:${h2.toString(16)}`;
     }
-    if (value instanceof ArrayBuffer) {
+    if (isArrayBufferValue(value)) {
       const bytes = new Uint8Array(value);
       let h1 = 2166136261;
       let h2 = 2166136261 ^ bytes.length;
@@ -138,7 +289,8 @@ function canonicalSerializeValue(value, seen = new WeakSet()) {
         h1 = Math.imul(h1 ^ bytes[i], 16777619) >>> 0;
         h2 = Math.imul(h2 ^ ((bytes[i] + i) & 0xff), 2246822519) >>> 0;
       }
-      return `ab:${bytes.length}:${h1.toString(16)}:${h2.toString(16)}`;
+      const abTag = toObjectTag(value) === '[object SharedArrayBuffer]' ? 'sab' : 'ab';
+      return `${abTag}:${bytes.length}:${h1.toString(16)}:${h2.toString(16)}`;
     }
     if (Array.isArray(value)) {
       const parts = [];
@@ -162,6 +314,16 @@ function canonicalSerializeValue(value, seen = new WeakSet()) {
  */
 function matchesWritten(current, written) {
   if (Object.is(current, written)) return true;
+  if (
+    isDateValue(written) ||
+    isRegExpValue(written) ||
+    isSetValue(written) ||
+    isMapValue(written) ||
+    isArrayBufferValue(written) ||
+    ArrayBuffer.isView(written)
+  ) {
+    return deepEqual(current, written);
+  }
   if (Array.isArray(written)) {
     if (!Array.isArray(current) || current.length !== written.length) return false;
     for (let i = 0; i < written.length; i++) {
@@ -677,10 +839,16 @@ function revertOps(current, ops) {
   let root = cloneDeep(current);
   let reverted = 0;
   const conflicts = [];
+  const conflictIdentities = [];
   // Keep anchored element identity stable within a single revert pass so reverting an anchor
   // property (e.g. `comment` or `key`) never breaks locating the same element for its sibling ops.
   const anchorCache = new WeakMap();
   const revertOptsCfg = { strictUniqueId: true };
+
+  const pushConflict = (opIdx, op, where, reason) => {
+    conflicts.push({ path: where, reason });
+    conflictIdentities.push(JSON.stringify([opIdx, op?.op || 'set', op?.path || [], where, reason]));
+  };
 
   for (let n = ops.length - 1; n >= 0; n--) {
     const op = ops[n];
@@ -689,7 +857,7 @@ function revertOps(current, ops) {
     if (op.op === 'insert') {
       const target = resolveValue(root, op.path, anchorCache, revertOptsCfg);
       if (!target.found || !Array.isArray(target.value)) {
-        conflicts.push({ path: where, reason: '추가했던 항목이 들어 있던 목록을 찾을 수 없습니다.' });
+        pushConflict(n, op, where, '추가했던 항목이 들어 있던 목록을 찾을 수 없습니다.');
         continue;
       }
       const list = target.value;
@@ -714,7 +882,7 @@ function revertOps(current, ops) {
         if (hits.length === 1) at = hits[0];
       }
       if (at === -1) {
-        conflicts.push({ path: where, reason: '추가했던 항목이 이후 수정되었거나 삭제·중복되었습니다.' });
+        pushConflict(n, op, where, '추가했던 항목이 이후 수정되었거나 삭제·중복되었습니다.');
         continue;
       }
       list.splice(at, 1);
@@ -725,7 +893,7 @@ function revertOps(current, ops) {
     if (op.op === 'remove') {
       const target = resolveValue(root, op.path, anchorCache, revertOptsCfg);
       if (!target.found || !Array.isArray(target.value)) {
-        conflicts.push({ path: where, reason: '삭제했던 항목이 들어 있던 목록을 찾을 수 없습니다.' });
+        pushConflict(n, op, where, '삭제했던 항목이 들어 있던 목록을 찾을 수 없습니다.');
         continue;
       }
       const list = target.value;
@@ -736,7 +904,7 @@ function revertOps(current, ops) {
         op.value[op.idKey] &&
         list.some(el => isPlainObject(el) && el[op.idKey] === op.value[op.idKey])
       ) {
-        conflicts.push({ path: where, reason: '삭제했던 항목과 같은 ID의 항목이 이미 목록에 존재합니다.' });
+        pushConflict(n, op, where, '삭제했던 항목과 같은 ID의 항목이 이미 목록에 존재합니다.');
         continue;
       }
       const at = Math.max(0, Math.min(Number.isInteger(op.index) ? op.index : list.length, list.length));
@@ -747,7 +915,7 @@ function revertOps(current, ops) {
 
     if (op.path.length === 0) {
       if (!matchesWritten(root, op.value)) {
-        conflicts.push({ path: '(전체)', reason: '적용 이후 값이 다시 변경되었습니다.' });
+        pushConflict(n, op, '(전체)', '적용 이후 값이 다시 변경되었습니다.');
         continue;
       }
       root = cloneJson(op.old);
@@ -757,7 +925,7 @@ function revertOps(current, ops) {
 
     const slot = locate(root, op.path, anchorCache, revertOptsCfg);
     if (!slot) {
-      conflicts.push({ path: where, reason: '대상 항목을 찾을 수 없습니다.' });
+      pushConflict(n, op, where, '대상 항목을 찾을 수 없습니다.');
       continue;
     }
     const exists = Array.isArray(slot.parent)
@@ -765,7 +933,7 @@ function revertOps(current, ops) {
       : Object.hasOwn(slot.parent, slot.key) && slot.parent[slot.key] !== undefined;
     const untouched = op.gone ? !exists : (exists && matchesWritten(slot.parent[slot.key], op.value));
     if (!untouched) {
-      conflicts.push({ path: where, reason: '적용 이후 값이 다시 변경되었습니다.' });
+      pushConflict(n, op, where, '적용 이후 값이 다시 변경되었습니다.');
       continue;
     }
     if (op.had) slot.parent[slot.key] = cloneJson(op.old);
@@ -773,7 +941,7 @@ function revertOps(current, ops) {
     reverted++;
   }
 
-  return { value: root, reverted, conflicts };
+  return { value: root, reverted, conflicts, conflictIdentities };
 }
 
 /**
@@ -860,4 +1028,4 @@ function applyOps(current, ops) {
   return { ok: true, value: root, applied, conflicts };
 }
 
-export { diffValues, revertOps, applyOps, deepEqual, matchesWritten, canonicalSerializeValue };
+export { diffValues, revertOps, applyOps, deepEqual, matchesWritten, canonicalSerializeValue, cloneDeep };

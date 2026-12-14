@@ -511,6 +511,16 @@ function optionalInt(val) {
   return Number.isInteger(val) && val >= 0 ? val : undefined;
 }
 
+function hasInvalidExplicitModuleIndex(args) {
+  return Boolean(
+    args &&
+    typeof args === 'object' &&
+    Object.hasOwn(args, 'moduleIndex') &&
+    args.moduleIndex !== undefined &&
+    optionalInt(args.moduleIndex) === undefined
+  );
+}
+
 function resolveCharIndexArg(args = {}) {
   return optionalInt(args.charIndex) ?? optionalInt(args.targetCharIndex) ?? optionalInt(args.sourceCharIndex);
 }
@@ -627,8 +637,145 @@ function selectReadModuleBinding(adapter, rb, explicitIdx = null) {
   return null;
 }
 
+function sameBoundModuleIdentity(a, b) {
+  if (!a || !b) return false;
+  if (a.id || b.id) return Boolean(a.id && b.id && a.id === b.id);
+  const pa = a.ownerPin || null;
+  const pb = b.ownerPin || null;
+  if (!pa || !pb) return false;
+  const keys = [
+    'moduleName', 'namespace', 'descriptionHash', 'backgroundEmbeddingHash',
+    'customModuleToggleHash', 'luaHash', 'triggerHash', 'loreHash', 'regexHash', 'assetsHash',
+  ];
+  for (const k of keys) {
+    if (pa[k] !== undefined && pb[k] !== undefined && pa[k] !== pb[k]) return false;
+  }
+  return true;
+}
+
+/**
+ * Aggregates module slot identities established by BOTH `requestBinding` (focused/open) AND
+ * earlier in-flight `readItemPins` / `readLorePins` so discovery tools (`list_items`,
+ * `search_workspace`) and subsequent module reads stay consistent with accumulated read pins (R28 H2).
+ */
+function collectBoundModuleSlotEntries(requestBinding, toolContext = null) {
+  const bySlot = new Map();
+  const conflictedSlots = new Set();
+  const reservedSlots = new Set();
+
+  const registerSlot = (reqIdx, id, ownerPin, { conflict = false, source = 'pin' } = {}) => {
+    if (!Number.isInteger(reqIdx) || reqIdx < 0) return;
+    reservedSlots.add(reqIdx);
+    if (conflict) {
+      conflictedSlots.add(reqIdx);
+      return;
+    }
+    if (!id && !ownerPin) return;
+    const entry = { reqIdx, id: id || null, ownerPin: !id ? (ownerPin || null) : null, source };
+    const existing = bySlot.get(reqIdx);
+    if (!existing) {
+      bySlot.set(reqIdx, entry);
+      return;
+    }
+    if (!sameBoundModuleIdentity(existing, entry)) {
+      conflictedSlots.add(reqIdx);
+    }
+  };
+
+  if (requestBinding && typeof requestBinding === 'object') {
+    if (Number.isInteger(requestBinding.moduleIndex) && requestBinding.moduleIndex >= 0) {
+      const id = requestBinding.moduleId || null;
+      const ownerPin = requestBinding.pinnedModuleOwner || requestBinding.pinnedModuleLua || null;
+      if (id || ownerPin) registerSlot(requestBinding.moduleIndex, id, ownerPin, { source: 'request_focused' });
+    }
+    if (
+      Number.isInteger(requestBinding.openModuleIndex) &&
+      requestBinding.openModuleIndex >= 0 &&
+      requestBinding.openModuleIndex !== requestBinding.moduleIndex
+    ) {
+      const id = requestBinding.openModuleId || null;
+      const ownerPin = requestBinding.openPinnedModuleOwner || requestBinding.openPinnedModuleLua || null;
+      if (id || ownerPin) registerSlot(requestBinding.openModuleIndex, id, ownerPin, { source: 'request_open' });
+    }
+  }
+
+  const itemPinLists = [
+    toolContext?.readItemPins,
+    requestBinding?.readItemPins,
+  ];
+  for (const list of itemPinLists) {
+    if (!Array.isArray(list)) continue;
+    for (const p of list) {
+      if (!p || typeof p !== 'object' || p.truncatedOverflow) continue;
+      const isModPin =
+        p.scope === 'module' ||
+        p.targetKind === 'module_regex' ||
+        p.targetKind === 'module_lorebook' ||
+        p.kind === 'module_discovery';
+      if (!isModPin) continue;
+      const reqIdx = Number.isInteger(p.moduleIndex) && p.moduleIndex >= 0 ? p.moduleIndex : null;
+      if (reqIdx === null) continue;
+      registerSlot(reqIdx, p.moduleId || null, p.pinnedModuleOwner || p.pinnedModuleLua || null, {
+        conflict: Boolean(p.conflictWithPrior),
+        source: p.kind === 'module_discovery' ? 'discovery' : 'item_pin',
+      });
+    }
+  }
+
+  const lorePinLists = [
+    toolContext?.readLorePins,
+    requestBinding?.readLorePins,
+  ];
+  for (const list of lorePinLists) {
+    if (!Array.isArray(list)) continue;
+    for (const p of list) {
+      if (!p || typeof p !== 'object' || p.truncatedOverflow) continue;
+      if (p.scope !== 'module' && p.targetKind !== 'module_lorebook') continue;
+      const reqIdx = Number.isInteger(p.moduleIndex) && p.moduleIndex >= 0 ? p.moduleIndex : null;
+      if (reqIdx === null) continue;
+      registerSlot(reqIdx, p.moduleId || null, p.pinnedModuleOwner || null, {
+        conflict: Boolean(p.conflictWithPrior),
+        source: 'lore_pin',
+      });
+    }
+  }
+
+  const entries = [];
+  for (const [reqIdx, entry] of bySlot.entries()) {
+    if (!conflictedSlots.has(reqIdx)) entries.push(entry);
+  }
+  return { entries, bySlot, conflictedSlots, reservedSlots };
+}
+
+function buildModuleDiscoveryPin(adapter, modules, liveIdx, reportIdx, source = 'list_items') {
+  if (!Number.isInteger(reportIdx) || reportIdx < 0) return null;
+  const mod = Array.isArray(modules) ? modules[liveIdx] : null;
+  if (!mod) return null;
+  const pinnedModuleOwner = !mod.id && typeof adapter?.buildPinnedModuleOwner === 'function'
+    ? adapter.buildPinnedModuleOwner(modules, liveIdx)
+    : null;
+  return {
+    kind: 'module_discovery',
+    scope: 'module',
+    originalIndex: reportIdx,
+    moduleIndex: reportIdx,
+    ...(liveIdx !== reportIdx ? { liveModuleIndex: liveIdx } : {}),
+    moduleId: mod.id || null,
+    moduleName: mod.name ?? null,
+    ...(pinnedModuleOwner ? { pinnedModuleOwner } : {}),
+    source,
+  };
+}
+
 function resolveBoundModuleForRead(adapter, modules, args, toolContext) {
   const list = Array.isArray(modules) ? modules : [];
+  if (hasInvalidExplicitModuleIndex(args)) {
+    return {
+      ok: false,
+      code: 'TARGET_CHANGED',
+      error: `유효하지 않은 모듈 인덱스(${String(args.moduleIndex)})로 인해 대상을 안전하게 특정할 수 없어 조회를 중단했습니다. 목록 상태를 다시 확인해 주세요.`,
+    };
+  }
   const rawIdx = optionalInt(args?.moduleIndex);
   const hasExplicitIdx = rawIdx !== undefined;
   const rb = toolContext?.requestBinding || null;
@@ -658,10 +805,51 @@ function resolveBoundModuleForRead(adapter, modules, args, toolContext) {
       originalIndex: modelModuleIndex,
     };
   }
-  const modIdx = hasExplicitIdx ? rawIdx : (Number.isInteger(sel?.index) ? sel.index : 0);
   const verifyFn = typeof adapter?.verifyPinnedModuleOwnerAt === 'function'
     ? adapter.verifyPinnedModuleOwnerAt.bind(adapter)
     : (typeof adapter?.verifyPinnedModuleLuaAt === 'function' ? adapter.verifyPinnedModuleLuaAt.bind(adapter) : null);
+  if (!sel && hasExplicitIdx) {
+    const pinSlots = collectBoundModuleSlotEntries(rb, toolContext);
+    if (pinSlots.conflictedSlots.has(rawIdx)) {
+      return {
+        ok: false,
+        code: 'TARGET_CHANGED',
+        error: `이전 조회와 이후 상태 사이에 모듈 #${rawIdx + 1} 슬롯이 서로 다른 모듈을 가리켜 조회를 중단했습니다. 목록을 다시 확인해 주세요.`,
+      };
+    }
+    const priorEntry = pinSlots.bySlot.get(rawIdx) || null;
+    if (priorEntry?.id) {
+      const hits = [];
+      for (let i = 0; i < list.length; i++) {
+        if (list[i] && list[i].id === priorEntry.id) hits.push(i);
+      }
+      if (hits.length !== 1) {
+        return {
+          ok: false,
+          code: 'TARGET_CHANGED',
+          error: hits.length > 1
+            ? `동일한 ID를 가진 모듈이 중복되어 조회를 중단했습니다. (중복 ${hits.length}건)`
+            : '이전 조회에서 확인한 대상 모듈이 삭제되었거나 변경되어 조회를 중단했습니다. 다시 요청해 주세요.',
+        };
+      }
+      return {
+        ok: true,
+        modIdx: hits[0],
+        liveModuleIndex: hits[0],
+        mod: list[hits[0]],
+        originalIndex: rawIdx,
+      };
+    }
+    if (priorEntry?.ownerPin) {
+      if (verifyFn) {
+        const v = verifyFn(list, rawIdx, priorEntry.ownerPin, '조회');
+        if (!v.ok) {
+          return { ok: false, code: 'TARGET_CHANGED', error: v.error };
+        }
+      }
+    }
+  }
+  const modIdx = hasExplicitIdx ? rawIdx : (Number.isInteger(sel?.index) ? sel.index : 0);
   if (sel?.ownerPin || sel?.legacyMissingOwnerPin) {
     if (verifyFn) {
       const v = verifyFn(list, modIdx, sel.ownerPin, '조회');
@@ -685,61 +873,54 @@ function resolveBoundModuleForRead(adapter, modules, args, toolContext) {
 
 /**
  * Maps a live module slot index back to its canonical request-facing `moduleIndex` when
- * `requestBinding` pins a primary or open module that has relocated (e.g. `[A, B]` -> `[B, A]`),
- * ensuring discovery tools (`list_items({ kind: 'module' })` and `search_workspace`) never hand
- * the model a live index that routes proposals to a different bound module (R27).
+ * `requestBinding` OR accumulated in-flight `readItemPins`/`readLorePins` pins a module that has
+ * relocated (e.g. `[A, B, C]` -> `[B, A, C]`), ensuring discovery tools (`list_items({ kind: 'module' })`
+ * and `search_workspace`) never hand the model a live index that routes proposals to a different
+ * bound or previously-read module (R27, R28 H2).
  */
-function resolveDiscoveryModuleSlot(adapter, modules, liveIdx, requestBinding) {
+function resolveDiscoveryModuleSlot(adapter, modules, liveIdx, requestBinding, toolContext = null) {
   const mod = Array.isArray(modules) ? modules[liveIdx] : null;
-  if (!mod || !requestBinding || typeof requestBinding !== 'object') {
+  if (!mod) {
     return { reportIdx: liveIdx, liveIdx, relocated: false, collision: false };
   }
   const verifyFn = typeof adapter?.verifyPinnedModuleOwnerAt === 'function'
     ? adapter.verifyPinnedModuleOwnerAt.bind(adapter)
     : (typeof adapter?.verifyPinnedModuleLuaAt === 'function' ? adapter.verifyPinnedModuleLuaAt.bind(adapter) : null);
 
-  const boundEntries = [];
-  if (Number.isInteger(requestBinding.moduleIndex) && requestBinding.moduleIndex >= 0) {
-    const id = requestBinding.moduleId || null;
-    const ownerPin = requestBinding.pinnedModuleOwner || requestBinding.pinnedModuleLua || null;
-    if (id || ownerPin) {
-      boundEntries.push({ reqIdx: requestBinding.moduleIndex, id, ownerPin });
-    }
-  }
-  if (
-    Number.isInteger(requestBinding.openModuleIndex) &&
-    requestBinding.openModuleIndex >= 0 &&
-    requestBinding.openModuleIndex !== requestBinding.moduleIndex
-  ) {
-    const id = requestBinding.openModuleId || null;
-    const ownerPin = requestBinding.openPinnedModuleOwner || null;
-    if (id || ownerPin) {
-      boundEntries.push({ reqIdx: requestBinding.openModuleIndex, id, ownerPin });
-    }
-  }
-  if (boundEntries.length === 0) {
+  const { entries: boundEntries, conflictedSlots, reservedSlots } = collectBoundModuleSlotEntries(requestBinding, toolContext);
+  if (boundEntries.length === 0 && conflictedSlots.size === 0) {
     return { reportIdx: liveIdx, liveIdx, relocated: false, collision: false };
   }
 
+  const matchedReqIndices = new Set();
+  let duplicateIdCollision = false;
   for (const b of boundEntries) {
     if (b.id) {
       if (mod.id === b.id) {
         const idHits = modules.filter(m => m && m.id === b.id).length;
         if (idHits === 1) {
-          return { reportIdx: b.reqIdx, liveIdx, relocated: liveIdx !== b.reqIdx, collision: false };
+          matchedReqIndices.add(b.reqIdx);
+        } else {
+          duplicateIdCollision = true;
         }
-        return { reportIdx: null, liveIdx, relocated: liveIdx !== b.reqIdx, collision: true };
       }
     } else if (b.ownerPin && !mod.id && verifyFn) {
       const v = verifyFn(modules, liveIdx, b.ownerPin, '조회');
       if (v.ok) {
-        return { reportIdx: b.reqIdx, liveIdx, relocated: liveIdx !== b.reqIdx, collision: false };
+        matchedReqIndices.add(b.reqIdx);
       }
     }
   }
 
-  const reservedSlots = new Set(boundEntries.map(b => b.reqIdx));
-  if (reservedSlots.has(liveIdx)) {
+  if (duplicateIdCollision || matchedReqIndices.size > 1) {
+    return { reportIdx: null, liveIdx, relocated: true, collision: true };
+  }
+  if (matchedReqIndices.size === 1) {
+    const [canonicalIdx] = matchedReqIndices;
+    return { reportIdx: canonicalIdx, liveIdx, relocated: liveIdx !== canonicalIdx, collision: false };
+  }
+
+  if (reservedSlots.has(liveIdx) || conflictedSlots.has(liveIdx)) {
     return { reportIdx: null, liveIdx, relocated: false, collision: true };
   }
   return { reportIdx: liveIdx, liveIdx, relocated: false, collision: false };
@@ -1260,6 +1441,10 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     const boundMod = resolveBoundModuleForRead(adapter, modules, args, toolContext);
     if (!boundMod.ok) return boundMod;
     const { modIdx, mod, originalIndex } = boundMod;
+    if (Array.isArray(pendingUnlocks?.itemPins)) {
+      const discPin = buildModuleDiscoveryPin(adapter, modules, modIdx, originalIndex, 'read_item');
+      if (discPin) pendingUnlocks.itemPins.push(discPin);
+    }
     const lua = extractLuaFromTriggers(mod.trigger);
     return {
       ok: true,
@@ -1432,7 +1617,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
   };
 }
 
-async function runListItems(adapter, args, toolContext = {}) {
+async function runListItems(adapter, args, toolContext = {}, pendingUnlocks = null) {
   const rawKind = String(args.kind || '').trim();
   const kind = LIST_ITEM_KIND_ALIASES[rawKind.toLowerCase()] || rawKind;
   const offset = Math.max(0, Number.isInteger(args.offset) ? args.offset : (Number(args.offset) || 0));
@@ -1537,7 +1722,7 @@ async function runListItems(adapter, args, toolContext = {}) {
     if (permissionDenied) return { ok: false, error: 'DB 읽기 권한이 없습니다.' };
     const rb = toolContext?.requestBinding || null;
     const rows = modules.map((m, i) => {
-      const slot = resolveDiscoveryModuleSlot(adapter, modules, i, rb);
+      const slot = resolveDiscoveryModuleSlot(adapter, modules, i, rb, toolContext);
       return {
         moduleIndex: slot.reportIdx,
         ...(slot.collision ? { indexCollisionWithBoundSlot: true } : {}),
@@ -1552,8 +1737,22 @@ async function runListItems(adapter, args, toolContext = {}) {
       };
     });
     rows.sort((a, b) => a._sortKey - b._sortKey || a._liveOrder - b._liveOrder);
+    const liveOrderByReport = new Map();
+    for (const r of rows) {
+      if (Number.isInteger(r.moduleIndex)) liveOrderByReport.set(r.moduleIndex, r._liveOrder);
+    }
     const cleaned = rows.map(({ _sortKey, _liveOrder, ...rest }) => rest);
-    return { ok: true, kind, ...paginate(cleaned) };
+    const paged = paginate(cleaned);
+    if (Array.isArray(pendingUnlocks?.itemPins)) {
+      for (const item of paged.items || []) {
+        if (!Number.isInteger(item?.moduleIndex)) continue;
+        const liveIdx = liveOrderByReport.get(item.moduleIndex);
+        if (!Number.isInteger(liveIdx)) continue;
+        const discPin = buildModuleDiscoveryPin(adapter, modules, liveIdx, item.moduleIndex, 'list_items');
+        if (discPin) pendingUnlocks.itemPins.push(discPin);
+      }
+    }
+    return { ok: true, kind, ...paged };
   }
 
   if (kind === 'chat') {
@@ -1992,6 +2191,13 @@ async function runAuditWorkspace(adapter, args, toolContext = {}) {
   }
 
   const auditRb = toolContext?.requestBinding || null;
+  if (hasInvalidExplicitModuleIndex(args)) {
+    return {
+      ok: false,
+      code: 'TARGET_CHANGED',
+      error: `유효하지 않은 모듈 인덱스(${String(args.moduleIndex)})로 인해 대상을 안전하게 특정할 수 없어 점검을 중단했습니다.`,
+    };
+  }
   const auditModIdx = optionalInt(args.moduleIndex);
   const hasBoundAuditMod = Boolean(selectReadModuleBinding(adapter, auditRb, auditModIdx !== undefined ? auditModIdx : null));
   if (scope === 'module' || (scope === 'all' && (Number.isInteger(args.moduleIndex) || hasBoundAuditMod))) {
@@ -2473,10 +2679,17 @@ function cachedRead(cache, key, loader) {
  * all characters catalog, RisuAI config keys, built-in L1 skills, and Dusk Atelier methods.
  * Includes automatic multi-token fallback when exact phrase matching finds 0 hits.
  */
-async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
+async function runSearchWorkspace(adapter, args = {}, toolContext = {}, pendingUnlocks = null) {
   const query = String(args.query ?? '').trim();
   if (!query) {
     return { ok: false, error: '검색할 query 문자열이 필요합니다.' };
+  }
+  if (hasInvalidExplicitModuleIndex(args)) {
+    return {
+      ok: false,
+      code: 'TARGET_CHANGED',
+      error: `유효하지 않은 모듈 인덱스(${String(args.moduleIndex)})로 인해 대상을 안전하게 특정할 수 없어 검색을 중단했습니다.`,
+    };
   }
   const useRegex = Boolean(args.useRegex);
   const caseSensitive = Boolean(args.caseSensitive);
@@ -2618,6 +2831,7 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
   }
 
   // 3. Modules (metadata/fields, lorebook, Lua, regex)
+  const discoveredModulePinsBySlot = new Map();
   if (want('module') || want('lorebook') || want('scripts')) {
     try {
       const { modules, permissionDenied } = await cachedRead(readCache, 'modules', () => adapter.readModules());
@@ -2640,7 +2854,7 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
         } else {
           moduleSlots = modules
             .map((_, i) => {
-              const slot = resolveDiscoveryModuleSlot(adapter, modules, i, searchRb);
+              const slot = resolveDiscoveryModuleSlot(adapter, modules, i, searchRb, toolContext);
               return { liveIdx: i, reportIdx: slot.reportIdx, collision: slot.collision };
             })
             .sort((a, b) => {
@@ -2652,6 +2866,10 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
         for (const { liveIdx, reportIdx, collision } of moduleSlots) {
           const mod = modules[liveIdx];
           if (!mod) continue;
+          if (Number.isInteger(reportIdx) && !discoveredModulePinsBySlot.has(reportIdx)) {
+            const discPin = buildModuleDiscoveryPin(adapter, modules, liveIdx, reportIdx, 'search_workspace');
+            if (discPin) discoveredModulePinsBySlot.set(reportIdx, discPin);
+          }
           const modIdx = reportIdx;
           const displayModIdx = Number.isInteger(modIdx) ? `#${modIdx + 1}` : `#${liveIdx + 1}`;
           const collisionMeta = collision ? { indexCollisionWithBoundSlot: true } : {};
@@ -2999,6 +3217,19 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}) {
     }
   }
 
+  if (Array.isArray(pendingUnlocks?.itemPins) && discoveredModulePinsBySlot.size > 0) {
+    const emittedSlots = new Set();
+    for (const m of passRes.matches || []) {
+      if (m?.scope === 'module' && Number.isInteger(m.moduleIndex) && !emittedSlots.has(m.moduleIndex)) {
+        const discPin = discoveredModulePinsBySlot.get(m.moduleIndex);
+        if (discPin) {
+          emittedSlots.add(m.moduleIndex);
+          pendingUnlocks.itemPins.push(discPin);
+        }
+      }
+    }
+  }
+
   return {
     ok: true,
     query,
@@ -3185,13 +3416,13 @@ async function executeReadTool(adapter, call, toolContext = {}, unlocks = null, 
         break;
       }
       case 'search_workspace':
-        result = await runSearchWorkspace(adapter, args, toolContext);
+        result = await runSearchWorkspace(adapter, args, toolContext, pendingUnlocks);
         break;
       case 'read_item':
         result = await runReadItem(adapter, args, pendingUnlocks, toolContext);
         break;
       case 'list_items':
-        result = await runListItems(adapter, args, toolContext);
+        result = await runListItems(adapter, args, toolContext, pendingUnlocks);
         break;
       case 'read_chat':
         result = await runReadChat(adapter, args, toolContext);
@@ -3503,31 +3734,173 @@ function sameLorePinIdentity(a, b) {
   return Boolean(a.contentHash && b.contentHash && a.contentHash === b.contentHash);
 }
 
+const MAX_READ_LORE_PINS = 256;
+
+function sameLorePinSlot(a, b) {
+  if (!a || !b || a.truncatedOverflow || b.truncatedOverflow) return false;
+  if (a.targetKind !== b.targetKind) return false;
+  if (a.pinnedLore?.originalIndex !== b.pinnedLore?.originalIndex) return false;
+  if (a.targetKind === 'module_lorebook') {
+    if (Number.isInteger(a.moduleIndex) && Number.isInteger(b.moduleIndex) && a.moduleIndex !== b.moduleIndex) return false;
+  } else {
+    if (Number.isInteger(a.charIndex) && Number.isInteger(b.charIndex) && a.charIndex !== b.charIndex) return false;
+    if (a.targetKind === 'chat_lorebook') {
+      if (Number.isInteger(a.chatIndex) && Number.isInteger(b.chatIndex) && a.chatIndex !== b.chatIndex) return false;
+    }
+  }
+  return true;
+}
+
+function collectLoreLiveModuleIndices(pin) {
+  const set = new Set();
+  if (Number.isInteger(pin?.liveModuleIndex)) set.add(pin.liveModuleIndex);
+  if (Array.isArray(pin?.liveModuleIndices)) {
+    for (const li of pin.liveModuleIndices) {
+      if (Number.isInteger(li)) set.add(li);
+    }
+  }
+  return set;
+}
+
+function isPriorityLorePin(pin) {
+  if (!pin || typeof pin !== 'object' || pin.truncatedOverflow) return false;
+  return Boolean(
+    pin.priority ||
+    pin.conflictWithPrior ||
+    Number.isInteger(pin.liveModuleIndex) ||
+    (Array.isArray(pin.liveModuleIndices) && pin.liveModuleIndices.length > 0)
+  );
+}
+
 function applyLoreReadPins(existingPins, incomingPins, itemsShownFullSet, unlockEvidenceObj) {
-  const nextPins = Array.isArray(existingPins) ? [...existingPins] : [];
+  const out = [];
+  const overflowByKind = new Map();
+
+  const recordOverflow = (targetKind, liveIndices = []) => {
+    if (!targetKind) return;
+    let entry = overflowByKind.get(targetKind);
+    if (!entry) {
+      entry = { targetKind, truncatedOverflow: true, evictedLiveSet: new Set() };
+      overflowByKind.set(targetKind, entry);
+    }
+    for (const li of liveIndices) {
+      if (Number.isInteger(li)) entry.evictedLiveSet.add(li);
+    }
+  };
+
+  for (const ep of Array.isArray(existingPins) ? existingPins : []) {
+    if (!ep || typeof ep !== 'object') continue;
+    if (ep.truncatedOverflow) {
+      recordOverflow(ep.targetKind, Array.isArray(ep.evictedLiveModuleIndices) ? ep.evictedLiveModuleIndices : []);
+      continue;
+    }
+    const copy = { ...ep };
+    const liveSet = collectLoreLiveModuleIndices(copy);
+    if (liveSet.size > 0) {
+      copy.liveModuleIndex = Number.isInteger(copy.liveModuleIndex) ? copy.liveModuleIndex : [...liveSet].at(-1);
+      copy.liveModuleIndices = [...liveSet];
+    }
+    out.push(copy);
+  }
+
   for (const pin of incomingPins || []) {
     if (!pin || typeof pin !== 'object') continue;
+    if (pin.truncatedOverflow) {
+      recordOverflow(pin.targetKind, Array.isArray(pin.evictedLiveModuleIndices) ? pin.evictedLiveModuleIndices : []);
+      continue;
+    }
     const keys = Array.isArray(pin.unlockKeys) ? pin.unlockKeys : [];
     const keyStillUnlocked = keys.length > 0 && keys.some(k => itemsShownFullSet?.has?.(k));
     const matchingEarlierFull = keyStillUnlocked &&
-      nextPins.some(prev => prev && prev.isFull && sameLorePinIdentity(prev, pin));
+      out.some(prev => prev && prev.isFull && sameLorePinIdentity(prev, pin));
+    const np = { ...pin };
     if (!pin.isFull) {
       if (matchingEarlierFull) {
-        nextPins.push({ ...pin, isFull: true });
+        np.isFull = true;
       } else {
         for (const k of keys) {
           itemsShownFullSet?.delete?.(k);
           if (unlockEvidenceObj?.items) delete unlockEvidenceObj.items[String(k)];
         }
-        nextPins.push({ ...pin, isFull: false });
+        np.isFull = false;
       }
     } else {
       // Old evidence for a superseded entry at overlapping unlockKeys is cleared BEFORE merging
       // new batch evidence (in executeReadToolBatch / applyReadBatchToTrackingState), never here!
-      nextPins.push({ ...pin, isFull: true });
+      np.isFull = true;
+    }
+    const npLiveSet = collectLoreLiveModuleIndices(np);
+    if (npLiveSet.size > 0) {
+      np.liveModuleIndex = Number.isInteger(np.liveModuleIndex) ? np.liveModuleIndex : [...npLiveSet].at(-1);
+      np.liveModuleIndices = [...npLiveSet];
+    }
+
+    // Deduplicate identical latest-matching pin in place (moving to end to preserve recency order)
+    // while accumulating `liveModuleIndices` so historical relocated slots are never lost (R28 M1).
+    let exactIdx = -1;
+    for (let i = out.length - 1; i >= 0; i--) {
+      if (sameLorePinSlot(out[i], np)) {
+        if (!out[i].conflictWithPrior && !np.conflictWithPrior && sameLorePinIdentity(out[i], np)) {
+          exactIdx = i;
+        }
+        break;
+      }
+    }
+    if (exactIdx !== -1) {
+      const mergedLive = collectLoreLiveModuleIndices(out[exactIdx]);
+      for (const li of npLiveSet) mergedLive.add(li);
+      const latestLive = Number.isInteger(np.liveModuleIndex)
+        ? np.liveModuleIndex
+        : (Number.isInteger(out[exactIdx].liveModuleIndex) ? out[exactIdx].liveModuleIndex : [...mergedLive].at(-1));
+      const updated = {
+        ...out[exactIdx],
+        isFull: Boolean(np.isFull),
+        ...(out[exactIdx].priority || np.priority ? { priority: true } : {}),
+        ...(mergedLive.size > 0 ? { liveModuleIndex: latestLive, liveModuleIndices: [...mergedLive] } : {}),
+      };
+      out.splice(exactIdx, 1);
+      out.push(updated);
+      continue;
+    }
+    out.push(np);
+  }
+
+  // Keep chronological recency order intact while ensuring relocated (`liveModuleIndex` /
+  // `liveModuleIndices`), `conflictWithPrior`, and `priority` lore pins are never evicted by
+  // subsequent ordinary lore reads (R28 M1).
+  let normalCount = 0;
+  let prioCount = 0;
+  for (const p of out) {
+    if (isPriorityLorePin(p)) prioCount++;
+    else normalCount++;
+  }
+  let dropNormal = Math.max(0, normalCount - MAX_READ_LORE_PINS);
+  let dropPrio = Math.max(0, prioCount - MAX_READ_LORE_PINS);
+  const kept = [];
+  for (const p of out) {
+    if (isPriorityLorePin(p)) {
+      if (dropPrio > 0) {
+        dropPrio--;
+        recordOverflow(p?.targetKind, [...collectLoreLiveModuleIndices(p)]);
+        continue;
+      }
+      kept.push(p);
+    } else {
+      if (dropNormal > 0) {
+        dropNormal--;
+        recordOverflow(p?.targetKind, [...collectLoreLiveModuleIndices(p)]);
+        continue;
+      }
+      kept.push(p);
     }
   }
-  return nextPins.slice(-32);
+
+  const sentinels = [...overflowByKind.values()].map(o => ({
+    targetKind: o.targetKind,
+    truncatedOverflow: true,
+    ...(o.evictedLiveSet.size > 0 ? { evictedLiveModuleIndices: [...o.evictedLiveSet] } : {}),
+  }));
+  return [...sentinels, ...kept];
 }
 
 const MAX_READ_ITEM_PINS = 256;
@@ -3562,6 +3935,9 @@ function sameItemPinSlot(a, b) {
     } else if (Number.isInteger(a.charIndex) && Number.isInteger(b.charIndex) && a.charIndex !== b.charIndex) {
       return false;
     }
+  }
+  if (a.kind === 'module_discovery') {
+    return Number.isInteger(a.moduleIndex) && Number.isInteger(b.moduleIndex) && a.moduleIndex === b.moduleIndex;
   }
   return true;
 }
@@ -3715,9 +4091,15 @@ function mergeReadItemPins(existingPins, incomingPins, { maxPins = MAX_READ_ITEM
   for (const ep of Array.isArray(existingPins) ? existingPins : []) ingest(ep, false);
   for (const np of Array.isArray(incomingPins) ? incomingPins : []) ingest(np, true);
 
-  const pinnedPriority = out.filter(p => !p.conflictWithPrior && p.selectedAtCapture);
-  let normal = out.filter(p => !p.conflictWithPrior && !p.selectedAtCapture);
-  const conflicts = out.filter(p => p.conflictWithPrior);
+  const discoveryConflicts = out.filter(p => p.kind === 'module_discovery' && p.conflictWithPrior);
+  let discoveryNormal = out.filter(p => p.kind === 'module_discovery' && !p.conflictWithPrior);
+  if (discoveryNormal.length > 128) {
+    discoveryNormal = discoveryNormal.slice(discoveryNormal.length - 128);
+  }
+  const nonDiscovery = out.filter(p => p.kind !== 'module_discovery');
+  const pinnedPriority = nonDiscovery.filter(p => !p.conflictWithPrior && p.selectedAtCapture);
+  let normal = nonDiscovery.filter(p => !p.conflictWithPrior && !p.selectedAtCapture);
+  const conflicts = nonDiscovery.filter(p => p.conflictWithPrior);
   const normalBudget = Math.max(0, maxPins - conflicts.length - pinnedPriority.length);
   if (normal.length > normalBudget) {
     const dropped = normal.slice(0, normal.length - normalBudget);
@@ -3728,7 +4110,7 @@ function mergeReadItemPins(existingPins, incomingPins, { maxPins = MAX_READ_ITEM
   }
 
   const sentinels = [...overflowKinds].map(kind => ({ kind, truncatedOverflow: true }));
-  return [...sentinels, ...pinnedPriority, ...normal, ...conflicts];
+  return [...sentinels, ...pinnedPriority, ...normal, ...conflicts, ...discoveryNormal, ...discoveryConflicts];
 }
 
 /**
@@ -3930,7 +4312,9 @@ function inferReadToolBindingChecks(toolCalls, requestBinding = null) {
       name === 'inspect_assets' ||
       name === 'search_workspace';
     if (scopeRes.ok && supportsModuleScope && scope === 'module') {
-      addModuleCheck(optionalInt(args.moduleIndex));
+      if (!hasInvalidExplicitModuleIndex(args)) {
+        addModuleCheck(optionalInt(args.moduleIndex));
+      }
       continue;
     }
     if (scopeRes.ok && name === 'search_workspace' && SEARCH_HOST_INDEPENDENT_SCOPES.has(scope)) continue;
@@ -3947,7 +4331,9 @@ function inferReadToolBindingChecks(toolCalls, requestBinding = null) {
       kind === 'attachment'
     )) {
       if (kind === 'module' || kind === 'module_lorebook' || kind === 'module_lua' || kind === 'module_regex') {
-        addModuleCheck(optionalInt(args.moduleIndex));
+        if (!hasInvalidExplicitModuleIndex(args)) {
+          addModuleCheck(optionalInt(args.moduleIndex));
+        }
       }
       continue;
     }
@@ -3969,7 +4355,9 @@ function inferReadToolBindingChecks(toolCalls, requestBinding = null) {
 
     if (isChatTool) {
       if (name === 'audit_workspace' && scope === 'all') {
-        addModuleCheck(optionalInt(args.moduleIndex));
+        if (!hasInvalidExplicitModuleIndex(args)) {
+          addModuleCheck(optionalInt(args.moduleIndex));
+        }
       } else if (name === 'search_workspace' && optionalInt(args.moduleIndex) !== undefined) {
         addModuleCheck(optionalInt(args.moduleIndex));
       }

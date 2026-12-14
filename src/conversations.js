@@ -123,15 +123,23 @@ function clampItemPinsForStorage(pins, maxPins = 256) {
   const pinnedPriority = [];
   const normal = [];
   const conflicts = [];
+  const discoveryNormal = [];
+  const discoveryConflicts = [];
   for (const p of pins) {
     if (!p || typeof p !== 'object') continue;
     if (p.truncatedOverflow) {
       if (p.kind) overflowKinds.add(p.kind);
       continue;
     }
-    if (p.conflictWithPrior) conflicts.push(JSON.parse(JSON.stringify(p)));
-    else if (p.selectedAtCapture) pinnedPriority.push(JSON.parse(JSON.stringify(p)));
-    else normal.push(JSON.parse(JSON.stringify(p)));
+    const copy = JSON.parse(JSON.stringify(p));
+    if (copy.kind === 'module_discovery') {
+      if (copy.conflictWithPrior) discoveryConflicts.push(copy);
+      else discoveryNormal.push(copy);
+      continue;
+    }
+    if (copy.conflictWithPrior) conflicts.push(copy);
+    else if (copy.selectedAtCapture) pinnedPriority.push(copy);
+    else normal.push(copy);
   }
   const normalBudget = Math.max(0, maxPins - conflicts.length - pinnedPriority.length);
   let kept = normal;
@@ -141,8 +149,81 @@ function clampItemPinsForStorage(pins, maxPins = 256) {
     }
     kept = normal.slice(normal.length - normalBudget);
   }
+  const keptDiscovery = discoveryNormal.length > 128
+    ? discoveryNormal.slice(discoveryNormal.length - 128)
+    : discoveryNormal;
   const sentinels = [...overflowKinds].map(kind => ({ kind, truncatedOverflow: true }));
-  return [...sentinels, ...pinnedPriority, ...kept, ...conflicts];
+  return [...sentinels, ...pinnedPriority, ...kept, ...conflicts, ...keptDiscovery, ...discoveryConflicts];
+}
+
+function clampLorePinsForStorage(pins, maxPins = 256) {
+  if (!Array.isArray(pins) || pins.length === 0) return [];
+  const overflowByKind = new Map();
+  const recordOverflow = (targetKind, liveIndices = []) => {
+    if (!targetKind) return;
+    let entry = overflowByKind.get(targetKind);
+    if (!entry) {
+      entry = { targetKind, evictedLiveSet: new Set() };
+      overflowByKind.set(targetKind, entry);
+    }
+    for (const li of liveIndices) {
+      if (Number.isInteger(li)) entry.evictedLiveSet.add(li);
+    }
+  };
+  const isPrio = (p) => Boolean(
+    p.priority ||
+    p.conflictWithPrior ||
+    Number.isInteger(p.liveModuleIndex) ||
+    (Array.isArray(p.liveModuleIndices) && p.liveModuleIndices.length > 0)
+  );
+  const collectLive = (d) => {
+    const out = [];
+    if (Number.isInteger(d?.liveModuleIndex)) out.push(d.liveModuleIndex);
+    if (Array.isArray(d?.liveModuleIndices)) {
+      for (const li of d.liveModuleIndices) if (Number.isInteger(li)) out.push(li);
+    }
+    return out;
+  };
+  const items = [];
+  let prioCount = 0;
+  let normalCount = 0;
+  for (const p of pins) {
+    if (!p || typeof p !== 'object') continue;
+    if (p.truncatedOverflow) {
+      recordOverflow(p.targetKind, Array.isArray(p.evictedLiveModuleIndices) ? p.evictedLiveModuleIndices : []);
+      continue;
+    }
+    const copy = JSON.parse(JSON.stringify(p));
+    items.push(copy);
+    if (isPrio(copy)) prioCount++;
+    else normalCount++;
+  }
+  let dropNormal = Math.max(0, normalCount - maxPins);
+  let dropPrio = Math.max(0, prioCount - maxPins);
+  const kept = [];
+  for (const item of items) {
+    if (isPrio(item)) {
+      if (dropPrio > 0) {
+        dropPrio--;
+        recordOverflow(item?.targetKind, collectLive(item));
+        continue;
+      }
+      kept.push(item);
+    } else {
+      if (dropNormal > 0) {
+        dropNormal--;
+        recordOverflow(item?.targetKind, collectLive(item));
+        continue;
+      }
+      kept.push(item);
+    }
+  }
+  const sentinels = [...overflowByKind.values()].map(o => ({
+    targetKind: o.targetKind,
+    truncatedOverflow: true,
+    ...(o.evictedLiveSet.size > 0 ? { evictedLiveModuleIndices: [...o.evictedLiveSet] } : {}),
+  }));
+  return [...sentinels, ...kept];
 }
 
 function serializeProposalForStorage(item) {
@@ -205,7 +286,7 @@ function deserializeProposalFromStorage(raw, nextCardKey) {
     pinnedTarget: raw.pinnedTarget ? JSON.parse(JSON.stringify(raw.pinnedTarget)) : null,
     hostBinding: raw.hostBinding ? JSON.parse(JSON.stringify(raw.hostBinding)) : null,
     ...(Array.isArray(raw.readLorePins) && raw.readLorePins.length > 0
-      ? { readLorePins: JSON.parse(JSON.stringify(raw.readLorePins.slice(-32))) }
+      ? { readLorePins: clampLorePinsForStorage(raw.readLorePins, 256) }
       : {}),
     ...(Array.isArray(raw.readItemPins) && raw.readItemPins.length > 0
       ? { readItemPins: clampItemPinsForStorage(raw.readItemPins, 256) }
@@ -269,7 +350,7 @@ function serializeMessageForStorage(msg) {
     ? msg._readLorePins
     : (Array.isArray(msg.readLorePins) ? msg.readLorePins : null);
   if (role === 'assistant' && readLorePins && readLorePins.length > 0) {
-    out.readLorePins = JSON.parse(JSON.stringify(readLorePins.slice(-32)));
+    out.readLorePins = clampLorePinsForStorage(readLorePins, 256);
   }
   const readItemPins = Array.isArray(msg._readItemPins)
     ? msg._readItemPins
@@ -321,7 +402,7 @@ function deserializeMessageFromStorage(raw, nextCardKey) {
     msg._requestBinding = JSON.parse(JSON.stringify(raw.requestBinding));
   }
   if (role === 'assistant' && Array.isArray(raw.readLorePins) && raw.readLorePins.length > 0) {
-    msg._readLorePins = JSON.parse(JSON.stringify(raw.readLorePins.slice(-32)));
+    msg._readLorePins = clampLorePinsForStorage(raw.readLorePins, 256);
   }
   if (role === 'assistant' && Array.isArray(raw.readItemPins) && raw.readItemPins.length > 0) {
     msg._readItemPins = clampItemPinsForStorage(raw.readItemPins, 256);
