@@ -365,6 +365,9 @@ function serializeMessageForStorage(msg) {
   if (msg.loopMeta && typeof msg.loopMeta === 'object') {
     out.loopMeta = {
       callsUsed: Number(msg.loopMeta.callsUsed) || 1,
+      ...(Number.isFinite(Number(msg.loopMeta.attemptsUsed)) && Number(msg.loopMeta.attemptsUsed) > 0
+        ? { attemptsUsed: Number(msg.loopMeta.attemptsUsed) }
+        : {}),
       maxCalls: Number(msg.loopMeta.maxCalls) || 6,
       totalPromptChars: Number(msg.loopMeta.totalPromptChars) || 0,
       repairedCount: Number(msg.loopMeta.repairedCount) || 0,
@@ -674,6 +677,74 @@ function pruneConversationStore(store, maxCount = MAX_SAVED_CONVERSATIONS, maxBy
     next.conversations.splice(idx, 1);
     serialized = JSON.stringify(next);
   }
+  // M-04: Enforce byte cap even when only a single oversized conversation remains.
+  if (byteLength(serialized) > maxBytes && next.conversations.length === 1) {
+    const sole = next.conversations[0];
+    if (sole && Array.isArray(sole.messages)) {
+      // Pass 1: Strip bulky diffs, oversized preview snapshots, and inline attachment payloads.
+      for (const m of sole.messages) {
+        if (!m || typeof m !== 'object') continue;
+        if (m.rawText && m.rawText.length > 4000) m.rawText = `${m.rawText.slice(0, 4000)}…`;
+        if (Array.isArray(m.attachments)) {
+          for (const a of m.attachments) {
+            if (a && typeof a.content === 'string' && a.content.length > 1000) {
+              a.content = `${a.content.slice(0, 1000)}…`;
+              a.truncated = true;
+            }
+          }
+        }
+        if (Array.isArray(m.proposals)) {
+          for (const p of m.proposals) {
+            if (p?.preview) {
+              if (p.preview.diff) p.preview.diff = '';
+              if (typeof p.preview.before === 'string' && p.preview.before.length > 600) {
+                p.preview.before = `${p.preview.before.slice(0, 600)}…`;
+                p.previewDeferred = true;
+              }
+              if (typeof p.preview.after === 'string' && p.preview.after.length > 600) {
+                p.preview.after = `${p.preview.after.slice(0, 600)}…`;
+                p.previewDeferred = true;
+              }
+            }
+          }
+        }
+      }
+      serialized = JSON.stringify(next);
+      // Pass 2: Drop oldest messages while keeping at least the latest turn.
+      while (byteLength(serialized) > maxBytes && sole.messages.length > 1) {
+        const dropCount = sole.messages.length > 16 ? Math.max(1, Math.floor(sole.messages.length / 4)) : 1;
+        const actualDrop = Math.min(dropCount, sole.messages.length - 1);
+        sole.messages.splice(0, actualDrop);
+        sole.compactedCount = Math.max(0, (sole.compactedCount || 0) - actualDrop);
+        serialized = JSON.stringify(next);
+      }
+      // Pass 3: If the single remaining message itself exceeds maxBytes, shrink its text fields cleanly.
+      if (byteLength(serialized) > maxBytes && sole.messages.length === 1) {
+        const lastMsg = sole.messages[0];
+        if (lastMsg.attachments) delete lastMsg.attachments;
+        if (lastMsg.proposals && byteLength(JSON.stringify(next)) > maxBytes) {
+          for (const p of lastMsg.proposals) {
+            if (p?.proposal && typeof p.proposal.content === 'string' && p.proposal.content.length > 2000) {
+              p.proposal.content = `${p.proposal.content.slice(0, 2000)}…`;
+            }
+          }
+        }
+        if (sole.summary && byteLength(JSON.stringify(next)) > maxBytes) {
+          sole.summary = sole.summary.slice(0, 1000);
+        }
+        let guard = 0;
+        while (byteLength(JSON.stringify(next)) > maxBytes && guard++ < 12) {
+          const curLen = String(lastMsg.content || '').length;
+          if (curLen <= 128) break;
+          const nextLen = Math.max(128, Math.floor(curLen * 0.5));
+          lastMsg.content = `${String(lastMsg.content).slice(0, nextLen)}…`;
+          if (lastMsg.rawText && lastMsg.rawText.length > nextLen) {
+            lastMsg.rawText = lastMsg.content;
+          }
+        }
+      }
+    }
+  }
   return next;
 }
 
@@ -871,7 +942,7 @@ function formatMessageForCompaction(msg, idx) {
   return `#${idx + 1} ${role}: ${body}${propSummary}`;
 }
 
-function buildCompactionPromptMessages({ existingSummary = '', messagesToCompact = [], title = '' } = {}) {
+function buildCompactionPromptWithMeta({ existingSummary = '', messagesToCompact = [], title = '' } = {}) {
   const systemPrompt = [
     '당신은 RisuHelper 대화 압축(요약) 전용 어시스턴트입니다.',
     '길어진 대화를 후속 턴에서도 맥락 유실 없이 이어갈 수 있도록 핵심만 구조화해 한국어로 요약하세요.',
@@ -887,16 +958,25 @@ function buildCompactionPromptMessages({ existingSummary = '', messagesToCompact
   ].join('\n');
 
   const transcriptLines = [];
+  const includedEntries = [];
   let used = 0;
   for (let i = 0; i < messagesToCompact.length; i++) {
     const m = messagesToCompact[i];
     if (!m || m.streaming || m.error) continue;
-    const formatted = formatMessageForCompaction(m, i);
+    let formatted = formatMessageForCompaction(m, i);
     if (used + formatted.length > MAX_COMPACT_INPUT_CHARS) {
-      transcriptLines.push(`... (이전 대화 일부 ${messagesToCompact.length - i}건은 길이 한도로 생략됨)`);
+      if (includedEntries.length === 0) {
+        // Guarantee forward progress when the very first uncompacted message alone exceeds the cap.
+        const cap = Math.max(400, MAX_COMPACT_INPUT_CHARS - 80);
+        formatted = `${formatted.slice(0, cap)}\n... (단일 메시지 길이 초과로 일부 생략)`;
+        transcriptLines.push(formatted);
+        includedEntries.push(m);
+        used += formatted.length;
+      }
       break;
     }
     transcriptLines.push(formatted);
+    includedEntries.push(m);
     used += formatted.length;
   }
 
@@ -905,13 +985,22 @@ function buildCompactionPromptMessages({ existingSummary = '', messagesToCompact
   if (existingSummary) {
     userParts.push(`[기존 누적 요약]\n${existingSummary}`);
   }
-  userParts.push(`[새로 요약에 통합할 대화 구간 (${transcriptLines.length}건)]\n${transcriptLines.join('\n\n')}`);
+  userParts.push(`[새로 요약에 통합할 대화 구간 (${includedEntries.length}건)]\n${transcriptLines.join('\n\n')}`);
   userParts.push('위 내용을 통합한 최신 누적 요약을 작성해 주세요.');
 
-  return [
-    { role: 'system', content: systemPrompt },
-    { role: 'user', content: userParts.join('\n\n') },
-  ];
+  return {
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userParts.join('\n\n') },
+    ],
+    includedEntries,
+    includedCount: includedEntries.length,
+    truncated: includedEntries.length < messagesToCompact.filter(m => m && !m.streaming && !m.error).length,
+  };
+}
+
+function buildCompactionPromptMessages(opts = {}) {
+  return buildCompactionPromptWithMeta(opts).messages;
 }
 
 /**
@@ -956,7 +1045,14 @@ async function compactConversationMessages({
   const start = Math.max(0, Math.min(list.length, Math.floor(Number(compactedCount) || 0)));
   const keep = Math.max(0, Math.floor(Number(keepRecent) ?? DEFAULT_COMPACT_KEEP_RECENT));
   const compactEndIndex = Math.max(start, list.length - keep);
-  const toCompact = list.slice(start, compactEndIndex).filter(m => m && !m.streaming && !m.error);
+  const candidateEntries = [];
+  for (let idx = start; idx < compactEndIndex; idx++) {
+    const m = list[idx];
+    if (m && !m.streaming && !m.error) {
+      candidateEntries.push({ msg: m, origIdx: idx });
+    }
+  }
+  const toCompact = candidateEntries.map(e => e.msg);
 
   if (toCompact.length === 0) {
     return {
@@ -969,11 +1065,19 @@ async function compactConversationMessages({
     };
   }
 
-  const promptMessages = buildCompactionPromptMessages({
+  const built = buildCompactionPromptWithMeta({
     existingSummary,
     messagesToCompact: toCompact,
     title,
   });
+  const promptMessages = built.messages;
+  const actuallyIncluded = built.includedCount;
+  // M-02: Only advance `compactedCount` through the messages actually included in the compaction prompt!
+  const actualCompactedCount =
+    actuallyIncluded > 0 && actuallyIncluded < candidateEntries.length
+      ? candidateEntries[actuallyIncluded - 1].origIdx + 1
+      : compactEndIndex;
+  const includedMessages = built.includedEntries;
 
   try {
     const rawReply = await callModel(api, promptMessages, modelOptions, job || {});
@@ -984,18 +1088,20 @@ async function compactConversationMessages({
     return {
       ok: true,
       summary: cleaned,
-      compactedCount: compactEndIndex,
-      newlyCompactedCount: toCompact.length,
+      compactedCount: actualCompactedCount,
+      newlyCompactedCount: actuallyIncluded,
+      hasMoreToCompact: actualCompactedCount < compactEndIndex,
       usedFallback: false,
       error: '',
     };
   } catch (err) {
-    const fallback = buildLocalFallbackSummary({ existingSummary, messagesToCompact: toCompact });
+    const fallback = buildLocalFallbackSummary({ existingSummary, messagesToCompact: includedMessages });
     return {
       ok: true,
       summary: fallback,
-      compactedCount: compactEndIndex,
-      newlyCompactedCount: toCompact.length,
+      compactedCount: actualCompactedCount,
+      newlyCompactedCount: actuallyIncluded,
+      hasMoreToCompact: actualCompactedCount < compactEndIndex,
       usedFallback: true,
       error: err?.message || String(err),
     };

@@ -1,6 +1,6 @@
 # RisuHelper 아키텍처 및 RisuAI 포크 호환성 분석
 
-> 버전: `0.9.9` (1.0.0 RC) · 라이선스: `GPL-3.0-only` · 외부 런타임 의존성: 0개 · API 전수표: [`docs/api-coverage.md`](api-coverage.md)
+> 버전: `1.3.7` · 라이선스: `GPL-3.0-only` · 외부 런타임 의존성: 0개 · API 전수표: [`docs/api-coverage.md`](api-coverage.md)
 
 ---
 
@@ -59,7 +59,7 @@ User Input + Detected/Manual Target
                     (direct mode ↔ preset mode: .risup/.risupreset/.json + CBS + Modules)
                                 │
                                 ▼
-        ┌────────── [agent-loop.js] (요청당 1~6회 호출 · 기본 3회 · 자동 단계 100% Read-Only) ──────┐
+        ┌────────── [agent-loop.js] (요청당 1~6회 호출 · 기본 6회 · 자동 단계 100% Read-Only) ──────┐
         │  Call 1..N-1: 직접 답변/제안 OR `risuhelper-tool` 조회 + 관련 스킬 스키마 자동 첨부        │
         │               (선택형 2-Tier 설정 시 탐색 단계는 보조 모델 → 최종 작성은 메인 모델)       │
         │  Call N: 최종 답변/제안 + 자동 수정 · 상한 도달 시 원클릭 `이어서 더 찾기 (+2회)` 지원    │
@@ -85,11 +85,11 @@ User Input + Detected/Manual Target
 - **선언형 상주 확장 (`src/extensions-runtime.js`)**: 임의 JS 코드(`eval`/`new Function`)를 절대 실행하지 않고, 사용자가 승인한 선언형 JSON 규칙(`script_handler`, `replacer`, `chat_listener`, `body_intercepter`, `mcp_server`, `tts_processor`, `plugin_channel` — Plugin v3 확장 API 14종 전원)만 실행합니다. 패널 `🧩 상주 확장` 드로어에서 즉시 켜기/끄기·드라이런 테스트·삭제할 수 있으며, `onUnload` 시 100% 해제됩니다.
 - **범위 공통 쓰기 경로**: 캐릭터·채팅·모듈 세 범위는 `_openScope`가 복제본(`root`)과 `commit(label)`을 돌려주는 하나의 경로를 씁니다.
 - **확인 창(`askConfirm`)**: 되돌리기, 확정, 삭제(`requiresConfirmation`: 로어북/정규식/페르소나/첫 메시지/채팅 메시지/채팅 폴더 삭제, BardWiki 휴지통, 상주 확장 제거)는 모두 패널 내부 `.rh-modal` 확인 창을 거칩니다.
-- **요청당 1~6회 LLM 루프(기본 3회) · 원클릭 이어가기 · 16종 Read-Only 도구 · 2-Tier 모델 라우팅 · `/스킬`·`@대상` 자동완성 (`src/agent-loop.js`, `src/read-tools.js`, `src/skills.js`, `src/composer-mentions.js`)**:
-  - 요청당 호출 예산을 설정(`1~6`, 기본 `3`)으로 제어하며(`DEFAULT_AGENT_CALLS = 3`, `MAX_AGENT_CALLS = 6`), 상한 도달 시 대기 중인 읽기 도구나 제안 오류 수정이 남아 있으면 원클릭 `🔍 이어서 더 찾기 (+2회)`(`continueAgentLoop`)로 이전 문맥을 유지한 채 즉시 이어갑니다.
-  - 단순 요청은 1회 호출로 즉시 종료하고, 추가 탐색이 필요할 때만 `risuhelper-tool` JSON 배열(1회 최대 6개 병렬 실행)로 16종 읽기 전용 도구(`search_workspace` 통합 로컬 검색 + 멀티 토큰 폴백 포함)를 실행하며, 도구 출력에서 추론된 도메인 스킬 스키마를 자동 첨부해 불필요한 `load_skill` 왕복을 제거합니다. 선택형 2-Tier 설정(`discoveryModelMode`) 활성화 시 중간 탐색 단계는 보조 모델로 수행하고 최종 답변·제안은 메인 모델로 자동 전환(오류 시 메인 모델 폴백)합니다. 입력창의 `/스킬`·`@대상` 자동완성은 전송 시 해당 스킬과 원문을 0회 추가 호출로 사전 로드합니다.
-  - **데이터화된 내장 스킬 라우터 (`src/skills.js`)**: 외부 `SKILL.md` 없이 `SKILL_DEFS` 한 곳에 21개 스킬(기본 14 + M3 7: `theme_hud`, `assets_repair`, `chat_advanced`, `group_onboarding`, `extensions`, `bard_wiki`, `risunest_native`)의 `triggers`·`tools`·`requiresCapabilities`·`maxChars`·배타적 `actions`(36개 전체 100% 분할)를 선언합니다. 채팅 자유대화에서는 핵심 액션 스키마만 경량 기본 탑재해 21개 스킬·14개 도구 환경에서도 시스템 프롬프트 평균을 `v0.5.1`(9,232자) 이하로 유지합니다.
-  - **평가 & 포크 E2E 하네스 (`tools/eval-scenarios.mjs`, `tools/e2e/`)**: 71문항 실모델 평가 하네스(21개 스킬별 최소 3문항: 정상 2+·거부 1+, M0~M3 전 영역), 336개 발화 라우팅 말뭉치(L0 재현율 ≥95%, L0+L2 100%), 6개 호스트 시뮬레이션/Playwright E2E 러너(`npm run e2e:sim`)를 제공합니다.
+- **요청당 1~6회 LLM 루프(기본 6회) · 원클릭 이어가기 · 16종 Read-Only 도구 · 2-Tier 모델 라우팅 · `/스킬`·`@대상` 자동완성 (`src/agent-loop.js`, `src/read-tools.js`, `src/skills.js`, `src/composer-mentions.js`)**:
+  - 요청당 호출 예산을 제어하며(`DEFAULT_AGENT_CALLS = 6`, `MAX_AGENT_CALLS = 6`), 상한 도달 시 대기 중인 읽기 도구나 제안 오류 수정이 남아 있으면 원클릭 `🔍 이어서 더 찾기 (+2회)`(`continueAgentLoop`)로 이전 문맥을 유지한 채 즉시 이어갑니다.
+  - 단순 요청은 1회 호출로 즉시 종료하고, 추가 탐색이 필요할 때만 `risuhelper-tool` JSON 배열(1회 최대 6개 병렬 실행)로 16종 읽기 전용 도구(`search_workspace` 통합 로컬 검색 + 멀티 토큰 폴백 포함)를 실행하며, 도구 출력에서 추론된 도메인 스킬 스키마를 자동 첨부해 불필요한 `load_skill` 왕복을 제거합니다. 선택형 2-Tier 설정(`discoveryModelMode`) 활성화 시 중간 탐색 단계는 보조 모델로 수행하고 최종 답변·제안은 메인 모델로 자동 전환(오류 시 메인 모델 폴백, 실제 시도 횟수 `attemptsUsed` 추적)합니다. 입력창의 `/스킬`·`@대상` 자동완성은 전송 시 해당 스킬과 원문을 0회 추가 호출로 사전 로드합니다.
+  - **데이터화된 내장 스킬 라우터 (`src/skills.js`)**: 외부 `SKILL.md` 없이 `SKILL_DEFS` 한 곳에 22개 스킬의 `triggers`·`tools`·`requiresCapabilities`·`maxChars`·배타적 `actions`(37개 승인형 동작)를 선언합니다. 채팅 자유대화에서는 핵심 액션 스키마만 경량 기본 탑재해 시스템 프롬프트 평균을 9,300자 이하로 유지합니다.
+  - **평가 & 포크 E2E 하네스 (`tools/eval-scenarios.mjs`, `tools/e2e/`)**: 74문항 실모델 평가 하네스, 352개 발화 라우팅 말뭉치(L0 재현율 ≥95%, L0+L2 100%), 6개 호스트 시뮬레이션/Playwright E2E 러너(`npm run e2e:sim`, 60/60)를 제공합니다.
 - **채팅 생성·이사(`create_chat`, `import_chat`, `src/chat-transfer.js`)**: `import_chat`은 같은 캐릭터의 다른 채팅에서 지금 열린 채팅으로 상태를 옮기며, `create_chat`은 포크 안전 UUID `id`와 빈 `message: []`를 갖춘 새 채팅을 생성하고 선택적으로 `importFromChatIndex`("current" 또는 원본 `chatIndex`), `importItems`, `summaryLorebook`, `switchToNewChat`까지 원클릭으로 처리합니다(기존 채팅 배열을 얕은 복사로 유지해 긴 대화 비교 비용과 PocketRisu `_placeholder` 충돌을 회피하며, 되돌리기 시 새 채팅만 제거하고 `chatPage`를 복구). RisuAI 콜드 스토리지(`\uEF01COLDSTORAGE\uEF01`) 보관 채팅은 목록에 표시하고 읽기·이사 시 복원 안내를 돌려줍니다.
 - **경계 없는 타 캐릭터·타 채팅 제어 (`targetCharIndex` · `targetChatIndex`)**: `patch_text`/`replace_text`(프롬프트 인젝션 방어)를 제외한 전용 동작은 `targetCharIndex` / `targetChatIndex`로 현재 열려 있지 않은 캐릭터나 채팅도 `getCharacterFromIndex` / `setCharacterToIndex` / `getChatFromIndex` / `setChatToIndex`를 통해 안전하게 미리보기·적용·되돌리기할 수 있습니다. 카드 제목에 `[다른 캐릭터: ...]` / `[다른 채팅: ...]` 접두를 명시하고 `chaId`/`chatId`를 고정합니다. RisuNest에서는 `queryCharacters` 고속 경로로 전체 `db.characters` 직렬화를 피합니다.
 - **런타임 기능 탐지 (`src/host-capabilities.js`)**: Plugin v3 iframe의 catch-all Proxy(`typeof api.foo === 'function'`이 항상 참)를 우회해 `getRuntimeInfo()` → `<title>` → (비-Proxy 한정) 메서드 시그니처 순서로 6대 호스트(원본·PocketRisu·RisuBard·RisuNest·해적리스·Hardened)와 지원 API 매트릭스를 탐지합니다.

@@ -212,6 +212,7 @@ async function runAgentLoop({
   });
 
   let totalPromptChars = Number(_resumeMeta?.totalPromptChars) || 0;
+  let attemptsUsed = Number(_resumeMeta?.attemptsUsed) || callOffset;
   let budgetTrimmedNotes = Array.isArray(_resumeMeta?.budgetTrimmedNotes) ? [..._resumeMeta.budgetTrimmedNotes] : [];
   const steps = Array.isArray(_resumeMeta?.steps) ? [..._resumeMeta.steps] : [];
   const toolRuns = Array.isArray(_resumeMeta?.toolRuns) ? [..._resumeMeta.toolRuns] : [];
@@ -346,6 +347,7 @@ async function runAgentLoop({
       }
 
       try {
+        attemptsUsed++;
         return await callModel(api, currentMessages, opts, callJob);
       } finally {
         if (job) {
@@ -434,6 +436,10 @@ async function runAgentLoop({
       // Prepend any pre-plan steps/tools (e.g. if Call 1 ran search_workspace and Call 2 emitted plan)
       pipeRes.steps = [...steps, ...pipeRes.steps];
       pipeRes.toolRuns = [...toolRuns, ...pipeRes.toolRuns];
+      pipeRes.attemptsUsed = Math.max(
+        Number(pipeRes.callsUsed) || displayCall,
+        attemptsUsed + Math.max(0, (Number(pipeRes.callsUsed) || displayCall) - displayCall)
+      );
       pipeRes.loadedSkillIds = [...new Set([...loadedSkillIds, ...(pipeRes.loadedSkillIds || [])])];
       pipeRes.autoAttachedSkillIds = [...autoAttachedSkillIds];
       pipeRes.budgetTrimmedNotes = budgetTrimmedNotes;
@@ -589,6 +595,7 @@ async function runAgentLoop({
           previewedProposals,
           pinnedCtx: livePinnedCtx,
           callsUsed: displayCall,
+          attemptsUsed,
           maxCalls: displayMaxCalls,
           totalPromptChars,
           budgetTrimmedNotes,
@@ -702,6 +709,7 @@ async function runAgentLoop({
           readItemPins: [...tracking.readItemPins],
           lastSourceExcerpt,
           callsUsed: displayCall,
+          attemptsUsed,
           maxCalls: displayMaxCalls,
           totalPromptChars,
           budgetTrimmedNotes: [...budgetTrimmedNotes],
@@ -721,6 +729,7 @@ async function runAgentLoop({
       previewedProposals,
       pinnedCtx: livePinnedCtx,
       callsUsed: displayCall,
+      attemptsUsed,
       maxCalls: displayMaxCalls,
       totalPromptChars,
       budgetTrimmedNotes,
@@ -926,6 +935,7 @@ async function continueAgentLoop({
     onProgress,
     _resumeMeta: {
       callOffset,
+      attemptsUsed: Number(continuation.attemptsUsed) || callOffset,
       displayMaxCalls: nextDisplayMax,
       totalPromptChars: Number(continuation.totalPromptChars) || 0,
       budgetTrimmedNotes: continuation.budgetTrimmedNotes || [],

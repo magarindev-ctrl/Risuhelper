@@ -1,21 +1,21 @@
 //@name risuhelper
 //@display-name RisuHelper
 //@api 3.0
-//@version 1.3.6
+//@version 1.3.7
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Risuhelper/main/dist/risuhelper.js
 //@link https://github.com/magarindev-ctrl/Risuhelper RisuHelper GitHub
 
 /*
- * RisuHelper v1.3.6 — RisuAI Plugin API v3
+ * RisuHelper v1.3.7 — RisuAI Plugin API v3
  * License: GPL-3.0-only
  * https://github.com/magarindev-ctrl/Risuhelper
  */
 (() => {
   'use strict';
-  const __RISUHELPER_VERSION__ = "1.3.6";
+  const __RISUHELPER_VERSION__ = "1.3.7";
   const __modules = {
   "src/version.js"(__require, __exports) {
-const VERSION = '1.3.6';
+const VERSION = '1.3.7';
 const PLUGIN_NAME = 'risuhelper';
 const STORAGE_KEY = 'risuhelper_state_v1';
 const PRESET_STORAGE_KEY = 'risuhelper_preset_v1';
@@ -13667,38 +13667,138 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
       if (!plan.ok) throw new Error(plan.error);
       const label = proposal.title || `테마 · 스타일 변경 (${Object.keys(plan.afterSummary).join(', ')})`;
 
-      if (proposal.colorSchemeName !== undefined && typeof api?.changeColorScheme === 'function') {
-        await api.changeColorScheme(String(proposal.colorSchemeName).trim());
-      }
-      if (plan.mergedColorScheme && typeof api?.setColorScheme === 'function') {
-        await api.setColorScheme(plan.mergedColorScheme);
-      }
-      if (proposal.textThemeName !== undefined && typeof api?.changeTextTheme === 'function') {
-        await api.changeTextTheme(String(proposal.textThemeName).trim());
-      }
-      if (plan.mergedTextTheme && typeof api?.setCustomTextTheme === 'function') {
-        await api.setCustomTextTheme(plan.mergedTextTheme);
+      const applied = {
+        colorSchemeName: false,
+        colorScheme: false,
+        textThemeName: false,
+        customTextTheme: false,
+      };
+      const undoBefore = {
+        colorSchemeName: plan.currentDb.colorSchemeName ?? null,
+        colorScheme: plan.currentColorScheme,
+        textThemeName: plan.currentDb.textTheme ?? null,
+        customTextTheme: plan.currentTextTheme,
+      };
+      const undoAfter = {
+        colorSchemeName: proposal.colorSchemeName !== undefined ? String(proposal.colorSchemeName).trim() : null,
+        colorScheme: plan.mergedColorScheme,
+        textThemeName: proposal.textThemeName !== undefined ? String(proposal.textThemeName).trim() : null,
+        customTextTheme: plan.mergedTextTheme,
+      };
+
+      const rollbackThemeSteps = async () => {
+        const failedRollbacks = [];
+        const remainingBefore = {
+          colorSchemeName: null,
+          colorScheme: null,
+          textThemeName: null,
+          customTextTheme: null,
+        };
+        const remainingAfter = {
+          colorSchemeName: null,
+          colorScheme: null,
+          textThemeName: null,
+          customTextTheme: null,
+        };
+        if (applied.customTextTheme) {
+          try {
+            if (undoBefore.customTextTheme && typeof api?.setCustomTextTheme === 'function') {
+              await api.setCustomTextTheme(undoBefore.customTextTheme);
+            }
+          } catch (rbErr) {
+            failedRollbacks.push(`customTextTheme(${rbErr?.message || rbErr})`);
+            remainingBefore.customTextTheme = undoBefore.customTextTheme;
+            remainingAfter.customTextTheme = undoAfter.customTextTheme;
+          }
+        }
+        if (applied.textThemeName) {
+          try {
+            if (undoBefore.textThemeName && typeof api?.changeTextTheme === 'function') {
+              await api.changeTextTheme(undoBefore.textThemeName);
+            } else if (undoBefore.customTextTheme && typeof api?.setCustomTextTheme === 'function') {
+              await api.setCustomTextTheme(undoBefore.customTextTheme);
+            }
+          } catch (rbErr) {
+            failedRollbacks.push(`textThemeName(${rbErr?.message || rbErr})`);
+            remainingBefore.textThemeName = undoBefore.textThemeName;
+            remainingAfter.textThemeName = undoAfter.textThemeName;
+          }
+        }
+        if (applied.colorScheme) {
+          try {
+            if (undoBefore.colorScheme && typeof api?.setColorScheme === 'function') {
+              await api.setColorScheme(undoBefore.colorScheme);
+            }
+          } catch (rbErr) {
+            failedRollbacks.push(`colorScheme(${rbErr?.message || rbErr})`);
+            remainingBefore.colorScheme = undoBefore.colorScheme;
+            remainingAfter.colorScheme = undoAfter.colorScheme;
+          }
+        }
+        if (applied.colorSchemeName) {
+          try {
+            if (undoBefore.colorSchemeName && typeof api?.changeColorScheme === 'function') {
+              await api.changeColorScheme(undoBefore.colorSchemeName);
+            } else if (undoBefore.colorScheme && typeof api?.setColorScheme === 'function') {
+              await api.setColorScheme(undoBefore.colorScheme);
+            }
+          } catch (rbErr) {
+            failedRollbacks.push(`colorSchemeName(${rbErr?.message || rbErr})`);
+            remainingBefore.colorSchemeName = undoBefore.colorSchemeName;
+            remainingAfter.colorSchemeName = undoAfter.colorSchemeName;
+          }
+        }
+        return { failedRollbacks, remainingBefore, remainingAfter };
+      };
+
+      try {
+        if (proposal.colorSchemeName !== undefined && typeof api?.changeColorScheme === 'function') {
+          await api.changeColorScheme(undoAfter.colorSchemeName);
+          applied.colorSchemeName = true;
+        }
+        if (plan.mergedColorScheme && typeof api?.setColorScheme === 'function') {
+          await api.setColorScheme(plan.mergedColorScheme);
+          applied.colorScheme = true;
+        }
+        if (proposal.textThemeName !== undefined && typeof api?.changeTextTheme === 'function') {
+          await api.changeTextTheme(undoAfter.textThemeName);
+          applied.textThemeName = true;
+        }
+        if (plan.mergedTextTheme && typeof api?.setCustomTextTheme === 'function') {
+          await api.setCustomTextTheme(plan.mergedTextTheme);
+          applied.customTextTheme = true;
+        }
+      } catch (err) {
+        const hadAnyApplied = Object.values(applied).some(Boolean);
+        if (hadAnyApplied) {
+          const rb = await rollbackThemeSteps();
+          if (rb.failedRollbacks.length > 0) {
+            const partialUndoId = adapter._recordChange(
+              { type: 'host_api', kind: 'theme' },
+              [{ op: 'host_api', before: rb.remainingBefore, after: rb.remainingAfter }],
+              `${label} (부분 적용)`
+            );
+            const wrapped = new Error(
+              `테마 적용 중 오류가 발생했고 일부 자동 복구에 실패했습니다(${rb.failedRollbacks.join(', ')}): ${err?.message || err}`
+            );
+            wrapped.undoId = partialUndoId;
+            wrapped.partialApplied = true;
+            throw wrapped;
+          }
+          throw new Error(`테마 적용 중 오류가 발생해 이전 변경을 모두 원복했습니다: ${err?.message || err}`);
+        }
+        throw err;
       }
 
-      const undoId = adapter._recordChange(
-        { type: 'host_api', kind: 'theme' },
-        [{
-          op: 'host_api',
-          before: {
-            colorSchemeName: plan.currentDb.colorSchemeName ?? null,
-            colorScheme: plan.currentColorScheme,
-            textThemeName: plan.currentDb.textTheme ?? null,
-            customTextTheme: plan.currentTextTheme,
-          },
-          after: {
-            colorSchemeName: proposal.colorSchemeName !== undefined ? String(proposal.colorSchemeName).trim() : null,
-            colorScheme: plan.mergedColorScheme,
-            textThemeName: proposal.textThemeName !== undefined ? String(proposal.textThemeName).trim() : null,
-            customTextTheme: plan.mergedTextTheme,
-          },
-        }],
-        label
-      );
+      const hasHostApiChanges = Object.values(applied).some(Boolean);
+      let undoId = null;
+      if (hasHostApiChanges) {
+        undoId = adapter._recordChange(
+          { type: 'host_api', kind: 'theme' },
+          [{ op: 'host_api', before: undoBefore, after: undoAfter }],
+          label
+        );
+      }
 
       if (proposal.customCSS !== undefined || proposal.guiHTML !== undefined) {
         const beforeDb = {};
@@ -13711,7 +13811,25 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
           beforeDb.guiHTML = plan.currentDb.guiHTML ?? '';
           nextDb.guiHTML = String(proposal.guiHTML);
         }
-        await adapter._commitDb(beforeDb, nextDb, label, { appendTo: undoId });
+        try {
+          const dbUndoId = await adapter._commitDb(beforeDb, nextDb, label, undoId ? { appendTo: undoId } : {});
+          if (!undoId) undoId = dbUndoId;
+        } catch (dbErr) {
+          if (hasHostApiChanges) {
+            const rb = await rollbackThemeSteps();
+            if (rb.failedRollbacks.length === 0 && undoId) {
+              adapter.clearUndoHistory({ undoId });
+              throw new Error(`테마 DB 스타일 저장에 실패해 앞선 테마 변경을 모두 원복했습니다: ${dbErr?.message || dbErr}`);
+            }
+            const wrapped = new Error(
+              `테마 DB 스타일 저장에 실패했고 앞선 테마 일부 자동 복구에 실패했습니다: ${dbErr?.message || dbErr}`
+            );
+            if (undoId) wrapped.undoId = undoId;
+            wrapped.partialApplied = true;
+            throw wrapped;
+          }
+          throw dbErr;
+        }
       }
       return { ok: true, message: `${label} 적용 완료`, undoId };
     }
@@ -20008,9 +20126,17 @@ class HostAdapter {
     return { labels, ids };
   }
 
+  _utf8ByteLength(str) {
+    const text = String(str ?? '');
+    if (typeof TextEncoder !== 'undefined') {
+      return new TextEncoder().encode(text).length;
+    }
+    return text.length * 2;
+  }
+
   _recordChange(entity, ops, label, opts = {}) {
     const change = { entity, ops };
-    const size = JSON.stringify(change).length;
+    const size = this._utf8ByteLength(JSON.stringify(change));
     if (opts.appendTo) {
       const existing = this.undoStack.find(r => r.id === opts.appendTo);
       if (existing) {
@@ -20739,10 +20865,30 @@ class HostAdapter {
         const res = revertOps(scoped, ops);
         if (res.reverted > 0) {
           const partial = {};
+          const removedKeys = [];
           for (const k of entity.keys) {
-            if (Object.hasOwn(res.value, k)) partial[k] = res.value[k];
+            if (Object.hasOwn(res.value, k)) {
+              partial[k] = res.value[k];
+            } else if (Object.hasOwn(scoped, k)) {
+              partial[k] = undefined;
+              removedKeys.push(k);
+            }
           }
-          if (Object.keys(partial).length > 0) await this.writeDbSubset(partial);
+          if (Object.keys(partial).length > 0) {
+            await this.writeDbSubset(partial);
+            if (removedKeys.length > 0) {
+              const afterCheck = (await this.readDbSubset(removedKeys)) || {};
+              for (const rk of removedKeys) {
+                if (Object.hasOwn(afterCheck, rk) && afterCheck[rk] !== undefined) {
+                  res.reverted = Math.max(0, res.reverted - 1);
+                  res.conflicts.push({
+                    path: rk,
+                    reason: '호스트 setDatabase가 새로 추가된 설정 키의 삭제(undefined)를 반영하지 않아 복원을 완료할 수 없습니다.',
+                  });
+                }
+              }
+            }
+          }
         }
         reverted += res.reverted;
         conflicts.push(...res.conflicts);
@@ -20889,7 +21035,10 @@ class HostAdapter {
       r && typeof r.id === 'string' && typeof r.label === 'string' && Array.isArray(r.changes) &&
       r.changes.every(c => c && c.entity && typeof c.entity.type === 'string' && Array.isArray(c.ops))
     );
-    this.undoStack = valid.map(r => ({ ...r }));
+    this.undoStack = valid.map(r => ({
+      ...r,
+      size: this._utf8ByteLength(JSON.stringify(r.changes)),
+    }));
     this._enforceUndoLimits();
     return this.undoStack.length;
   }
@@ -27428,7 +27577,7 @@ class HostAdapter {
       } else if (expectedType === 'object') {
         if (!val || typeof val !== 'object' || Array.isArray(val)) throw new Error(`${k}는 객체여야 합니다.`);
       }
-      prev[k] = clone(cfg[k]);
+      if (Object.hasOwn(cfg, k)) prev[k] = clone(cfg[k]);
       next[k] = val;
     }
 
@@ -36343,12 +36492,104 @@ function enforceRequestCharBudget(messages, maxRequestChars = DEFAULT_MAX_REQUES
       const protoAt = sys.indexOf(protoMarker);
       const head = protoAt !== -1 ? sys.slice(0, protoAt) : sys;
       const tail = protoAt !== -1 ? sys.slice(protoAt) : '';
-      const headBudget = Math.max(1500, sysBudget - tail.length);
+      const noticeSample = `\n... (어시스턴트 요청 한도 ${limit.toLocaleString()}자 초과로 중간 참고 문맥 999,999자 생략)\n`;
+      const headBudget = Math.max(1500, sysBudget - tail.length - noticeSample.length);
       if (head.length > headBudget) {
+        const omitted = head.length - headBudget;
         const trimmedHead = head.slice(0, headBudget) +
-          `\n... (어시스턴트 요청 한도 ${limit.toLocaleString()}자 초과로 중간 참고 문맥 ${(head.length - headBudget).toLocaleString()}자 생략)\n`;
+          `\n... (어시스턴트 요청 한도 ${limit.toLocaleString()}자 초과로 중간 참고 문맥 ${omitted.toLocaleString()}자 생략)\n`;
         list[0].content = trimmedHead + tail;
-        notes.push(`참고 문맥 ${(head.length - headBudget).toLocaleString()}자 자동 축약`);
+        notes.push(`참고 문맥 ${omitted.toLocaleString()}자 자동 축약`);
+      }
+    }
+  }
+
+  // Step 4 (M-03): If total chars STILL exceed `limit` (e.g. oversized user prompt + attachments
+  // or trailing messages), strictly enforce `limit` by trimming attachments first, then user input,
+  // then any remaining excess so outgoing prompts never exceed `maxRequestChars`.
+  const truncateWithNotice = (text, maxLen, reasonLabel) => {
+    const src = String(text ?? '');
+    if (src.length <= maxLen) return { text: src, omitted: 0 };
+    if (maxLen <= 120) return { text: src.slice(0, Math.max(0, maxLen)), omitted: src.length - Math.max(0, maxLen) };
+    const sampleNotice = `\n... (${reasonLabel} ${(src.length).toLocaleString()}자 생략) ...\n`;
+    const bodyBudget = Math.max(40, maxLen - sampleNotice.length);
+    const headLen = Math.max(20, Math.floor(bodyBudget * 0.72));
+    const tailLen = Math.max(0, bodyBudget - headLen);
+    const omitted = Math.max(0, src.length - headLen - tailLen);
+    const notice = `\n... (${reasonLabel} ${omitted.toLocaleString()}자 생략) ...\n`;
+    const finalHead = Math.max(0, Math.min(headLen, maxLen - notice.length - tailLen));
+    const finalTail = Math.max(0, Math.min(tailLen, maxLen - notice.length - finalHead));
+    const out = finalTail > 0
+      ? `${src.slice(0, finalHead)}${notice}${src.slice(src.length - finalTail)}`
+      : `${src.slice(0, Math.max(0, maxLen - notice.length))}${notice}`;
+    return { text: out.length > maxLen ? out.slice(0, maxLen) : out, omitted: Math.max(1, src.length - out.length) };
+  };
+
+  if (measure(list) > limit) {
+    // First trim any trailing messages after `protectedUserIdx` if oversized
+    for (let i = list.length - 1; i > protectedUserIdx && measure(list) > limit; i--) {
+      const excess = measure(list) - limit;
+      const cur = list[i].content;
+      const targetLen = Math.max(200, cur.length - excess);
+      if (targetLen < cur.length) {
+        const cut = truncateWithNotice(cur, targetLen, `요청 한도 ${limit.toLocaleString()}자 초과로 후행 블록`);
+        list[i].content = cut.text;
+        notes.push(`후행 블록 ${cut.omitted.toLocaleString()}자 자동 축약`);
+      }
+    }
+  }
+
+  if (measure(list) > limit && protectedUserIdx >= 0 && protectedUserIdx < list.length) {
+    const otherChars = measure(list) - list[protectedUserIdx].content.length;
+    const minUserFloor = Math.min(2000, Math.floor(limit * 0.25));
+    // If system prompt alone leaves less than `minUserFloor` for the user prompt, shrink system first
+    if (sysIdx === 0 && limit - otherChars < minUserFloor) {
+      const targetSysLen = Math.max(800, list[0].content.length - (minUserFloor - (limit - otherChars)));
+      if (targetSysLen < list[0].content.length) {
+        const cut = truncateWithNotice(list[0].content, targetSysLen, `요청 한도 ${limit.toLocaleString()}자 초과로 시스템`);
+        list[0].content = cut.text;
+        notes.push(`시스템 프롬프트 ${cut.omitted.toLocaleString()}자 추가 축약`);
+      }
+    }
+    const recomputedOther = measure(list) - list[protectedUserIdx].content.length;
+    const userBudget = Math.max(0, limit - recomputedOther);
+    const userText = list[protectedUserIdx].content;
+    if (userText.length > userBudget) {
+      // Prefer trimming inline attachment blocks before trimming the user's own prompt text
+      const attachMarkers = [
+        '\n\n⚠️ [사용자 첨부 파일',
+        '\n\n[첨부 이미지 목록',
+      ];
+      let attachIdx = -1;
+      for (const mk of attachMarkers) {
+        const idx = userText.indexOf(mk);
+        if (idx !== -1 && (attachIdx === -1 || idx < attachIdx)) attachIdx = idx;
+      }
+      if (attachIdx > 0 && attachIdx < userBudget - 160) {
+        const promptPart = userText.slice(0, attachIdx);
+        const attachPart = userText.slice(attachIdx);
+        const attachBudget = Math.max(0, userBudget - promptPart.length);
+        const cut = truncateWithNotice(attachPart, attachBudget, `요청 한도 ${limit.toLocaleString()}자 초과로 첨부 파일`);
+        list[protectedUserIdx].content = promptPart + cut.text;
+        notes.push(`첨부 파일 ${cut.omitted.toLocaleString()}자 자동 축약`);
+      } else {
+        const cut = truncateWithNotice(userText, userBudget, `요청 한도 ${limit.toLocaleString()}자 초과로 사용자 입력`);
+        list[protectedUserIdx].content = cut.text;
+        notes.push(`사용자 입력 ${cut.omitted.toLocaleString()}자 자동 축약`);
+      }
+    }
+  }
+
+  // Step 5: Absolute hard ceiling invariant (`finalChars <= limit`) across all messages
+  if (measure(list) > limit) {
+    for (let i = list.length - 1; i >= 0 && measure(list) > limit; i--) {
+      const excess = measure(list) - limit;
+      const cur = list[i].content;
+      const targetLen = Math.max(0, cur.length - excess);
+      if (targetLen < cur.length) {
+        const cut = truncateWithNotice(cur, targetLen, `요청 한도 ${limit.toLocaleString()}자 초과로 본문`);
+        list[i].content = cut.text;
+        notes.push(`총 한도 보정 ${cut.omitted.toLocaleString()}자 축약`);
       }
     }
   }
@@ -37717,6 +37958,15 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
       resolvedMeta.scope === 'module' && Number.isInteger(meta.moduleIndex) && meta.moduleIndex >= 0
         ? meta.moduleIndex
         : (snap.target?.moduleIndex ?? resolvedMeta.moduleIndex);
+    const hasPinnedLuaModuleIndex =
+      kindType === 'lua' &&
+      resolvedMeta.scope === 'module' &&
+      Number.isInteger(meta.moduleIndex) &&
+      meta.moduleIndex >= 0 &&
+      Array.isArray(readItemPins) &&
+      readItemPins.some(
+        p => p && (p.kind === 'module_discovery' || p.kind === 'module' || p.kind === 'module_lua') && p.moduleIndex === meta.moduleIndex
+      );
     const buildProposal = (nextText, { partialEdits = null, titleSuffix = '', personaIndexOverride = undefined } = {}) => {
       const title = `${goal || snap.label}${titleSuffix}`;
       if (kindType === 'lorebook') {
@@ -37736,7 +37986,9 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
           action: 'update_lua',
           title,
           scope: resolvedMeta.scope || 'character',
-          ...(resolvedMeta.scope === 'module' ? { moduleIndex: snap.target?.moduleIndex ?? resolvedMeta.moduleIndex } : {}),
+          ...(resolvedMeta.scope === 'module'
+            ? { moduleIndex: hasPinnedLuaModuleIndex ? canonicalModuleIndex : (snap.target?.moduleIndex ?? resolvedMeta.moduleIndex) }
+            : {}),
           ...(Number.isInteger(resolvedMeta.charIndex) ? { targetCharIndex: resolvedMeta.charIndex } : {}),
         };
         return partialEdits ? { ...base, edits: partialEdits } : { ...base, code: nextText };
@@ -37820,6 +38072,8 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
       sourceHash,
       label: snap.label,
       snapTarget: snap.target,
+      canonicalModuleIndex: resolvedMeta.scope === 'module' ? canonicalModuleIndex : null,
+      hasPinnedLuaModuleIndex,
       sourceHostBinding: snap.hostBinding || null,
       personaId: kindType === 'persona' && snap.entry?.id ? String(snap.entry.id) : null,
       pinnedPersona: kindType === 'persona' ? (snap.hostBinding?.pinnedPersona || null) : null,
@@ -38534,8 +38788,16 @@ async function runStagedPipeline({
         const verifyBinding = hasBoundReqModule && targetInfo.sourceHostBinding
           ? targetInfo.sourceHostBinding
           : reqB;
+        const verifyTarget =
+          !hasBoundReqModule &&
+          targetInfo.hasPinnedLuaModuleIndex &&
+          targetInfo.snapTarget?.targetKind === 'module_lua' &&
+          Number.isInteger(targetInfo.canonicalModuleIndex) &&
+          targetInfo.canonicalModuleIndex >= 0
+            ? { ...targetInfo.snapTarget, moduleIndex: targetInfo.canonicalModuleIndex }
+            : targetInfo.snapTarget;
         const liveSnap = await adapter.readTargetSnapshot(
-          targetInfo.snapTarget,
+          verifyTarget,
           (verifyBinding || tracking.readItemPins.length > 0 || tracking.readLorePins.length > 0)
             ? {
                 ...(verifyBinding ? { requestBinding: verifyBinding } : {}),
@@ -39068,6 +39330,7 @@ async function runAgentLoop({
   });
 
   let totalPromptChars = Number(_resumeMeta?.totalPromptChars) || 0;
+  let attemptsUsed = Number(_resumeMeta?.attemptsUsed) || callOffset;
   let budgetTrimmedNotes = Array.isArray(_resumeMeta?.budgetTrimmedNotes) ? [..._resumeMeta.budgetTrimmedNotes] : [];
   const steps = Array.isArray(_resumeMeta?.steps) ? [..._resumeMeta.steps] : [];
   const toolRuns = Array.isArray(_resumeMeta?.toolRuns) ? [..._resumeMeta.toolRuns] : [];
@@ -39202,6 +39465,7 @@ async function runAgentLoop({
       }
 
       try {
+        attemptsUsed++;
         return await callModel(api, currentMessages, opts, callJob);
       } finally {
         if (job) {
@@ -39290,6 +39554,10 @@ async function runAgentLoop({
       // Prepend any pre-plan steps/tools (e.g. if Call 1 ran search_workspace and Call 2 emitted plan)
       pipeRes.steps = [...steps, ...pipeRes.steps];
       pipeRes.toolRuns = [...toolRuns, ...pipeRes.toolRuns];
+      pipeRes.attemptsUsed = Math.max(
+        Number(pipeRes.callsUsed) || displayCall,
+        attemptsUsed + Math.max(0, (Number(pipeRes.callsUsed) || displayCall) - displayCall)
+      );
       pipeRes.loadedSkillIds = [...new Set([...loadedSkillIds, ...(pipeRes.loadedSkillIds || [])])];
       pipeRes.autoAttachedSkillIds = [...autoAttachedSkillIds];
       pipeRes.budgetTrimmedNotes = budgetTrimmedNotes;
@@ -39445,6 +39713,7 @@ async function runAgentLoop({
           previewedProposals,
           pinnedCtx: livePinnedCtx,
           callsUsed: displayCall,
+          attemptsUsed,
           maxCalls: displayMaxCalls,
           totalPromptChars,
           budgetTrimmedNotes,
@@ -39558,6 +39827,7 @@ async function runAgentLoop({
           readItemPins: [...tracking.readItemPins],
           lastSourceExcerpt,
           callsUsed: displayCall,
+          attemptsUsed,
           maxCalls: displayMaxCalls,
           totalPromptChars,
           budgetTrimmedNotes: [...budgetTrimmedNotes],
@@ -39577,6 +39847,7 @@ async function runAgentLoop({
       previewedProposals,
       pinnedCtx: livePinnedCtx,
       callsUsed: displayCall,
+      attemptsUsed,
       maxCalls: displayMaxCalls,
       totalPromptChars,
       budgetTrimmedNotes,
@@ -39782,6 +40053,7 @@ async function continueAgentLoop({
     onProgress,
     _resumeMeta: {
       callOffset,
+      attemptsUsed: Number(continuation.attemptsUsed) || callOffset,
       displayMaxCalls: nextDisplayMax,
       totalPromptChars: Number(continuation.totalPromptChars) || 0,
       budgetTrimmedNotes: continuation.budgetTrimmedNotes || [],
@@ -44033,6 +44305,9 @@ function serializeMessageForStorage(msg) {
   if (msg.loopMeta && typeof msg.loopMeta === 'object') {
     out.loopMeta = {
       callsUsed: Number(msg.loopMeta.callsUsed) || 1,
+      ...(Number.isFinite(Number(msg.loopMeta.attemptsUsed)) && Number(msg.loopMeta.attemptsUsed) > 0
+        ? { attemptsUsed: Number(msg.loopMeta.attemptsUsed) }
+        : {}),
       maxCalls: Number(msg.loopMeta.maxCalls) || 6,
       totalPromptChars: Number(msg.loopMeta.totalPromptChars) || 0,
       repairedCount: Number(msg.loopMeta.repairedCount) || 0,
@@ -44342,6 +44617,74 @@ function pruneConversationStore(store, maxCount = MAX_SAVED_CONVERSATIONS, maxBy
     next.conversations.splice(idx, 1);
     serialized = JSON.stringify(next);
   }
+  // M-04: Enforce byte cap even when only a single oversized conversation remains.
+  if (byteLength(serialized) > maxBytes && next.conversations.length === 1) {
+    const sole = next.conversations[0];
+    if (sole && Array.isArray(sole.messages)) {
+      // Pass 1: Strip bulky diffs, oversized preview snapshots, and inline attachment payloads.
+      for (const m of sole.messages) {
+        if (!m || typeof m !== 'object') continue;
+        if (m.rawText && m.rawText.length > 4000) m.rawText = `${m.rawText.slice(0, 4000)}…`;
+        if (Array.isArray(m.attachments)) {
+          for (const a of m.attachments) {
+            if (a && typeof a.content === 'string' && a.content.length > 1000) {
+              a.content = `${a.content.slice(0, 1000)}…`;
+              a.truncated = true;
+            }
+          }
+        }
+        if (Array.isArray(m.proposals)) {
+          for (const p of m.proposals) {
+            if (p?.preview) {
+              if (p.preview.diff) p.preview.diff = '';
+              if (typeof p.preview.before === 'string' && p.preview.before.length > 600) {
+                p.preview.before = `${p.preview.before.slice(0, 600)}…`;
+                p.previewDeferred = true;
+              }
+              if (typeof p.preview.after === 'string' && p.preview.after.length > 600) {
+                p.preview.after = `${p.preview.after.slice(0, 600)}…`;
+                p.previewDeferred = true;
+              }
+            }
+          }
+        }
+      }
+      serialized = JSON.stringify(next);
+      // Pass 2: Drop oldest messages while keeping at least the latest turn.
+      while (byteLength(serialized) > maxBytes && sole.messages.length > 1) {
+        const dropCount = sole.messages.length > 16 ? Math.max(1, Math.floor(sole.messages.length / 4)) : 1;
+        const actualDrop = Math.min(dropCount, sole.messages.length - 1);
+        sole.messages.splice(0, actualDrop);
+        sole.compactedCount = Math.max(0, (sole.compactedCount || 0) - actualDrop);
+        serialized = JSON.stringify(next);
+      }
+      // Pass 3: If the single remaining message itself exceeds maxBytes, shrink its text fields cleanly.
+      if (byteLength(serialized) > maxBytes && sole.messages.length === 1) {
+        const lastMsg = sole.messages[0];
+        if (lastMsg.attachments) delete lastMsg.attachments;
+        if (lastMsg.proposals && byteLength(JSON.stringify(next)) > maxBytes) {
+          for (const p of lastMsg.proposals) {
+            if (p?.proposal && typeof p.proposal.content === 'string' && p.proposal.content.length > 2000) {
+              p.proposal.content = `${p.proposal.content.slice(0, 2000)}…`;
+            }
+          }
+        }
+        if (sole.summary && byteLength(JSON.stringify(next)) > maxBytes) {
+          sole.summary = sole.summary.slice(0, 1000);
+        }
+        let guard = 0;
+        while (byteLength(JSON.stringify(next)) > maxBytes && guard++ < 12) {
+          const curLen = String(lastMsg.content || '').length;
+          if (curLen <= 128) break;
+          const nextLen = Math.max(128, Math.floor(curLen * 0.5));
+          lastMsg.content = `${String(lastMsg.content).slice(0, nextLen)}…`;
+          if (lastMsg.rawText && lastMsg.rawText.length > nextLen) {
+            lastMsg.rawText = lastMsg.content;
+          }
+        }
+      }
+    }
+  }
   return next;
 }
 
@@ -44539,7 +44882,7 @@ function formatMessageForCompaction(msg, idx) {
   return `#${idx + 1} ${role}: ${body}${propSummary}`;
 }
 
-function buildCompactionPromptMessages({ existingSummary = '', messagesToCompact = [], title = '' } = {}) {
+function buildCompactionPromptWithMeta({ existingSummary = '', messagesToCompact = [], title = '' } = {}) {
   const systemPrompt = [
     '당신은 RisuHelper 대화 압축(요약) 전용 어시스턴트입니다.',
     '길어진 대화를 후속 턴에서도 맥락 유실 없이 이어갈 수 있도록 핵심만 구조화해 한국어로 요약하세요.',
@@ -44555,16 +44898,25 @@ function buildCompactionPromptMessages({ existingSummary = '', messagesToCompact
   ].join('\n');
 
   const transcriptLines = [];
+  const includedEntries = [];
   let used = 0;
   for (let i = 0; i < messagesToCompact.length; i++) {
     const m = messagesToCompact[i];
     if (!m || m.streaming || m.error) continue;
-    const formatted = formatMessageForCompaction(m, i);
+    let formatted = formatMessageForCompaction(m, i);
     if (used + formatted.length > MAX_COMPACT_INPUT_CHARS) {
-      transcriptLines.push(`... (이전 대화 일부 ${messagesToCompact.length - i}건은 길이 한도로 생략됨)`);
+      if (includedEntries.length === 0) {
+        // Guarantee forward progress when the very first uncompacted message alone exceeds the cap.
+        const cap = Math.max(400, MAX_COMPACT_INPUT_CHARS - 80);
+        formatted = `${formatted.slice(0, cap)}\n... (단일 메시지 길이 초과로 일부 생략)`;
+        transcriptLines.push(formatted);
+        includedEntries.push(m);
+        used += formatted.length;
+      }
       break;
     }
     transcriptLines.push(formatted);
+    includedEntries.push(m);
     used += formatted.length;
   }
 
@@ -44573,13 +44925,22 @@ function buildCompactionPromptMessages({ existingSummary = '', messagesToCompact
   if (existingSummary) {
     userParts.push(`[기존 누적 요약]\n${existingSummary}`);
   }
-  userParts.push(`[새로 요약에 통합할 대화 구간 (${transcriptLines.length}건)]\n${transcriptLines.join('\n\n')}`);
+  userParts.push(`[새로 요약에 통합할 대화 구간 (${includedEntries.length}건)]\n${transcriptLines.join('\n\n')}`);
   userParts.push('위 내용을 통합한 최신 누적 요약을 작성해 주세요.');
 
-  return [
-    { role: 'system', content: systemPrompt },
-    { role: 'user', content: userParts.join('\n\n') },
-  ];
+  return {
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userParts.join('\n\n') },
+    ],
+    includedEntries,
+    includedCount: includedEntries.length,
+    truncated: includedEntries.length < messagesToCompact.filter(m => m && !m.streaming && !m.error).length,
+  };
+}
+
+function buildCompactionPromptMessages(opts = {}) {
+  return buildCompactionPromptWithMeta(opts).messages;
 }
 
 /**
@@ -44624,7 +44985,14 @@ async function compactConversationMessages({
   const start = Math.max(0, Math.min(list.length, Math.floor(Number(compactedCount) || 0)));
   const keep = Math.max(0, Math.floor(Number(keepRecent) ?? DEFAULT_COMPACT_KEEP_RECENT));
   const compactEndIndex = Math.max(start, list.length - keep);
-  const toCompact = list.slice(start, compactEndIndex).filter(m => m && !m.streaming && !m.error);
+  const candidateEntries = [];
+  for (let idx = start; idx < compactEndIndex; idx++) {
+    const m = list[idx];
+    if (m && !m.streaming && !m.error) {
+      candidateEntries.push({ msg: m, origIdx: idx });
+    }
+  }
+  const toCompact = candidateEntries.map(e => e.msg);
 
   if (toCompact.length === 0) {
     return {
@@ -44637,11 +45005,19 @@ async function compactConversationMessages({
     };
   }
 
-  const promptMessages = buildCompactionPromptMessages({
+  const built = buildCompactionPromptWithMeta({
     existingSummary,
     messagesToCompact: toCompact,
     title,
   });
+  const promptMessages = built.messages;
+  const actuallyIncluded = built.includedCount;
+  // M-02: Only advance `compactedCount` through the messages actually included in the compaction prompt!
+  const actualCompactedCount =
+    actuallyIncluded > 0 && actuallyIncluded < candidateEntries.length
+      ? candidateEntries[actuallyIncluded - 1].origIdx + 1
+      : compactEndIndex;
+  const includedMessages = built.includedEntries;
 
   try {
     const rawReply = await callModel(api, promptMessages, modelOptions, job || {});
@@ -44652,18 +45028,20 @@ async function compactConversationMessages({
     return {
       ok: true,
       summary: cleaned,
-      compactedCount: compactEndIndex,
-      newlyCompactedCount: toCompact.length,
+      compactedCount: actualCompactedCount,
+      newlyCompactedCount: actuallyIncluded,
+      hasMoreToCompact: actualCompactedCount < compactEndIndex,
       usedFallback: false,
       error: '',
     };
   } catch (err) {
-    const fallback = buildLocalFallbackSummary({ existingSummary, messagesToCompact: toCompact });
+    const fallback = buildLocalFallbackSummary({ existingSummary, messagesToCompact: includedMessages });
     return {
       ok: true,
       summary: fallback,
-      compactedCount: compactEndIndex,
-      newlyCompactedCount: toCompact.length,
+      compactedCount: actualCompactedCount,
+      newlyCompactedCount: actuallyIncluded,
+      hasMoreToCompact: actualCompactedCount < compactEndIndex,
       usedFallback: true,
       error: err?.message || String(err),
     };
@@ -45369,11 +45747,24 @@ class RisuHelperApp {
     } catch {}
   }
 
+  _reportStorageSaveError(kindLabel, err) {
+    const reason = err?.message || String(err || '알 수 없는 오류');
+    this.lastStorageError = { kind: kindLabel, message: reason, at: Date.now() };
+    const now = Date.now();
+    this._lastStorageToastAt = this._lastStorageToastAt || {};
+    if (!this._lastStorageToastAt[kindLabel] || now - this._lastStorageToastAt[kindLabel] > 10000) {
+      this._lastStorageToastAt[kindLabel] = now;
+      this.showToast(`⚠️ ${kindLabel} 저장에 실패했습니다 (저장 공간 한도 또는 권한 문제): ${reason}`);
+    }
+  }
+
   async saveSettings() {
     if (!this.api.pluginStorage?.setItem) return;
     try {
       await this.api.pluginStorage.setItem(STORAGE_KEY, JSON.stringify(this.settings));
-    } catch {}
+    } catch (err) {
+      this._reportStorageSaveError('설정', err);
+    }
     if (!this._applyingDuskPatch && this._duskInteropHost?.refresh) {
       this._duskInteropHost.refresh().catch(() => {});
     }
@@ -45418,7 +45809,9 @@ class RisuHelperApp {
     if (!this.api.pluginStorage?.setItem) return;
     try {
       await this.api.pluginStorage.setItem(UNDO_STORAGE_KEY, JSON.stringify(this.adapter.exportUndoState()));
-    } catch {}
+    } catch (err) {
+      this._reportStorageSaveError('되돌리기 기록', err);
+    }
   }
 
   scheduleSaveUndoState() {
@@ -45486,7 +45879,9 @@ class RisuHelperApp {
     if (!this.api.pluginStorage?.setItem) return;
     try {
       await this.api.pluginStorage.setItem(CONVERSATIONS_STORAGE_KEY, exportConversationStore(this.conversationStore));
-    } catch {}
+    } catch (err) {
+      this._reportStorageSaveError('대화 기록', err);
+    }
   }
 
   scheduleSaveConversations() {
@@ -48416,6 +48811,7 @@ class RisuHelperApp {
     assistantMsg._readItemPins = Array.isArray(loopResult.readItemPins) ? [...loopResult.readItemPins] : [];
     assistantMsg.loopMeta = {
       callsUsed: loopResult.callsUsed,
+      attemptsUsed: Number(loopResult.attemptsUsed) || Number(loopResult.callsUsed) || 1,
       maxCalls: loopResult.maxCalls,
       totalPromptChars: loopResult.totalPromptChars,
       budgetTrimmedNotes: loopResult.budgetTrimmedNotes || [],
@@ -51696,7 +52092,8 @@ class RisuHelperApp {
             let metaSpan = null;
             if (msg.loopMeta) {
               const m = msg.loopMeta;
-              const parts = [`호출 ${m.callsUsed}/${m.maxCalls}`];
+              const attemptsSuffix = Number(m.attemptsUsed) > Number(m.callsUsed) ? ` (시도 ${m.attemptsUsed}회)` : '';
+              const parts = [`호출 ${m.callsUsed}/${m.maxCalls}${attemptsSuffix}`];
               if (m.toolRuns?.length > 0) parts.push(`읽기 도구 ${m.toolRuns.length}건`);
               if (m.twoTier && !m.twoTier.fallbackReason) parts.push('2-Tier');
               metaSpan = h(doc, 'span', { class: 'rh-msg-meta' }, ` · ${parts.join(' · ')}`);
@@ -52205,12 +52602,13 @@ class RisuHelperApp {
             let metaSpan = null;
             if (msg.loopMeta) {
               const m = msg.loopMeta;
+              const attemptsSuffix = Number(m.attemptsUsed) > Number(m.callsUsed) ? ` (시도 ${m.attemptsUsed}회)` : '';
               const metaParts = m.pipeline?.used
                 ? [
-                    `계획형 ${m.callsUsed}회 (S2:${m.pipeline.step2Executed}·S3:${m.pipeline.step3Executed})`,
+                    `계획형 ${m.callsUsed}회 (S2:${m.pipeline.step2Executed}·S3:${m.pipeline.step3Executed})${attemptsSuffix}`,
                     ...(m.pipeline.cancelled ? ['취소됨'] : m.pipeline.partial ? ['부분 완료'] : []),
                   ]
-                : [`호출 ${m.callsUsed}/${m.maxCalls}`];
+                : [`호출 ${m.callsUsed}/${m.maxCalls}${attemptsSuffix}`];
               if (Number.isFinite(m.totalPromptChars) && m.totalPromptChars > 0) {
                 metaParts.push(`${m.totalPromptChars.toLocaleString()}자`);
               }

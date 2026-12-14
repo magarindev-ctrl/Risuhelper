@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        node-version: [20, 22]
+        node-version: [20, 22, 24]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -19,9 +19,21 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
-      - name: Build and test
-        run: npm run check
-      - name: Verify committed dist bundle is up to date
-        run: git diff --exit-code dist/risuhelper.js
+      - name: Build bundles and run tests
+        run: npm run build && npm run build:eval-plugin && npm test && npm run e2e:sim
+      - name: Verify committed dist bundles are up to date
+        run: git diff --exit-code dist/risuhelper.js dist/risuhelper-eval.js
       - name: Verify plugin version is bumped when the bundle changes
         run: node tools/check-version-bump.mjs "${{ github.event.pull_request.base.sha || github.event.before }}"
+
+  windows-crlf-check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run test suite on Windows
+        run: npm test

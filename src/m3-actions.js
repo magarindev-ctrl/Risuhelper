@@ -2738,38 +2738,138 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
       if (!plan.ok) throw new Error(plan.error);
       const label = proposal.title || `테마 · 스타일 변경 (${Object.keys(plan.afterSummary).join(', ')})`;
 
-      if (proposal.colorSchemeName !== undefined && typeof api?.changeColorScheme === 'function') {
-        await api.changeColorScheme(String(proposal.colorSchemeName).trim());
-      }
-      if (plan.mergedColorScheme && typeof api?.setColorScheme === 'function') {
-        await api.setColorScheme(plan.mergedColorScheme);
-      }
-      if (proposal.textThemeName !== undefined && typeof api?.changeTextTheme === 'function') {
-        await api.changeTextTheme(String(proposal.textThemeName).trim());
-      }
-      if (plan.mergedTextTheme && typeof api?.setCustomTextTheme === 'function') {
-        await api.setCustomTextTheme(plan.mergedTextTheme);
+      const applied = {
+        colorSchemeName: false,
+        colorScheme: false,
+        textThemeName: false,
+        customTextTheme: false,
+      };
+      const undoBefore = {
+        colorSchemeName: plan.currentDb.colorSchemeName ?? null,
+        colorScheme: plan.currentColorScheme,
+        textThemeName: plan.currentDb.textTheme ?? null,
+        customTextTheme: plan.currentTextTheme,
+      };
+      const undoAfter = {
+        colorSchemeName: proposal.colorSchemeName !== undefined ? String(proposal.colorSchemeName).trim() : null,
+        colorScheme: plan.mergedColorScheme,
+        textThemeName: proposal.textThemeName !== undefined ? String(proposal.textThemeName).trim() : null,
+        customTextTheme: plan.mergedTextTheme,
+      };
+
+      const rollbackThemeSteps = async () => {
+        const failedRollbacks = [];
+        const remainingBefore = {
+          colorSchemeName: null,
+          colorScheme: null,
+          textThemeName: null,
+          customTextTheme: null,
+        };
+        const remainingAfter = {
+          colorSchemeName: null,
+          colorScheme: null,
+          textThemeName: null,
+          customTextTheme: null,
+        };
+        if (applied.customTextTheme) {
+          try {
+            if (undoBefore.customTextTheme && typeof api?.setCustomTextTheme === 'function') {
+              await api.setCustomTextTheme(undoBefore.customTextTheme);
+            }
+          } catch (rbErr) {
+            failedRollbacks.push(`customTextTheme(${rbErr?.message || rbErr})`);
+            remainingBefore.customTextTheme = undoBefore.customTextTheme;
+            remainingAfter.customTextTheme = undoAfter.customTextTheme;
+          }
+        }
+        if (applied.textThemeName) {
+          try {
+            if (undoBefore.textThemeName && typeof api?.changeTextTheme === 'function') {
+              await api.changeTextTheme(undoBefore.textThemeName);
+            } else if (undoBefore.customTextTheme && typeof api?.setCustomTextTheme === 'function') {
+              await api.setCustomTextTheme(undoBefore.customTextTheme);
+            }
+          } catch (rbErr) {
+            failedRollbacks.push(`textThemeName(${rbErr?.message || rbErr})`);
+            remainingBefore.textThemeName = undoBefore.textThemeName;
+            remainingAfter.textThemeName = undoAfter.textThemeName;
+          }
+        }
+        if (applied.colorScheme) {
+          try {
+            if (undoBefore.colorScheme && typeof api?.setColorScheme === 'function') {
+              await api.setColorScheme(undoBefore.colorScheme);
+            }
+          } catch (rbErr) {
+            failedRollbacks.push(`colorScheme(${rbErr?.message || rbErr})`);
+            remainingBefore.colorScheme = undoBefore.colorScheme;
+            remainingAfter.colorScheme = undoAfter.colorScheme;
+          }
+        }
+        if (applied.colorSchemeName) {
+          try {
+            if (undoBefore.colorSchemeName && typeof api?.changeColorScheme === 'function') {
+              await api.changeColorScheme(undoBefore.colorSchemeName);
+            } else if (undoBefore.colorScheme && typeof api?.setColorScheme === 'function') {
+              await api.setColorScheme(undoBefore.colorScheme);
+            }
+          } catch (rbErr) {
+            failedRollbacks.push(`colorSchemeName(${rbErr?.message || rbErr})`);
+            remainingBefore.colorSchemeName = undoBefore.colorSchemeName;
+            remainingAfter.colorSchemeName = undoAfter.colorSchemeName;
+          }
+        }
+        return { failedRollbacks, remainingBefore, remainingAfter };
+      };
+
+      try {
+        if (proposal.colorSchemeName !== undefined && typeof api?.changeColorScheme === 'function') {
+          await api.changeColorScheme(undoAfter.colorSchemeName);
+          applied.colorSchemeName = true;
+        }
+        if (plan.mergedColorScheme && typeof api?.setColorScheme === 'function') {
+          await api.setColorScheme(plan.mergedColorScheme);
+          applied.colorScheme = true;
+        }
+        if (proposal.textThemeName !== undefined && typeof api?.changeTextTheme === 'function') {
+          await api.changeTextTheme(undoAfter.textThemeName);
+          applied.textThemeName = true;
+        }
+        if (plan.mergedTextTheme && typeof api?.setCustomTextTheme === 'function') {
+          await api.setCustomTextTheme(plan.mergedTextTheme);
+          applied.customTextTheme = true;
+        }
+      } catch (err) {
+        const hadAnyApplied = Object.values(applied).some(Boolean);
+        if (hadAnyApplied) {
+          const rb = await rollbackThemeSteps();
+          if (rb.failedRollbacks.length > 0) {
+            const partialUndoId = adapter._recordChange(
+              { type: 'host_api', kind: 'theme' },
+              [{ op: 'host_api', before: rb.remainingBefore, after: rb.remainingAfter }],
+              `${label} (부분 적용)`
+            );
+            const wrapped = new Error(
+              `테마 적용 중 오류가 발생했고 일부 자동 복구에 실패했습니다(${rb.failedRollbacks.join(', ')}): ${err?.message || err}`
+            );
+            wrapped.undoId = partialUndoId;
+            wrapped.partialApplied = true;
+            throw wrapped;
+          }
+          throw new Error(`테마 적용 중 오류가 발생해 이전 변경을 모두 원복했습니다: ${err?.message || err}`);
+        }
+        throw err;
       }
 
-      const undoId = adapter._recordChange(
-        { type: 'host_api', kind: 'theme' },
-        [{
-          op: 'host_api',
-          before: {
-            colorSchemeName: plan.currentDb.colorSchemeName ?? null,
-            colorScheme: plan.currentColorScheme,
-            textThemeName: plan.currentDb.textTheme ?? null,
-            customTextTheme: plan.currentTextTheme,
-          },
-          after: {
-            colorSchemeName: proposal.colorSchemeName !== undefined ? String(proposal.colorSchemeName).trim() : null,
-            colorScheme: plan.mergedColorScheme,
-            textThemeName: proposal.textThemeName !== undefined ? String(proposal.textThemeName).trim() : null,
-            customTextTheme: plan.mergedTextTheme,
-          },
-        }],
-        label
-      );
+      const hasHostApiChanges = Object.values(applied).some(Boolean);
+      let undoId = null;
+      if (hasHostApiChanges) {
+        undoId = adapter._recordChange(
+          { type: 'host_api', kind: 'theme' },
+          [{ op: 'host_api', before: undoBefore, after: undoAfter }],
+          label
+        );
+      }
 
       if (proposal.customCSS !== undefined || proposal.guiHTML !== undefined) {
         const beforeDb = {};
@@ -2782,7 +2882,25 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
           beforeDb.guiHTML = plan.currentDb.guiHTML ?? '';
           nextDb.guiHTML = String(proposal.guiHTML);
         }
-        await adapter._commitDb(beforeDb, nextDb, label, { appendTo: undoId });
+        try {
+          const dbUndoId = await adapter._commitDb(beforeDb, nextDb, label, undoId ? { appendTo: undoId } : {});
+          if (!undoId) undoId = dbUndoId;
+        } catch (dbErr) {
+          if (hasHostApiChanges) {
+            const rb = await rollbackThemeSteps();
+            if (rb.failedRollbacks.length === 0 && undoId) {
+              adapter.clearUndoHistory({ undoId });
+              throw new Error(`테마 DB 스타일 저장에 실패해 앞선 테마 변경을 모두 원복했습니다: ${dbErr?.message || dbErr}`);
+            }
+            const wrapped = new Error(
+              `테마 DB 스타일 저장에 실패했고 앞선 테마 일부 자동 복구에 실패했습니다: ${dbErr?.message || dbErr}`
+            );
+            if (undoId) wrapped.undoId = undoId;
+            wrapped.partialApplied = true;
+            throw wrapped;
+          }
+          throw dbErr;
+        }
       }
       return { ok: true, message: `${label} 적용 완료`, undoId };
     }

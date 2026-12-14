@@ -772,6 +772,15 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
       resolvedMeta.scope === 'module' && Number.isInteger(meta.moduleIndex) && meta.moduleIndex >= 0
         ? meta.moduleIndex
         : (snap.target?.moduleIndex ?? resolvedMeta.moduleIndex);
+    const hasPinnedLuaModuleIndex =
+      kindType === 'lua' &&
+      resolvedMeta.scope === 'module' &&
+      Number.isInteger(meta.moduleIndex) &&
+      meta.moduleIndex >= 0 &&
+      Array.isArray(readItemPins) &&
+      readItemPins.some(
+        p => p && (p.kind === 'module_discovery' || p.kind === 'module' || p.kind === 'module_lua') && p.moduleIndex === meta.moduleIndex
+      );
     const buildProposal = (nextText, { partialEdits = null, titleSuffix = '', personaIndexOverride = undefined } = {}) => {
       const title = `${goal || snap.label}${titleSuffix}`;
       if (kindType === 'lorebook') {
@@ -791,7 +800,9 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
           action: 'update_lua',
           title,
           scope: resolvedMeta.scope || 'character',
-          ...(resolvedMeta.scope === 'module' ? { moduleIndex: snap.target?.moduleIndex ?? resolvedMeta.moduleIndex } : {}),
+          ...(resolvedMeta.scope === 'module'
+            ? { moduleIndex: hasPinnedLuaModuleIndex ? canonicalModuleIndex : (snap.target?.moduleIndex ?? resolvedMeta.moduleIndex) }
+            : {}),
           ...(Number.isInteger(resolvedMeta.charIndex) ? { targetCharIndex: resolvedMeta.charIndex } : {}),
         };
         return partialEdits ? { ...base, edits: partialEdits } : { ...base, code: nextText };
@@ -875,6 +886,8 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
       sourceHash,
       label: snap.label,
       snapTarget: snap.target,
+      canonicalModuleIndex: resolvedMeta.scope === 'module' ? canonicalModuleIndex : null,
+      hasPinnedLuaModuleIndex,
       sourceHostBinding: snap.hostBinding || null,
       personaId: kindType === 'persona' && snap.entry?.id ? String(snap.entry.id) : null,
       pinnedPersona: kindType === 'persona' ? (snap.hostBinding?.pinnedPersona || null) : null,
@@ -1589,8 +1602,16 @@ async function runStagedPipeline({
         const verifyBinding = hasBoundReqModule && targetInfo.sourceHostBinding
           ? targetInfo.sourceHostBinding
           : reqB;
+        const verifyTarget =
+          !hasBoundReqModule &&
+          targetInfo.hasPinnedLuaModuleIndex &&
+          targetInfo.snapTarget?.targetKind === 'module_lua' &&
+          Number.isInteger(targetInfo.canonicalModuleIndex) &&
+          targetInfo.canonicalModuleIndex >= 0
+            ? { ...targetInfo.snapTarget, moduleIndex: targetInfo.canonicalModuleIndex }
+            : targetInfo.snapTarget;
         const liveSnap = await adapter.readTargetSnapshot(
-          targetInfo.snapTarget,
+          verifyTarget,
           (verifyBinding || tracking.readItemPins.length > 0 || tracking.readLorePins.length > 0)
             ? {
                 ...(verifyBinding ? { requestBinding: verifyBinding } : {}),

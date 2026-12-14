@@ -5263,9 +5263,17 @@ class HostAdapter {
     return { labels, ids };
   }
 
+  _utf8ByteLength(str) {
+    const text = String(str ?? '');
+    if (typeof TextEncoder !== 'undefined') {
+      return new TextEncoder().encode(text).length;
+    }
+    return text.length * 2;
+  }
+
   _recordChange(entity, ops, label, opts = {}) {
     const change = { entity, ops };
-    const size = JSON.stringify(change).length;
+    const size = this._utf8ByteLength(JSON.stringify(change));
     if (opts.appendTo) {
       const existing = this.undoStack.find(r => r.id === opts.appendTo);
       if (existing) {
@@ -5994,10 +6002,30 @@ class HostAdapter {
         const res = revertOps(scoped, ops);
         if (res.reverted > 0) {
           const partial = {};
+          const removedKeys = [];
           for (const k of entity.keys) {
-            if (Object.hasOwn(res.value, k)) partial[k] = res.value[k];
+            if (Object.hasOwn(res.value, k)) {
+              partial[k] = res.value[k];
+            } else if (Object.hasOwn(scoped, k)) {
+              partial[k] = undefined;
+              removedKeys.push(k);
+            }
           }
-          if (Object.keys(partial).length > 0) await this.writeDbSubset(partial);
+          if (Object.keys(partial).length > 0) {
+            await this.writeDbSubset(partial);
+            if (removedKeys.length > 0) {
+              const afterCheck = (await this.readDbSubset(removedKeys)) || {};
+              for (const rk of removedKeys) {
+                if (Object.hasOwn(afterCheck, rk) && afterCheck[rk] !== undefined) {
+                  res.reverted = Math.max(0, res.reverted - 1);
+                  res.conflicts.push({
+                    path: rk,
+                    reason: '호스트 setDatabase가 새로 추가된 설정 키의 삭제(undefined)를 반영하지 않아 복원을 완료할 수 없습니다.',
+                  });
+                }
+              }
+            }
+          }
         }
         reverted += res.reverted;
         conflicts.push(...res.conflicts);
@@ -6144,7 +6172,10 @@ class HostAdapter {
       r && typeof r.id === 'string' && typeof r.label === 'string' && Array.isArray(r.changes) &&
       r.changes.every(c => c && c.entity && typeof c.entity.type === 'string' && Array.isArray(c.ops))
     );
-    this.undoStack = valid.map(r => ({ ...r }));
+    this.undoStack = valid.map(r => ({
+      ...r,
+      size: this._utf8ByteLength(JSON.stringify(r.changes)),
+    }));
     this._enforceUndoLimits();
     return this.undoStack.length;
   }
@@ -12683,7 +12714,7 @@ class HostAdapter {
       } else if (expectedType === 'object') {
         if (!val || typeof val !== 'object' || Array.isArray(val)) throw new Error(`${k}는 객체여야 합니다.`);
       }
-      prev[k] = clone(cfg[k]);
+      if (Object.hasOwn(cfg, k)) prev[k] = clone(cfg[k]);
       next[k] = val;
     }
 

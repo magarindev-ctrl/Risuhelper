@@ -1611,12 +1611,104 @@ function enforceRequestCharBudget(messages, maxRequestChars = DEFAULT_MAX_REQUES
       const protoAt = sys.indexOf(protoMarker);
       const head = protoAt !== -1 ? sys.slice(0, protoAt) : sys;
       const tail = protoAt !== -1 ? sys.slice(protoAt) : '';
-      const headBudget = Math.max(1500, sysBudget - tail.length);
+      const noticeSample = `\n... (어시스턴트 요청 한도 ${limit.toLocaleString()}자 초과로 중간 참고 문맥 999,999자 생략)\n`;
+      const headBudget = Math.max(1500, sysBudget - tail.length - noticeSample.length);
       if (head.length > headBudget) {
+        const omitted = head.length - headBudget;
         const trimmedHead = head.slice(0, headBudget) +
-          `\n... (어시스턴트 요청 한도 ${limit.toLocaleString()}자 초과로 중간 참고 문맥 ${(head.length - headBudget).toLocaleString()}자 생략)\n`;
+          `\n... (어시스턴트 요청 한도 ${limit.toLocaleString()}자 초과로 중간 참고 문맥 ${omitted.toLocaleString()}자 생략)\n`;
         list[0].content = trimmedHead + tail;
-        notes.push(`참고 문맥 ${(head.length - headBudget).toLocaleString()}자 자동 축약`);
+        notes.push(`참고 문맥 ${omitted.toLocaleString()}자 자동 축약`);
+      }
+    }
+  }
+
+  // Step 4 (M-03): If total chars STILL exceed `limit` (e.g. oversized user prompt + attachments
+  // or trailing messages), strictly enforce `limit` by trimming attachments first, then user input,
+  // then any remaining excess so outgoing prompts never exceed `maxRequestChars`.
+  const truncateWithNotice = (text, maxLen, reasonLabel) => {
+    const src = String(text ?? '');
+    if (src.length <= maxLen) return { text: src, omitted: 0 };
+    if (maxLen <= 120) return { text: src.slice(0, Math.max(0, maxLen)), omitted: src.length - Math.max(0, maxLen) };
+    const sampleNotice = `\n... (${reasonLabel} ${(src.length).toLocaleString()}자 생략) ...\n`;
+    const bodyBudget = Math.max(40, maxLen - sampleNotice.length);
+    const headLen = Math.max(20, Math.floor(bodyBudget * 0.72));
+    const tailLen = Math.max(0, bodyBudget - headLen);
+    const omitted = Math.max(0, src.length - headLen - tailLen);
+    const notice = `\n... (${reasonLabel} ${omitted.toLocaleString()}자 생략) ...\n`;
+    const finalHead = Math.max(0, Math.min(headLen, maxLen - notice.length - tailLen));
+    const finalTail = Math.max(0, Math.min(tailLen, maxLen - notice.length - finalHead));
+    const out = finalTail > 0
+      ? `${src.slice(0, finalHead)}${notice}${src.slice(src.length - finalTail)}`
+      : `${src.slice(0, Math.max(0, maxLen - notice.length))}${notice}`;
+    return { text: out.length > maxLen ? out.slice(0, maxLen) : out, omitted: Math.max(1, src.length - out.length) };
+  };
+
+  if (measure(list) > limit) {
+    // First trim any trailing messages after `protectedUserIdx` if oversized
+    for (let i = list.length - 1; i > protectedUserIdx && measure(list) > limit; i--) {
+      const excess = measure(list) - limit;
+      const cur = list[i].content;
+      const targetLen = Math.max(200, cur.length - excess);
+      if (targetLen < cur.length) {
+        const cut = truncateWithNotice(cur, targetLen, `요청 한도 ${limit.toLocaleString()}자 초과로 후행 블록`);
+        list[i].content = cut.text;
+        notes.push(`후행 블록 ${cut.omitted.toLocaleString()}자 자동 축약`);
+      }
+    }
+  }
+
+  if (measure(list) > limit && protectedUserIdx >= 0 && protectedUserIdx < list.length) {
+    const otherChars = measure(list) - list[protectedUserIdx].content.length;
+    const minUserFloor = Math.min(2000, Math.floor(limit * 0.25));
+    // If system prompt alone leaves less than `minUserFloor` for the user prompt, shrink system first
+    if (sysIdx === 0 && limit - otherChars < minUserFloor) {
+      const targetSysLen = Math.max(800, list[0].content.length - (minUserFloor - (limit - otherChars)));
+      if (targetSysLen < list[0].content.length) {
+        const cut = truncateWithNotice(list[0].content, targetSysLen, `요청 한도 ${limit.toLocaleString()}자 초과로 시스템`);
+        list[0].content = cut.text;
+        notes.push(`시스템 프롬프트 ${cut.omitted.toLocaleString()}자 추가 축약`);
+      }
+    }
+    const recomputedOther = measure(list) - list[protectedUserIdx].content.length;
+    const userBudget = Math.max(0, limit - recomputedOther);
+    const userText = list[protectedUserIdx].content;
+    if (userText.length > userBudget) {
+      // Prefer trimming inline attachment blocks before trimming the user's own prompt text
+      const attachMarkers = [
+        '\n\n⚠️ [사용자 첨부 파일',
+        '\n\n[첨부 이미지 목록',
+      ];
+      let attachIdx = -1;
+      for (const mk of attachMarkers) {
+        const idx = userText.indexOf(mk);
+        if (idx !== -1 && (attachIdx === -1 || idx < attachIdx)) attachIdx = idx;
+      }
+      if (attachIdx > 0 && attachIdx < userBudget - 160) {
+        const promptPart = userText.slice(0, attachIdx);
+        const attachPart = userText.slice(attachIdx);
+        const attachBudget = Math.max(0, userBudget - promptPart.length);
+        const cut = truncateWithNotice(attachPart, attachBudget, `요청 한도 ${limit.toLocaleString()}자 초과로 첨부 파일`);
+        list[protectedUserIdx].content = promptPart + cut.text;
+        notes.push(`첨부 파일 ${cut.omitted.toLocaleString()}자 자동 축약`);
+      } else {
+        const cut = truncateWithNotice(userText, userBudget, `요청 한도 ${limit.toLocaleString()}자 초과로 사용자 입력`);
+        list[protectedUserIdx].content = cut.text;
+        notes.push(`사용자 입력 ${cut.omitted.toLocaleString()}자 자동 축약`);
+      }
+    }
+  }
+
+  // Step 5: Absolute hard ceiling invariant (`finalChars <= limit`) across all messages
+  if (measure(list) > limit) {
+    for (let i = list.length - 1; i >= 0 && measure(list) > limit; i--) {
+      const excess = measure(list) - limit;
+      const cur = list[i].content;
+      const targetLen = Math.max(0, cur.length - excess);
+      if (targetLen < cur.length) {
+        const cut = truncateWithNotice(cur, targetLen, `요청 한도 ${limit.toLocaleString()}자 초과로 본문`);
+        list[i].content = cut.text;
+        notes.push(`총 한도 보정 ${cut.omitted.toLocaleString()}자 축약`);
       }
     }
   }

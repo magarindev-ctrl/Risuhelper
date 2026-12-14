@@ -517,11 +517,24 @@ class RisuHelperApp {
     } catch {}
   }
 
+  _reportStorageSaveError(kindLabel, err) {
+    const reason = err?.message || String(err || '알 수 없는 오류');
+    this.lastStorageError = { kind: kindLabel, message: reason, at: Date.now() };
+    const now = Date.now();
+    this._lastStorageToastAt = this._lastStorageToastAt || {};
+    if (!this._lastStorageToastAt[kindLabel] || now - this._lastStorageToastAt[kindLabel] > 10000) {
+      this._lastStorageToastAt[kindLabel] = now;
+      this.showToast(`⚠️ ${kindLabel} 저장에 실패했습니다 (저장 공간 한도 또는 권한 문제): ${reason}`);
+    }
+  }
+
   async saveSettings() {
     if (!this.api.pluginStorage?.setItem) return;
     try {
       await this.api.pluginStorage.setItem(STORAGE_KEY, JSON.stringify(this.settings));
-    } catch {}
+    } catch (err) {
+      this._reportStorageSaveError('설정', err);
+    }
     if (!this._applyingDuskPatch && this._duskInteropHost?.refresh) {
       this._duskInteropHost.refresh().catch(() => {});
     }
@@ -566,7 +579,9 @@ class RisuHelperApp {
     if (!this.api.pluginStorage?.setItem) return;
     try {
       await this.api.pluginStorage.setItem(UNDO_STORAGE_KEY, JSON.stringify(this.adapter.exportUndoState()));
-    } catch {}
+    } catch (err) {
+      this._reportStorageSaveError('되돌리기 기록', err);
+    }
   }
 
   scheduleSaveUndoState() {
@@ -634,7 +649,9 @@ class RisuHelperApp {
     if (!this.api.pluginStorage?.setItem) return;
     try {
       await this.api.pluginStorage.setItem(CONVERSATIONS_STORAGE_KEY, exportConversationStore(this.conversationStore));
-    } catch {}
+    } catch (err) {
+      this._reportStorageSaveError('대화 기록', err);
+    }
   }
 
   scheduleSaveConversations() {
@@ -3564,6 +3581,7 @@ class RisuHelperApp {
     assistantMsg._readItemPins = Array.isArray(loopResult.readItemPins) ? [...loopResult.readItemPins] : [];
     assistantMsg.loopMeta = {
       callsUsed: loopResult.callsUsed,
+      attemptsUsed: Number(loopResult.attemptsUsed) || Number(loopResult.callsUsed) || 1,
       maxCalls: loopResult.maxCalls,
       totalPromptChars: loopResult.totalPromptChars,
       budgetTrimmedNotes: loopResult.budgetTrimmedNotes || [],
@@ -6844,7 +6862,8 @@ class RisuHelperApp {
             let metaSpan = null;
             if (msg.loopMeta) {
               const m = msg.loopMeta;
-              const parts = [`호출 ${m.callsUsed}/${m.maxCalls}`];
+              const attemptsSuffix = Number(m.attemptsUsed) > Number(m.callsUsed) ? ` (시도 ${m.attemptsUsed}회)` : '';
+              const parts = [`호출 ${m.callsUsed}/${m.maxCalls}${attemptsSuffix}`];
               if (m.toolRuns?.length > 0) parts.push(`읽기 도구 ${m.toolRuns.length}건`);
               if (m.twoTier && !m.twoTier.fallbackReason) parts.push('2-Tier');
               metaSpan = h(doc, 'span', { class: 'rh-msg-meta' }, ` · ${parts.join(' · ')}`);
@@ -7353,12 +7372,13 @@ class RisuHelperApp {
             let metaSpan = null;
             if (msg.loopMeta) {
               const m = msg.loopMeta;
+              const attemptsSuffix = Number(m.attemptsUsed) > Number(m.callsUsed) ? ` (시도 ${m.attemptsUsed}회)` : '';
               const metaParts = m.pipeline?.used
                 ? [
-                    `계획형 ${m.callsUsed}회 (S2:${m.pipeline.step2Executed}·S3:${m.pipeline.step3Executed})`,
+                    `계획형 ${m.callsUsed}회 (S2:${m.pipeline.step2Executed}·S3:${m.pipeline.step3Executed})${attemptsSuffix}`,
                     ...(m.pipeline.cancelled ? ['취소됨'] : m.pipeline.partial ? ['부분 완료'] : []),
                   ]
-                : [`호출 ${m.callsUsed}/${m.maxCalls}`];
+                : [`호출 ${m.callsUsed}/${m.maxCalls}${attemptsSuffix}`];
               if (Number.isFinite(m.totalPromptChars) && m.totalPromptChars > 0) {
                 metaParts.push(`${m.totalPromptChars.toLocaleString()}자`);
               }
