@@ -124,7 +124,15 @@ function serializeProposalForStorage(item) {
   if (prev) {
     const beforeStr = String(prev.before ?? '');
     const afterStr = String(prev.after ?? '');
+    const wasDeferred = Boolean(prev.previewDeferred);
     const tooLarge = beforeStr.length + afterStr.length > MAX_PERSISTED_PREVIEW_CHARS;
+    const isDeferred = wasDeferred || tooLarge;
+    const originalBeforeChars = wasDeferred && Number.isFinite(Number(prev.originalBeforeChars))
+      ? Number(prev.originalBeforeChars)
+      : beforeStr.length;
+    const originalAfterChars = wasDeferred && Number.isFinite(Number(prev.originalAfterChars))
+      ? Number(prev.originalAfterChars)
+      : afterStr.length;
     storedPreview = {
       ok: Boolean(prev.ok),
       error: prev.error || undefined,
@@ -136,7 +144,7 @@ function serializeProposalForStorage(item) {
       metaChanges: Array.isArray(prev.metaChanges) ? prev.metaChanges.slice(0, 20) : undefined,
       before: tooLarge ? beforeStr.slice(0, 600) : beforeStr,
       after: tooLarge ? afterStr.slice(0, 600) : afterStr,
-      ...(tooLarge ? { previewDeferred: true, originalBeforeChars: beforeStr.length, originalAfterChars: afterStr.length } : {}),
+      ...(isDeferred ? { previewDeferred: true, originalBeforeChars, originalAfterChars } : {}),
     };
   }
   return {
@@ -146,6 +154,7 @@ function serializeProposalForStorage(item) {
     pinnedTarget: item.pinnedTarget ? JSON.parse(JSON.stringify(item.pinnedTarget)) : null,
     hostBinding: item.hostBinding ? JSON.parse(JSON.stringify(item.hostBinding)) : null,
     applied: Boolean(item.applied),
+    sent: Boolean(item.sent),
     undoId: item.undoId || null,
     bindToCurrentChat: Boolean(item.bindToCurrentChat),
     useInCurrentChat: Boolean(item.useInCurrentChat),
@@ -165,6 +174,7 @@ function deserializeProposalFromStorage(raw, nextCardKey) {
     pinnedTarget: raw.pinnedTarget ? JSON.parse(JSON.stringify(raw.pinnedTarget)) : null,
     hostBinding: raw.hostBinding ? JSON.parse(JSON.stringify(raw.hostBinding)) : null,
     applied: Boolean(raw.applied),
+    sent: Boolean(raw.sent),
     undoId: raw.undoId || null,
     bindToCurrentChat: Boolean(raw.bindToCurrentChat),
     useInCurrentChat: Boolean(raw.useInCurrentChat),

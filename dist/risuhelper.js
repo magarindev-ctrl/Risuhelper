@@ -27514,6 +27514,26 @@ async function runAgentLoop({
     currentMessages = budgeted.messages;
     if (budgeted.trimmed) {
       budgetTrimmedNotes = budgeted.trimmedNotes;
+      if (typeof currentSourceExcerpt === 'string' && currentSourceExcerpt.length > 0 && livePinnedCtx) {
+        const excerptVisible = currentMessages.some(
+          m => m && (m.role === 'system' || m.role === 'user') && String(m.content ?? '').includes(currentSourceExcerpt)
+        );
+        if (!excerptVisible) {
+          livePinnedCtx.contentTruncated = true;
+          const unlock = livePinnedCtx._activeUnlock;
+          if (unlock) {
+            if (Array.isArray(livePinnedCtx.fieldsShownFull) && Array.isArray(unlock.fields)) {
+              livePinnedCtx.fieldsShownFull = livePinnedCtx.fieldsShownFull.filter(f => !unlock.fields.includes(f));
+            }
+            if (Array.isArray(livePinnedCtx.greetingsShownFull) && Array.isArray(unlock.greetings)) {
+              livePinnedCtx.greetingsShownFull = livePinnedCtx.greetingsShownFull.filter(g => !unlock.greetings.includes(g));
+            }
+            if (Array.isArray(livePinnedCtx.itemsShownFull) && Array.isArray(unlock.items)) {
+              livePinnedCtx.itemsShownFull = livePinnedCtx.itemsShownFull.filter(it => !unlock.items.includes(it));
+            }
+          }
+        }
+      }
     }
 
     const promptChars = measureMessagesChars(currentMessages);
@@ -32002,7 +32022,15 @@ function serializeProposalForStorage(item) {
   if (prev) {
     const beforeStr = String(prev.before ?? '');
     const afterStr = String(prev.after ?? '');
+    const wasDeferred = Boolean(prev.previewDeferred);
     const tooLarge = beforeStr.length + afterStr.length > MAX_PERSISTED_PREVIEW_CHARS;
+    const isDeferred = wasDeferred || tooLarge;
+    const originalBeforeChars = wasDeferred && Number.isFinite(Number(prev.originalBeforeChars))
+      ? Number(prev.originalBeforeChars)
+      : beforeStr.length;
+    const originalAfterChars = wasDeferred && Number.isFinite(Number(prev.originalAfterChars))
+      ? Number(prev.originalAfterChars)
+      : afterStr.length;
     storedPreview = {
       ok: Boolean(prev.ok),
       error: prev.error || undefined,
@@ -32014,7 +32042,7 @@ function serializeProposalForStorage(item) {
       metaChanges: Array.isArray(prev.metaChanges) ? prev.metaChanges.slice(0, 20) : undefined,
       before: tooLarge ? beforeStr.slice(0, 600) : beforeStr,
       after: tooLarge ? afterStr.slice(0, 600) : afterStr,
-      ...(tooLarge ? { previewDeferred: true, originalBeforeChars: beforeStr.length, originalAfterChars: afterStr.length } : {}),
+      ...(isDeferred ? { previewDeferred: true, originalBeforeChars, originalAfterChars } : {}),
     };
   }
   return {
@@ -32024,6 +32052,7 @@ function serializeProposalForStorage(item) {
     pinnedTarget: item.pinnedTarget ? JSON.parse(JSON.stringify(item.pinnedTarget)) : null,
     hostBinding: item.hostBinding ? JSON.parse(JSON.stringify(item.hostBinding)) : null,
     applied: Boolean(item.applied),
+    sent: Boolean(item.sent),
     undoId: item.undoId || null,
     bindToCurrentChat: Boolean(item.bindToCurrentChat),
     useInCurrentChat: Boolean(item.useInCurrentChat),
@@ -32043,6 +32072,7 @@ function deserializeProposalFromStorage(raw, nextCardKey) {
     pinnedTarget: raw.pinnedTarget ? JSON.parse(JSON.stringify(raw.pinnedTarget)) : null,
     hostBinding: raw.hostBinding ? JSON.parse(JSON.stringify(raw.hostBinding)) : null,
     applied: Boolean(raw.applied),
+    sent: Boolean(raw.sent),
     undoId: raw.undoId || null,
     bindToCurrentChat: Boolean(raw.bindToCurrentChat),
     useInCurrentChat: Boolean(raw.useInCurrentChat),
@@ -35076,8 +35106,10 @@ class RisuHelperApp {
     // reject full-shown targets, while strictly flagging auto-outlined / truncated targets!
     extra.itemsShownFull = [];
     extra.contentTruncated = false;
+    const activeUnlock = { fields: [], greetings: [], items: [] };
     const addFullItem = (key) => {
       if (key && !extra.itemsShownFull.includes(key)) extra.itemsShownFull.push(key);
+      if (key && !activeUnlock.items.includes(key)) activeUnlock.items.push(key);
     };
     const toolsEnabledNow = this.getEffectiveMaxCalls() > 1;
     const effectiveInlineLimit = toolsEnabledNow
@@ -35093,10 +35125,12 @@ class RisuHelperApp {
         const addFullField = (field) => {
           if (!Array.isArray(extra.fieldsShownFull)) extra.fieldsShownFull = [];
           if (!extra.fieldsShownFull.includes(field)) extra.fieldsShownFull.push(field);
+          if (field && !activeUnlock.fields.includes(field)) activeUnlock.fields.push(field);
         };
         const addFullGreeting = (idx) => {
           if (!Array.isArray(extra.greetingsShownFull)) extra.greetingsShownFull = [];
           if (!extra.greetingsShownFull.includes(idx)) extra.greetingsShownFull.push(idx);
+          if (Number.isInteger(idx) && !activeUnlock.greetings.includes(idx)) activeUnlock.greetings.push(idx);
         };
         if (st?.targetKind === 'char_field' && st.fieldKey) {
           addFullField(st.fieldKey);
@@ -35127,6 +35161,7 @@ class RisuHelperApp {
         }
       }
     }
+    extra._activeUnlock = activeUnlock;
 
     if (
       this.settings.includeLoreSummary &&
@@ -35403,18 +35438,24 @@ class RisuHelperApp {
       if (mention._unlock.itemKey) verifiedItemsFull.add(mention._unlock.itemKey);
     }
 
+    const activeUnlock = extraContext._activeUnlock || { fields: [], greetings: [], items: [] };
     let contentTruncated = Boolean(extraContext.contentTruncated);
-    if (budgetTrimmedSystem) {
-      const snapText = String(this.activeSnapshot?.text ?? '');
-      if (snapText && !finalPromptText.includes(snapText)) {
-        contentTruncated = true;
-      }
+    const snapText = String(this.activeSnapshot?.content ?? '');
+    const snapSearchHaystack = assembled.mode === 'preset'
+      ? finalPromptText
+      : String(finalOutgoingMessages?.[0]?.content ?? '');
+    if (this.activeSnapshot?.ok && snapText && !snapSearchHaystack.includes(snapText)) {
+      contentTruncated = true;
+      for (const f of activeUnlock.fields || []) verifiedFieldsFull.delete(f);
+      for (const g of activeUnlock.greetings || []) verifiedGreetingsFull.delete(g);
+      for (const it of activeUnlock.items || []) verifiedItemsFull.delete(it);
     }
 
     assembled.greetingsShownFull = [...verifiedGreetingsFull];
     assembled.fieldsShownFull = [...verifiedFieldsFull];
     assembled.itemsShownFull = [...verifiedItemsFull];
     assembled.contentTruncated = contentTruncated;
+    assembled._activeUnlock = activeUnlock;
     assembled.initialSkillIds = initialSkillIds;
     return assembled;
   }
@@ -35767,6 +35808,7 @@ class RisuHelperApp {
       pinnedCtx.fieldsShownFull = assembled.fieldsShownFull || [];
       pinnedCtx.itemsShownFull = assembled.itemsShownFull || [];
       pinnedCtx.contentTruncated = Boolean(assembled.contentTruncated);
+      pinnedCtx._activeUnlock = assembled._activeUnlock || { fields: [], greetings: [], items: [] };
       const attachedTextFiles = this.collectRecentAttachedTextFiles(priorMessages, turnAttachments);
       this._closeAutocomplete({ syncSize: false });
 
@@ -36742,10 +36784,79 @@ class RisuHelperApp {
     this.render();
   }
 
+  _isSameHostBinding(expected, actual) {
+    if (!expected || typeof expected !== 'object') return true;
+    if (!actual || typeof actual !== 'object') return false;
+    if (expected.charId && actual.charId) {
+      if (expected.charId !== actual.charId) return false;
+    } else if (expected.charName && actual.charName) {
+      if (expected.charName !== actual.charName) return false;
+    } else if (Number.isInteger(expected.charIndex) && Number.isInteger(actual.charIndex)) {
+      if (expected.charIndex !== actual.charIndex) return false;
+    }
+    if (expected.chatId && actual.chatId && expected.chatId !== actual.chatId) return false;
+    if (expected.moduleId && actual.moduleId && expected.moduleId !== actual.moduleId) return false;
+    return true;
+  }
+
+  /** Resolves the full un-truncated output text of a proposal without mutating the card or its hostBinding. */
+  async _resolveProposalFullText(item, { allowLivePreview = true } = {}) {
+    if (!item || typeof item !== 'object') return { ok: false, text: '', error: '제안 정보가 없습니다.' };
+    const preview = item.preview && typeof item.preview === 'object' ? item.preview : null;
+    const prop = item.proposal;
+    const targetKind = item.pinnedTarget?.targetKind || preview?.target?.targetKind || '';
+
+    // Legacy compatibility + direct full-content actions: always prefer full proposal.content
+    // for chat_input replace_text or when stored preview.after is shorter than proposal.content.
+    if (
+      prop?.action === 'replace_text' &&
+      typeof prop.content === 'string' &&
+      (targetKind === 'chat_input' || (typeof preview?.after === 'string' && preview.after.length < prop.content.length))
+    ) {
+      return { ok: true, text: prop.content };
+    }
+    if (!preview?.previewDeferred) {
+      return { ok: true, text: String(preview?.after ?? '') };
+    }
+    if (prop && typeof prop.content === 'string') {
+      return { ok: true, text: prop.content };
+    }
+    if (prop && typeof prop.code === 'string') {
+      return { ok: true, text: prop.code };
+    }
+    if (allowLivePreview && prop) {
+      try {
+        const expectedBinding = item.hostBinding || preview?.hostBinding || null;
+        const fresh = await this.adapter.previewProposal(prop, item.pinnedTarget);
+        if (expectedBinding && fresh?.hostBinding && !this._isSameHostBinding(expectedBinding, fresh.hostBinding)) {
+          return {
+            ok: false,
+            text: '',
+            error: '다른 대상으로 전환되어 축약된 미리보기의 원문을 다시 계산할 수 없습니다. 원래 대상으로 돌아온 뒤 다시 시도해 주세요.',
+          };
+        }
+        if (fresh?.ok && typeof fresh.after === 'string') {
+          return { ok: true, text: fresh.after };
+        }
+        return { ok: false, text: '', error: fresh?.error || '축약된 미리보기의 원문을 다시 계산하지 못했습니다.' };
+      } catch (err) {
+        return { ok: false, text: '', error: err?.message || String(err) };
+      }
+    }
+    return { ok: false, text: '', error: '저장 시 축약된 미리보기여서 전체 원문을 확인할 수 없습니다.' };
+  }
+
   /** Sends a chat_input ghostwrite draft via Plugin v3 sendChat() after in-panel confirmation. */
   async sendDraftProposalItem(item) {
     if (!item?.preview?.ok || item.applied || item.sent) return;
-    const text = String(item.preview.after || '').trim();
+    const resolved = await this._resolveProposalFullText(item);
+    if (!resolved.ok) {
+      item.statusMessage = `전송 실패: ${resolved.error}`;
+      this.showToast(`전송 실패: ${resolved.error}`);
+      this.render();
+      return;
+    }
+    const text = String(resolved.text || '').trim();
     if (!text) return;
     const confirmed = await this.askConfirm({
       title: '대필 내용을 바로 전송할까요?',
@@ -36761,7 +36872,7 @@ class RisuHelperApp {
       item.sent = true;
       item.statusMessage = res.summary;
       await this.refreshContextSnapshot({ forceChatList: true });
-      this.syncActiveConversationToStore({ touchTimestamp: false });
+      await this.syncActiveConversationToStore({ touchTimestamp: false, persistNow: true });
       this.showToast(res.summary);
     } catch (err) {
       item.statusMessage = `전송 실패: ${err.message}`;
@@ -36985,10 +37096,15 @@ class RisuHelperApp {
               class: 'rh-btn',
               onclick: async () => {
                 try {
+                  const expectedBinding = item.hostBinding || item.preview?.hostBinding || null;
                   const fresh = await this.adapter.previewProposal(item.proposal, item.pinnedTarget);
+                  if (expectedBinding && fresh?.hostBinding && !this._isSameHostBinding(expectedBinding, fresh.hostBinding)) {
+                    this.showToast('미리보기 새로고침 중단: 다른 대상으로 전환되었습니다. 원래 대상으로 돌아온 뒤 다시 시도해 주세요.');
+                    return;
+                  }
                   item.preview = fresh;
                   if (fresh.target) item.pinnedTarget = JSON.parse(JSON.stringify(fresh.target));
-                  if (fresh.hostBinding) item.hostBinding = JSON.parse(JSON.stringify(fresh.hostBinding));
+                  if (fresh.hostBinding && !expectedBinding) item.hostBinding = JSON.parse(JSON.stringify(fresh.hostBinding));
                   this.render();
                 } catch (err) {
                   this.showToast(`미리보기 새로고침 실패: ${err.message}`);
@@ -37159,11 +37275,18 @@ class RisuHelperApp {
     }
 
     const rightControls = [];
-    if (preview.ok && preview.after) {
+    if (preview.ok && (preview.after || typeof proposal?.content === 'string' || typeof proposal?.code === 'string')) {
       rightControls.push(
         h(doc, 'button', {
           class: 'rh-btn',
-          onclick: () => this.copyText(preview.after),
+          onclick: async () => {
+            const resolved = await this._resolveProposalFullText(item);
+            if (!resolved.ok) {
+              this.showToast(`복사 실패: ${resolved.error}`);
+              return;
+            }
+            this.copyText(resolved.text);
+          },
         }, '복사')
       );
     }
@@ -37186,7 +37309,9 @@ class RisuHelperApp {
             onclick: async () => {
               const syncRes = await this.syncOpenModuleEditor(
                 syncTarget,
-                preview.after ?? this._moduleSyncText(this.activeSnapshot),
+                (!preview.previewDeferred && preview.after !== undefined)
+                  ? preview.after
+                  : this._moduleSyncText(this.activeSnapshot),
                 { moduleId: item.hostBinding?.moduleId || preview.hostBinding?.moduleId || null }
               );
               if (syncRes.ok) {

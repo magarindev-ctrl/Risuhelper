@@ -157,7 +157,7 @@ test('dist/risuhelper-eval.js boots in a Plugin v3 sandbox, runs all 74 scenario
   const evalBundlePath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'risuhelper-eval.js');
   const code = fs.readFileSync(evalBundlePath, 'utf8');
 
-  const headerLines = code.split('\n').filter(l => l.startsWith('//@'));
+  const headerLines = code.split(/\r?\n/).filter(l => l.startsWith('//@'));
   assert.ok(Buffer.byteLength(headerLines.join('\n') + '\n', 'utf8') <= 500);
   assert.ok(headerLines.some(l => l === '//@name risuhelper-eval'));
   assert.ok(headerLines.some(l => l === '//@api 3.0'));

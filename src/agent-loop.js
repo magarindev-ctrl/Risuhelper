@@ -202,6 +202,26 @@ async function runAgentLoop({
     currentMessages = budgeted.messages;
     if (budgeted.trimmed) {
       budgetTrimmedNotes = budgeted.trimmedNotes;
+      if (typeof currentSourceExcerpt === 'string' && currentSourceExcerpt.length > 0 && livePinnedCtx) {
+        const excerptVisible = currentMessages.some(
+          m => m && (m.role === 'system' || m.role === 'user') && String(m.content ?? '').includes(currentSourceExcerpt)
+        );
+        if (!excerptVisible) {
+          livePinnedCtx.contentTruncated = true;
+          const unlock = livePinnedCtx._activeUnlock;
+          if (unlock) {
+            if (Array.isArray(livePinnedCtx.fieldsShownFull) && Array.isArray(unlock.fields)) {
+              livePinnedCtx.fieldsShownFull = livePinnedCtx.fieldsShownFull.filter(f => !unlock.fields.includes(f));
+            }
+            if (Array.isArray(livePinnedCtx.greetingsShownFull) && Array.isArray(unlock.greetings)) {
+              livePinnedCtx.greetingsShownFull = livePinnedCtx.greetingsShownFull.filter(g => !unlock.greetings.includes(g));
+            }
+            if (Array.isArray(livePinnedCtx.itemsShownFull) && Array.isArray(unlock.items)) {
+              livePinnedCtx.itemsShownFull = livePinnedCtx.itemsShownFull.filter(it => !unlock.items.includes(it));
+            }
+          }
+        }
+      }
     }
 
     const promptChars = measureMessagesChars(currentMessages);

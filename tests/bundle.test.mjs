@@ -837,8 +837,8 @@ test('dist/risuhelper.js treats an expanded module entry without a cursor as a f
 });
 
 test('dist/risuhelper.js keeps multi-line template literals byte-identical to src (no bundler indentation injected)', () => {
-  const src = fs.readFileSync(path.resolve(__dirname, '..', 'src', 'llm.js'), 'utf8');
-  const dist = fs.readFileSync(BUNDLE_PATH, 'utf8');
+  const src = fs.readFileSync(path.resolve(__dirname, '..', 'src', 'llm.js'), 'utf8').replace(/\r\n/g, '\n');
+  const dist = fs.readFileSync(BUNDLE_PATH, 'utf8').replace(/\r\n/g, '\n');
   const start = src.indexOf('[수정·생성 제안 프로토콜]');
   assert.ok(start !== -1, 'expected the proposal protocol block in src/llm.js');
   const literalChunk = src.slice(start, start + 400);
