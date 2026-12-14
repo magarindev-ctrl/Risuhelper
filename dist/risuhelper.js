@@ -13535,20 +13535,34 @@ function getChatBindingIdentity(chat, chatIndex, char = null) {
   if (chat.id) return { chatId: chat.id };
   const fp = buildChatFingerprint(chat, chatIndex);
   let exactUniqueAtCapture = true;
+  let headerUniqueAtCapture;
   if (Array.isArray(char?.chats) && fp) {
     let count = 0;
+    let headerCount = 0;
     for (let i = 0; i < char.chats.length; i++) {
       const c = char.chats[i];
-      if (c && !c.id && !c._placeholder && !isColdStoredChat(c) && matchesChatFingerprint(c, fp, i)) {
-        count++;
+      if (!c || c.id || c._placeholder || isColdStoredChat(c)) continue;
+      if (matchesChatFingerprint(c, fp, i)) count++;
+      if (
+        fp.messageCount === 0 &&
+        String(c.name ?? '').trim() === fp.rawName &&
+        hashTextExact(String(c.note ?? '')) === fp.noteHash
+      ) {
+        headerCount++;
       }
-      if (count > 1) break;
     }
     exactUniqueAtCapture = count <= 1;
+    if (fp.messageCount === 0) headerUniqueAtCapture = headerCount <= 1;
   }
   return {
     chatId: null,
-    ...(fp ? { chatFingerprint: fp, chatExactUniqueAtCapture: exactUniqueAtCapture } : {}),
+    ...(fp
+      ? {
+          chatFingerprint: fp,
+          chatExactUniqueAtCapture: exactUniqueAtCapture,
+          ...(headerUniqueAtCapture !== undefined ? { chatHeaderUniqueAtCapture: headerUniqueAtCapture } : {}),
+        }
+      : {}),
   };
 }
 
@@ -14965,8 +14979,11 @@ function scorePreviewMatch(candidateText, normPreview) {
 function resolveModuleIndex(modules, target, preferredModuleId = null) {
   if (!Array.isArray(modules) || modules.length === 0) return { index: null, matchedBy: 'none' };
 
-  if (Number.isInteger(target?.moduleIndex) && target.moduleIndex >= 0 && target.moduleIndex < modules.length) {
-    return { index: target.moduleIndex, matchedBy: 'explicit' };
+  if (target?.moduleIndex !== undefined && target?.moduleIndex !== null) {
+    if (Number.isInteger(target.moduleIndex) && target.moduleIndex >= 0 && target.moduleIndex < modules.length) {
+      return { index: target.moduleIndex, matchedBy: 'explicit' };
+    }
+    return { index: null, matchedBy: 'out_of_range' };
   }
 
   const hints = target?.moduleDomHints;
@@ -15205,7 +15222,14 @@ class HostAdapter {
   }
 
   _resolveWriteModuleIndex(modules, proposal, target, options = {}) {
-    const pinnedId = options?.hostBinding?.moduleId || null;
+    const hasExplicitProposalMod = proposal?.moduleIndex !== undefined && proposal?.moduleIndex !== null;
+    const reqB = options?.requestBinding || target?.requestBinding || null;
+    const pinnedId = options?.hostBinding?.moduleId
+      || (!hasExplicitProposalMod
+        ? ((reqB?.moduleId && (target?.moduleIndex === undefined || target?.moduleIndex === reqB.moduleIndex))
+            ? reqB.moduleId
+            : (target?.moduleIndex === undefined ? (reqB?.openModuleId || null) : null))
+        : null);
     if (pinnedId) {
       const hits = [];
       for (let i = 0; i < modules.length; i++) {
@@ -15213,18 +15237,24 @@ class HostAdapter {
       }
       if (hits.length === 1) return hits[0];
       if (hits.length > 1) {
-        throw new Error(`동일한 ID를 가진 모듈이 중복되어 적용을 중단했습니다. (중복 ${hits.length}건)`);
+        throw targetChangedError(`동일한 ID를 가진 모듈이 중복되어 적용을 중단했습니다. (중복 ${hits.length}건)`);
       }
-      throw new Error('대상 모듈이 삭제되었거나 변경되어 적용을 중단했습니다. 다시 요청해 주세요.');
+      throw targetChangedError('대상 모듈이 삭제되었거나 변경되어 적용을 중단했습니다. 다시 요청해 주세요.');
     }
-    if (Number.isInteger(proposal?.moduleIndex) && modules[proposal.moduleIndex]) {
+    if (hasExplicitProposalMod) {
+      if (!Number.isInteger(proposal.moduleIndex) || proposal.moduleIndex < 0 || !modules[proposal.moduleIndex]) {
+        throw new Error(`대상 모듈 #${Number(proposal.moduleIndex) + 1}을(를) 찾을 수 없습니다. (설치된 모듈 ${modules.length}개)`);
+      }
       return proposal.moduleIndex;
     }
     const res = resolveModuleIndex(modules, target, this._lastMatchedModuleId);
     if (isUncertainModuleMatch(res.matchedBy)) {
       throw new Error(MODULE_UNCERTAIN_ERROR);
     }
-    return res.index ?? 0;
+    if (res.matchedBy === 'out_of_range' || !Number.isInteger(res.index) || !modules[res.index]) {
+      throw new Error('대상 모듈을 찾을 수 없습니다.');
+    }
+    return res.index;
   }
 
   /**
@@ -15609,16 +15639,45 @@ class HostAdapter {
    * Once previewed, the source is pinned by chat id (`binding.sourceChatId`): if the chat list
    * changed it is found again by id, and the import stops rather than read a different chat.
    */
-  async _planImportChat(proposal, binding = null) {
-    const { chats, activeIndex, charIndex, char } = await this.listActiveChats();
+  async _planImportChat(proposal, binding = null, opts = {}) {
+    let chats;
+    let activeIndex;
+    let charIndex;
+    let char;
+    let preloadedCurrent = null;
+    if (opts?.resolvedCurrent) {
+      ({ chat: preloadedCurrent, char, charIndex, chatIndex: activeIndex } = opts.resolvedCurrent);
+      chats = char ? listChats(char, activeIndex) : [];
+    } else {
+      ({ chats, activeIndex, charIndex, char } = await this.listActiveChats());
+    }
     if (!char) throw new Error('선택된 캐릭터가 없습니다.');
 
+    const rawChats = Array.isArray(char.chats) ? char.chats : [];
     let sourceIndex = proposal.sourceChatIndex;
+    const hasSourcePin = Boolean(
+      binding &&
+      (binding.sourceChatId || binding.sourceChatFingerprint || Object.hasOwn(binding, 'sourceChatId'))
+    );
     if (binding?.sourceChatId) {
-      if (chats[sourceIndex]?.id !== binding.sourceChatId) {
-        const moved = chats.find(c => c.id === binding.sourceChatId);
-        if (!moved) throw new Error('원본 채팅을 찾을 수 없습니다. (삭제되었거나 채팅 목록이 바뀌었습니다) 다시 요청해 주세요.');
-        sourceIndex = moved.index;
+      sourceIndex = this._resolvePinnedChatIndex(rawChats, sourceIndex, binding.sourceChatId, '채팅 이사', '원본 채팅');
+    } else if (binding?.sourceChatFingerprint) {
+      if (binding.sourceChatExactUniqueAtCapture === false) {
+        throw targetChangedError('미리보기 시점부터 동일한 ID 없는 원본 채팅이 여러 개 존재해 안전하게 특정할 수 없어 채팅 이사를 중단했습니다.');
+      }
+      const atOrig = Number.isInteger(sourceIndex) ? rawChats[sourceIndex] : null;
+      if (!atOrig || !atOrig._placeholder) {
+        const hits = [];
+        for (let ci = 0; ci < rawChats.length; ci++) {
+          const c = rawChats[ci];
+          if (c && !c.id && !c._placeholder && !isColdStoredChat(c) && matchesChatFingerprint(c, binding.sourceChatFingerprint, ci)) {
+            hits.push(ci);
+          }
+        }
+        if (hits.length !== 1) {
+          throw targetChangedError('원본 채팅이 변경되었거나 중복되어 채팅 이사를 중단했습니다. 다시 요청해 주세요.');
+        }
+        sourceIndex = hits[0];
       }
     } else if (binding?.sourceChatName && chats[sourceIndex]?.name !== binding.sourceChatName) {
       throw new Error('원본 채팅을 확인할 수 없습니다. (채팅 목록이 바뀌었습니다) 다시 요청해 주세요.');
@@ -15640,7 +15699,23 @@ class HostAdapter {
         'RisuAI에서 그 채팅을 한 번 열어 복원한 뒤, 다시 옮겨 받을 채팅으로 돌아와 이사해 주세요.'
       );
     }
-    const current = await this._readChatAt(charIndex, activeIndex, char);
+    if (hasSourcePin) {
+      this._verifyPinnedChatIdentity(
+        source,
+        sourceIndex,
+        char,
+        {
+          chatId: binding.sourceChatId ?? null,
+          ...(binding.sourceChatFingerprint ? { chatFingerprint: binding.sourceChatFingerprint } : {}),
+          ...(binding.sourceChatExactUniqueAtCapture !== undefined
+            ? { chatExactUniqueAtCapture: binding.sourceChatExactUniqueAtCapture }
+            : {}),
+        },
+        '채팅 이사'
+      );
+    }
+    const sourceIdentity = getChatBindingIdentity(source, sourceIndex, char);
+    const current = preloadedCurrent || await this._readChatAt(charIndex, activeIndex, char);
     if (!current) throw new Error('활성 채팅을 찾을 수 없습니다.');
 
     // Persona / module names for the preview. Reading them needs DB access (a host permission
@@ -15676,7 +15751,12 @@ class HostAdapter {
       charIndex,
       chatIndex: activeIndex,
       char,
-      source: { index: sourceIndex, id: entry.id, name: entry.name },
+      source: {
+        index: sourceIndex,
+        id: source.id || entry.id || null,
+        name: entry.name,
+        ...sourceIdentity,
+      },
       currentName: chatName(current, activeIndex),
     };
   }
@@ -16056,15 +16136,23 @@ class HostAdapter {
         if (matchesChatFingerprint(c, binding.chatFingerprint, idx)) return true;
         if (
           allowAppendedMessages &&
-          binding.chatFingerprint.messageCount > 0 &&
           Array.isArray(c.message) &&
           c.message.length > binding.chatFingerprint.messageCount
         ) {
-          return matchesChatFingerprint(
-            { ...c, message: c.message.slice(0, binding.chatFingerprint.messageCount) },
-            binding.chatFingerprint,
-            idx
-          );
+          if (binding.chatFingerprint.messageCount > 0) {
+            return matchesChatFingerprint(
+              { ...c, message: c.message.slice(0, binding.chatFingerprint.messageCount) },
+              binding.chatFingerprint,
+              idx
+            );
+          }
+          if (binding.chatHeaderUniqueAtCapture !== false) {
+            return matchesChatFingerprint(
+              { ...c, message: [] },
+              binding.chatFingerprint,
+              idx
+            );
+          }
         }
         return false;
       };
@@ -16100,11 +16188,21 @@ class HostAdapter {
     if (binding?.charId && (!isReadOnlyVerb || typeof this.api.getCharacterFromIndex === 'function')) {
       const uniq = await this._resolvePinnedCharacterById(binding.charId, actionVerb, { knownIndex: charIndex });
       if (!uniq.ok) throw targetChangedError(uniq.error);
+      const post = await this.readActiveCharacter();
+      if (
+        !post.char ||
+        !isSameCharacter(post.char, post.charIndex, binding) ||
+        (post.char.chaId ?? post.char.id ?? null) !== binding.charId ||
+        (Number.isInteger(post.charIndex) && post.charIndex !== uniq.charIndex)
+      ) {
+        throw targetChangedError(`검증 도중 다른 캐릭터로 전환되어 ${actionVerb}을(를) 중단했습니다. 원래 캐릭터로 돌아온 뒤 다시 시도해 주세요.`);
+      }
+      return { char: post.char, charIndex: post.charIndex, chatIndex: post.chatIndex };
     }
     return { char, charIndex, chatIndex };
   }
 
-  _resolvePinnedChatIndex(chats, preferredIndex, pinnedChatId, actionVerb = '적용') {
+  _resolvePinnedChatIndex(chats, preferredIndex, pinnedChatId, actionVerb = '적용', chatLabel = '대상 채팅') {
     const list = Array.isArray(chats) ? chats : [];
     if (pinnedChatId) {
       const matches = [];
@@ -16112,15 +16210,15 @@ class HostAdapter {
         if (list[i] && list[i].id === pinnedChatId) matches.push(i);
       }
       if (matches.length === 0) {
-        throw targetChangedError(`대상 채팅을 찾을 수 없어 ${actionVerb}을(를) 중단했습니다. (삭제되었거나 채팅 목록이 바뀌었습니다)`);
+        throw targetChangedError(`${chatLabel}을 찾을 수 없어 ${actionVerb}을(를) 중단했습니다. (삭제되었거나 채팅 목록이 바뀌었습니다)`);
       }
       if (matches.length > 1) {
-        throw targetChangedError(`동일한 ID를 가진 채팅이 중복되어 ${actionVerb}을(를) 중단했습니다. (중복 ${matches.length}건)`);
+        throw targetChangedError(`동일한 ID를 가진 ${chatLabel}이 중복되어 ${actionVerb}을(를) 중단했습니다. (중복 ${matches.length}건)`);
       }
       return matches[0];
     }
     if (!Number.isInteger(preferredIndex) || preferredIndex < 0 || preferredIndex >= list.length) {
-      throw new Error(`대상 채팅 #${Number(preferredIndex) + 1}을(를) 찾을 수 없습니다. (총 ${list.length}개)`);
+      throw new Error(`${chatLabel} #${Number(preferredIndex) + 1}을(를) 찾을 수 없습니다. (총 ${list.length}개)`);
     }
     return preferredIndex;
   }
@@ -16128,6 +16226,7 @@ class HostAdapter {
   async _requireSameActiveChat(binding, actionVerb = '적용') {
     const { chat, char, charIndex, chatIndex } = await this.readActiveChat();
     if (!chat) throw new Error('활성 채팅을 찾을 수 없습니다.');
+    const allowAppended = actionVerb === '되돌리기';
     if (binding) {
       if (!isSameCharacter(char, charIndex, binding)) {
         throw targetChangedError(`다른 캐릭터로 전환되어 ${actionVerb}을(를) 중단했습니다. 원래 캐릭터로 돌아온 뒤 다시 시도해 주세요.`);
@@ -16135,7 +16234,25 @@ class HostAdapter {
       if (Number.isInteger(binding.chatIndex) && binding.chatIndex !== chatIndex) {
         throw targetChangedError(`다른 채팅으로 전환되어 ${actionVerb}을(를) 중단했습니다. 원래 채팅으로 돌아온 뒤 다시 시도해 주세요.`);
       }
-      this._verifyPinnedChatIdentity(chat, chatIndex, char, binding, actionVerb);
+      this._verifyPinnedChatIdentity(chat, chatIndex, char, binding, actionVerb, { allowAppendedMessages: allowAppended });
+      const isReadOnlyVerb = actionVerb === '조회' || actionVerb === '컨텍스트 수집';
+      if (binding.charId && (!isReadOnlyVerb || typeof this.api.getCharacterFromIndex === 'function')) {
+        const uniq = await this._resolvePinnedCharacterById(binding.charId, actionVerb, { knownIndex: charIndex });
+        if (!uniq.ok) throw targetChangedError(uniq.error);
+        const post = await this.readActiveChat();
+        if (
+          !post.chat ||
+          !post.char ||
+          !isSameCharacter(post.char, post.charIndex, binding) ||
+          (post.char.chaId ?? post.char.id ?? null) !== binding.charId ||
+          (Number.isInteger(post.charIndex) && post.charIndex !== uniq.charIndex) ||
+          (Number.isInteger(binding.chatIndex) && binding.chatIndex !== post.chatIndex)
+        ) {
+          throw targetChangedError(`검증 도중 다른 캐릭터나 채팅으로 전환되어 ${actionVerb}을(를) 중단했습니다. 원래 채팅으로 돌아온 뒤 다시 시도해 주세요.`);
+        }
+        this._verifyPinnedChatIdentity(post.chat, post.chatIndex, post.char, binding, actionVerb, { allowAppendedMessages: allowAppended });
+        return post;
+      }
     }
     return { chat, char, charIndex, chatIndex };
   }
@@ -16191,9 +16308,30 @@ class HostAdapter {
     if (binding && !isSameCharacter(char, targetIdx, binding)) {
       throw targetChangedError(`대상 캐릭터(#${targetIdx + 1})가 변경되어 ${actionVerb}을(를) 중단했습니다. 다시 요청해 주세요.`);
     }
-    if (binding?.charId && (actionVerb !== '조회' || typeof this.api.getCharacterFromIndex === 'function')) {
+    const isReadOnlyVerb = actionVerb === '조회' || actionVerb === '컨텍스트 수집';
+    if (binding?.charId && (!isReadOnlyVerb || typeof this.api.getCharacterFromIndex === 'function')) {
       const uniq = await this._resolvePinnedCharacterById(binding.charId, actionVerb, { knownIndex: targetIdx });
       if (!uniq.ok) throw targetChangedError(uniq.error);
+      if (uniq.charIndex !== targetIdx) {
+        throw targetChangedError(`검증 도중 대상 캐릭터(#${targetIdx + 1})의 위치가 변경되어 ${actionVerb}을(를) 중단했습니다. 다시 요청해 주세요.`);
+      }
+      const postActive = await this._getActiveIndices();
+      const postIsSameAsActive = Number.isInteger(postActive.charIndex) && targetIdx === postActive.charIndex;
+      const postChar = postIsSameAsActive ? await this._getCharacter() : await this._getCharacterAt(targetIdx);
+      if (
+        !postChar ||
+        !isSameCharacter(postChar, targetIdx, binding) ||
+        (postChar.chaId ?? postChar.id ?? null) !== binding.charId
+      ) {
+        throw targetChangedError(`검증 도중 대상 캐릭터(#${targetIdx + 1})가 변경되어 ${actionVerb}을(를) 중단했습니다. 다시 요청해 주세요.`);
+      }
+      return {
+        char: postChar,
+        charIndex: targetIdx,
+        activeCharIndex: postActive.charIndex,
+        activeChatIndex: postActive.chatIndex,
+        crossCharacter: !postIsSameAsActive,
+      };
     }
     return {
       char,
@@ -16852,6 +16990,14 @@ class HostAdapter {
             content: '',
           };
         }
+        if (Object.hasOwn(mReq, 'messageId') && mReq.messageId === null && msg.chatId) {
+          return {
+            ok: false,
+            code: 'TARGET_CHANGED',
+            reason: '요청 처리 중 ID 없는 대상 채팅 메시지가 다른 메시지로 교체되어 중단했습니다. 메시지를 다시 확인한 뒤 요청해 주세요.',
+            content: '',
+          };
+        }
         if (mReq.messageContentHash && hashTextExact(String(msg.data ?? '')) !== mReq.messageContentHash) {
           return {
             ok: false,
@@ -17094,11 +17240,44 @@ class HostAdapter {
     ) {
       const { modules, enabledModules, permissionDenied } = await this.readModules();
       if (permissionDenied) return { ok: false, reason: DB_PERMISSION_ERROR, content: '' };
-      const resolvedMod = resolveModuleIndex(modules, t, this._lastMatchedModuleId);
+      const reqBinding = options?.requestBinding || null;
+      const hasExplicitModIdx = t.moduleIndex !== undefined && t.moduleIndex !== null;
+      const pinnedModId = reqBinding
+        ? ((reqBinding.moduleId && (!hasExplicitModIdx || t.moduleIndex === reqBinding.moduleIndex))
+            ? reqBinding.moduleId
+            : (!hasExplicitModIdx ? (reqBinding.openModuleId || null) : null))
+        : null;
+      let resolvedMod;
+      if (pinnedModId) {
+        const hits = [];
+        for (let mi = 0; mi < modules.length; mi++) {
+          if (modules[mi] && modules[mi].id === pinnedModId) hits.push(mi);
+        }
+        if (hits.length !== 1) {
+          return {
+            ok: false,
+            code: 'TARGET_CHANGED',
+            reason: hits.length > 1
+              ? `동일한 ID를 가진 모듈이 중복되어 중단했습니다. (중복 ${hits.length}건)`
+              : '요청/조회 이후 대상 모듈이 삭제되었거나 변경되어 중단했습니다. 모듈을 다시 확인한 뒤 요청해 주세요.',
+            content: '',
+          };
+        }
+        resolvedMod = { index: hits[0], matchedBy: 'pinned' };
+      } else {
+        resolvedMod = resolveModuleIndex(modules, t, this._lastMatchedModuleId);
+        if (resolvedMod.matchedBy === 'out_of_range') {
+          return {
+            ok: false,
+            reason: `대상 모듈 #${Number(t.moduleIndex) + 1}을(를) 찾을 수 없습니다. (설치된 모듈 ${modules.length}개)`,
+            content: '',
+          };
+        }
+      }
       const modIdx = resolvedMod.index;
       const mod = modIdx !== null ? modules[modIdx] : null;
       if (!mod) return { ok: true, target: t, label: '설치된 모듈 없음', content: '', modulesSummary: [] };
-      if (mod.id && (resolvedMod.matchedBy === 'explicit' || resolvedMod.matchedBy === 'dom_hints')) {
+      if (mod.id && (resolvedMod.matchedBy === 'explicit' || resolvedMod.matchedBy === 'dom_hints' || resolvedMod.matchedBy === 'pinned')) {
         this._lastMatchedModuleId = mod.id;
       }
 
@@ -17345,9 +17524,23 @@ class HostAdapter {
   async _commitCharacterAt(char, charIndex, nextChar, label, opts = {}) {
     const ops = diffValues(char, nextChar);
     const isCross = Boolean(opts.crossCharacter);
+    const expectedIdentity = {
+      ...(Number.isInteger(charIndex) ? { charIndex } : {}),
+      ...getCharIdentity(char),
+    };
     if (isCross) {
+      if (this.hasCapability('getCharacterFromIndex') && typeof this.api.getCharacterFromIndex === 'function') {
+        const live = await this._getCharacterAt(charIndex);
+        if (!live || !isSameCharacter(live, charIndex, expectedIdentity)) {
+          throw targetChangedError('저장 직전 대상 캐릭터가 변경되어 저장을 중단했습니다. 다시 시도해 주세요.');
+        }
+      }
       await this._setCharacterAt(charIndex, nextChar);
     } else {
+      const live = await this.readActiveCharacter();
+      if (!live.char || !isSameCharacter(live.char, live.charIndex, expectedIdentity)) {
+        throw targetChangedError('저장 직전 활성 캐릭터가 변경되어 저장을 중단했습니다. 원래 캐릭터로 돌아온 뒤 다시 시도해 주세요.');
+      }
       await this._setCharacter(nextChar);
     }
     return this._recordChange(
@@ -17390,6 +17583,16 @@ class HostAdapter {
         ? { ...ownerChar, chats: ownerChar.chats.map((c, i) => (i === chatIndex ? nextChat : c)) }
         : ownerChar;
       postChatIdentity = getChatBindingIdentity(nextChat, chatIndex, postOwnerForUniq);
+      if (this._trackChatTransition) {
+        this._lastChatTransition = {
+          charIndex,
+          chatIndex,
+          charId: identity.charId ?? null,
+          charName: identity.charName ?? null,
+          beforeFingerprint: buildChatFingerprint(chat, chatIndex),
+          afterIdentity: postChatIdentity,
+        };
+      }
     }
     return this._recordChange(
       {
@@ -17441,15 +17644,18 @@ class HostAdapter {
 
       if (entity.type === 'char') {
         let latest = null;
+        let resolvedCharIdx = null;
         let saveCrossIndex = null;
         if (entity.binding?.crossCharacter) {
           const resolved = await this._resolveTargetCharacter({}, entity.binding, '되돌리기');
           latest = resolved.char;
+          resolvedCharIdx = resolved.charIndex;
           if (resolved.crossCharacter) saveCrossIndex = resolved.charIndex;
         } else {
           const { char: activeChar, charIndex: activeIdx } = await this.readActiveCharacter();
           if (activeChar && (!entity.binding || isSameCharacter(activeChar, activeIdx, entity.binding))) {
             latest = activeChar;
+            resolvedCharIdx = activeIdx;
           } else if (
             entity.binding &&
             Number.isInteger(entity.binding.charIndex) &&
@@ -17459,12 +17665,35 @@ class HostAdapter {
             const byIdx = await this._getCharacterAt(entity.binding.charIndex);
             if (byIdx && isSameCharacter(byIdx, entity.binding.charIndex, entity.binding)) {
               latest = byIdx;
+              resolvedCharIdx = entity.binding.charIndex;
               saveCrossIndex = entity.binding.charIndex;
             }
           }
           if (!latest) {
             const fallback = await this._requireSameActiveCharacter(entity.binding, '되돌리기');
             latest = fallback.char;
+            resolvedCharIdx = fallback.charIndex;
+          } else if (entity.binding?.charId) {
+            const uniq = await this._resolvePinnedCharacterById(entity.binding.charId, '되돌리기', { knownIndex: resolvedCharIdx });
+            if (!uniq.ok) throw targetChangedError(uniq.error);
+            if (saveCrossIndex !== null || uniq.crossCharacter) {
+              const postChar = await this._getCharacterAt(uniq.charIndex);
+              if (!postChar || (postChar.chaId ?? postChar.id ?? null) !== entity.binding.charId) {
+                throw targetChangedError('되돌리기 검증 도중 대상 캐릭터가 변경되어 중단했습니다.');
+              }
+              latest = postChar;
+              saveCrossIndex = uniq.charIndex;
+            } else {
+              const postActive = await this.readActiveCharacter();
+              if (
+                !postActive.char ||
+                (postActive.char.chaId ?? postActive.char.id ?? null) !== entity.binding.charId ||
+                (Number.isInteger(postActive.charIndex) && postActive.charIndex !== uniq.charIndex)
+              ) {
+                throw targetChangedError('되돌리기 검증 도중 다른 캐릭터로 전환되어 중단했습니다.');
+              }
+              latest = postActive.char;
+            }
           }
         }
         const res = revertOps(latest, ops);
@@ -17509,6 +17738,17 @@ class HostAdapter {
             const fallback = await this._requireSameActiveCharacter(entity.binding, '되돌리기');
             targetCharIndex = fallback.charIndex;
             ownerChar = fallback.char;
+          } else if (entity.binding?.charId) {
+            const uniq = await this._resolvePinnedCharacterById(entity.binding.charId, '되돌리기', { knownIndex: targetCharIndex });
+            if (!uniq.ok) throw targetChangedError(uniq.error);
+            const postOwner = uniq.crossCharacter
+              ? await this._getCharacterAt(uniq.charIndex)
+              : (await this.readActiveCharacter()).char;
+            if (!postOwner || (postOwner.chaId ?? postOwner.id ?? null) !== entity.binding.charId) {
+              throw targetChangedError('되돌리기 검증 도중 대상 캐릭터가 변경되어 중단했습니다.');
+            }
+            targetCharIndex = uniq.charIndex;
+            ownerChar = postOwner;
           }
           const pinnedChatId = entity.binding?.chatId || null;
           targetChatIndex = this._resolvePinnedChatIndex(
@@ -18238,6 +18478,7 @@ class HostAdapter {
             originalIndex: requestBinding.greetingIndex,
             charIndex: requestBinding.charIndex,
             charId: requestBinding.charId || null,
+            charName: requestBinding.charName ?? null,
             contentHash: requestBinding.greetingContentHash,
             exactUniqueAtCapture: requestBinding.greetingExactUniqueAtCapture !== false,
             source: 'focus',
@@ -18255,7 +18496,7 @@ class HostAdapter {
               originalIndex: rawIndex,
               ...(matchOpts.scope === 'module' || matchOpts.targetKind === 'module_regex'
                 ? { moduleId: requestBinding.moduleId || null }
-                : { charId: requestBinding.charId || null, charIndex: requestBinding.charIndex }),
+                : { charId: requestBinding.charId || null, charName: requestBinding.charName ?? null, charIndex: requestBinding.charIndex }),
               pinnedRegex: requestBinding.pinnedRegex,
               source: 'focus',
             };
@@ -18267,6 +18508,8 @@ class HostAdapter {
     let matchedPin = null;
     let hasOverflowForKind = false;
     let conflictingSelectedPin = false;
+    const implicitAuthorNotePins = [];
+    const fallbackAuthorNotePins = [];
     if (pins && pins.length > 0) {
       for (let i = pins.length - 1; i >= 0; i--) {
         const p = pins[i];
@@ -18304,7 +18547,13 @@ class HostAdapter {
           } else if (Number.isInteger(matchOpts.charIndex) && Number.isInteger(p.charIndex) && p.charIndex !== matchOpts.charIndex) {
             continue;
           }
-          if (Number.isInteger(rawIndex) && Number.isInteger(p.chatIndex) && p.chatIndex !== rawIndex) continue;
+          if (Number.isInteger(rawIndex)) {
+            if (Number.isInteger(p.chatIndex) && p.chatIndex !== rawIndex) continue;
+          } else {
+            if (p.implicitChatAtCapture) implicitAuthorNotePins.push(p);
+            else fallbackAuthorNotePins.push(p);
+            continue;
+          }
         } else {
           if (!Number.isInteger(rawIndex) || p.originalIndex !== rawIndex) continue;
         }
@@ -18334,6 +18583,19 @@ class HostAdapter {
         }
         matchedPin = p;
         break;
+      }
+    }
+
+    if (!matchedPin && kind === 'authorNote' && !Number.isInteger(rawIndex)) {
+      const pool = implicitAuthorNotePins.length > 0 ? implicitAuthorNotePins : fallbackAuthorNotePins;
+      if (pool.length > 0) {
+        matchedPin = pool[0];
+        for (let k = 1; k < pool.length; k++) {
+          if (pool[k].conflictWithPrior || !sameItemPinEntry(matchedPin, pool[k])) {
+            conflictingSelectedPin = true;
+            break;
+          }
+        }
       }
     }
 
@@ -18466,8 +18728,10 @@ class HostAdapter {
   }
 
   /**
-   * Uniquely resolves a character by `charId` across ALL characters (unbounded — never capped by
-   * the 60-item UI catalog or a hardcoded 64 limit, and fails closed on read errors or duplicates).
+   * Uniquely resolves a character by `charId` across ALL characters (preferring authoritative full
+   * list length from `db.characters` / `queryCharacters` when available so sparse `null` gaps never
+   * truncate the scan, proving scan completion before certifying uniqueness, and re-verifying live
+   * post-scan state to prevent mid-scan TOCTOU switches).
    */
   async _resolvePinnedCharacterById(charId, actionVerb = '미리보기', { knownIndex = null } = {}) {
     const activeRes = await this.readActiveCharacter();
@@ -18475,20 +18739,117 @@ class HostAdapter {
       return { ok: false, code: 'TARGET_CHANGED', error: `대상 캐릭터 식별 정보가 없어 ${actionVerb}을(를) 중단했습니다.` };
     }
     const matches = [];
+    const seenIdx = new Set();
     const minEnd = Math.max(
       Number.isInteger(activeRes?.charIndex) ? activeRes.charIndex : -1,
       Number.isInteger(knownIndex) ? knownIndex : -1
     );
-    if (typeof this.api.getCharacterFromIndex === 'function') {
+    const isReadOnlyVerb = actionVerb === '조회' || actionVerb === '컨텍스트 수집';
+    let completedScan = false;
+    let usedAuthoritativeList = false;
+
+    // 1. Prefer authoritative `db.characters` array when available (exact length, immune to null gaps)
+    if (!isReadOnlyVerb && !this.hasCapability('risunestQuery') && typeof this.api.getDatabase === 'function') {
+      try {
+        const db = await this.readDbSubset(['characters']);
+        if (db && Array.isArray(db.characters) && db.characters.length > 0) {
+          usedAuthoritativeList = true;
+          for (let ci = 0; ci < db.characters.length; ci++) {
+            const c = db.characters[ci];
+            if (c && (c.chaId ?? c.id ?? null) === charId) {
+              matches.push({ char: c, charIndex: ci });
+              seenIdx.add(ci);
+            }
+          }
+          // If active/known index extends past db.characters (e.g. partial stub), verify remaining slots via getCharacterFromIndex
+          if (minEnd >= db.characters.length && typeof this.api.getCharacterFromIndex === 'function') {
+            for (let ci = db.characters.length; ci <= minEnd; ci++) {
+              let c;
+              try {
+                c = await this.api.getCharacterFromIndex(ci);
+              } catch (err) {
+                if (isMissingMethodError(err)) break;
+                return {
+                  ok: false,
+                  code: 'TARGET_CHANGED',
+                  error: `캐릭터 목록을 끝까지 확인하지 못해 안전하게 대상을 특정할 수 없어 ${actionVerb}을(를) 중단했습니다.`,
+                };
+              }
+              if (c && (c.chaId ?? c.id ?? null) === charId && !seenIdx.has(ci)) {
+                matches.push({ char: c, charIndex: ci });
+                seenIdx.add(ci);
+              }
+            }
+          }
+          completedScan = true;
+        }
+      } catch {}
+    }
+
+    // 2. RisuNest `queryCharacters` exact-total pagination when available
+    if (!usedAuthoritativeList && typeof this.api.queryCharacters === 'function') {
+      try {
+        const PAGE = 200;
+        let offset = 0;
+        let total = null;
+        let queryOk = true;
+        for (let pageGuard = 0; pageGuard < 500; pageGuard++) {
+          const res = await this.api.queryCharacters({ offset, limit: PAGE });
+          const items = Array.isArray(res?.items) ? res.items : (Array.isArray(res) ? res : null);
+          if (!items) {
+            queryOk = false;
+            break;
+          }
+          if (Number.isInteger(res?.total) && res.total >= 0) total = res.total;
+          for (let k = 0; k < items.length; k++) {
+            const item = items[k];
+            const ci = Number.isInteger(item?.index) ? item.index : offset + k;
+            const id = item?.chaId ?? item?.id ?? null;
+            if (id === charId && !seenIdx.has(ci)) {
+              matches.push({ char: item, charIndex: ci });
+              seenIdx.add(ci);
+            }
+          }
+          offset += items.length;
+          if (total !== null ? offset >= total : items.length < PAGE) {
+            usedAuthoritativeList = true;
+            completedScan = true;
+            break;
+          }
+          if (items.length === 0) {
+            queryOk = false;
+            break;
+          }
+        }
+        if (!queryOk) {
+          matches.length = 0;
+          seenIdx.clear();
+          usedAuthoritativeList = false;
+          completedScan = false;
+        }
+      } catch {
+        matches.length = 0;
+        seenIdx.clear();
+        usedAuthoritativeList = false;
+        completedScan = false;
+      }
+    }
+
+    // 3. Index-based host scan via `getCharacterFromIndex` (must prove scan termination, never silently cap)
+    if (!usedAuthoritativeList && typeof this.api.getCharacterFromIndex === 'function') {
       const HARD_CEILING = 10000;
-      const MAX_CONSECUTIVE_NULLS = 8;
+      const MAX_CONSECUTIVE_NULLS = 16;
       let consecutiveNulls = 0;
+      let methodMissing = false;
       for (let ci = 0; ci < HARD_CEILING; ci++) {
         let c;
         try {
           c = await this.api.getCharacterFromIndex(ci);
         } catch (err) {
-          if (isMissingMethodError(err)) break;
+          if (isMissingMethodError(err)) {
+            methodMissing = true;
+            break;
+          }
           return {
             ok: false,
             code: 'TARGET_CHANGED',
@@ -18497,33 +18858,35 @@ class HostAdapter {
         }
         if (!c) {
           consecutiveNulls++;
-          if (ci > minEnd && consecutiveNulls >= MAX_CONSECUTIVE_NULLS) break;
+          if (ci > minEnd && consecutiveNulls >= MAX_CONSECUTIVE_NULLS) {
+            completedScan = true;
+            break;
+          }
           continue;
         }
         consecutiveNulls = 0;
         if ((c.chaId ?? c.id ?? null) === charId) {
           matches.push({ char: c, charIndex: ci });
+          seenIdx.add(ci);
         }
       }
-    } else {
-      let scannedDb = false;
-      if (!this.hasCapability('risunestQuery') && typeof this.api.getDatabase === 'function') {
-        try {
-          const db = await this.readDbSubset(['characters']);
-          if (db && Array.isArray(db.characters) && db.characters.length > 0) {
-            scannedDb = true;
-            for (let ci = 0; ci < db.characters.length; ci++) {
-              const c = db.characters[ci];
-              if (c && (c.chaId ?? c.id ?? null) === charId) {
-                matches.push({ char: c, charIndex: ci });
-              }
-            }
-          }
-        } catch {}
-      }
-      if (!scannedDb && activeRes?.char && (activeRes.char.chaId ?? activeRes.char.id ?? null) === charId) {
+      if (methodMissing && activeRes?.char && (activeRes.char.chaId ?? activeRes.char.id ?? null) === charId) {
         matches.push({ char: activeRes.char, charIndex: activeRes.charIndex });
+        completedScan = true;
       }
+    } else if (!usedAuthoritativeList) {
+      if (activeRes?.char && (activeRes.char.chaId ?? activeRes.char.id ?? null) === charId) {
+        matches.push({ char: activeRes.char, charIndex: activeRes.charIndex });
+        completedScan = true;
+      }
+    }
+
+    if (!completedScan) {
+      return {
+        ok: false,
+        code: 'TARGET_CHANGED',
+        error: `캐릭터 목록 끝까지 유일성을 확인하지 못해 ${actionVerb}을(를) 중단했습니다.`,
+      };
     }
     if (matches.length !== 1) {
       return {
@@ -18534,15 +18897,99 @@ class HostAdapter {
           : `요청/조회 이후 대상 캐릭터 목록이 변경되어 ${actionVerb}을(를) 중단했습니다. 대상 캐릭터를 다시 확인해 주세요.`,
       };
     }
+
     const hit = matches[0];
+    // Post-scan live verification: catch mid-scan splice/reorder (`[A,B] -> [A,C,B]`) or read failure!
+    if (typeof this.api.getCharacterFromIndex === 'function' && Number.isInteger(hit.charIndex) && hit.charIndex >= 0) {
+      let liveAtHit;
+      try {
+        liveAtHit = await this.api.getCharacterFromIndex(hit.charIndex);
+      } catch (err) {
+        if (!isMissingMethodError(err)) {
+          return {
+            ok: false,
+            code: 'TARGET_CHANGED',
+            error: `캐릭터 목록 재검증에 실패해 안전하게 대상을 특정할 수 없어 ${actionVerb}을(를) 중단했습니다.`,
+          };
+        }
+      }
+      if (liveAtHit !== undefined) {
+        if (!liveAtHit || (liveAtHit.chaId ?? liveAtHit.id ?? null) !== charId) {
+          return {
+            ok: false,
+            code: 'TARGET_CHANGED',
+            error: `검증 도중 대상 캐릭터 목록이 변경되어 ${actionVerb}을(를) 중단했습니다. 대상 캐릭터를 다시 확인해 주세요.`,
+          };
+        }
+        hit.char = liveAtHit;
+      }
+    }
+    const postActive = await this.readActiveCharacter();
     return {
       ok: true,
       char: hit.char,
       charIndex: hit.charIndex,
-      activeCharIndex: activeRes.charIndex,
-      activeChatIndex: activeRes.chatIndex,
-      crossCharacter: hit.charIndex !== activeRes.charIndex,
+      activeCharIndex: postActive.charIndex,
+      activeChatIndex: postActive.chatIndex,
+      crossCharacter: Number.isInteger(postActive.charIndex) && Number.isInteger(hit.charIndex) && hit.charIndex !== postActive.charIndex,
     };
+  }
+
+  /**
+   * Unified owner resolver for all character-owned in-flight pins (`char_field`, `authorNote`,
+   * `greeting`, `regex`). Enforces BOTH ID-bearing uniqueness AND ID-less absence/name identity
+   * so inserting an ID-bearing intruder ahead of an ID-less character can never hijack any pin.
+   */
+  async _resolvePinnedCharacterOwner(pin, { hasExplicitCrossChar = false, proposalOrMeta = {}, requestBinding = null, actionVerb = '미리보기' } = {}) {
+    if (hasExplicitCrossChar && pin?.charId) {
+      const byId = await this._resolvePinnedCharacterById(pin.charId, actionVerb, {
+        knownIndex: proposalOrMeta?.targetCharIndex,
+      });
+      if (!byId.ok) return { ok: false, code: byId.code || 'TARGET_CHANGED', error: byId.error };
+      return byId;
+    }
+    const charHint = hasExplicitCrossChar ? { targetCharIndex: proposalOrMeta.targetCharIndex } : {};
+    let charResolved;
+    try {
+      charResolved = await this._resolveTargetCharacter(
+        charHint,
+        this._effectiveReadBinding(charHint, requestBinding, { isChat: false }),
+        actionVerb
+      );
+    } catch (err) {
+      return { ok: false, code: err?.code || 'TARGET_CHANGED', error: err.message };
+    }
+    if (pin) {
+      const liveCharId = charResolved.char?.chaId ?? charResolved.char?.id ?? null;
+      if (pin.charId) {
+        if (liveCharId !== pin.charId) {
+          return {
+            ok: false,
+            code: 'TARGET_CHANGED',
+            error: `요청/조회 이후 대상 캐릭터가 변경되어 ${actionVerb}을(를) 중단했습니다.`,
+          };
+        }
+        const uniq = await this._resolvePinnedCharacterById(pin.charId, actionVerb, { knownIndex: charResolved.charIndex });
+        if (!uniq.ok) return { ok: false, code: uniq.code || 'TARGET_CHANGED', error: uniq.error };
+        if (Number.isInteger(charResolved.charIndex) && Number.isInteger(uniq.charIndex) && uniq.charIndex !== charResolved.charIndex) {
+          return {
+            ok: false,
+            code: 'TARGET_CHANGED',
+            error: `검증 도중 대상 캐릭터 위치가 변경되어 ${actionVerb}을(를) 중단했습니다.`,
+          };
+        }
+        charResolved = uniq;
+      } else {
+        if (liveCharId || (pin.charName !== null && pin.charName !== undefined && charResolved.char?.name !== pin.charName)) {
+          return {
+            ok: false,
+            code: 'TARGET_CHANGED',
+            error: `요청/조회 이후 ID 없는 대상 캐릭터가 변경되어 ${actionVerb}을(를) 중단했습니다.`,
+          };
+        }
+      }
+    }
+    return { ok: true, ...charResolved };
   }
 
   /**
@@ -18570,34 +19017,14 @@ class HostAdapter {
           : `요청/조회 사이에 캐릭터 목록이나 "${field}" 원문이 변경되어 ${actionVerb}을(를) 중단했습니다.`,
       };
     }
-    let charResolved;
-    if (hasExplicitCrossChar && pin.charId) {
-      const byId = await this._resolvePinnedCharacterById(pin.charId, actionVerb, { knownIndex: rawCharIdx });
-      if (!byId.ok) return { used: true, ok: false, code: byId.code || 'TARGET_CHANGED', error: byId.error };
-      charResolved = byId;
-    } else {
-      const charHint = hasExplicitCrossChar ? { targetCharIndex: proposalOrMeta.targetCharIndex } : {};
-      try {
-        charResolved = await this._resolveTargetCharacter(
-          charHint,
-          this._effectiveReadBinding(charHint, requestBinding, { isChat: false }),
-          actionVerb
-        );
-      } catch (err) {
-        return { used: true, ok: false, code: err?.code || 'TARGET_CHANGED', error: err.message };
-      }
-      const liveCharId = charResolved.char?.chaId ?? charResolved.char?.id ?? null;
-      if (pin.charId) {
-        if (liveCharId !== pin.charId) {
-          return { used: true, ok: false, code: 'TARGET_CHANGED', error: `요청/조회 이후 대상 캐릭터가 변경되어 ${actionVerb}을(를) 중단했습니다.` };
-        }
-        const uniq = await this._resolvePinnedCharacterById(pin.charId, actionVerb, { knownIndex: charResolved.charIndex });
-        if (!uniq.ok) return { used: true, ok: false, code: uniq.code || 'TARGET_CHANGED', error: uniq.error };
-      } else {
-        if (liveCharId || (pin.charName !== null && pin.charName !== undefined && charResolved.char?.name !== pin.charName)) {
-          return { used: true, ok: false, code: 'TARGET_CHANGED', error: `요청/조회 이후 ID 없는 대상 캐릭터가 변경되어 ${actionVerb}을(를) 중단했습니다.` };
-        }
-      }
+    const charResolved = await this._resolvePinnedCharacterOwner(pin, {
+      hasExplicitCrossChar,
+      proposalOrMeta,
+      requestBinding,
+      actionVerb,
+    });
+    if (!charResolved.ok) {
+      return { used: true, ok: false, code: charResolved.code || 'TARGET_CHANGED', error: charResolved.error };
     }
     const { char, charIndex, crossCharacter } = charResolved;
     if (char.type === 'group') {
@@ -18651,9 +19078,16 @@ class HostAdapter {
     const rawCharIdx = hasExplicitCrossChar
       ? proposalOrMeta.targetCharIndex
       : (Number.isInteger(target?.targetCharIndex) ? target.targetCharIndex : requestBinding?.charIndex);
+    // NEVER inherit active character's `requestBinding.chatIndex` for a different (cross) character!
+    const isDifferentCharFromActive =
+      Number.isInteger(rawCharIdx) &&
+      Number.isInteger(requestBinding?.charIndex) &&
+      rawCharIdx !== requestBinding.charIndex;
     const rawChatIdx = hasExplicitCrossChat
       ? proposalOrMeta.targetChatIndex
-      : (Number.isInteger(target?.targetChatIndex) ? target.targetChatIndex : requestBinding?.chatIndex);
+      : (Number.isInteger(target?.targetChatIndex)
+          ? target.targetChatIndex
+          : (isDifferentCharFromActive ? null : requestBinding?.chatIndex));
     const pin = this._findInFlightItemPin('authorNote', rawChatIdx, { charIndex: rawCharIdx }, requestBinding, readItemPins);
     if (!pin) return { used: false };
     if (pin.conflictWithPrior) {
@@ -18666,39 +19100,24 @@ class HostAdapter {
           : `요청/조회 사이에 대상 채팅이나 작가의 노트 원문이 변경되어 ${actionVerb}을(를) 중단했습니다.`,
       };
     }
-    let charResolved;
-    if (hasExplicitCrossChar && pin.charId) {
-      const byId = await this._resolvePinnedCharacterById(pin.charId, actionVerb, { knownIndex: rawCharIdx });
-      if (!byId.ok) return { used: true, ok: false, code: byId.code || 'TARGET_CHANGED', error: byId.error };
-      charResolved = byId;
-    } else {
-      const charHint = hasExplicitCrossChar ? { targetCharIndex: proposalOrMeta.targetCharIndex } : {};
-      try {
-        charResolved = await this._resolveTargetCharacter(
-          charHint,
-          this._effectiveReadBinding(charHint, requestBinding, { isChat: false }),
-          actionVerb
-        );
-      } catch (err) {
-        return { used: true, ok: false, code: err?.code || 'TARGET_CHANGED', error: err.message };
-      }
-      const liveCharId = charResolved.char?.chaId ?? charResolved.char?.id ?? null;
-      if (pin.charId) {
-        if (liveCharId !== pin.charId) {
-          return { used: true, ok: false, code: 'TARGET_CHANGED', error: `요청/조회 이후 대상 캐릭터가 변경되어 ${actionVerb}을(를) 중단했습니다.` };
-        }
-        const uniq = await this._resolvePinnedCharacterById(pin.charId, actionVerb, { knownIndex: charResolved.charIndex });
-        if (!uniq.ok) return { used: true, ok: false, code: uniq.code || 'TARGET_CHANGED', error: uniq.error };
-      } else if (liveCharId || (pin.charName !== null && pin.charName !== undefined && charResolved.char?.name !== pin.charName)) {
-        return { used: true, ok: false, code: 'TARGET_CHANGED', error: `요청/조회 이후 ID 없는 대상 캐릭터가 변경되어 ${actionVerb}을(를) 중단했습니다.` };
-      }
+    const charResolved = await this._resolvePinnedCharacterOwner(pin, {
+      hasExplicitCrossChar,
+      proposalOrMeta,
+      requestBinding,
+      actionVerb,
+    });
+    if (!charResolved.ok) {
+      return { used: true, ok: false, code: charResolved.code || 'TARGET_CHANGED', error: charResolved.error };
     }
     const { char, charIndex, activeChatIndex, crossCharacter } = charResolved;
     const chats = Array.isArray(char.chats) ? char.chats : [];
+    const fallbackChatIdx = Number.isInteger(rawChatIdx)
+      ? rawChatIdx
+      : (Number.isInteger(pin.chatIndex) ? pin.chatIndex : (Number.isInteger(char.chatPage) ? char.chatPage : 0));
     let resolvedChatIdx;
     if (pin.chatId) {
       try {
-        resolvedChatIdx = this._resolvePinnedChatIndex(chats, rawChatIdx, pin.chatId, actionVerb);
+        resolvedChatIdx = this._resolvePinnedChatIndex(chats, fallbackChatIdx, pin.chatId, actionVerb);
       } catch (err) {
         return { used: true, ok: false, code: err?.code || 'TARGET_CHANGED', error: err.message };
       }
@@ -18718,7 +19137,7 @@ class HostAdapter {
       }
       resolvedChatIdx = hits[0];
     } else {
-      resolvedChatIdx = rawChatIdx;
+      resolvedChatIdx = fallbackChatIdx;
     }
     if (!Number.isInteger(resolvedChatIdx) || resolvedChatIdx < 0 || resolvedChatIdx >= chats.length) {
       return { used: true, ok: false, code: 'TARGET_CHANGED', error: `대상 채팅을 찾을 수 없어 ${actionVerb}을(를) 중단했습니다.` };
@@ -18728,8 +19147,10 @@ class HostAdapter {
     if (isColdStoredChat(chat)) {
       return { used: true, ok: false, error: `대상 채팅 #${resolvedChatIdx + 1}은(는) 콜드 스토리지에 보관 중이라 읽거나 수정할 수 없습니다.` };
     }
-    if (pin.chatId && chat.id !== pin.chatId) {
-      return { used: true, ok: false, code: 'TARGET_CHANGED', error: `대상 채팅 ID가 일치하지 않아 ${actionVerb}을(를) 중단했습니다.` };
+    try {
+      this._verifyPinnedChatIdentity(chat, resolvedChatIdx, char, pin, actionVerb);
+    } catch (err) {
+      return { used: true, ok: false, code: err?.code || 'TARGET_CHANGED', error: err.message };
     }
     const liveNote = String(chat.note ?? '');
     if (pin.contentHash && hashTextExact(liveNote) !== pin.contentHash) {
@@ -18921,34 +19342,13 @@ class HostAdapter {
       }
 
       const hasExplicitCrossChar = Number.isInteger(proposal.targetCharIndex) && proposal.targetCharIndex >= 0;
-      let charResolved;
-      if (hasExplicitCrossChar && inFlightRegexPin?.charId) {
-        const byId = await this._resolvePinnedCharacterById(inFlightRegexPin.charId, actionVerb);
-        if (!byId.ok) return byId;
-        charResolved = byId;
-      } else {
-        try {
-          charResolved = await this._resolveTargetCharacter(
-            proposal,
-            this._effectiveReadBinding(proposal, requestBinding, { isChat: false }),
-            actionVerb
-          );
-        } catch (err) {
-          return { ok: false, ...(err?.code ? { code: err.code } : {}), error: err.message };
-        }
-        const liveCharId = charResolved.char?.chaId ?? charResolved.char?.id ?? null;
-        if (inFlightRegexPin?.charId) {
-          if (liveCharId !== inFlightRegexPin.charId) {
-            return {
-              ok: false,
-              code: 'TARGET_CHANGED',
-              error: `요청/조회 이후 대상 캐릭터가 변경되어 ${actionVerb}을(를) 중단했습니다.`,
-            };
-          }
-          const uniq = await this._resolvePinnedCharacterById(inFlightRegexPin.charId, actionVerb);
-          if (!uniq.ok) return uniq;
-        }
-      }
+      const charResolved = await this._resolvePinnedCharacterOwner(inFlightRegexPin, {
+        hasExplicitCrossChar,
+        proposalOrMeta: proposal,
+        requestBinding,
+        actionVerb,
+      });
+      if (!charResolved.ok) return charResolved;
       const { char, charIndex, crossCharacter } = charResolved;
       fullList = Array.isArray(char.customscript) ? char.customscript : [];
       prefix = this._formatCrossPrefix({ char, charIndex, crossCharacter });
@@ -20321,54 +20721,20 @@ class HostAdapter {
           }
         }
         const hasExplicitCrossChar = Number.isInteger(proposal.targetCharIndex) && proposal.targetCharIndex >= 0;
-        let charResolved;
-        if (hasExplicitCrossChar && inFlightGreetingPin?.charId) {
-          const byId = await this._resolvePinnedCharacterById(inFlightGreetingPin.charId, '미리보기');
-          if (!byId.ok) {
-            return {
-              ok: false,
-              code: byId.code || 'TARGET_CHANGED',
-              repreviewable: false,
-              error: byId.error,
-              target: this._propagateTargetGuards(this._greetingTarget(proposal), target),
-            };
-          }
-          charResolved = byId;
-        } else {
-          const effCharB = this._effectiveReadBinding(proposal, requestBinding, { isChat: false });
-          try {
-            charResolved = await this._resolveTargetCharacter(proposal, effCharB, '미리보기');
-          } catch (err) {
-            return {
-              ok: false,
-              code: err?.code || 'TARGET_CHANGED',
-              repreviewable: false,
-              error: err.message,
-              target: this._propagateTargetGuards(this._greetingTarget(proposal), target),
-            };
-          }
-          const liveCharId = charResolved.char?.chaId ?? charResolved.char?.id ?? null;
-          if (inFlightGreetingPin?.charId) {
-            if (liveCharId !== inFlightGreetingPin.charId) {
-              return {
-                ok: false,
-                code: 'TARGET_CHANGED',
-                repreviewable: false,
-                error: '요청/조회 이후 대상 캐릭터가 변경되어 미리보기를 중단했습니다.',
-                target: this._propagateTargetGuards(this._greetingTarget(proposal), target),
-              };
-            }
-            const uniq = await this._resolvePinnedCharacterById(inFlightGreetingPin.charId, '미리보기');
-            if (!uniq.ok) {
-              return {
-                ok: false,
-                code: 'TARGET_CHANGED',
-                repreviewable: false,
-                error: uniq.error,
-                target: this._propagateTargetGuards(this._greetingTarget(proposal), target),
-              };
-            }
-          }
+        const charResolved = await this._resolvePinnedCharacterOwner(inFlightGreetingPin, {
+          hasExplicitCrossChar,
+          proposalOrMeta: proposal,
+          requestBinding,
+          actionVerb: '미리보기',
+        });
+        if (!charResolved.ok) {
+          return {
+            ok: false,
+            code: charResolved.code || 'TARGET_CHANGED',
+            repreviewable: false,
+            error: charResolved.error,
+            target: this._propagateTargetGuards(this._greetingTarget(proposal), target),
+          };
         }
         const { char, charIndex, crossCharacter } = charResolved;
         const altList = Array.isArray(char?.alternateGreetings) ? char.alternateGreetings : [];
@@ -20537,9 +20903,12 @@ class HostAdapter {
     if (proposal.action === 'import_chat') {
       let planned;
       try {
-        planned = await this._planImportChat(proposal);
+        const resolvedCurrent = requestBinding
+          ? await this._requireSameActiveChat(requestBinding, '미리보기')
+          : null;
+        planned = await this._planImportChat(proposal, null, resolvedCurrent ? { resolvedCurrent } : {});
       } catch (err) {
-        return { ok: false, error: err.message };
+        return { ok: false, ...(err?.code ? { code: err.code } : {}), error: err.message };
       }
       const { plan, source, currentName, charIndex, chatIndex, char } = planned;
       const label = `${source.index + 1}번 채팅 "${source.name}" → 현재 채팅 "${currentName}"`;
@@ -20568,8 +20937,10 @@ class HostAdapter {
           ...getChatBindingIdentity(planned.current || char?.chats?.[chatIndex] || null, chatIndex, char),
           ...getCharIdentity(char),
           sourceChatIndex: source.index,
-          sourceChatId: source.id,
+          sourceChatId: source.id || null,
           sourceChatName: source.name,
+          ...(source.chatFingerprint ? { sourceChatFingerprint: source.chatFingerprint } : {}),
+          ...(source.chatExactUniqueAtCapture !== undefined ? { sourceChatExactUniqueAtCapture: source.chatExactUniqueAtCapture } : {}),
         },
         warning: [`값은 원본 그대로 복사합니다 (${plan.copied.join(', ')}). 대화 메시지는 옮기지 않으며 원본 채팅은 바뀌지 않습니다.`, ...notes].join(' '),
         ...(plan.overwrites > 0
@@ -20620,7 +20991,17 @@ class HostAdapter {
           charIndex,
           ...getCharIdentity(char),
           ...(crossCharacter ? { targetCharIndex: charIndex, crossCharacter: true } : {}),
-          ...(sourceMeta ? { sourceChatIndex: sourceMeta.index, sourceChatId: sourceMeta.id, sourceChatName: sourceMeta.name } : {}),
+          ...(sourceMeta
+            ? {
+                sourceChatIndex: sourceMeta.index,
+                sourceChatId: sourceMeta.id || null,
+                sourceChatName: sourceMeta.name,
+                ...(sourceMeta.chatFingerprint ? { sourceChatFingerprint: sourceMeta.chatFingerprint } : {}),
+                ...(sourceMeta.chatExactUniqueAtCapture !== undefined
+                  ? { sourceChatExactUniqueAtCapture: sourceMeta.chatExactUniqueAtCapture }
+                  : {}),
+              }
+            : {}),
         },
         warning: warnParts.join(' '),
       };
@@ -20826,26 +21207,13 @@ class HostAdapter {
         };
       }
       const hasExplicitCrossChar = Number.isInteger(proposal.targetCharIndex) && proposal.targetCharIndex >= 0;
-      let resolved;
-      if (hasExplicitCrossChar && inFlightGreetingPin?.charId) {
-        const byId = await this._resolvePinnedCharacterById(inFlightGreetingPin.charId, '삭제 미리보기');
-        if (!byId.ok) return byId;
-        resolved = byId;
-      } else {
-        try {
-          resolved = await this._resolveTargetCharacter(proposal, this._effectiveReadBinding(proposal, requestBinding, { isChat: false }), '미리보기');
-        } catch (err) {
-          return { ok: false, ...(err?.code ? { code: err.code } : {}), error: err.message };
-        }
-        const liveCharId = resolved.char?.chaId ?? resolved.char?.id ?? null;
-        if (inFlightGreetingPin?.charId) {
-          if (liveCharId !== inFlightGreetingPin.charId) {
-            return { ok: false, code: 'TARGET_CHANGED', error: '요청/조회 이후 대상 캐릭터가 변경되어 삭제 미리보기를 중단했습니다.' };
-          }
-          const uniq = await this._resolvePinnedCharacterById(inFlightGreetingPin.charId, '삭제 미리보기');
-          if (!uniq.ok) return uniq;
-        }
-      }
+      const resolved = await this._resolvePinnedCharacterOwner(inFlightGreetingPin, {
+        hasExplicitCrossChar,
+        proposalOrMeta: proposal,
+        requestBinding,
+        actionVerb: '삭제 미리보기',
+      });
+      if (!resolved.ok) return resolved;
       const { char, charIndex, activeChatIndex, crossCharacter } = resolved;
       const list = Array.isArray(char.alternateGreetings) ? char.alternateGreetings : [];
       if (inFlightGreetingPin?.contentHash) {
@@ -21121,18 +21489,31 @@ class HostAdapter {
     const needsDbWrite = proposalRequiresDbWrite(proposal);
     if (needsDbWrite) await this.ensureDbWritePermission();
 
+    const prevTrack = Boolean(this._trackChatTransition);
+    const prevTransition = this._lastChatTransition || null;
+    this._trackChatTransition = true;
+    this._lastChatTransition = null;
     if (needsDbWrite) this._dbWriteVerifiedDepth++;
     try {
+      let result;
       try {
-        return await this._executeProposal(proposal, target, options);
+        result = await this._executeProposal(proposal, target, options);
       } catch (err) {
         if (needsDbWrite && isPocketRisuDbWriteWaitedError(err)) {
           // Permission was just granted during the write; re-read fresh post-dialog state and retry once.
-          return await this._executeProposal(proposal, target, options);
+          this._lastChatTransition = null;
+          result = await this._executeProposal(proposal, target, options);
+        } else {
+          throw err;
         }
-        throw err;
       }
+      if (result && typeof result === 'object' && this._lastChatTransition) {
+        result._chatBindingTransition = this._lastChatTransition;
+      }
+      return result;
     } finally {
+      this._trackChatTransition = prevTrack;
+      this._lastChatTransition = prevTransition;
       if (needsDbWrite) this._dbWriteVerifiedDepth--;
     }
   }
@@ -21403,7 +21784,15 @@ class HostAdapter {
           ? options.hostBinding.messageId
           : (options.hostBinding?.chatId && options.hostBinding.chatId !== root.id ? options.hostBinding.chatId : null);
         if (pinnedMessageId && message.chatId !== pinnedMessageId) {
-          throw new Error('대상 채팅 메시지가 변경되어 적용을 중단했습니다. 다시 제안받아 주세요.');
+          throw targetChangedError('대상 채팅 메시지가 변경되어 적용을 중단했습니다. 다시 제안받아 주세요.');
+        }
+        if (options.hostBinding && Object.hasOwn(options.hostBinding, 'messageId') && options.hostBinding.messageId === null && message.chatId) {
+          throw targetChangedError('ID 없는 대상 채팅 메시지가 다른 메시지로 교체되어 적용을 중단했습니다. 다시 제안받아 주세요.');
+        }
+        if (!pinnedMessageId && options.hostBinding?.messageContentHash) {
+          if (hashTextExact(String(message.data ?? '')) !== options.hostBinding.messageContentHash) {
+            throw targetChangedError('미리보기 이후 대상 채팅 메시지가 변경되거나 순서가 바뀌어 적용을 중단했습니다. 변경된 메시지를 다시 확인한 뒤 요청해 주세요.');
+          }
         }
         const hasSwipe = Array.isArray(message.swipes) && Number.isInteger(message.swipeId);
         return {
@@ -21717,8 +22106,9 @@ class HostAdapter {
   }
 
   async _applyImportChat(proposal, options = {}) {
-    const { chat, charIndex, chatIndex } = await this._requireSameActiveChat(options.hostBinding);
-    const { plan, source } = await this._planImportChat(proposal, options.hostBinding);
+    const resolvedCurrent = await this._requireSameActiveChat(options.hostBinding);
+    const { chat, char, charIndex, chatIndex } = resolvedCurrent;
+    const { plan, source } = await this._planImportChat(proposal, options.hostBinding, { resolvedCurrent });
     if (!plan.changed) throw new Error('옮길 내용이 없습니다. 현재 채팅이 이미 같은 값을 갖고 있습니다.');
     if (plan.overwrites > 0 && !options.destructiveConfirmed) {
       throw new Error(
@@ -21727,7 +22117,7 @@ class HostAdapter {
       );
     }
     const from = `${source.index + 1}번 채팅 "${source.name}"`;
-    const undoId = await this._commitChat(chat, charIndex, chatIndex, plan.next, `채팅 이사 (${from} → 현재 채팅)`);
+    const undoId = await this._commitChat(chat, charIndex, chatIndex, plan.next, `채팅 이사 (${from} → 현재 채팅)`, { char });
     return {
       ok: true,
       undoId,
@@ -21797,12 +22187,30 @@ class HostAdapter {
       let srcIdx = proposal.importFromChatIndex === 'current'
         ? refActiveChatIdx
         : proposal.importFromChatIndex;
-      if (binding?.sourceChatId && chatsMeta[srcIdx]?.id !== binding.sourceChatId) {
-        const moved = chatsMeta.find(c => c.id === binding.sourceChatId);
-        if (!moved) {
-          throw new Error('이관 원본 채팅을 찾을 수 없습니다. (삭제되었거나 목록이 바뀌었습니다) 다시 요청해 주세요.');
+      const hasSourcePin = Boolean(
+        binding &&
+        (binding.sourceChatId || binding.sourceChatFingerprint || Object.hasOwn(binding, 'sourceChatId'))
+      );
+      if (binding?.sourceChatId) {
+        srcIdx = this._resolvePinnedChatIndex(existingChats, srcIdx, binding.sourceChatId, '채팅 이관', '이관 원본 채팅');
+      } else if (binding?.sourceChatFingerprint) {
+        if (binding.sourceChatExactUniqueAtCapture === false) {
+          throw targetChangedError('미리보기 시점부터 동일한 ID 없는 이관 원본 채팅이 여러 개 존재해 안전하게 특정할 수 없어 중단했습니다.');
         }
-        srcIdx = moved.index;
+        const atOrig = Number.isInteger(srcIdx) ? existingChats[srcIdx] : null;
+        if (!atOrig || !atOrig._placeholder) {
+          const hits = [];
+          for (let ci = 0; ci < existingChats.length; ci++) {
+            const c = existingChats[ci];
+            if (c && !c.id && !c._placeholder && !isColdStoredChat(c) && matchesChatFingerprint(c, binding.sourceChatFingerprint, ci)) {
+              hits.push(ci);
+            }
+          }
+          if (hits.length !== 1) {
+            throw targetChangedError('이관 원본 채팅이 변경되었거나 중복되어 중단했습니다. 다시 요청해 주세요.');
+          }
+          srcIdx = hits[0];
+        }
       }
       const entry = Number.isInteger(srcIdx) ? chatsMeta[srcIdx] : null;
       if (!entry) {
@@ -21815,6 +22223,22 @@ class HostAdapter {
           `이관 원본 ${srcIdx + 1}번 채팅 "${entry.name}"은(는) 콜드 스토리지에 보관 중이라 변수·로어북을 읽을 수 없습니다. RisuAI에서 한 번 열어 복원한 뒤 다시 시도해 주세요.`
         );
       }
+      if (hasSourcePin) {
+        this._verifyPinnedChatIdentity(
+          source,
+          srcIdx,
+          char,
+          {
+            chatId: binding.sourceChatId ?? null,
+            ...(binding.sourceChatFingerprint ? { chatFingerprint: binding.sourceChatFingerprint } : {}),
+            ...(binding.sourceChatExactUniqueAtCapture !== undefined
+              ? { chatExactUniqueAtCapture: binding.sourceChatExactUniqueAtCapture }
+              : {}),
+          },
+          '채팅 이관'
+        );
+      }
+      const sourceIdentity = getChatBindingIdentity(source, srcIdx, char);
       const items = Array.isArray(proposal.importItems) && proposal.importItems.length > 0
         ? proposal.importItems
         : ['variables', 'authorNote', 'localLore', 'persona', 'modules', 'greeting'];
@@ -21844,7 +22268,7 @@ class HostAdapter {
       });
       newChat = importPlan.next;
       if (hasExplicitFm) newChat.fmIndex = proposal.fmIndex;
-      sourceMeta = { index: srcIdx, id: entry.id, name: entry.name };
+      sourceMeta = { index: srcIdx, id: source.id || entry.id || null, name: entry.name, ...sourceIdentity };
 
       metaChanges.push({
         key: 'importFrom',
@@ -25317,6 +25741,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
         charId,
         charName: char?.name ?? null,
         chatIndex,
+        implicitChatAtCapture: !Number.isInteger(chatHint?.targetChatIndex),
         ...chatBindId,
         contentHash: hashTextExact(rawNote),
         isFull: win.isFull,
@@ -29755,27 +30180,27 @@ function normalizePlanTarget(rawTarget) {
     'loreIndex', 'moduleIndex', 'personaIndex', 'regexIndex',
   ];
   for (const k of NON_NEG_INDEX_KEYS) {
-    if (rawTarget[k] !== undefined && rawTarget[k] !== null) {
+    if (Object.hasOwn(rawTarget, k) && rawTarget[k] !== undefined) {
       if (!Number.isInteger(rawTarget[k]) || rawTarget[k] < 0) {
         return { ok: false, error: `계획 target.${k}는 0 이상의 정수여야 합니다: ${String(rawTarget[k])}` };
       }
     }
   }
-  if (rawTarget.greetingIndex !== undefined && rawTarget.greetingIndex !== null) {
+  if (Object.hasOwn(rawTarget, 'greetingIndex') && rawTarget.greetingIndex !== undefined) {
     if (!Number.isInteger(rawTarget.greetingIndex) || rawTarget.greetingIndex < -1) {
       return { ok: false, error: `계획 target.greetingIndex는 -1 이상의 정수여야 합니다: ${String(rawTarget.greetingIndex)}` };
     }
   }
   // Normalize cross-target index aliases (`targetCharIndex` -> `charIndex`, `targetChatIndex` -> `chatIndex`)
   // and reject conflicting pairs so staged pipelines never silently ignore a target character/chat!
-  if (rawTarget.targetCharIndex !== undefined && rawTarget.targetCharIndex !== null) {
-    if (rawTarget.charIndex !== undefined && rawTarget.charIndex !== null && rawTarget.charIndex !== rawTarget.targetCharIndex) {
+  if (rawTarget.targetCharIndex !== undefined) {
+    if (rawTarget.charIndex !== undefined && rawTarget.charIndex !== rawTarget.targetCharIndex) {
       return { ok: false, error: '계획 target에 서로 다른 charIndex와 targetCharIndex를 동시에 지정할 수 없습니다.' };
     }
     out.charIndex = rawTarget.targetCharIndex;
   }
-  if (rawTarget.targetChatIndex !== undefined && rawTarget.targetChatIndex !== null) {
-    if (rawTarget.chatIndex !== undefined && rawTarget.chatIndex !== null && rawTarget.chatIndex !== rawTarget.targetChatIndex) {
+  if (rawTarget.targetChatIndex !== undefined) {
+    if (rawTarget.chatIndex !== undefined && rawTarget.chatIndex !== rawTarget.targetChatIndex) {
       return { ok: false, error: '계획 target에 서로 다른 chatIndex와 targetChatIndex를 동시에 지정할 수 없습니다.' };
     }
     out.chatIndex = rawTarget.targetChatIndex;
@@ -29783,7 +30208,7 @@ function normalizePlanTarget(rawTarget) {
   if (kind === 'current') {
     const forbiddenForCurrent = [...NON_NEG_INDEX_KEYS, 'greetingIndex'];
     for (const k of forbiddenForCurrent) {
-      if (rawTarget[k] !== undefined && rawTarget[k] !== null) {
+      if (Object.hasOwn(rawTarget, k) && rawTarget[k] !== undefined) {
         return { ok: false, error: `계획 target(kind="current")에는 ${k}를 지정할 수 없습니다. 다른 대상을 지정하려면 해당 kind를 명시해 주세요.` };
       }
     }
@@ -29809,6 +30234,9 @@ function normalizePlanTarget(rawTarget) {
     out.fieldKey = resolvedField;
   }
   if (kind === 'lorebook') {
+    if (!Number.isInteger(out.loreIndex) || out.loreIndex < 0) {
+      return { ok: false, error: '로어북 계획 target에는 0 이상의 정수 loreIndex가 필요합니다.' };
+    }
     const rawScope = rawTarget.scope === undefined || rawTarget.scope === null
       ? 'character'
       : String(rawTarget.scope).trim().toLowerCase();
@@ -31849,10 +32277,17 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
           };
         }
         let charResolved;
-        if (hasExplicitCrossChar && inFlightGreetingPin.charId && typeof adapter._resolvePinnedCharacterById === 'function') {
-          const byId = await adapter._resolvePinnedCharacterById(inFlightGreetingPin.charId, '분할 개편');
-          if (!byId.ok) return { ok: false, code: byId.code || 'TARGET_CHANGED', error: byId.error };
-          charResolved = byId;
+        if (typeof adapter._resolvePinnedCharacterOwner === 'function') {
+          const ownerRes = await adapter._resolvePinnedCharacterOwner(inFlightGreetingPin, {
+            hasExplicitCrossChar,
+            proposalOrMeta: hasExplicitCrossChar ? { targetCharIndex: meta.charIndex } : {},
+            requestBinding: reqBinding,
+            actionVerb: '분할 개편',
+          });
+          if (!ownerRes.ok) {
+            return { ok: false, code: ownerRes.code || 'TARGET_CHANGED', error: ownerRes.error };
+          }
+          charResolved = ownerRes;
         } else {
           const charHint = hasExplicitCrossChar ? { targetCharIndex: meta.charIndex } : {};
           try {
@@ -31863,16 +32298,6 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
             );
           } catch (err) {
             return { ok: false, code: err?.code || 'TARGET_CHANGED', error: err.message };
-          }
-          const liveCharId = charResolved.char?.chaId ?? charResolved.char?.id ?? null;
-          if (inFlightGreetingPin.charId) {
-            if (liveCharId !== inFlightGreetingPin.charId) {
-              return { ok: false, code: 'TARGET_CHANGED', error: '요청/조회 이후 대상 캐릭터가 변경되어 분할 개편을 중단했습니다.' };
-            }
-            if (typeof adapter._resolvePinnedCharacterById === 'function') {
-              const uniq = await adapter._resolvePinnedCharacterById(inFlightGreetingPin.charId, '분할 개편');
-              if (!uniq.ok) return { ok: false, code: uniq.code || 'TARGET_CHANGED', error: uniq.error };
-            }
           }
         }
         const { char, charIndex, crossCharacter } = charResolved;
@@ -32211,7 +32636,7 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
 
   if (kind === 'lorebook') {
     const scope = t.scope || 'character';
-    const loreIndex = Number(t.loreIndex);
+    const loreIndex = t.loreIndex;
     if (!Number.isInteger(loreIndex) || loreIndex < 0) {
       return { ok: false, error: '로어북 대상에는 0 이상의 정수 loreIndex가 필요합니다.' };
     }
@@ -40026,7 +40451,10 @@ class RisuHelperApp {
           const next = this.applicableProposals(msg).find(item => !attempted.has(item));
           if (!next) break;
           attempted.add(next);
-          await this.applyProposalItem(next, { skipDeleteConfirm: confirmedDeletes.has(next) });
+          await this.applyProposalItem(next, {
+            skipDeleteConfirm: confirmedDeletes.has(next),
+            advanceGroupBindings: true,
+          });
         }
       });
       const appliedCount = [...attempted].filter(item => item.applied).length;
@@ -43424,7 +43852,39 @@ class RisuHelperApp {
     }
   }
 
-  async applyProposalItem(item, { skipDeleteConfirm = false } = {}) {
+  _advanceBatchChatBindings(appliedItem, transition) {
+    if (!transition || !transition.beforeFingerprint || !transition.afterIdentity?.chatFingerprint) return;
+    const ownerMsg = this.messages.find(m => Array.isArray(m.proposals) && m.proposals.includes(appliedItem));
+    if (!ownerMsg) return;
+    const beforeStr = JSON.stringify(transition.beforeFingerprint);
+    const updateBinding = (b) => {
+      if (!b || b.chatId || !b.chatFingerprint) return false;
+      if (b.chatExactUniqueAtCapture === false) return false;
+      if (b.charIndex !== transition.charIndex || b.chatIndex !== transition.chatIndex) return false;
+      if ((b.charId ?? null) !== (transition.charId ?? null)) return false;
+      if (!transition.charId && b.charName !== undefined && transition.charName !== undefined && b.charName !== transition.charName) {
+        return false;
+      }
+      if (JSON.stringify(b.chatFingerprint) !== beforeStr) return false;
+      b.chatFingerprint = JSON.parse(JSON.stringify(transition.afterIdentity.chatFingerprint));
+      b.chatExactUniqueAtCapture = transition.afterIdentity.chatExactUniqueAtCapture;
+      if (transition.afterIdentity.chatHeaderUniqueAtCapture !== undefined) {
+        b.chatHeaderUniqueAtCapture = transition.afterIdentity.chatHeaderUniqueAtCapture;
+      } else {
+        delete b.chatHeaderUniqueAtCapture;
+      }
+      return true;
+    };
+    for (const sibling of ownerMsg.proposals) {
+      if (sibling === appliedItem || sibling.applied) continue;
+      if (sibling.hostBinding) updateBinding(sibling.hostBinding);
+      if (sibling.preview?.hostBinding && sibling.preview.hostBinding !== sibling.hostBinding) {
+        updateBinding(sibling.preview.hostBinding);
+      }
+    }
+  }
+
+  async applyProposalItem(item, { skipDeleteConfirm = false, advanceGroupBindings = false } = {}) {
     if (requiresConfirmation(item.proposal) && !skipDeleteConfirm) {
       const confirmed = await this.askConfirm({
         title: '항목을 삭제할까요?',
@@ -43451,6 +43911,9 @@ class RisuHelperApp {
       item.applied = true;
       item.undoId = res.undoId;
       item.statusMessage = res.summary;
+      if (advanceGroupBindings && res?._chatBindingTransition) {
+        this._advanceBatchChatBindings(item, res._chatBindingTransition);
+      }
       if (item.proposal?.action === 'create_lorebook' || item.proposal?.action === 'organize_lorebook') {
         await this._repreviewSiblingProposals(item);
       }

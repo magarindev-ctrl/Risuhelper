@@ -526,27 +526,27 @@ function normalizePlanTarget(rawTarget) {
     'loreIndex', 'moduleIndex', 'personaIndex', 'regexIndex',
   ];
   for (const k of NON_NEG_INDEX_KEYS) {
-    if (rawTarget[k] !== undefined && rawTarget[k] !== null) {
+    if (Object.hasOwn(rawTarget, k) && rawTarget[k] !== undefined) {
       if (!Number.isInteger(rawTarget[k]) || rawTarget[k] < 0) {
         return { ok: false, error: `계획 target.${k}는 0 이상의 정수여야 합니다: ${String(rawTarget[k])}` };
       }
     }
   }
-  if (rawTarget.greetingIndex !== undefined && rawTarget.greetingIndex !== null) {
+  if (Object.hasOwn(rawTarget, 'greetingIndex') && rawTarget.greetingIndex !== undefined) {
     if (!Number.isInteger(rawTarget.greetingIndex) || rawTarget.greetingIndex < -1) {
       return { ok: false, error: `계획 target.greetingIndex는 -1 이상의 정수여야 합니다: ${String(rawTarget.greetingIndex)}` };
     }
   }
   // Normalize cross-target index aliases (`targetCharIndex` -> `charIndex`, `targetChatIndex` -> `chatIndex`)
   // and reject conflicting pairs so staged pipelines never silently ignore a target character/chat!
-  if (rawTarget.targetCharIndex !== undefined && rawTarget.targetCharIndex !== null) {
-    if (rawTarget.charIndex !== undefined && rawTarget.charIndex !== null && rawTarget.charIndex !== rawTarget.targetCharIndex) {
+  if (rawTarget.targetCharIndex !== undefined) {
+    if (rawTarget.charIndex !== undefined && rawTarget.charIndex !== rawTarget.targetCharIndex) {
       return { ok: false, error: '계획 target에 서로 다른 charIndex와 targetCharIndex를 동시에 지정할 수 없습니다.' };
     }
     out.charIndex = rawTarget.targetCharIndex;
   }
-  if (rawTarget.targetChatIndex !== undefined && rawTarget.targetChatIndex !== null) {
-    if (rawTarget.chatIndex !== undefined && rawTarget.chatIndex !== null && rawTarget.chatIndex !== rawTarget.targetChatIndex) {
+  if (rawTarget.targetChatIndex !== undefined) {
+    if (rawTarget.chatIndex !== undefined && rawTarget.chatIndex !== rawTarget.targetChatIndex) {
       return { ok: false, error: '계획 target에 서로 다른 chatIndex와 targetChatIndex를 동시에 지정할 수 없습니다.' };
     }
     out.chatIndex = rawTarget.targetChatIndex;
@@ -554,7 +554,7 @@ function normalizePlanTarget(rawTarget) {
   if (kind === 'current') {
     const forbiddenForCurrent = [...NON_NEG_INDEX_KEYS, 'greetingIndex'];
     for (const k of forbiddenForCurrent) {
-      if (rawTarget[k] !== undefined && rawTarget[k] !== null) {
+      if (Object.hasOwn(rawTarget, k) && rawTarget[k] !== undefined) {
         return { ok: false, error: `계획 target(kind="current")에는 ${k}를 지정할 수 없습니다. 다른 대상을 지정하려면 해당 kind를 명시해 주세요.` };
       }
     }
@@ -580,6 +580,9 @@ function normalizePlanTarget(rawTarget) {
     out.fieldKey = resolvedField;
   }
   if (kind === 'lorebook') {
+    if (!Number.isInteger(out.loreIndex) || out.loreIndex < 0) {
+      return { ok: false, error: '로어북 계획 target에는 0 이상의 정수 loreIndex가 필요합니다.' };
+    }
     const rawScope = rawTarget.scope === undefined || rawTarget.scope === null
       ? 'character'
       : String(rawTarget.scope).trim().toLowerCase();

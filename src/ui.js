@@ -1065,7 +1065,10 @@ class RisuHelperApp {
           const next = this.applicableProposals(msg).find(item => !attempted.has(item));
           if (!next) break;
           attempted.add(next);
-          await this.applyProposalItem(next, { skipDeleteConfirm: confirmedDeletes.has(next) });
+          await this.applyProposalItem(next, {
+            skipDeleteConfirm: confirmedDeletes.has(next),
+            advanceGroupBindings: true,
+          });
         }
       });
       const appliedCount = [...attempted].filter(item => item.applied).length;
@@ -4463,7 +4466,39 @@ class RisuHelperApp {
     }
   }
 
-  async applyProposalItem(item, { skipDeleteConfirm = false } = {}) {
+  _advanceBatchChatBindings(appliedItem, transition) {
+    if (!transition || !transition.beforeFingerprint || !transition.afterIdentity?.chatFingerprint) return;
+    const ownerMsg = this.messages.find(m => Array.isArray(m.proposals) && m.proposals.includes(appliedItem));
+    if (!ownerMsg) return;
+    const beforeStr = JSON.stringify(transition.beforeFingerprint);
+    const updateBinding = (b) => {
+      if (!b || b.chatId || !b.chatFingerprint) return false;
+      if (b.chatExactUniqueAtCapture === false) return false;
+      if (b.charIndex !== transition.charIndex || b.chatIndex !== transition.chatIndex) return false;
+      if ((b.charId ?? null) !== (transition.charId ?? null)) return false;
+      if (!transition.charId && b.charName !== undefined && transition.charName !== undefined && b.charName !== transition.charName) {
+        return false;
+      }
+      if (JSON.stringify(b.chatFingerprint) !== beforeStr) return false;
+      b.chatFingerprint = JSON.parse(JSON.stringify(transition.afterIdentity.chatFingerprint));
+      b.chatExactUniqueAtCapture = transition.afterIdentity.chatExactUniqueAtCapture;
+      if (transition.afterIdentity.chatHeaderUniqueAtCapture !== undefined) {
+        b.chatHeaderUniqueAtCapture = transition.afterIdentity.chatHeaderUniqueAtCapture;
+      } else {
+        delete b.chatHeaderUniqueAtCapture;
+      }
+      return true;
+    };
+    for (const sibling of ownerMsg.proposals) {
+      if (sibling === appliedItem || sibling.applied) continue;
+      if (sibling.hostBinding) updateBinding(sibling.hostBinding);
+      if (sibling.preview?.hostBinding && sibling.preview.hostBinding !== sibling.hostBinding) {
+        updateBinding(sibling.preview.hostBinding);
+      }
+    }
+  }
+
+  async applyProposalItem(item, { skipDeleteConfirm = false, advanceGroupBindings = false } = {}) {
     if (requiresConfirmation(item.proposal) && !skipDeleteConfirm) {
       const confirmed = await this.askConfirm({
         title: '항목을 삭제할까요?',
@@ -4490,6 +4525,9 @@ class RisuHelperApp {
       item.applied = true;
       item.undoId = res.undoId;
       item.statusMessage = res.summary;
+      if (advanceGroupBindings && res?._chatBindingTransition) {
+        this._advanceBatchChatBindings(item, res._chatBindingTransition);
+      }
       if (item.proposal?.action === 'create_lorebook' || item.proposal?.action === 'organize_lorebook') {
         await this._repreviewSiblingProposals(item);
       }

@@ -420,10 +420,17 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
           };
         }
         let charResolved;
-        if (hasExplicitCrossChar && inFlightGreetingPin.charId && typeof adapter._resolvePinnedCharacterById === 'function') {
-          const byId = await adapter._resolvePinnedCharacterById(inFlightGreetingPin.charId, '분할 개편');
-          if (!byId.ok) return { ok: false, code: byId.code || 'TARGET_CHANGED', error: byId.error };
-          charResolved = byId;
+        if (typeof adapter._resolvePinnedCharacterOwner === 'function') {
+          const ownerRes = await adapter._resolvePinnedCharacterOwner(inFlightGreetingPin, {
+            hasExplicitCrossChar,
+            proposalOrMeta: hasExplicitCrossChar ? { targetCharIndex: meta.charIndex } : {},
+            requestBinding: reqBinding,
+            actionVerb: '분할 개편',
+          });
+          if (!ownerRes.ok) {
+            return { ok: false, code: ownerRes.code || 'TARGET_CHANGED', error: ownerRes.error };
+          }
+          charResolved = ownerRes;
         } else {
           const charHint = hasExplicitCrossChar ? { targetCharIndex: meta.charIndex } : {};
           try {
@@ -434,16 +441,6 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
             );
           } catch (err) {
             return { ok: false, code: err?.code || 'TARGET_CHANGED', error: err.message };
-          }
-          const liveCharId = charResolved.char?.chaId ?? charResolved.char?.id ?? null;
-          if (inFlightGreetingPin.charId) {
-            if (liveCharId !== inFlightGreetingPin.charId) {
-              return { ok: false, code: 'TARGET_CHANGED', error: '요청/조회 이후 대상 캐릭터가 변경되어 분할 개편을 중단했습니다.' };
-            }
-            if (typeof adapter._resolvePinnedCharacterById === 'function') {
-              const uniq = await adapter._resolvePinnedCharacterById(inFlightGreetingPin.charId, '분할 개편');
-              if (!uniq.ok) return { ok: false, code: uniq.code || 'TARGET_CHANGED', error: uniq.error };
-            }
           }
         }
         const { char, charIndex, crossCharacter } = charResolved;
@@ -782,7 +779,7 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
 
   if (kind === 'lorebook') {
     const scope = t.scope || 'character';
-    const loreIndex = Number(t.loreIndex);
+    const loreIndex = t.loreIndex;
     if (!Number.isInteger(loreIndex) || loreIndex < 0) {
       return { ok: false, error: '로어북 대상에는 0 이상의 정수 loreIndex가 필요합니다.' };
     }

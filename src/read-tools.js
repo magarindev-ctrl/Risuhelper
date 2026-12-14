@@ -641,6 +641,7 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
         charId,
         charName: char?.name ?? null,
         chatIndex,
+        implicitChatAtCapture: !Number.isInteger(chatHint?.targetChatIndex),
         ...chatBindId,
         contentHash: hashTextExact(rawNote),
         isFull: win.isFull,
