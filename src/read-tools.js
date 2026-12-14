@@ -3179,13 +3179,15 @@ function focusPinForSlot(requestBinding, samplePin) {
   }
   if (samplePin.kind === 'regex' && requestBinding.pinnedRegex && requestBinding.pinnedRegexKind === samplePin.targetKind) {
     if (requestBinding.pinnedRegex.originalIndex === samplePin.originalIndex) {
+      const isMod = samplePin.scope === 'module' || samplePin.targetKind === 'module_regex';
       return {
         kind: 'regex',
         targetKind: samplePin.targetKind,
         scope: samplePin.scope,
         originalIndex: samplePin.originalIndex,
-        moduleId: requestBinding.moduleId || null,
-        charId: requestBinding.charId || null,
+        ...(isMod
+          ? { moduleId: requestBinding.moduleId || null }
+          : { charId: requestBinding.charId || null }),
         pinnedRegex: requestBinding.pinnedRegex,
       };
     }
@@ -3245,9 +3247,10 @@ function mergeReadItemPins(existingPins, incomingPins, { maxPins = MAX_READ_ITEM
   for (const ep of Array.isArray(existingPins) ? existingPins : []) ingest(ep, false);
   for (const np of Array.isArray(incomingPins) ? incomingPins : []) ingest(np, true);
 
-  let normal = out.filter(p => !p.conflictWithPrior);
+  const pinnedPriority = out.filter(p => !p.conflictWithPrior && p.selectedAtCapture);
+  let normal = out.filter(p => !p.conflictWithPrior && !p.selectedAtCapture);
   const conflicts = out.filter(p => p.conflictWithPrior);
-  const normalBudget = Math.max(0, maxPins - conflicts.length);
+  const normalBudget = Math.max(0, maxPins - conflicts.length - pinnedPriority.length);
   if (normal.length > normalBudget) {
     const dropped = normal.slice(0, normal.length - normalBudget);
     for (const d of dropped) {
@@ -3257,7 +3260,7 @@ function mergeReadItemPins(existingPins, incomingPins, { maxPins = MAX_READ_ITEM
   }
 
   const sentinels = [...overflowKinds].map(kind => ({ kind, truncatedOverflow: true }));
-  return [...sentinels, ...normal, ...conflicts];
+  return [...sentinels, ...pinnedPriority, ...normal, ...conflicts];
 }
 
 /**

@@ -402,22 +402,12 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
     }
 
     if (!snap && kindType === 'greeting' && Number.isInteger(meta.greetingIndex) && meta.greetingIndex >= 0 && typeof adapter._findInFlightItemPin === 'function') {
-      const charHint = Number.isInteger(meta.charIndex) ? { targetCharIndex: meta.charIndex } : {};
-      let charResolved;
-      try {
-        charResolved = await adapter._resolveTargetCharacter(
-          charHint,
-          adapter._effectiveReadBinding(charHint, reqBinding, { isChat: false }),
-          '분할 개편'
-        );
-      } catch (err) {
-        return { ok: false, code: err?.code || 'TARGET_CHANGED', error: err.message };
-      }
-      const { char, charIndex, crossCharacter } = charResolved;
+      const hasExplicitCrossChar = Number.isInteger(meta.charIndex) && meta.charIndex >= 0;
+      const rawCharIdx = hasExplicitCrossChar ? meta.charIndex : reqBinding?.charIndex;
       const inFlightGreetingPin = adapter._findInFlightItemPin(
         'greeting',
         meta.greetingIndex,
-        { charIndex, charId: char?.chaId ?? char?.id ?? null },
+        { charIndex: rawCharIdx },
         reqBinding,
         readItemPins
       );
@@ -429,6 +419,34 @@ async function resolveChunkedRewriteTarget(adapter, planTarget, pinnedCtx = {}, 
             error: '요청/조회 사이에 추가 첫 메시지 목록이나 원문이 변경되어 분할 개편을 중단했습니다.',
           };
         }
+        let charResolved;
+        if (hasExplicitCrossChar && inFlightGreetingPin.charId && typeof adapter._resolvePinnedCharacterById === 'function') {
+          const byId = await adapter._resolvePinnedCharacterById(inFlightGreetingPin.charId, '분할 개편');
+          if (!byId.ok) return { ok: false, code: byId.code || 'TARGET_CHANGED', error: byId.error };
+          charResolved = byId;
+        } else {
+          const charHint = hasExplicitCrossChar ? { targetCharIndex: meta.charIndex } : {};
+          try {
+            charResolved = await adapter._resolveTargetCharacter(
+              charHint,
+              adapter._effectiveReadBinding(charHint, reqBinding, { isChat: false }),
+              '분할 개편'
+            );
+          } catch (err) {
+            return { ok: false, code: err?.code || 'TARGET_CHANGED', error: err.message };
+          }
+          const liveCharId = charResolved.char?.chaId ?? charResolved.char?.id ?? null;
+          if (inFlightGreetingPin.charId) {
+            if (liveCharId !== inFlightGreetingPin.charId) {
+              return { ok: false, code: 'TARGET_CHANGED', error: '요청/조회 이후 대상 캐릭터가 변경되어 분할 개편을 중단했습니다.' };
+            }
+            if (typeof adapter._resolvePinnedCharacterById === 'function') {
+              const uniq = await adapter._resolvePinnedCharacterById(inFlightGreetingPin.charId, '분할 개편');
+              if (!uniq.ok) return { ok: false, code: uniq.code || 'TARGET_CHANGED', error: uniq.error };
+            }
+          }
+        }
+        const { char, charIndex, crossCharacter } = charResolved;
         if (inFlightGreetingPin.contentHash) {
           if (inFlightGreetingPin.exactUniqueAtCapture === false) {
             return {

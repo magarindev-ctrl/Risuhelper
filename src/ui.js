@@ -3188,6 +3188,10 @@ class RisuHelperApp {
           requestBinding.charIndex = activeIdentity.charIndex;
         }
         if (!requestBinding.chatId && activeIdentity.chatId) requestBinding.chatId = activeIdentity.chatId;
+        if (!requestBinding.chatId && !requestBinding.chatFingerprint && activeIdentity.chatFingerprint) {
+          requestBinding.chatFingerprint = JSON.parse(JSON.stringify(activeIdentity.chatFingerprint));
+          requestBinding.chatExactUniqueAtCapture = activeIdentity.chatExactUniqueAtCapture;
+        }
         if (!Number.isInteger(requestBinding.chatIndex) && Number.isInteger(activeIdentity.chatIndex)) {
           requestBinding.chatIndex = activeIdentity.chatIndex;
         }
@@ -3826,6 +3830,10 @@ class RisuHelperApp {
             effectiveBinding.charIndex = contActiveIdentity.charIndex;
           }
           if (!effectiveBinding.chatId && contActiveIdentity.chatId) effectiveBinding.chatId = contActiveIdentity.chatId;
+          if (!effectiveBinding.chatId && !effectiveBinding.chatFingerprint && contActiveIdentity.chatFingerprint) {
+            effectiveBinding.chatFingerprint = JSON.parse(JSON.stringify(contActiveIdentity.chatFingerprint));
+            effectiveBinding.chatExactUniqueAtCapture = contActiveIdentity.chatExactUniqueAtCapture;
+          }
           if (!Number.isInteger(effectiveBinding.chatIndex) && Number.isInteger(contActiveIdentity.chatIndex)) {
             effectiveBinding.chatIndex = contActiveIdentity.chatIndex;
           }

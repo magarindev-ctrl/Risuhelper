@@ -511,6 +511,36 @@ function normalizePlanTarget(rawTarget) {
     return { ok: false, error: `지원하지 않는 계획 target.kind입니다: ${kind}` };
   }
   const out = { ...rawTarget, kind };
+  // Normalize cross-target index aliases (`targetCharIndex` -> `charIndex`, `targetChatIndex` -> `chatIndex`)
+  // and reject conflicting pairs so staged pipelines never silently ignore a target character/chat!
+  if (rawTarget.targetCharIndex !== undefined && rawTarget.targetCharIndex !== null) {
+    if (!Number.isInteger(rawTarget.targetCharIndex) || rawTarget.targetCharIndex < 0) {
+      return { ok: false, error: `계획 target.targetCharIndex는 0 이상의 정수여야 합니다: ${String(rawTarget.targetCharIndex)}` };
+    }
+    if (rawTarget.charIndex !== undefined && rawTarget.charIndex !== null && rawTarget.charIndex !== rawTarget.targetCharIndex) {
+      return { ok: false, error: '계획 target에 서로 다른 charIndex와 targetCharIndex를 동시에 지정할 수 없습니다.' };
+    }
+    out.charIndex = rawTarget.targetCharIndex;
+  }
+  if (rawTarget.targetChatIndex !== undefined && rawTarget.targetChatIndex !== null) {
+    if (!Number.isInteger(rawTarget.targetChatIndex) || rawTarget.targetChatIndex < 0) {
+      return { ok: false, error: `계획 target.targetChatIndex는 0 이상의 정수여야 합니다: ${String(rawTarget.targetChatIndex)}` };
+    }
+    if (rawTarget.chatIndex !== undefined && rawTarget.chatIndex !== null && rawTarget.chatIndex !== rawTarget.targetChatIndex) {
+      return { ok: false, error: '계획 target에 서로 다른 chatIndex와 targetChatIndex를 동시에 지정할 수 없습니다.' };
+    }
+    out.chatIndex = rawTarget.targetChatIndex;
+  }
+  const KNOWN_PLAN_TARGET_KEYS = new Set([
+    'kind', 'scope', 'field', 'fieldKey',
+    'loreIndex', 'moduleIndex', 'greetingIndex', 'personaIndex', 'regexIndex',
+    'charIndex', 'chatIndex', 'targetCharIndex', 'targetChatIndex',
+  ]);
+  for (const k of Object.keys(rawTarget)) {
+    if (!KNOWN_PLAN_TARGET_KEYS.has(k) && /index$/i.test(k)) {
+      return { ok: false, error: `계획 target에서 지원하지 않는 인덱스 키입니다: "${k}"` };
+    }
+  }
   if (kind === 'lorebook') {
     const rawScope = rawTarget.scope === undefined || rawTarget.scope === null
       ? 'character'

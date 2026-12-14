@@ -120,6 +120,7 @@ function serializeAttachmentForStorage(att) {
 function clampItemPinsForStorage(pins, maxPins = 256) {
   if (!Array.isArray(pins) || pins.length === 0) return [];
   const overflowKinds = new Set();
+  const pinnedPriority = [];
   const normal = [];
   const conflicts = [];
   for (const p of pins) {
@@ -129,9 +130,10 @@ function clampItemPinsForStorage(pins, maxPins = 256) {
       continue;
     }
     if (p.conflictWithPrior) conflicts.push(JSON.parse(JSON.stringify(p)));
+    else if (p.selectedAtCapture) pinnedPriority.push(JSON.parse(JSON.stringify(p)));
     else normal.push(JSON.parse(JSON.stringify(p)));
   }
-  const normalBudget = Math.max(0, maxPins - conflicts.length);
+  const normalBudget = Math.max(0, maxPins - conflicts.length - pinnedPriority.length);
   let kept = normal;
   if (normal.length > normalBudget) {
     for (const d of normal.slice(0, normal.length - normalBudget)) {
@@ -140,7 +142,7 @@ function clampItemPinsForStorage(pins, maxPins = 256) {
     kept = normal.slice(normal.length - normalBudget);
   }
   const sentinels = [...overflowKinds].map(kind => ({ kind, truncatedOverflow: true }));
-  return [...sentinels, ...kept, ...conflicts];
+  return [...sentinels, ...pinnedPriority, ...kept, ...conflicts];
 }
 
 function serializeProposalForStorage(item) {
