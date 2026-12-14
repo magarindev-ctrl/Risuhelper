@@ -14,6 +14,8 @@ import {
   buildLoreEntryUnlockKey,
   buildContentBoundUnlockKey,
   buildPinnedLoreIdentity,
+  buildPinnedPersonaIdentity,
+  buildPinnedRegexIdentity,
   hashTextExact,
 } from './host-adapter.js';
 import {
@@ -461,6 +463,7 @@ async function resolveAtMentions(
     greetingsShownFull: [],
     itemsShownFull: [],
     readLorePins: [],
+    readItemPins: [],
   };
   if (!raw.includes('@') || !adapter) return result;
 
@@ -739,8 +742,23 @@ async function resolveAtMentions(
           const text = `comment: ${r.comment || ''}\ntype: ${r.type || 'editdisplay'}\nflag: ${r.flag || ''}\nIN:\n${r.in || ''}\nOUT:\n${r.out || ''}`;
           const clipped = clipWithinBudget(text);
           const indexKey = buildShownItemKey('regex', { scope: 'character', charIndex, regexIndex: targetIdx });
-          const boundKey = buildContentBoundUnlockKey('regex', { scope: 'character', charId: char?.chaId ?? char?.id ?? null, charIndex, regexIndex: targetIdx }, String(r.out ?? ''));
+          const boundKey = buildContentBoundUnlockKey('regex', { scope: 'character', charId: char?.chaId ?? char?.id ?? null, charIndex, regexIndex: targetIdx, entry: r }, String(r.out ?? ''));
           const unlockItemKeys = !clipped.truncated ? [indexKey, boundKey] : [];
+          const pinnedRegex = buildPinnedRegexIdentity(r, targetIdx, list);
+          if (pinnedRegex) {
+            result.readItemPins.push({
+              kind: 'regex',
+              targetKind: 'char_regex',
+              scope: 'character',
+              originalIndex: targetIdx,
+              charIndex,
+              charId: char?.chaId ?? char?.id ?? null,
+              pinnedRegex,
+              contentHash: hashTextExact(String(r.out ?? '')),
+              isFull: !clipped.truncated,
+              source: 'mention',
+            });
+          }
           result.mentions.push({
             token: canonicalToken,
             kind: 'regex',
@@ -819,9 +837,22 @@ async function resolveAtMentions(
             const p = personas[targetIdx];
             const rawPrompt = p.personaPrompt || '';
             const clipped = clipWithinBudget(rawPrompt);
+            const pMeta = { personaId: p.id || null, name: p.name, note: p.note, largePortrait: p.largePortrait };
             const indexKey = buildShownItemKey('persona', { personaIndex: targetIdx });
-            const boundKey = buildContentBoundUnlockKey('persona', { personaId: p.id || null, name: p.name, note: p.note, largePortrait: p.largePortrait }, rawPrompt);
+            const boundKey = buildContentBoundUnlockKey('persona', pMeta, rawPrompt);
             const unlockItemKeys = !clipped.truncated ? [indexKey, boundKey] : [];
+            const pinnedPersona = buildPinnedPersonaIdentity(p, targetIdx, personas);
+            if (pinnedPersona) {
+              result.readItemPins.push({
+                kind: 'persona',
+                originalIndex: targetIdx,
+                personaId: p.id || null,
+                pinnedPersona,
+                contentHash: hashTextExact(rawPrompt),
+                isFull: !clipped.truncated,
+                source: 'mention',
+              });
+            }
             result.mentions.push({
               token: canonicalToken,
               kind: 'persona',

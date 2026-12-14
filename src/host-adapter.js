@@ -161,8 +161,10 @@ function buildContentBoundUnlockKey(kind, opts = {}, contentText = '') {
     const ownerTag = sc === 'module'
       ? `mod:${opts?.moduleId || (opts?.moduleIndex ?? '0')}`
       : `char:${charTag}`;
-    const idx = Number.isInteger(opts?.regexIndex) ? opts.regexIndex : 0;
-    return `bound:regex:${sc}:${ownerTag}:${idx}:${hash}`;
+    const fpTag = opts?.entry
+      ? `fp:${hashTextExact(`${String(opts.entry.comment ?? '')}\0${String(opts.entry.in ?? '')}\0${String(opts.entry.type || 'editdisplay')}\0${String(opts.entry.flag ?? '')}\0${opts.entry.ableFlag ? '1' : '0'}`)}`
+      : `idx:${Number.isInteger(opts?.regexIndex) ? opts.regexIndex : 0}`;
+    return `bound:regex:${sc}:${ownerTag}:${fpTag}:${hash}`;
   }
   return '';
 }
@@ -220,6 +222,43 @@ function sameLorePinEntry(a, b) {
     fa.folder === fb.folder &&
     fa.contentHash === fb.contentHash
   );
+}
+
+function sameItemPinEntry(a, b) {
+  if (!a || !b || a.kind !== b.kind) return false;
+  if (a.kind === 'persona') {
+    const idA = a.personaId || a.pinnedPersona?.id || null;
+    const idB = b.personaId || b.pinnedPersona?.id || null;
+    if (idA || idB) return Boolean(idA && idB && idA === idB);
+    const fa = a.pinnedPersona?.fingerprint || {};
+    const fb = b.pinnedPersona?.fingerprint || {};
+    return (
+      fa.name === fb.name &&
+      fa.note === fb.note &&
+      fa.largePortrait === fb.largePortrait &&
+      fa.promptHash === fb.promptHash
+    );
+  }
+  if (a.kind === 'greeting') {
+    if ((a.charId || b.charId) && a.charId !== b.charId) return false;
+    return Boolean(a.contentHash && b.contentHash && a.contentHash === b.contentHash);
+  }
+  if (a.kind === 'regex') {
+    if (a.targetKind !== b.targetKind) return false;
+    if ((a.moduleId || b.moduleId) && a.moduleId !== b.moduleId) return false;
+    if ((a.charId || b.charId) && a.charId !== b.charId) return false;
+    const fa = a.pinnedRegex?.fingerprint || {};
+    const fb = b.pinnedRegex?.fingerprint || {};
+    return (
+      fa.comment === fb.comment &&
+      fa.type === fb.type &&
+      fa.in === fb.in &&
+      fa.flag === fb.flag &&
+      fa.ableFlag === fb.ableFlag &&
+      fa.outHash === fb.outHash
+    );
+  }
+  return false;
 }
 
 function buildPinnedLoreIdentity(entry, originalIndex, list = null) {
@@ -579,6 +618,56 @@ function matchesRegexFingerprint(entry, fp) {
     String(entry.flag ?? '') === fp.flag &&
     Boolean(entry.ableFlag) === fp.ableFlag
   );
+}
+
+function buildPinnedRegexIdentity(entry, originalIndex, list = null) {
+  if (!entry || typeof entry !== 'object') return null;
+  const fingerprint = regexDeleteFingerprint(entry);
+  let exactUniqueAtCapture = true;
+  if (Array.isArray(list)) {
+    let count = 0;
+    for (let i = 0; i < list.length; i++) {
+      if (matchesRegexFingerprint(list[i], fingerprint)) count++;
+      if (count > 1) break;
+    }
+    exactUniqueAtCapture = count === 1;
+  }
+  return {
+    originalIndex: Number.isInteger(originalIndex) ? originalIndex : null,
+    fingerprint,
+    exactUniqueAtCapture,
+  };
+}
+
+function resolvePinnedRegexIndex(list, rawIndex, pinnedRegex, { actionVerb = '수정' } = {}) {
+  const arr = Array.isArray(list) ? list : [];
+  if (!pinnedRegex || !pinnedRegex.fingerprint) {
+    if (!Number.isInteger(rawIndex) || rawIndex < 0 || rawIndex >= arr.length || !arr[rawIndex]) {
+      return { ok: false, error: `정규식 항목(#${Number(rawIndex) + 1})을 찾을 수 없습니다.` };
+    }
+    return { ok: true, index: rawIndex };
+  }
+  if (pinnedRegex.exactUniqueAtCapture === false) {
+    return {
+      ok: false,
+      error: `요청/미리보기 시점부터 동일한 정규식 항목이 여러 개 존재해 안전하게 특정할 수 없어 ${actionVerb}을(를) 중단했습니다. 항목을 구분한 뒤 다시 요청해 주세요.`,
+    };
+  }
+  const hits = [];
+  for (let i = 0; i < arr.length; i++) {
+    if (matchesRegexFingerprint(arr[i], pinnedRegex.fingerprint)) hits.push(i);
+  }
+  if (hits.length === 1) return { ok: true, index: hits[0] };
+  if (hits.length > 1) {
+    return {
+      ok: false,
+      error: `동일한 정규식 항목이 여러 개 존재해 안전하게 특정할 수 없어 ${actionVerb}을(를) 중단했습니다. 다시 요청해 주세요.`,
+    };
+  }
+  return {
+    ok: false,
+    error: `대상 정규식 항목이 삭제되었거나 직접 변경되어 ${actionVerb}을(를) 중단했습니다. 변경된 원문을 다시 확인한 뒤 요청해 주세요.`,
+  };
 }
 
 function personaDeleteFingerprint(entry) {
@@ -1966,25 +2055,56 @@ class HostAdapter {
    * Reads another chat of the active character as reference material for the model: its note,
    * variables, lorebook names and as much of the transcript as fits `budget`. Read-only.
    */
-  async readReferenceChat(index, { budget } = {}) {
-    const { chats, activeIndex, charIndex, char } = await this.listActiveChats();
+  async readReferenceChat(index, { budget, requestBinding = null, expectedChatId = null, expectedChatName = null } = {}) {
+    let char, charIndex, chatIndex;
+    if (requestBinding) {
+      const bound = await this._requireSameActiveCharacter(requestBinding, '참조 채팅 조회');
+      char = bound.char;
+      charIndex = bound.charIndex;
+      chatIndex = bound.chatIndex;
+    } else {
+      const active = await this.readActiveCharacter();
+      char = active.char;
+      charIndex = active.charIndex;
+      chatIndex = active.chatIndex;
+    }
     if (!char) return { ok: false, reason: '선택된 캐릭터가 없습니다.' };
-    const entry = Number.isInteger(index) ? chats[index] : null;
-    if (!entry) return { ok: false, reason: `${Number(index) + 1}번 채팅이 없습니다. (이 캐릭터의 채팅 ${chats.length}개)` };
-    if (index === activeIndex) return { ok: false, reason: '현재 채팅은 참조 채팅으로 고를 수 없습니다.' };
+    const activeIndex = Number.isInteger(chatIndex) ? chatIndex : (char.chatPage ?? 0);
+    const chats = listChats(char, activeIndex);
+    let resolvedIndex = index;
+    if (expectedChatId) {
+      resolvedIndex = this._resolvePinnedChatIndex(char.chats, index, expectedChatId, '참조 채팅 조회');
+    } else if (expectedChatName && chats[index]?.name !== expectedChatName) {
+      throw targetChangedError('참조 채팅 목록이 변경되어 참조 채팅 조회를 중단했습니다.');
+    }
+    const entry = Number.isInteger(resolvedIndex) ? chats[resolvedIndex] : null;
+    if (!entry) return { ok: false, reason: `${Number(resolvedIndex) + 1}번 채팅이 없습니다. (이 캐릭터의 채팅 ${chats.length}개)` };
+    if (resolvedIndex === activeIndex) {
+      if (expectedChatId) {
+        throw targetChangedError('참조 채팅이 현재 활성 채팅과 같아져 참조 채팅 조회를 중단했습니다.');
+      }
+      return { ok: false, reason: '현재 채팅은 참조 채팅으로 고를 수 없습니다.' };
+    }
     try {
-      const chat = await this._readChatAt(charIndex, index, char);
-      if (!chat) return { ok: false, reason: `${index + 1}번 채팅을 읽지 못했습니다.` };
+      const chat = await this._readChatAt(charIndex, resolvedIndex, char);
+      if (!chat) return { ok: false, reason: `${resolvedIndex + 1}번 채팅을 읽지 못했습니다.` };
+      if (expectedChatId && chat.id !== expectedChatId) {
+        throw targetChangedError('참조 채팅 ID가 일치하지 않아 조회를 중단했습니다. (채팅 목록이 변경되었습니다)');
+      }
+      if (requestBinding) {
+        await this._requireSameActiveCharacter(requestBinding, '참조 채팅 조회');
+      }
       if (isColdStoredChat(chat)) {
         return {
           ok: false,
-          reason: `${index + 1}번 채팅 "${entry.name}"은(는) RisuAI 콜드 스토리지에 보관 중이라 내용을 읽을 수 없습니다. RisuAI에서 그 채팅을 한 번 열어 복원한 뒤, 다시 옮겨 받을 채팅으로 돌아와 시도해 주세요.`,
+          reason: `${resolvedIndex + 1}번 채팅 "${entry.name}"은(는) RisuAI 콜드 스토리지에 보관 중이라 내용을 읽을 수 없습니다. RisuAI에서 그 채팅을 한 번 열어 복원한 뒤, 다시 옮겨 받을 채팅으로 돌아와 시도해 주세요.`,
         };
       }
-      const ref = buildReferenceChat(chat, { index, budget });
+      const ref = buildReferenceChat(chat, { index: resolvedIndex, budget });
       ref.name = entry.name;
       return { ok: true, chat: ref, id: entry.id, charIndex, ...getCharIdentity(char) };
     } catch (err) {
+      if (err?.code === 'TARGET_CHANGED') throw err;
       return { ok: false, reason: err.message };
     }
   }
@@ -2952,6 +3072,9 @@ class HostAdapter {
           : null;
       const greetingContent = idx !== null ? String(list[idx] ?? '') : '';
       const greetingContentHash = idx !== null ? hashTextExact(greetingContent) : null;
+      const greetingExactUniqueAtCapture = idx !== null
+        ? list.filter(g => hashTextExact(String(g ?? '')) === greetingContentHash).length === 1
+        : null;
       if (
         options?.requestBinding &&
         !crossCharacter &&
@@ -2975,7 +3098,7 @@ class HostAdapter {
         hostBinding: {
           charIndex,
           greetingIndex: idx,
-          ...(greetingContentHash ? { greetingContentHash } : {}),
+          ...(greetingContentHash ? { greetingContentHash, greetingExactUniqueAtCapture } : {}),
           ...getCharIdentity(char),
           ...(crossCharacter ? { targetCharIndex: charIndex, crossCharacter: true } : {}),
         },
@@ -3023,7 +3146,9 @@ class HostAdapter {
     }
 
     if (t.targetKind === 'chat_input') {
-      const { chat, char, charIndex, chatIndex } = await this.readActiveChat();
+      const resolved = await resolveChatSnap();
+      if (!resolved.ok) return { ok: false, ...(resolved.code ? { code: resolved.code } : {}), reason: resolved.reason, content: '' };
+      const { chat, char, charIndex, chatIndex } = resolved;
       if (!chat) return { ok: false, reason: '활성 채팅을 찾을 수 없습니다.', content: '' };
       if (isColdStoredChat(chat)) {
         return { ok: false, reason: '현재 채팅이 콜드 스토리지에 보관 중입니다. 채팅을 다시 열어 주세요.', content: '' };
@@ -3062,7 +3187,9 @@ class HostAdapter {
     }
 
     if (t.targetKind === 'chat_message') {
-      const { chat, char, charIndex, chatIndex } = await this.readActiveChat();
+      const resolved = await resolveChatSnap();
+      if (!resolved.ok) return { ok: false, ...(resolved.code ? { code: resolved.code } : {}), reason: resolved.reason, content: '' };
+      const { chat, char, charIndex, chatIndex } = resolved;
       if (!chat) return { ok: false, reason: '활성 채팅을 찾을 수 없습니다.', content: '' };
       // In Chat.svelte, data-chat-index="-1" represents the active greeting (firstMessage or alternateGreetings[fmIndex])
       if (t.messageIndex === -1 && char) {
@@ -3075,7 +3202,7 @@ class HostAdapter {
             fieldKey: 'alternateGreetings',
             greetingIndex: fmIndex,
             messageIndex: undefined,
-          });
+          }, options);
         }
         return await this.readTargetSnapshot({
           ...t,
@@ -3083,7 +3210,7 @@ class HostAdapter {
           targetKind: 'char_field',
           fieldKey: 'firstMessage',
           messageIndex: undefined,
-        });
+        }, options);
       }
       const list = Array.isArray(chat.message) ? chat.message : [];
       const idx =
@@ -3219,11 +3346,17 @@ class HostAdapter {
       return {
         ok: true,
         target: { ...t, regexIndex: idx, ...(crossCharacter ? { targetCharIndex: charIndex } : {}) },
-        hostBinding: { charIndex, ...getCharIdentity(char), ...(crossCharacter ? { targetCharIndex: charIndex, crossCharacter: true } : {}) },
+        hostBinding: {
+          charIndex,
+          ...getCharIdentity(char),
+          ...(entry ? { pinnedRegex: buildPinnedRegexIdentity(entry, idx, list), pinnedRegexKind: 'char_regex' } : {}),
+          ...(crossCharacter ? { targetCharIndex: charIndex, crossCharacter: true } : {}),
+        },
         label: entry ? `${prefix}캐릭터 정규식 #${idx + 1} (${entry.comment || '무제'})` : `${prefix}캐릭터 정규식 (${list.length}개)`,
         content: entry ? JSON.stringify(entry, null, 2) : '',
         entry,
         regexList: list.slice(0, 30),
+        fullRegexList: list,
       };
     }
 
@@ -3401,6 +3534,9 @@ class HostAdapter {
           ...(t.targetKind === 'module_lorebook' && entry
             ? { pinnedLore: buildPinnedLoreIdentity(entry, resolvedLoreIdx, mod.lorebook), pinnedLoreKind: 'module_lorebook' }
             : {}),
+          ...(t.targetKind === 'module_regex' && entry
+            ? { pinnedRegex: buildPinnedRegexIdentity(entry, resolvedRegexIdx, mod.regex), pinnedRegexKind: 'module_regex' }
+            : {}),
         },
         moduleMatchedBy: resolvedMod.matchedBy,
         moduleUncertain,
@@ -3416,7 +3552,7 @@ class HostAdapter {
           orphanedLoreScopeLabel: `모듈 "${mod.name || '무제'}" 로어북`,
           orphanedLoreTarget: { targetKind: 'module_lorebook', loreScope: 'module', moduleIndex: modIdx },
         } : {}),
-        ...(regexList !== undefined ? { regexList } : {}),
+        ...(regexList !== undefined ? { regexList, fullRegexList: Array.isArray(mod.regex) ? mod.regex : [] } : {}),
         module: mod,
         modulesSummary: modules.map((m, i) => ({
           index: i,
@@ -4112,7 +4248,17 @@ class HostAdapter {
       const resolved = await loadTargetChar();
       if (!resolved.ok) return resolved.error;
       const list = Array.isArray(resolved.char?.alternateGreetings) ? resolved.char.alternateGreetings : [];
-      if (!Number.isInteger(proposal.greetingIndex) || proposal.greetingIndex < 0 || proposal.greetingIndex >= list.length) {
+      const hasGreetingPin = Boolean(
+        options?.hostBinding?.greetingContentHash ||
+        this._findInFlightItemPin(
+          'greeting',
+          proposal.greetingIndex,
+          { charIndex: resolved.charIndex },
+          options?.requestBinding || target?.requestBinding || null,
+          options?.readItemPins || null
+        )
+      );
+      if (!hasGreetingPin && (!Number.isInteger(proposal.greetingIndex) || proposal.greetingIndex < 0 || proposal.greetingIndex >= list.length)) {
         return `수정할 추가 첫 메시지 #${Number(proposal.greetingIndex) + 1}을(를) 찾을 수 없습니다. (현재 ${list.length}개) 새로 만들려면 create_greeting을 사용해 주세요.`;
       }
     }
@@ -4126,10 +4272,19 @@ class HostAdapter {
       }
       const list = Array.isArray(char.alternateGreetings) ? char.alternateGreetings : [];
       const pinnedText = options?.hostBinding?.deleteGreetingText;
+      const inFlightGreetingPin = pinnedText === undefined || pinnedText === null
+        ? this._findInFlightItemPin(
+            'greeting',
+            proposal.greetingIndex,
+            { charIndex: resolved.charIndex },
+            options?.requestBinding || target?.requestBinding || null,
+            options?.readItemPins || null
+          )
+        : null;
       if (pinnedText !== undefined && pinnedText !== null) {
         const res = resolvePinnedDeleteIndex(list, proposal.greetingIndex, pinnedText, (el, fp) => String(el ?? '') === fp, '추가 첫 메시지');
         if (!res.ok) return res.error;
-      } else if (!Number.isInteger(proposal.greetingIndex) || proposal.greetingIndex < 0 || proposal.greetingIndex >= list.length) {
+      } else if (!inFlightGreetingPin && (!Number.isInteger(proposal.greetingIndex) || proposal.greetingIndex < 0 || proposal.greetingIndex >= list.length)) {
         return `삭제할 추가 첫 메시지 ${formatBadIndex(proposal.greetingIndex)}을(를) 찾을 수 없습니다. (현재 ${list.length}개 · 기본 첫 메시지는 삭제 불가)`;
       }
     }
@@ -4142,13 +4297,22 @@ class HostAdapter {
       }
       const pinnedId = options?.hostBinding?.personaId || null;
       const pinnedFp = options?.hostBinding?.deletePersona || null;
+      const inFlightPersonaPin = !pinnedId && !pinnedFp
+        ? this._findInFlightItemPin(
+            'persona',
+            proposal.personaIndex,
+            {},
+            options?.requestBinding || target?.requestBinding || null,
+            options?.readItemPins || null
+          )
+        : null;
       if (pinnedId) {
         const res = resolvePinnedDeleteIndex(personas, proposal.personaIndex, pinnedId, (p, id) => Boolean(p && p.id === id), '페르소나');
         if (!res.ok) return res.error;
       } else if (pinnedFp) {
         const res = resolvePinnedDeleteIndex(personas, proposal.personaIndex, pinnedFp, matchesPersonaFingerprint, '페르소나');
         if (!res.ok) return res.error;
-      } else if (!Number.isInteger(proposal.personaIndex) || !personas[proposal.personaIndex]) {
+      } else if (!inFlightPersonaPin && (!Number.isInteger(proposal.personaIndex) || !personas[proposal.personaIndex])) {
         return `삭제할 페르소나 ${formatBadIndex(proposal.personaIndex)}을(를) 찾을 수 없습니다. (등록된 페르소나 ${personas.length}개)`;
       }
     }
@@ -4156,6 +4320,7 @@ class HostAdapter {
     if ((proposal.action === 'upsert_regex' && proposal.regexIndex !== undefined && proposal.regexIndex !== null) || proposal.action === 'delete_regex') {
       const scope = proposal.scope || (target?.targetKind === 'module_regex' ? 'module' : 'character');
       let list = [];
+      let regexOwnerOpts = { targetKind: scope === 'module' ? 'module_regex' : 'char_regex', scope };
       if (scope === 'module') {
         const { modules, permissionDenied } = await loadModules();
         if (permissionDenied) return DB_PERMISSION_ERROR;
@@ -4171,16 +4336,30 @@ class HostAdapter {
           if (isUncertainModuleMatch(resolved.matchedBy)) return MODULE_UNCERTAIN_ERROR;
           modIdx = resolved.index;
         }
+        regexOwnerOpts.moduleIndex = modIdx;
         list = Array.isArray(modules[modIdx]?.regex) ? modules[modIdx].regex : [];
       } else {
         const resolved = await loadTargetChar();
         if (!resolved.ok) return resolved.error;
+        regexOwnerOpts.charIndex = resolved.charIndex;
         list = Array.isArray(resolved.char?.customscript) ? resolved.char.customscript : [];
       }
+      const inFlightRegexPin = !options?.hostBinding?.deleteRegex && !options?.hostBinding?.pinnedRegex
+        ? this._findInFlightItemPin(
+            'regex',
+            proposal.regexIndex,
+            regexOwnerOpts,
+            options?.requestBinding || target?.requestBinding || null,
+            options?.readItemPins || null
+          )
+        : null;
       if (proposal.action === 'delete_regex' && options?.hostBinding?.deleteRegex) {
         const res = resolvePinnedDeleteIndex(list, proposal.regexIndex, options.hostBinding.deleteRegex, matchesRegexFingerprint, '정규식 스크립트');
         if (!res.ok) return res.error;
-      } else if (!Number.isInteger(proposal.regexIndex) || !list[proposal.regexIndex]) {
+      } else if (proposal.action === 'upsert_regex' && options?.hostBinding?.pinnedRegex) {
+        const res = resolvePinnedRegexIndex(list, proposal.regexIndex, options.hostBinding.pinnedRegex, { actionVerb: '적용' });
+        if (!res.ok) return { code: 'TARGET_CHANGED', error: res.error };
+      } else if (!inFlightRegexPin && (!Number.isInteger(proposal.regexIndex) || !list[proposal.regexIndex])) {
         const verb = proposal.action === 'delete_regex' ? '삭제할' : '수정할';
         const suffix = proposal.action === 'delete_regex' ? '' : ' 새로 만들려면 regexIndex를 빼 주세요.';
         return `${verb} 정규식 스크립트 ${formatBadIndex(proposal.regexIndex)}을(를) 찾을 수 없습니다. (현재 ${list.length}개)${suffix}`;
@@ -4267,6 +4446,119 @@ class HostAdapter {
       }
     }
     return res;
+  }
+
+  _findInFlightItemPin(kind, rawIndex, matchOpts = {}, requestBinding = null, extraReadItemPins = null) {
+    const pins = Array.isArray(extraReadItemPins) && extraReadItemPins.length > 0
+      ? extraReadItemPins
+      : (Array.isArray(requestBinding?.readItemPins) ? requestBinding.readItemPins : null);
+    if (pins && pins.length > 0) {
+      for (let i = pins.length - 1; i >= 0; i--) {
+        const p = pins[i];
+        if (!p || p.kind !== kind) continue;
+        if (Number.isInteger(rawIndex) && p.originalIndex !== rawIndex) continue;
+        if (kind === 'regex') {
+          if (matchOpts.targetKind && p.targetKind !== matchOpts.targetKind) continue;
+          if (matchOpts.scope === 'module') {
+            if (Number.isInteger(matchOpts.moduleIndex) && Number.isInteger(p.moduleIndex) && p.moduleIndex !== matchOpts.moduleIndex) continue;
+          } else if (Number.isInteger(matchOpts.charIndex) && Number.isInteger(p.charIndex) && p.charIndex !== matchOpts.charIndex) {
+            continue;
+          }
+        }
+        if (kind === 'greeting') {
+          if (Number.isInteger(matchOpts.charIndex) && Number.isInteger(p.charIndex) && p.charIndex !== matchOpts.charIndex) continue;
+        }
+        return p;
+      }
+    }
+    if (requestBinding && typeof requestBinding === 'object') {
+      if (kind === 'persona' && (requestBinding.personaId || requestBinding.pinnedPersona) && (!Number.isInteger(rawIndex) || requestBinding.personaIndex === rawIndex)) {
+        return {
+          kind: 'persona',
+          originalIndex: requestBinding.personaIndex,
+          personaId: requestBinding.personaId || null,
+          pinnedPersona: requestBinding.pinnedPersona || null,
+          source: 'focus',
+        };
+      }
+      if (kind === 'greeting' && requestBinding.greetingContentHash && Number.isInteger(requestBinding.greetingIndex) && requestBinding.greetingIndex === rawIndex) {
+        if (!Number.isInteger(matchOpts.charIndex) || !Number.isInteger(requestBinding.charIndex) || matchOpts.charIndex === requestBinding.charIndex) {
+          return {
+            kind: 'greeting',
+            originalIndex: requestBinding.greetingIndex,
+            charIndex: requestBinding.charIndex,
+            charId: requestBinding.charId || null,
+            contentHash: requestBinding.greetingContentHash,
+            exactUniqueAtCapture: requestBinding.greetingExactUniqueAtCapture !== false,
+            source: 'focus',
+          };
+        }
+      }
+      if (kind === 'regex' && requestBinding.pinnedRegex && requestBinding.pinnedRegexKind === matchOpts.targetKind) {
+        if (requestBinding.pinnedRegex.originalIndex === rawIndex) {
+          return {
+            kind: 'regex',
+            targetKind: matchOpts.targetKind,
+            originalIndex: rawIndex,
+            pinnedRegex: requestBinding.pinnedRegex,
+            source: 'focus',
+          };
+        }
+      }
+    }
+    return null;
+  }
+
+  _personaFieldsOverwriteError(proposal, entry, idx, target, { requestBinding = null, guardIdx = idx } = {}) {
+    const fieldKey = proposal.fieldKey || 'personaPrompt';
+    const shownItems = Array.isArray(target?.itemsShownFull) ? target.itemsShownFull : [];
+    const strictBound = Boolean(
+      target?.strictEntryBoundLore ||
+      requestBinding ||
+      target?.requestBinding ||
+      shownItems.some(k => typeof k === 'string' && k.startsWith('bound:'))
+    );
+    const rawPersonaKeys = [...new Set([
+      ...this._candidateItemKeys('persona', { personaIndex: idx }),
+      ...this._candidateItemKeys('persona', { personaIndex: guardIdx }),
+    ])];
+    const focus = target?.directFocus || target;
+    const focusPersonaOk = !focus.personaId || String(entry?.id || '') === String(focus.personaId);
+    const isDirectFocusBase = !strictBound &&
+      focus.targetKind === 'persona' &&
+      focusPersonaOk &&
+      (focus.personaIndex === undefined || focus.personaIndex === guardIdx);
+    const entryMeta = {
+      personaId: entry?.id || null,
+      name: entry?.name,
+      note: entry?.note,
+      largePortrait: entry?.largePortrait,
+    };
+
+    const willOverwritePrompt =
+      proposal.personaPrompt !== undefined &&
+      !proposal.edits &&
+      !(proposal.fieldEdits && proposal.fieldKey === 'personaPrompt');
+    if (willOverwritePrompt) {
+      const beforePrompt = String(entry?.personaPrompt ?? '');
+      const liveBoundPromptKey = buildContentBoundUnlockKey('persona', entryMeta, beforePrompt);
+      const keys = strictBound ? [liveBoundPromptKey] : [...rawPersonaKeys, liveBoundPromptKey];
+      const err = this._itemOverwriteError(keys, beforePrompt, target, '페르소나 프롬프트 전체 덮어쓰기', {
+        isDirectFocus: isDirectFocusBase && (!focus.fieldKey || focus.fieldKey === 'personaPrompt'),
+      });
+      if (err) return err;
+    }
+
+    if (fieldKey !== 'personaPrompt' && !proposal.fieldEdits && proposal[fieldKey] !== undefined) {
+      const beforeField = String(entry?.[fieldKey] ?? '');
+      const liveBoundFieldKey = buildContentBoundUnlockKey('persona', { ...entryMeta, fieldKey }, beforeField);
+      const keys = strictBound ? [liveBoundFieldKey] : [...rawPersonaKeys, liveBoundFieldKey];
+      const err = this._itemOverwriteError(keys, beforeField, target, `페르소나 ${fieldKey} 전체 덮어쓰기`, {
+        isDirectFocus: isDirectFocusBase && focus.fieldKey === fieldKey,
+      });
+      if (err) return err;
+    }
+    return null;
   }
 
   async _resolveInFlightPinnedLore(targetKind, rawLoreIndex, proposal, target, requestBinding, extraReadLorePins = null) {
@@ -5117,11 +5409,39 @@ class HostAdapter {
       if (proposal.fieldEdits && proposal.fieldKey && proposal[proposal.fieldKey] !== undefined) {
         return { ok: false, error: `페르소나 "${proposal.fieldKey}" 필드에 전체 값과 부분 편집(fieldEdits)을 동시에 지정할 수 없습니다.` };
       }
+      const rawPersonaIdx = proposal.personaIndex ?? target.personaIndex;
+      const inFlightPersonaPin = !options?.expectedChunkSource
+        ? this._findInFlightItemPin('persona', rawPersonaIdx, {}, requestBinding, options?.readItemPins || null)
+        : null;
+      let resolvedPersonaIdx = rawPersonaIdx;
+      if (inFlightPersonaPin) {
+        if (inFlightPersonaPin.conflictWithPrior) {
+          return {
+            ok: false,
+            code: 'TARGET_CHANGED',
+            error: '요청과 이어서 출력 사이에 페르소나 목록이나 원문이 변경되어 미리보기를 중단했습니다.',
+            target: this._propagateTargetGuards(target, target),
+          };
+        }
+        const { personas, selectedPersona, permissionDenied } = await this.readPersonas();
+        if (permissionDenied) return { ok: false, error: DB_PERMISSION_ERROR };
+        const baseIdx = Number.isInteger(rawPersonaIdx) ? rawPersonaIdx : selectedPersona;
+        try {
+          resolvedPersonaIdx = this._resolvePinnedPersonaIndex(personas, baseIdx, inFlightPersonaPin, '미리보기');
+        } catch (err) {
+          return {
+            ok: false,
+            code: err?.code || 'TARGET_CHANGED',
+            error: err.message,
+            target: this._propagateTargetGuards(target, target),
+          };
+        }
+      }
       const snap = await this.readTargetSnapshot({
         targetKind: 'persona',
-        personaIndex: proposal.personaIndex ?? target.personaIndex,
+        personaIndex: resolvedPersonaIdx,
         fieldKey,
-      }, requestBinding ? { requestBinding } : {});
+      }, requestBinding && !inFlightPersonaPin ? { requestBinding } : {});
       if (!snap.ok) return { ok: false, ...(snap.code ? { code: snap.code } : {}), error: snap.reason };
       if (snap.moduleUncertain) return { ok: false, error: MODULE_UNCERTAIN_ERROR, label: snap.label, target: snap.target };
       if (!snap.entry) {
@@ -5134,35 +5454,30 @@ class HostAdapter {
         };
       }
 
-      const before = String(snap.entry[fieldKey] ?? '');
+      const displayFieldKey =
+        fieldKey !== 'personaPrompt' &&
+        proposal[fieldKey] === undefined &&
+        !proposal.fieldEdits &&
+        proposal.personaPrompt !== undefined
+          ? 'personaPrompt'
+          : fieldKey;
+      const before = String(snap.entry[displayFieldKey] ?? '');
       const chunkErr = this._checkExpectedChunkSource(options?.expectedChunkSource, snap, target, '페르소나');
       if (chunkErr) return chunkErr;
-      if (!proposal.edits && !proposal.fieldEdits && proposal[fieldKey] !== undefined) {
-        const pIdx = snap.target?.personaIndex;
-        const rawPersonaKeys = this._candidateItemKeys('persona', { personaIndex: pIdx });
-        const liveBoundPersonaKey = buildContentBoundUnlockKey('persona', {
-          personaId: snap.entry?.id || null,
-          name: snap.entry?.name,
-          note: snap.entry?.note,
-          largePortrait: snap.entry?.largePortrait,
-          fieldKey,
-        }, before);
-        const shownItems = Array.isArray(target?.itemsShownFull) ? target.itemsShownFull : [];
-        const strictBound = Boolean(
-          target?.strictEntryBoundLore ||
-          requestBinding ||
-          target?.requestBinding ||
-          shownItems.some(k => typeof k === 'string' && k.startsWith('bound:'))
-        );
-        const personaKeys = strictBound ? [liveBoundPersonaKey] : [...rawPersonaKeys, liveBoundPersonaKey];
-        const focus = target?.directFocus || target;
-        const focusPersonaOk = !focus.personaId || String(snap.entry?.id || '') === String(focus.personaId);
-        const isDirectFocus = !strictBound &&
-          focus.targetKind === 'persona' &&
-          focusPersonaOk &&
-          (focus.personaIndex === undefined || focus.personaIndex === pIdx);
-        const truncErr = this._itemOverwriteError(personaKeys, before, target, '페르소나 전체 덮어쓰기', { isDirectFocus });
-        if (truncErr) return { ok: false, code: 'TRUNCATED_OVERWRITE', error: truncErr, before, label: snap.label, target: this._propagateTargetGuards(snap.target, target) };
+      const pIdx = snap.target?.personaIndex;
+      const personaGuardErr = this._personaFieldsOverwriteError(proposal, snap.entry, pIdx, target, {
+        requestBinding,
+        guardIdx: inFlightPersonaPin && Number.isInteger(inFlightPersonaPin.originalIndex) ? inFlightPersonaPin.originalIndex : pIdx,
+      });
+      if (personaGuardErr) {
+        return {
+          ok: false,
+          code: 'TRUNCATED_OVERWRITE',
+          error: personaGuardErr,
+          before,
+          label: snap.label,
+          target: this._propagateTargetGuards(snap.target, target),
+        };
       }
 
       const nextEntry = clone(snap.entry);
@@ -5185,14 +5500,16 @@ class HostAdapter {
         nextEntry.personaPrompt = String(proposal.personaPrompt);
       }
 
-      const after = String(nextEntry[fieldKey] ?? '');
-      const metaChanges = computeMetaChanges(snap.entry, nextEntry, PERSONA_META_SPECS, fieldKey);
+      const after = String(nextEntry[displayFieldKey] ?? '');
+      const metaChanges = computeMetaChanges(snap.entry, nextEntry, PERSONA_META_SPECS, displayFieldKey);
       const flavor = this.detectHostFlavor();
       const isSelected = snap.target.personaIndex === snap.selectedPersona;
       const warning = isSelected && !flavor.activePersonaAutoSyncs && !proposal.bindToCurrentChat
         ? '원본 RisuAI/PocketRisu/RisuBard에서는 현재 선택된 전역 페르소나 UI가 즉시 갱신되지 않을 수 있습니다. "현재 채팅에 바인딩"을 체크하면 즉시 반영됩니다.'
         : null;
       const personaBinding = snap.hostBinding ? { ...snap.hostBinding } : {};
+      const chatBind = requestBinding || await this.captureActiveRequestBinding();
+      if (chatBind) personaBinding.chatBinding = JSON.parse(JSON.stringify(chatBind));
       const personaBefore = {};
       const patchedKey = proposal.edits ? 'personaPrompt' : (proposal.fieldEdits ? proposal.fieldKey : null);
       if (proposal.name !== undefined && patchedKey !== 'name') {
@@ -5225,25 +5542,64 @@ class HostAdapter {
     if (proposal.action === 'upsert_regex') {
       const scope = proposal.scope || (target.targetKind === 'module_regex' ? 'module' : 'character');
       const targetKind = scope === 'module' ? 'module_regex' : 'char_regex';
-      const idx = Number.isInteger(proposal.regexIndex) ? proposal.regexIndex : null;
+      const rawIdx = Number.isInteger(proposal.regexIndex) ? proposal.regexIndex : null;
       const snap = await this.readTargetSnapshot({
         targetKind,
-        regexIndex: idx,
+        regexIndex: rawIdx,
         moduleIndex: proposal.moduleIndex ?? target.moduleIndex,
         moduleDomHints: proposal.moduleIndex === undefined ? target.moduleDomHints : undefined,
         ...(proposal.targetCharIndex !== undefined ? { targetCharIndex: proposal.targetCharIndex } : {}),
-      });
+      }, requestBinding ? { requestBinding } : {});
       if (!snap.ok) {
-        const isDep = scope === 'module' && !snap.permissionDenied;
+        const isDep = scope === 'module' && !snap.permissionDenied && snap.code !== 'TARGET_CHANGED';
         return {
           ok: false,
-          ...(isDep ? { code: 'DEPENDENCY_MISSING', repreviewable: true } : {}),
+          ...(snap.code ? { code: snap.code } : (isDep ? { code: 'DEPENDENCY_MISSING', repreviewable: true } : {})),
           error: snap.reason,
           target: this._propagateTargetGuards(target, target),
         };
       }
       if (snap.moduleUncertain) return { ok: false, error: MODULE_UNCERTAIN_ERROR, label: snap.label, target: this._propagateTargetGuards(snap.target, target) };
-      const existing = idx !== null ? snap.entry : null;
+      const fullList = Array.isArray(snap.fullRegexList) ? snap.fullRegexList : (Array.isArray(snap.regexList) ? snap.regexList : []);
+      let idx = rawIdx;
+      let existing = rawIdx !== null ? snap.entry : null;
+      const inFlightRegexPin = rawIdx !== null
+        ? this._findInFlightItemPin(
+            'regex',
+            rawIdx,
+            {
+              targetKind,
+              scope,
+              moduleIndex: snap.target?.moduleIndex,
+              charIndex: snap.hostBinding?.charIndex,
+            },
+            requestBinding,
+            options?.readItemPins || null
+          )
+        : null;
+      if (inFlightRegexPin?.conflictWithPrior) {
+        return {
+          ok: false,
+          code: 'TARGET_CHANGED',
+          error: '요청과 이어서 출력 사이에 정규식 목록이나 원문이 변경되어 미리보기를 중단했습니다.',
+          label: snap.label,
+          target: this._propagateTargetGuards(snap.target, target),
+        };
+      }
+      if (inFlightRegexPin?.pinnedRegex) {
+        const resPin = resolvePinnedRegexIndex(fullList, rawIdx, inFlightRegexPin.pinnedRegex, { actionVerb: '미리보기' });
+        if (!resPin.ok) {
+          return {
+            ok: false,
+            code: 'TARGET_CHANGED',
+            error: resPin.error,
+            label: snap.label,
+            target: this._propagateTargetGuards(snap.target, target),
+          };
+        }
+        idx = resPin.index;
+        existing = fullList[idx] || null;
+      }
       const nextEntry = normalizeRegexEntry(proposal, existing);
 
       if (existing) {
@@ -5251,19 +5607,25 @@ class HostAdapter {
         if (beforeOut.length > 0 && proposal.out !== undefined && String(nextEntry.out ?? '') !== beforeOut) {
           const rawRegexKeys = this._candidateItemKeys('regex', {
             scope,
-            regexIndex: idx,
+            regexIndex: rawIdx,
             moduleIndex: snap.target?.moduleIndex,
             charIndex: snap.hostBinding?.charIndex,
             crossCharacter: Boolean(snap.hostBinding?.crossCharacter),
           });
-          const liveBoundRegexKey = buildContentBoundUnlockKey('regex', {
+          const boundRegexOpts = {
             scope,
             charId: snap.hostBinding?.charId,
             charIndex: snap.hostBinding?.charIndex,
             moduleId: snap.hostBinding?.moduleId,
             moduleIndex: snap.target?.moduleIndex,
-            regexIndex: idx,
-          }, beforeOut);
+            entry: existing,
+          };
+          const liveBoundRegexKeys = [...new Set([
+            buildContentBoundUnlockKey('regex', { ...boundRegexOpts, regexIndex: idx }, beforeOut),
+            ...(Number.isInteger(rawIdx) && rawIdx !== idx
+              ? [buildContentBoundUnlockKey('regex', { ...boundRegexOpts, regexIndex: rawIdx }, beforeOut)]
+              : []),
+          ].filter(Boolean))];
           const shownItems = Array.isArray(target?.itemsShownFull) ? target.itemsShownFull : [];
           const strictBound = Boolean(
             target?.strictEntryBoundLore ||
@@ -5271,7 +5633,7 @@ class HostAdapter {
             target?.requestBinding ||
             shownItems.some(k => typeof k === 'string' && k.startsWith('bound:'))
           );
-          const regexKeys = strictBound ? [liveBoundRegexKey] : [...rawRegexKeys, liveBoundRegexKey];
+          const regexKeys = strictBound ? liveBoundRegexKeys : [...rawRegexKeys, ...liveBoundRegexKeys];
           const focus = target?.directFocus || target;
           const isDirectFocus = !strictBound &&
             focus.targetKind === targetKind &&
@@ -5338,6 +5700,19 @@ class HostAdapter {
             before: '(신규)',
             after: formatMetaValue(nextEntry[key]),
           }));
+      const regexBinding = snap.hostBinding ? { ...snap.hostBinding } : {};
+      if (existing) {
+        regexBinding.pinnedRegex = buildPinnedRegexIdentity(existing, idx, fullList);
+        regexBinding.pinnedRegexKind = targetKind;
+        regexBinding.beforeFields = {
+          comment: snapshotFieldToken(String(existing.comment ?? '')),
+          in: snapshotFieldToken(String(existing.in ?? '')),
+          out: snapshotFieldToken(String(existing.out ?? '')),
+          type: snapshotFieldToken(String(existing.type || 'editdisplay')),
+          flag: snapshotFieldToken(String(existing.flag ?? '')),
+          ableFlag: snapshotFieldToken(Boolean(existing.ableFlag)),
+        };
+      }
       return {
         ok: true,
         before: existing ? String(existing.out ?? '') : '',
@@ -5345,8 +5720,8 @@ class HostAdapter {
         metaChanges,
         regexPreview,
         label: existing ? `${snap.label} 수정` : `${snap.label} · 새 정규식 (${nextEntry.comment})`,
-        target: this._propagateTargetGuards(snap.target, target),
-        hostBinding: snap.hostBinding || null,
+        target: this._propagateTargetGuards({ ...(snap.target || {}), regexIndex: idx }, target),
+        hostBinding: Object.keys(regexBinding).length > 0 ? regexBinding : null,
       };
     }
 
@@ -5410,6 +5785,7 @@ class HostAdapter {
       ];
       if (proposal.note) metaChanges.push({ key: 'note', label: '메모', before: '(신규)', after: formatMetaValue(proposal.note) });
       if (proposal.largePortrait) metaChanges.push({ key: 'largePortrait', label: '큰 초상화', before: '(신규)', after: '예' });
+      const chatBind = requestBinding || await this.captureActiveRequestBinding();
       return {
         ok: true,
         before: '',
@@ -5417,7 +5793,7 @@ class HostAdapter {
         metaChanges,
         label: proposal.title || `새 페르소나 (${proposal.name || 'New Persona'})`,
         target,
-        hostBinding: null,
+        hostBinding: chatBind ? { chatBinding: JSON.parse(JSON.stringify(chatBind)) } : null,
       };
     }
 
@@ -5455,8 +5831,71 @@ class HostAdapter {
     }
 
     if (proposal.action === 'update_greeting') {
-      const gTarget = this._greetingTarget(proposal);
-      const snap = await this.readTargetSnapshot(gTarget, requestBinding ? { requestBinding } : {});
+      let effGreetingIdx = proposal.greetingIndex;
+      let inFlightGreetingPin = null;
+      if (proposal.greetingIndex >= 0 && !options?.expectedChunkSource) {
+        const effCharB = this._effectiveReadBinding(proposal, requestBinding, { isChat: false });
+        let charResolved;
+        try {
+          charResolved = await this._resolveTargetCharacter(proposal, effCharB, '미리보기');
+        } catch (err) {
+          return {
+            ok: false,
+            code: err?.code || 'TARGET_CHANGED',
+            repreviewable: false,
+            error: err.message,
+            target: this._propagateTargetGuards(this._greetingTarget(proposal), target),
+          };
+        }
+        inFlightGreetingPin = this._findInFlightItemPin(
+          'greeting',
+          proposal.greetingIndex,
+          { charIndex: charResolved.charIndex },
+          requestBinding,
+          options?.readItemPins || null
+        );
+        if (inFlightGreetingPin?.conflictWithPrior) {
+          return {
+            ok: false,
+            code: 'TARGET_CHANGED',
+            repreviewable: false,
+            error: '요청과 이어서 출력 사이에 추가 첫 메시지 목록이나 원문이 변경되어 미리보기를 중단했습니다.',
+            target: this._propagateTargetGuards(this._greetingTarget(proposal), target),
+          };
+        }
+        if (inFlightGreetingPin?.contentHash) {
+          const altList = Array.isArray(charResolved.char?.alternateGreetings) ? charResolved.char.alternateGreetings : [];
+          const atIdx = altList[proposal.greetingIndex];
+          if (atIdx === undefined || hashTextExact(String(atIdx ?? '')) !== inFlightGreetingPin.contentHash) {
+            if (inFlightGreetingPin.exactUniqueAtCapture === false) {
+              return {
+                ok: false,
+                code: 'TARGET_CHANGED',
+                repreviewable: false,
+                error: '요청/조회 시점부터 동일한 추가 첫 메시지가 여러 개 존재해 안전하게 특정할 수 없어 미리보기를 중단했습니다.',
+                target: this._propagateTargetGuards(this._greetingTarget(proposal), target),
+              };
+            }
+            const gHits = [];
+            for (let gi = 0; gi < altList.length; gi++) {
+              if (hashTextExact(String(altList[gi] ?? '')) === inFlightGreetingPin.contentHash) gHits.push(gi);
+            }
+            if (gHits.length === 1) {
+              effGreetingIdx = gHits[0];
+            } else {
+              return {
+                ok: false,
+                code: 'TARGET_CHANGED',
+                repreviewable: false,
+                error: '요청/조회 이후 추가 첫 메시지 목록이나 원문이 변경되어 미리보기를 중단했습니다. 대상 첫 메시지를 다시 확인한 뒤 요청해 주세요.',
+                target: this._propagateTargetGuards(this._greetingTarget(proposal), target),
+              };
+            }
+          }
+        }
+      }
+      const gTarget = this._greetingTarget({ ...proposal, greetingIndex: effGreetingIdx });
+      const snap = await this.readTargetSnapshot(gTarget, requestBinding && !inFlightGreetingPin ? { requestBinding } : {});
       if (!snap.ok) {
         return {
           ok: false,
@@ -5469,7 +5908,12 @@ class HostAdapter {
       const before = String(snap.content ?? '');
       const chunkErr = this._checkExpectedChunkSource(options?.expectedChunkSource, snap, target, '첫 메시지');
       if (chunkErr) return chunkErr;
-      const guardError = this._greetingOverwriteError(proposal, target, before, snap.hostBinding);
+      const guardError = this._greetingOverwriteError(
+        { ...proposal, greetingIndex: inFlightGreetingPin ? inFlightGreetingPin.originalIndex : effGreetingIdx },
+        target,
+        before,
+        snap.hostBinding
+      );
       if (guardError) return { ok: false, code: 'TRUNCATED_OVERWRITE', error: guardError, before, label: snap.label, target: this._propagateTargetGuards(snap.target, target) };
       try {
         const after = Array.isArray(proposal.edits) && proposal.edits.length > 0
@@ -5477,8 +5921,12 @@ class HostAdapter {
           : String(proposal.content ?? '');
         const isFullOverwrite = !(Array.isArray(proposal.edits) && proposal.edits.length > 0);
         const greetingBinding = snap.hostBinding ? { ...snap.hostBinding } : {};
+        greetingBinding.greetingIndex = effGreetingIdx;
+        if (effGreetingIdx >= 0) {
+          greetingBinding.greetingContentHash = hashTextExact(before);
+        }
         if (isFullOverwrite) {
-          const fk = proposal.greetingIndex === -1 ? 'firstMessage' : 'alternateGreetings';
+          const fk = effGreetingIdx === -1 ? 'firstMessage' : 'alternateGreetings';
           greetingBinding.beforeFields = { [fk]: snapshotFieldToken(before) };
         }
         return {
@@ -5488,7 +5936,7 @@ class HostAdapter {
           label: snap.label,
           target: this._propagateTargetGuards(snap.target, target),
           hostBinding: Object.keys(greetingBinding).length > 0 ? greetingBinding : null,
-          warning: !snap.hostBinding?.crossCharacter ? await this._greetingScopeNotice(proposal.greetingIndex) : null,
+          warning: !snap.hostBinding?.crossCharacter ? await this._greetingScopeNotice(effGreetingIdx) : null,
         };
       } catch (err) {
         return { ok: false, error: err.message, before, label: snap.label };
@@ -5498,13 +5946,14 @@ class HostAdapter {
     if (proposal.action === 'create_greeting') {
       let resolved;
       try {
-        resolved = await this._resolveTargetCharacter(proposal, null, '미리보기');
+        resolved = await this._resolveTargetCharacter(proposal, this._effectiveReadBinding(proposal, requestBinding, { isChat: false }), '미리보기');
       } catch (err) {
-        return { ok: false, error: err.message };
+        return { ok: false, ...(err?.code ? { code: err.code } : {}), error: err.message };
       }
       const { char, charIndex, crossCharacter } = resolved;
       const count = Array.isArray(char.alternateGreetings) ? char.alternateGreetings.length : 0;
       const prefix = this._formatCrossPrefix({ char, charIndex, crossCharacter });
+      const chatBind = !crossCharacter ? (requestBinding || await this.captureActiveRequestBinding()) : null;
       return {
         ok: true,
         before: '',
@@ -5512,7 +5961,12 @@ class HostAdapter {
         createsGreeting: !crossCharacter,
         label: `${prefix}캐릭터 · 추가 첫 메시지 #${count + 1} (새로 추가 · ${char.name || '무제'})`,
         target: { targetKind: 'char_alt_greeting', fieldKey: 'alternateGreetings', ...(crossCharacter ? { targetCharIndex: charIndex } : {}) },
-        hostBinding: { charIndex, ...getCharIdentity(char), ...(crossCharacter ? { targetCharIndex: charIndex, crossCharacter: true } : {}) },
+        hostBinding: {
+          charIndex,
+          ...getCharIdentity(char),
+          ...(crossCharacter ? { targetCharIndex: charIndex, crossCharacter: true } : {}),
+          ...(chatBind ? { chatBinding: JSON.parse(JSON.stringify(chatBind)) } : {}),
+        },
         warning: '새 항목은 맨 뒤에 추가되며 기존 첫 메시지와 기존 채팅은 바뀌지 않습니다.',
       };
     }
@@ -5704,17 +6158,48 @@ class HostAdapter {
     if (proposal.action === 'delete_regex') {
       const scope = proposal.scope || (target.targetKind === 'module_regex' ? 'module' : 'character');
       const targetKind = scope === 'module' ? 'module_regex' : 'char_regex';
-      const idx = proposal.regexIndex;
+      const rawIdx = proposal.regexIndex;
       const snap = await this.readTargetSnapshot({
         targetKind,
-        regexIndex: idx,
+        regexIndex: rawIdx,
         moduleIndex: proposal.moduleIndex ?? target.moduleIndex,
         moduleDomHints: proposal.moduleIndex === undefined ? target.moduleDomHints : undefined,
         ...(proposal.targetCharIndex !== undefined ? { targetCharIndex: proposal.targetCharIndex } : {}),
-      });
-      if (!snap.ok) return { ok: false, error: snap.reason };
+      }, requestBinding ? { requestBinding } : {});
+      if (!snap.ok) return { ok: false, ...(snap.code ? { code: snap.code } : {}), error: snap.reason };
       if (snap.moduleUncertain) return { ok: false, error: MODULE_UNCERTAIN_ERROR, label: snap.label, target: snap.target };
-      const existing = snap.entry;
+      const fullList = Array.isArray(snap.fullRegexList) ? snap.fullRegexList : (Array.isArray(snap.regexList) ? snap.regexList : []);
+      let idx = rawIdx;
+      let existing = snap.entry;
+      const inFlightRegexPin = this._findInFlightItemPin(
+        'regex',
+        rawIdx,
+        {
+          targetKind,
+          scope,
+          moduleIndex: snap.target?.moduleIndex,
+          charIndex: snap.hostBinding?.charIndex,
+        },
+        requestBinding,
+        options?.readItemPins || null
+      );
+      if (inFlightRegexPin?.conflictWithPrior) {
+        return {
+          ok: false,
+          code: 'TARGET_CHANGED',
+          error: '요청과 이어서 출력 사이에 정규식 목록이나 원문이 변경되어 삭제 미리보기를 중단했습니다.',
+          label: snap.label,
+          target: snap.target,
+        };
+      }
+      if (inFlightRegexPin?.pinnedRegex) {
+        const resPin = resolvePinnedRegexIndex(fullList, rawIdx, inFlightRegexPin.pinnedRegex, { actionVerb: '삭제 미리보기' });
+        if (!resPin.ok) {
+          return { ok: false, code: 'TARGET_CHANGED', error: resPin.error, label: snap.label, target: snap.target };
+        }
+        idx = resPin.index;
+        existing = fullList[idx] || null;
+      }
       if (!existing) return { ok: false, error: `삭제할 정규식 #${idx + 1}을(를) 찾을 수 없습니다.` };
       const name = existing.comment || `#${idx + 1}`;
       return {
@@ -5728,7 +6213,7 @@ class HostAdapter {
           { key: 'in', label: 'IN 패턴', before: String(existing.in || ''), after: '(삭제됨)' },
         ],
         label: `${snap.label} 삭제 (${name})`,
-        target: snap.target,
+        target: { ...(snap.target || {}), regexIndex: idx },
         hostBinding: { ...(snap.hostBinding || {}), deleteRegex: regexDeleteFingerprint(existing) },
         warning: `이 작업은 정규식 스크립트 "${name}"을(를) 삭제합니다. 적용 시 확인 창이 뜨며, 적용 후에도 되돌리기로 복구할 수 있습니다.`,
       };
@@ -5737,7 +6222,22 @@ class HostAdapter {
     if (proposal.action === 'delete_persona') {
       const { personas, selectedPersona, permissionDenied } = await this.readPersonas();
       if (permissionDenied) return { ok: false, error: DB_PERMISSION_ERROR };
-      const idx = proposal.personaIndex;
+      let idx = proposal.personaIndex;
+      const inFlightPersonaPin = this._findInFlightItemPin('persona', idx, {}, requestBinding, options?.readItemPins || null);
+      if (inFlightPersonaPin) {
+        if (inFlightPersonaPin.conflictWithPrior) {
+          return {
+            ok: false,
+            code: 'TARGET_CHANGED',
+            error: '요청과 이어서 출력 사이에 페르소나 목록이나 원문이 변경되어 삭제 미리보기를 중단했습니다.',
+          };
+        }
+        try {
+          idx = this._resolvePinnedPersonaIndex(personas, idx, inFlightPersonaPin, '삭제 미리보기');
+        } catch (err) {
+          return { ok: false, code: err?.code || 'TARGET_CHANGED', error: err.message };
+        }
+      }
       const existing = personas[idx];
       if (!existing) return { ok: false, error: `삭제할 페르소나 #${idx + 1}을(를) 찾을 수 없습니다.` };
       const name = existing.name || `#${idx + 1}`;
@@ -5764,13 +6264,38 @@ class HostAdapter {
     if (proposal.action === 'delete_greeting') {
       let resolved;
       try {
-        resolved = await this._resolveTargetCharacter(proposal, null, '미리보기');
+        resolved = await this._resolveTargetCharacter(proposal, this._effectiveReadBinding(proposal, requestBinding, { isChat: false }), '미리보기');
       } catch (err) {
-        return { ok: false, error: err.message };
+        return { ok: false, ...(err?.code ? { code: err.code } : {}), error: err.message };
       }
       const { char, charIndex, activeChatIndex, crossCharacter } = resolved;
-      const idx = proposal.greetingIndex;
+      let idx = proposal.greetingIndex;
       const list = Array.isArray(char.alternateGreetings) ? char.alternateGreetings : [];
+      const inFlightGreetingPin = this._findInFlightItemPin('greeting', idx, { charIndex }, requestBinding, options?.readItemPins || null);
+      if (inFlightGreetingPin?.conflictWithPrior) {
+        return {
+          ok: false,
+          code: 'TARGET_CHANGED',
+          error: '요청과 이어서 출력 사이에 추가 첫 메시지 목록이나 원문이 변경되어 삭제 미리보기를 중단했습니다.',
+        };
+      }
+      if (inFlightGreetingPin?.contentHash) {
+        const atIdx = list[idx];
+        if (atIdx === undefined || hashTextExact(String(atIdx ?? '')) !== inFlightGreetingPin.contentHash) {
+          if (inFlightGreetingPin.exactUniqueAtCapture === false) {
+            return { ok: false, code: 'TARGET_CHANGED', error: '요청/조회 시점부터 동일한 추가 첫 메시지가 여러 개 존재해 안전하게 특정할 수 없어 삭제 미리보기를 중단했습니다.' };
+          }
+          const gHits = [];
+          for (let gi = 0; gi < list.length; gi++) {
+            if (hashTextExact(String(list[gi] ?? '')) === inFlightGreetingPin.contentHash) gHits.push(gi);
+          }
+          if (gHits.length === 1) {
+            idx = gHits[0];
+          } else {
+            return { ok: false, code: 'TARGET_CHANGED', error: '요청/조회 이후 추가 첫 메시지 목록이나 원문이 변경되어 삭제 미리보기를 중단했습니다.' };
+          }
+        }
+      }
       if (idx < 0 || idx >= list.length) {
         return { ok: false, error: `삭제할 추가 첫 메시지 #${idx + 1}을(를) 찾을 수 없습니다.` };
       }
@@ -5864,6 +6389,7 @@ class HostAdapter {
       }
       warnings.push('새 모듈이 DB에 생성됩니다. 아래 체크박스로 현재 채팅 또는 전역에 바로 활성화할 수 있습니다.');
 
+      const chatBind = requestBinding || await this.captureActiveRequestBinding();
       return {
         ok: true,
         createsModule: true,
@@ -5873,7 +6399,7 @@ class HostAdapter {
         ...(regexPreview ? { regexPreview } : {}),
         label: proposal.title || `새 모듈 생성 (${built.module.name})`,
         target: { targetKind: 'general' },
-        hostBinding: null,
+        hostBinding: chatBind ? { chatBinding: JSON.parse(JSON.stringify(chatBind)) } : null,
         warning: warnings.join(' '),
       };
     }
@@ -6463,10 +6989,22 @@ class HostAdapter {
   }
 
   async _applyUpdateGreeting(proposal, target, options = {}) {
-    const gTarget = this._propagateTargetGuards(this._greetingTarget(proposal), target);
+    const effIdx = Number.isInteger(options?.hostBinding?.greetingIndex)
+      ? options.hostBinding.greetingIndex
+      : (Number.isInteger(target?.greetingIndex) ? target.greetingIndex : proposal.greetingIndex);
+    const gTarget = this._propagateTargetGuards(this._greetingTarget({ ...proposal, greetingIndex: effIdx }), target);
     const snap = await this.readTargetSnapshot(gTarget);
     if (!snap.ok) throw new Error(snap.reason);
-    const guardError = this._greetingOverwriteError(proposal, target, String(snap.content ?? ''), snap.hostBinding);
+    const liveStr = String(snap.content ?? '');
+    if (effIdx >= 0 && options?.hostBinding?.greetingContentHash && hashTextExact(liveStr) !== options.hostBinding.greetingContentHash) {
+      throw targetChangedError('미리보기 이후 추가 첫 메시지 목록이나 원문이 변경되어 적용을 중단했습니다. 변경된 원문을 다시 확인한 뒤 요청해 주세요.');
+    }
+    const guardError = this._greetingOverwriteError(
+      { ...proposal, greetingIndex: proposal.greetingIndex },
+      target,
+      liveStr,
+      snap.hostBinding
+    );
     if (guardError) throw new Error(guardError);
     const hasEdits = Array.isArray(proposal.edits) && proposal.edits.length > 0;
     return await this._applyTextTarget(
@@ -6501,29 +7039,41 @@ class HostAdapter {
     if (!Array.isArray(opened.root.alternateGreetings)) opened.root.alternateGreetings = [];
     opened.root.alternateGreetings.push(String(proposal.content ?? ''));
     const number = opened.root.alternateGreetings.length;
+    const shouldSwitchChat = Boolean(!opened.crossCharacter && (options.useInCurrentChat ?? proposal.useInCurrentChat));
+    const chatBind = shouldSwitchChat
+      ? (options?.hostBinding?.chatBinding || await this.captureActiveRequestBinding())
+      : null;
     const undoId = await opened.commit(`${opened.name} 추가 첫 메시지 #${number} 생성`);
 
     // Optionally make the chat on screen use the new greeting (active character only); recorded in the same undo entry.
     let switched = false;
-    if (!opened.crossCharacter && (options.useInCurrentChat ?? proposal.useInCurrentChat)) {
+    let chatBindSkipped = false;
+    if (shouldSwitchChat) {
       try {
-        const { chat, charIndex, chatIndex } = await this.readActiveChat();
+        const { chat, charIndex, chatIndex } = chatBind
+          ? await this._requireSameActiveChat(chatBind, '현재 채팅 첫 메시지 전환')
+          : await this.readActiveChat();
         if (chat) {
           const nextChat = clone(chat);
           nextChat.fmIndex = number - 1;
           await this._commitChat(chat, charIndex, chatIndex, nextChat, '', { appendTo: undoId });
           switched = true;
         }
-      } catch {}
+      } catch (err) {
+        if (err?.code === 'TARGET_CHANGED') chatBindSkipped = true;
+      }
     }
     return {
       ok: true,
       undoId,
       greetingIndex: number - 1,
       switchedCurrentChat: switched,
+      ...(chatBindSkipped ? { chatBindSkipped: true } : {}),
       summary: switched
         ? `추가 첫 메시지 #${number}을(를) 새로 만들고 현재 채팅의 첫 메시지로 전환했습니다.`
-        : `${opened.name}에 추가 첫 메시지 #${number}을(를) 새로 만들었습니다. 채팅 화면의 첫 메시지 좌우 화살표로 전환할 수 있습니다.`,
+        : chatBindSkipped
+          ? `추가 첫 메시지 #${number}은(는) 생성했지만, 적용 중 다른 채팅으로 전환되어 현재 채팅 자동 전환은 건너뛰었습니다.`
+          : `${opened.name}에 추가 첫 메시지 #${number}을(를) 새로 만들었습니다. 채팅 화면의 첫 메시지 좌우 화살표로 전환할 수 있습니다.`,
     };
   }
 
@@ -7389,39 +7939,72 @@ class HostAdapter {
 
   async _applyUpsertRegex(proposal, target, options = {}) {
     const scope = proposal.scope || (target.targetKind === 'module_regex' ? 'module' : 'character');
-    const idx = Number.isInteger(proposal.regexIndex) ? proposal.regexIndex : null;
+    const rawIdx = Number.isInteger(proposal.regexIndex) ? proposal.regexIndex : null;
     const opened = await this._openScope(scope, proposal, target, options);
     const list = this._scopeList(opened, 'regex');
+
+    const pinnedRegex = options?.hostBinding?.pinnedRegex || null;
+    let idx = rawIdx;
+    if (rawIdx !== null && pinnedRegex) {
+      const resolvedPin = resolvePinnedRegexIndex(list, rawIdx, pinnedRegex, { actionVerb: '적용' });
+      if (!resolvedPin.ok) throw targetChangedError(resolvedPin.error);
+      idx = resolvedPin.index;
+    }
 
     const isUpdate = idx !== null && Boolean(list[idx]);
     if (isUpdate) {
       const existing = list[idx];
+      if (options?.hostBinding?.beforeFields) {
+        assertBeforeFieldsUnchanged(
+          existing,
+          options.hostBinding.beforeFields,
+          `${opened.name} 정규식 #${idx + 1}`,
+          {
+            canonicalizer: (holder, k) => (
+              k === 'ableFlag'
+                ? Boolean(holder?.[k])
+                : k === 'type'
+                  ? String(holder?.[k] || 'editdisplay')
+                  : String(holder?.[k] ?? '')
+            ),
+          }
+        );
+      }
       const beforeOut = String(existing.out ?? '');
       const nextEntry = normalizeRegexEntry(proposal, existing);
       if (beforeOut.length > 0 && proposal.out !== undefined && String(nextEntry.out ?? '') !== beforeOut) {
         const targetKind = opened.scope === 'module' ? 'module_regex' : 'char_regex';
         const rawRegexKeys = this._candidateItemKeys('regex', {
           scope: opened.scope,
-          regexIndex: idx,
+          regexIndex: rawIdx,
           moduleIndex: opened.moduleIndex,
           charIndex: opened.charIndex,
           crossCharacter: opened.crossCharacter,
         });
-        const liveBoundRegexKey = buildContentBoundUnlockKey('regex', {
+        const boundRegexOpts = {
           scope: opened.scope,
           charId: opened.scope === 'module' ? null : (opened.char?.chaId ?? opened.char?.id ?? null),
           charIndex: opened.charIndex,
           moduleId: opened.scope === 'module' ? (opened.root?.id ?? null) : null,
           moduleIndex: opened.moduleIndex,
-          regexIndex: idx,
-        }, beforeOut);
+          entry: existing,
+        };
+        const liveBoundRegexKeys = [...new Set([
+          buildContentBoundUnlockKey('regex', { ...boundRegexOpts, regexIndex: idx }, beforeOut),
+          ...(Number.isInteger(rawIdx) && rawIdx !== idx
+            ? [buildContentBoundUnlockKey('regex', { ...boundRegexOpts, regexIndex: rawIdx }, beforeOut)]
+            : []),
+          ...(Number.isInteger(pinnedRegex?.originalIndex) && pinnedRegex.originalIndex !== idx
+            ? [buildContentBoundUnlockKey('regex', { ...boundRegexOpts, regexIndex: pinnedRegex.originalIndex }, beforeOut)]
+            : []),
+        ].filter(Boolean))];
         const shownItems = Array.isArray(target?.itemsShownFull) ? target.itemsShownFull : [];
         const strictBound = Boolean(
           target?.strictEntryBoundLore ||
           target?.requestBinding ||
           shownItems.some(k => typeof k === 'string' && k.startsWith('bound:'))
         );
-        const regexKeys = strictBound ? [liveBoundRegexKey] : [...rawRegexKeys, liveBoundRegexKey];
+        const regexKeys = strictBound ? liveBoundRegexKeys : [...rawRegexKeys, ...liveBoundRegexKeys];
         const focus = target?.directFocus || target;
         const isDirectFocus = !strictBound &&
           focus.targetKind === targetKind &&
@@ -7442,20 +8025,31 @@ class HostAdapter {
 
   /**
    * Binds a persona to the active chat. The chat change is appended to the undo record `appendTo`
-   * so persona + binding are undone together. Returns false when there is no active chat.
+   * so persona + binding are undone together. Returns { ok, skipped } when target chat switched.
    */
-  async _bindPersonaToActiveChat(personaId, appendTo) {
-    const { chat, charIndex, chatIndex } = await this.readActiveChat();
-    if (!chat) return false;
-    const nextChat = clone(chat);
-    nextChat.bindedPersona = personaId;
-    await this._commitChat(chat, charIndex, chatIndex, nextChat, '', { appendTo });
-    return true;
+  async _bindPersonaToActiveChat(personaId, appendTo, chatBinding = null) {
+    try {
+      const { chat, charIndex, chatIndex } = chatBinding
+        ? await this._requireSameActiveChat(chatBinding, '페르소나 채팅 바인딩')
+        : await this.readActiveChat();
+      if (!chat) return { ok: false, skipped: false };
+      const nextChat = clone(chat);
+      nextChat.bindedPersona = personaId;
+      await this._commitChat(chat, charIndex, chatIndex, nextChat, '', { appendTo });
+      return { ok: true, skipped: false };
+    } catch (err) {
+      if (err?.code === 'TARGET_CHANGED') return { ok: false, skipped: true };
+      throw err;
+    }
   }
 
   async _applyCreatePersona(proposal, options) {
     const { personas, permissionDenied } = await this.readPersonas();
     if (permissionDenied) throw new Error(DB_PERMISSION_ERROR);
+    const shouldBind = Boolean(options?.bindToCurrentChat ?? proposal.bindToCurrentChat);
+    const chatBind = shouldBind
+      ? (options?.hostBinding?.chatBinding || await this.captureActiveRequestBinding())
+      : null;
     const nextPersonas = clone(personas);
     const newPersona = {
       name: String(proposal.name || 'New Persona'),
@@ -7468,19 +8062,21 @@ class HostAdapter {
     nextPersonas.push(newPersona);
     const undoId = await this._commitDb({ personas }, { personas: nextPersonas }, `새 페르소나 생성 (${newPersona.name})`);
 
-    let restoreChat = false;
-    const shouldBind = Boolean(options.bindToCurrentChat ?? proposal.bindToCurrentChat);
+    let bindRes = { ok: false, skipped: false };
     if (shouldBind) {
-      restoreChat = await this._bindPersonaToActiveChat(newPersona.id, undoId);
+      bindRes = await this._bindPersonaToActiveChat(newPersona.id, undoId, chatBind);
     }
 
     return {
       ok: true,
       undoId,
       personaId: newPersona.id,
-      summary: shouldBind && restoreChat
+      ...(bindRes.skipped ? { chatBindSkipped: true } : {}),
+      summary: shouldBind && bindRes.ok
         ? `새 페르소나 "${newPersona.name}"을(를) 만들고 현재 채팅에 바인딩했습니다.`
-        : `새 페르소나 "${newPersona.name}"을(를) 생성했습니다. 페르소나 설정에서 선택해 사용할 수 있습니다.`,
+        : bindRes.skipped
+          ? `새 페르소나 "${newPersona.name}"은(는) 생성했지만, 적용 중 다른 채팅으로 전환되어 채팅 바인딩은 건너뛰었습니다.`
+          : `새 페르소나 "${newPersona.name}"을(를) 생성했습니다. 페르소나 설정에서 선택해 사용할 수 있습니다.`,
     };
   }
 
@@ -7523,38 +8119,14 @@ class HostAdapter {
       );
     }
 
-    if (!proposal.edits && !proposal.fieldEdits) {
-      const checkKey = proposal.fieldKey || 'personaPrompt';
-      if (proposal[checkKey] !== undefined) {
-        const guardIdx = Number.isInteger(options?.hostBinding?.personaIndex) ? options.hostBinding.personaIndex : idx;
-        const rawPersonaKeys = [...new Set([
-          ...this._candidateItemKeys('persona', { personaIndex: idx }),
-          ...this._candidateItemKeys('persona', { personaIndex: guardIdx }),
-        ])];
-        const liveBoundPersonaKey = buildContentBoundUnlockKey('persona', {
-          personaId: cur.id || null,
-          name: cur.name,
-          note: cur.note,
-          largePortrait: cur.largePortrait,
-          fieldKey: checkKey,
-        }, String(cur[checkKey] ?? ''));
-        const shownItems = Array.isArray(target?.itemsShownFull) ? target.itemsShownFull : [];
-        const strictBound = Boolean(
-          target?.strictEntryBoundLore ||
-          target?.requestBinding ||
-          shownItems.some(k => typeof k === 'string' && k.startsWith('bound:'))
-        );
-        const personaKeys = strictBound ? [liveBoundPersonaKey] : [...rawPersonaKeys, liveBoundPersonaKey];
-        const focus = target?.directFocus || target;
-        const focusPersonaOk = !focus.personaId || String(cur?.id || '') === String(focus.personaId);
-        const isDirectFocus = !strictBound &&
-          focus.targetKind === 'persona' &&
-          focusPersonaOk &&
-          (focus.personaIndex === undefined || focus.personaIndex === guardIdx);
-        const truncErr = this._itemOverwriteError(personaKeys, String(cur[checkKey] ?? ''), target, '페르소나 전체 덮어쓰기', { isDirectFocus });
-        if (truncErr) throw new Error(truncErr);
-      }
-    }
+    const guardIdx = Number.isInteger(options?.hostBinding?.personaIndex) ? options.hostBinding.personaIndex : idx;
+    const personaGuardErr = this._personaFieldsOverwriteError(proposal, cur, idx, target, { guardIdx });
+    if (personaGuardErr) throw new Error(personaGuardErr);
+
+    const shouldBind = Boolean(options?.bindToCurrentChat ?? proposal.bindToCurrentChat);
+    const chatBind = shouldBind
+      ? (options?.hostBinding?.chatBinding || await this.captureActiveRequestBinding())
+      : null;
 
     if (!cur.id) cur.id = makeUuid();
 
@@ -7571,18 +8143,20 @@ class HostAdapter {
 
     const undoId = await this._commitDb({ personas }, { personas: nextPersonas }, `페르소나 수정 (${cur.name})`);
 
-    let restoreChat = false;
-    const shouldBind = Boolean(options.bindToCurrentChat ?? proposal.bindToCurrentChat);
+    let bindRes = { ok: false, skipped: false };
     if (shouldBind) {
-      restoreChat = await this._bindPersonaToActiveChat(cur.id, undoId);
+      bindRes = await this._bindPersonaToActiveChat(cur.id, undoId, chatBind);
     }
 
     return {
       ok: true,
       undoId,
-      summary: shouldBind && restoreChat
+      ...(bindRes.skipped ? { chatBindSkipped: true } : {}),
+      summary: shouldBind && bindRes.ok
         ? `페르소나 "${cur.name}"을(를) 수정하고 현재 채팅에 바인딩했습니다.`
-        : `페르소나 "${cur.name}"을(를) 수정했습니다.`,
+        : bindRes.skipped
+          ? `페르소나 "${cur.name}"은(는) 수정했지만, 적용 중 다른 채팅으로 전환되어 채팅 바인딩은 건너뛰었습니다.`
+          : `페르소나 "${cur.name}"을(를) 수정했습니다.`,
     };
   }
 
@@ -7796,13 +8370,20 @@ class HostAdapter {
       nextDb.enabledModules = nextEnabled;
     }
 
+    const targetBind = (enableInCurrentChat || enableInCurrentChar)
+      ? (options?.hostBinding?.chatBinding || await this.captureActiveRequestBinding())
+      : null;
+
     const undoId = await this._commitDb(prevDb, nextDb, `새 모듈 생성 (${mod.name})`);
     const activatedWhere = [];
+    const skippedActivations = [];
     if (enableGlobally) activatedWhere.push('전역');
 
     if (enableInCurrentChat) {
       try {
-        const { chat, charIndex, chatIndex } = await this.readActiveChat();
+        const { chat, charIndex, chatIndex } = targetBind
+          ? await this._requireSameActiveChat(targetBind, '모듈 채팅 활성화')
+          : await this.readActiveChat();
         if (chat && !isColdStoredChat(chat)) {
           const nextChat = clone(chat);
           if (!Array.isArray(nextChat.modules)) nextChat.modules = [];
@@ -7812,12 +8393,16 @@ class HostAdapter {
           }
           activatedWhere.push('현재 채팅');
         }
-      } catch {}
+      } catch (err) {
+        if (err?.code === 'TARGET_CHANGED') skippedActivations.push('현재 채팅(다른 채팅으로 전환됨)');
+      }
     }
 
     if (enableInCurrentChar) {
       try {
-        const { char, charIndex } = await this.readActiveCharacter();
+        const { char, charIndex } = targetBind
+          ? await this._requireSameActiveCharacter(targetBind, '모듈 캐릭터 활성화')
+          : await this.readActiveCharacter();
         if (char) {
           const nextChar = clone(char);
           if (!Array.isArray(nextChar.modules)) nextChar.modules = [];
@@ -7827,15 +8412,19 @@ class HostAdapter {
           }
           activatedWhere.push('현재 캐릭터');
         }
-      } catch {}
+      } catch (err) {
+        if (err?.code === 'TARGET_CHANGED') skippedActivations.push('현재 캐릭터(다른 캐릭터로 전환됨)');
+      }
     }
 
     const suffix = activatedWhere.length > 0 ? ` (${activatedWhere.join(' · ')}에 즉시 활성화됨)` : '';
+    const skipNote = skippedActivations.length > 0 ? ` (단, ${skippedActivations.join(' · ')} 활성화는 건너뛰었습니다)` : '';
     return {
       ok: true,
       undoId,
       moduleId: mod.id,
-      summary: `새 모듈 "${mod.name}"을(를) 생성했습니다${suffix}.`,
+      ...(skippedActivations.length > 0 ? { chatBindSkipped: true, skippedActivations } : {}),
+      summary: `새 모듈 "${mod.name}"을(를) 생성했습니다${suffix}.${skipNote}`,
     };
   }
 
@@ -7969,8 +8558,10 @@ export {
   buildContentBoundUnlockKey,
   buildPinnedLoreIdentity,
   buildPinnedPersonaIdentity,
+  buildPinnedRegexIdentity,
   matchesPersonaEditIdentity,
   sameLorePinEntry,
+  sameItemPinEntry,
   hashTextExact,
   HostAdapter,
 };

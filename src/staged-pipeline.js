@@ -680,6 +680,7 @@ async function runStagedPipeline({
   toolContext = {},
   initialUnlockEvidence = null,
   initialReadLorePins = null,
+  initialReadItemPins = null,
   activeSnapshotText = '',
   maxRequestChars = DEFAULT_MAX_REQUEST_CHARS,
   pipelineLimits = {},
@@ -697,6 +698,7 @@ async function runStagedPipeline({
     pinnedCtx: livePinnedCtx,
     unlockEvidence: initialUnlockEvidence || pinnedCtx?._unlockEvidence || null,
     readLorePins: initialReadLorePins,
+    readItemPins: initialReadItemPins,
   });
 
   const steps = [{ call: step1CallCount, phase: 'plan', promptChars: step1PromptChars, mode: plan.mode, goal: plan.goal }];
@@ -730,6 +732,7 @@ async function runStagedPipeline({
     greetingsShownFull: [...livePinnedCtx.greetingsShownFull],
     itemsShownFull: [...livePinnedCtx.itemsShownFull],
     readLorePins: [...tracking.readLorePins],
+    readItemPins: [...tracking.readItemPins],
     pipeline: {
       used: true,
       mode: plan.mode,
@@ -1361,6 +1364,7 @@ async function runStagedPipeline({
         const batchPreviewOpts = {
           ...(livePinnedCtx?.requestBinding ? { requestBinding: livePinnedCtx.requestBinding } : {}),
           ...(effectiveReadLorePins.length > 0 ? { readLorePins: effectiveReadLorePins } : {}),
+          ...(tracking.readItemPins.length > 0 ? { readItemPins: tracking.readItemPins } : {}),
         };
         for (const prop of parsedBatch.proposals || []) {
           const preview = await adapter.previewProposal(
@@ -1368,7 +1372,12 @@ async function runStagedPipeline({
             effectivePinnedCtx,
             batchPreviewOpts
           );
-          previewedProposals.push({ proposal: prop, preview, readLorePins: effectiveReadLorePins });
+          previewedProposals.push({
+            proposal: prop,
+            preview,
+            readLorePins: effectiveReadLorePins,
+            readItemPins: [...tracking.readItemPins],
+          });
         }
         steps.push({
           call: callsUsed,
@@ -1448,6 +1457,7 @@ async function runStagedPipeline({
     greetingsShownFull: [...livePinnedCtx.greetingsShownFull],
     itemsShownFull: [...livePinnedCtx.itemsShownFull],
     readLorePins: [...tracking.readLorePins],
+    readItemPins: [...tracking.readItemPins],
     pipeline: {
       used: true,
       mode: plan.mode,

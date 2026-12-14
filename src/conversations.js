@@ -158,6 +158,9 @@ function serializeProposalForStorage(item) {
     ...(Array.isArray(item.readLorePins) && item.readLorePins.length > 0
       ? { readLorePins: JSON.parse(JSON.stringify(item.readLorePins.slice(-32))) }
       : {}),
+    ...(Array.isArray(item.readItemPins) && item.readItemPins.length > 0
+      ? { readItemPins: JSON.parse(JSON.stringify(item.readItemPins.slice(-48))) }
+      : {}),
     applied: Boolean(item.applied),
     sent: Boolean(item.sent),
     undoId: item.undoId || null,
@@ -180,6 +183,9 @@ function deserializeProposalFromStorage(raw, nextCardKey) {
     hostBinding: raw.hostBinding ? JSON.parse(JSON.stringify(raw.hostBinding)) : null,
     ...(Array.isArray(raw.readLorePins) && raw.readLorePins.length > 0
       ? { readLorePins: JSON.parse(JSON.stringify(raw.readLorePins.slice(-32))) }
+      : {}),
+    ...(Array.isArray(raw.readItemPins) && raw.readItemPins.length > 0
+      ? { readItemPins: JSON.parse(JSON.stringify(raw.readItemPins.slice(-48))) }
       : {}),
     applied: Boolean(raw.applied),
     sent: Boolean(raw.sent),
@@ -241,6 +247,12 @@ function serializeMessageForStorage(msg) {
   if (role === 'assistant' && readLorePins && readLorePins.length > 0) {
     out.readLorePins = JSON.parse(JSON.stringify(readLorePins.slice(-32)));
   }
+  const readItemPins = Array.isArray(msg._readItemPins)
+    ? msg._readItemPins
+    : (Array.isArray(msg.readItemPins) ? msg.readItemPins : null);
+  if (role === 'assistant' && readItemPins && readItemPins.length > 0) {
+    out.readItemPins = JSON.parse(JSON.stringify(readItemPins.slice(-48)));
+  }
   const reqCtx = msg._requestCtx || msg.requestCtx;
   if (role === 'assistant' && reqCtx && typeof reqCtx === 'object') {
     out.requestCtx = {
@@ -286,6 +298,9 @@ function deserializeMessageFromStorage(raw, nextCardKey) {
   }
   if (role === 'assistant' && Array.isArray(raw.readLorePins) && raw.readLorePins.length > 0) {
     msg._readLorePins = JSON.parse(JSON.stringify(raw.readLorePins.slice(-32)));
+  }
+  if (role === 'assistant' && Array.isArray(raw.readItemPins) && raw.readItemPins.length > 0) {
+    msg._readItemPins = JSON.parse(JSON.stringify(raw.readItemPins.slice(-48)));
   }
   if (role === 'assistant' && raw.requestCtx && typeof raw.requestCtx === 'object') {
     msg._requestCtx = JSON.parse(JSON.stringify(raw.requestCtx));

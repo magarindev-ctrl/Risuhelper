@@ -163,6 +163,7 @@ async function runAgentLoop({
   currentSourceExcerpt = '',
   unlockEvidence = null,
   initialReadLorePins = null,
+  initialReadItemPins = null,
   maxCalls = DEFAULT_AGENT_CALLS,
   maxRequestChars = DEFAULT_MAX_REQUEST_CHARS,
   initialLoadedSkillIds = [],
@@ -188,6 +189,7 @@ async function runAgentLoop({
     pinnedCtx: livePinnedCtx,
     unlockEvidence,
     readLorePins: _resumeMeta?.readLorePins || initialReadLorePins,
+    readItemPins: _resumeMeta?.readItemPins || initialReadItemPins,
     loadedSkillIds: [...loadedSkillIds],
   });
 
@@ -388,6 +390,7 @@ async function runAgentLoop({
         toolContext,
         initialUnlockEvidence: tracking.unlockEvidence,
         initialReadLorePins: tracking.readLorePins,
+        initialReadItemPins: tracking.readItemPins,
         activeSnapshotText: typeof currentSourceExcerpt === 'string' ? currentSourceExcerpt : '',
         maxRequestChars,
         pipelineLimits,
@@ -511,11 +514,17 @@ async function runAgentLoop({
     const previewOpts = {
       ...(reqBinding ? { requestBinding: reqBinding } : {}),
       ...(tracking.readLorePins.length > 0 ? { readLorePins: tracking.readLorePins } : {}),
+      ...(tracking.readItemPins.length > 0 ? { readItemPins: tracking.readItemPins } : {}),
     };
     for (const prop of parsed.proposals) {
       throwIfCancelled(job);
       const preview = await adapter.previewProposal(prop, livePinnedCtx, previewOpts);
-      previewedProposals.push({ proposal: prop, preview, readLorePins: [...tracking.readLorePins] });
+      previewedProposals.push({
+        proposal: prop,
+        preview,
+        readLorePins: [...tracking.readLorePins],
+        readItemPins: [...tracking.readItemPins],
+      });
     }
 
     const failedProposals = previewedProposals.filter(item => !item.preview?.ok);
@@ -556,6 +565,7 @@ async function runAgentLoop({
           greetingsShownFull: [...tracking.greetingsShownFull],
           itemsShownFull: [...tracking.itemsShownFull],
           readLorePins: [...tracking.readLorePins],
+          readItemPins: [...tracking.readItemPins],
           twoTier: buildTwoTierSummary(),
           canContinue: false,
           continueReason: null,
@@ -652,6 +662,7 @@ async function runAgentLoop({
           itemsShownFull: [...tracking.itemsShownFull],
           unlockEvidence: tracking.unlockEvidence,
           readLorePins: [...tracking.readLorePins],
+          readItemPins: [...tracking.readItemPins],
           lastSourceExcerpt,
           callsUsed: displayCall,
           maxCalls: displayMaxCalls,
@@ -686,6 +697,7 @@ async function runAgentLoop({
       greetingsShownFull: [...tracking.greetingsShownFull],
       itemsShownFull: [...tracking.itemsShownFull],
       readLorePins: [...tracking.readLorePins],
+      readItemPins: [...tracking.readItemPins],
       twoTier: buildTwoTierSummary(),
       canContinue,
       continueReason,
@@ -741,6 +753,7 @@ async function continueAgentLoop({
     },
     unlockEvidence: continuation.unlockEvidence,
     readLorePins: continuation.readLorePins,
+    readItemPins: continuation.readItemPins,
     loadedSkillIds: [...loadedSkillIds],
   });
   const steps = Array.isArray(continuation.steps) ? [...continuation.steps] : [];
@@ -886,6 +899,7 @@ async function continueAgentLoop({
       twoTierFallbackReason: continuation.twoTierFallbackReason || '',
       discoveryCallsUsed: Number(continuation.discoveryCallsUsed) || 0,
       readLorePins: contTracking.readLorePins,
+      readItemPins: contTracking.readItemPins,
     },
   });
 }

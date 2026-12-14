@@ -38,7 +38,10 @@ import {
   buildLoreEntryUnlockKey,
   buildContentBoundUnlockKey,
   buildPinnedLoreIdentity,
+  buildPinnedPersonaIdentity,
+  buildPinnedRegexIdentity,
   sameLorePinEntry,
+  sameItemPinEntry,
   hashTextExact,
 } from './host-adapter.js';
 import { callRisuModel, buildConversationMessages, reconcileFullTextUnlocks, reconcileTrackingStateForMessages, parseAssistantReply, findUnknownProposalKeys, DELETE_ACTIONS, requiresConfirmation } from './llm.js';
@@ -2147,6 +2150,7 @@ class RisuHelperApp {
     const snap = snapshotOverride ?? this.activeSnapshot;
     const extra = {};
     extra.itemsShownFull = [];
+    extra.initialReadItemPins = [];
     extra.contentTruncated = false;
     const activeUnlock = { fields: [], greetings: [], items: [] };
     const attachHints = Array.isArray(userAttachments) && userAttachments.length > 0
@@ -2160,7 +2164,12 @@ class RisuHelperApp {
       extra.chatList = summarizeChatList(this.chatList);
       if (this.referenceChat) {
         try {
-          const ref = await this.adapter.readReferenceChat(this.referenceChat.index, { budget: this.settings.maxContentChars });
+          const ref = await this.adapter.readReferenceChat(this.referenceChat.index, {
+            budget: this.settings.maxContentChars,
+            requestBinding,
+            expectedChatId: this.referenceChat.id || null,
+            expectedChatName: this.referenceChat.name || null,
+          });
           if (ref.ok) {
             extra.referenceChat = ref.chat;
             this.referenceInfo = {
@@ -2175,6 +2184,7 @@ class RisuHelperApp {
             this.referenceInfo = { index: this.referenceChat.index, error: ref.reason };
           }
         } catch (err) {
+          if (err?.code === 'TARGET_CHANGED') throw err;
           this.referenceInfo = { index: this.referenceChat.index, error: err?.message || String(err) };
         }
       }
@@ -2236,7 +2246,28 @@ class RisuHelperApp {
             const plan = planGreetingContext(char, await getActiveChat(), { includeFullText: wantGreetingText });
             extra.greetings = { activeIndex: plan.activeIndex, greetings: plan.greetings };
             extra.greetingsShownFull = plan.shownFull;
+            const altGreetings = Array.isArray(char.alternateGreetings) ? char.alternateGreetings : [];
+            const altHashCounts = new Map();
+            for (const rawG of altGreetings) {
+              const h = hashTextExact(String(rawG ?? ''));
+              altHashCounts.set(h, (altHashCounts.get(h) || 0) + 1);
+            }
             for (const g of plan.greetings || []) {
+              if (g.index >= 0 && g.index < altGreetings.length) {
+                const rawAlt = String(altGreetings[g.index] ?? '');
+                const rawHash = hashTextExact(rawAlt);
+                extra.initialReadItemPins.push({
+                  kind: 'greeting',
+                  originalIndex: g.index,
+                  charIndex,
+                  charId,
+                  charName: char.name ?? null,
+                  contentHash: rawHash,
+                  exactUniqueAtCapture: (altHashCounts.get(rawHash) || 0) === 1,
+                  isFull: !g.truncated,
+                  source: 'summary',
+                });
+              }
               if (!g.truncated) {
                 const spec = { text: g.text, format: 'json' };
                 recordEvidence('greetings', g.index, spec);
@@ -2306,12 +2337,29 @@ class RisuHelperApp {
             };
           }
           if (wantCharRegex && Array.isArray(char.customscript) && char.customscript.length > 0) {
-            extra.charRegexSummary = char.customscript.slice(0, 60).map((r, i) => ({
-              index: i,
-              comment: r?.comment || '',
-              type: r?.type || 'editdisplay',
-              in: String(r?.in ?? '').slice(0, 80),
-            }));
+            extra.charRegexSummary = char.customscript.slice(0, 60).map((r, i) => {
+              const pinnedRegex = buildPinnedRegexIdentity(r, i, char.customscript);
+              if (pinnedRegex) {
+                extra.initialReadItemPins.push({
+                  kind: 'regex',
+                  targetKind: 'char_regex',
+                  scope: 'character',
+                  originalIndex: i,
+                  charIndex,
+                  charId,
+                  pinnedRegex,
+                  contentHash: hashTextExact(String(r?.out ?? '')),
+                  isFull: false,
+                  source: 'summary',
+                });
+              }
+              return {
+                index: i,
+                comment: r?.comment || '',
+                type: r?.type || 'editdisplay',
+                in: String(r?.in ?? '').slice(0, 80),
+              };
+            });
           }
           if (this.settings.includeLoreSummary && Array.isArray(char.globalLore)) {
             const summarized = summarizeLoreList(char.globalLore);
@@ -2402,7 +2450,7 @@ class RisuHelperApp {
           if (snap.entry) {
             const rawOut = String(snap.entry.out ?? '');
             addFullItem(
-              buildContentBoundUnlockKey('regex', { scope: 'character', charId: snapHb.charId, charIndex: snapHb.charIndex, regexIndex: st.regexIndex }, rawOut),
+              buildContentBoundUnlockKey('regex', { scope: 'character', charId: snapHb.charId, charIndex: snapHb.charIndex, regexIndex: st.regexIndex, entry: snap.entry }, rawOut),
               { text: rawOut, format: 'json', fromActiveSnapshot: true },
               { fromActiveSnapshot: true }
             );
@@ -2412,7 +2460,7 @@ class RisuHelperApp {
           if (snap.entry) {
             const rawOut = String(snap.entry.out ?? '');
             addFullItem(
-              buildContentBoundUnlockKey('regex', { scope: 'module', moduleId: snapHb.moduleId, moduleIndex: st.moduleIndex, regexIndex: st.regexIndex }, rawOut),
+              buildContentBoundUnlockKey('regex', { scope: 'module', moduleId: snapHb.moduleId, moduleIndex: st.moduleIndex, regexIndex: st.regexIndex, entry: snap.entry }, rawOut),
               { text: rawOut, format: 'json', fromActiveSnapshot: true },
               { fromActiveSnapshot: true }
             );
@@ -2559,25 +2607,63 @@ class RisuHelperApp {
                 );
               }
             } else if (probeKind === 'module_regex') {
+              const modRegexFull = Array.isArray(snap.fullRegexList)
+                ? snap.fullRegexList
+                : (Array.isArray(snap.module?.regex) ? snap.module.regex : []);
+              const modIdVal = snap.hostBinding?.moduleId ?? snap.module?.id ?? null;
               if (Array.isArray(snap.regexList) && snap.regexList.length > 0) {
-                om.regexList = snap.regexList.map((r, i) => ({
-                  index: i,
-                  comment: r?.comment || '',
-                  type: r?.type || 'editdisplay',
-                  in: r?.in || '',
-                }));
+                om.regexList = snap.regexList.map((r, i) => {
+                  const fullItem = modRegexFull[i] || r;
+                  const pinnedRegex = buildPinnedRegexIdentity(fullItem, i, modRegexFull.length > 0 ? modRegexFull : null);
+                  if (pinnedRegex) {
+                    extra.initialReadItemPins.push({
+                      kind: 'regex',
+                      targetKind: 'module_regex',
+                      scope: 'module',
+                      originalIndex: i,
+                      moduleIndex: snap.target?.moduleIndex,
+                      moduleId: modIdVal,
+                      pinnedRegex,
+                      contentHash: hashTextExact(String(fullItem?.out ?? '')),
+                      isFull: false,
+                      source: 'open_module',
+                    });
+                  }
+                  return {
+                    index: i,
+                    comment: r?.comment || '',
+                    type: r?.type || 'editdisplay',
+                    in: r?.in || '',
+                  };
+                });
               }
               if (snap.entry && Number.isInteger(snap.target?.regexIndex)) {
                 om.expandedRegexIndex = snap.target.regexIndex;
                 om.expandedRegex = snap.entry;
                 const rawOut = String(snap.entry.out ?? '');
-                if (rawOut.length <= effectiveInlineLimit) {
+                const isFullModRegex = rawOut.length <= effectiveInlineLimit;
+                const pinnedExpRegex = snap.hostBinding?.pinnedRegex || buildPinnedRegexIdentity(snap.entry, snap.target.regexIndex, modRegexFull.length > 0 ? modRegexFull : null);
+                if (pinnedExpRegex) {
+                  extra.initialReadItemPins.push({
+                    kind: 'regex',
+                    targetKind: 'module_regex',
+                    scope: 'module',
+                    originalIndex: snap.target.regexIndex,
+                    moduleIndex: snap.target?.moduleIndex,
+                    moduleId: modIdVal,
+                    pinnedRegex: pinnedExpRegex,
+                    contentHash: hashTextExact(rawOut),
+                    isFull: isFullModRegex,
+                    source: 'open_module',
+                  });
+                }
+                if (isFullModRegex) {
                   addFullItem(
                     buildShownItemKey('regex', { scope: 'module', moduleIndex: snap.target?.moduleIndex, regexIndex: snap.target.regexIndex }),
                     { text: rawOut, format: 'json' }
                   );
                   addFullItem(
-                    buildContentBoundUnlockKey('regex', { scope: 'module', moduleId: snap.hostBinding?.moduleId ?? snap.module?.id ?? null, moduleIndex: snap.target?.moduleIndex, regexIndex: snap.target.regexIndex }, rawOut),
+                    buildContentBoundUnlockKey('regex', { scope: 'module', moduleId: modIdVal, moduleIndex: snap.target?.moduleIndex, regexIndex: snap.target.regexIndex, entry: snap.entry }, rawOut),
                     { text: rawOut, format: 'json' }
                   );
                 }
@@ -2601,10 +2687,31 @@ class RisuHelperApp {
           extra.personasSummary = p.personas.map((item, i) => {
             const promptText = String(item.personaPrompt ?? '');
             const fitInline = promptText.length <= 300;
+            const pMeta = { personaId: item.id || null, name: item.name, note: item.note, largePortrait: item.largePortrait };
+            const pinnedPersona = buildPinnedPersonaIdentity(item, i, p.personas);
+            if (pinnedPersona) {
+              extra.initialReadItemPins.push({
+                kind: 'persona',
+                originalIndex: i,
+                personaId: item.id || null,
+                pinnedPersona,
+                contentHash: hashTextExact(promptText),
+                isFull: fitInline,
+                source: 'summary',
+              });
+            }
+            addFullItem(
+              buildContentBoundUnlockKey('persona', { ...pMeta, fieldKey: 'name' }, String(item.name ?? '')),
+              { text: String(item.name ?? ''), format: 'json' }
+            );
+            addFullItem(
+              buildContentBoundUnlockKey('persona', { ...pMeta, fieldKey: 'note' }, String(item.note ?? '')),
+              { text: String(item.note ?? ''), format: 'json' }
+            );
             if (fitInline) {
               addFullItem(buildShownItemKey('persona', { personaIndex: i }), { text: promptText, format: 'json' });
               addFullItem(
-                buildContentBoundUnlockKey('persona', { personaId: item.id || null, name: item.name, note: item.note, largePortrait: item.largePortrait }, promptText),
+                buildContentBoundUnlockKey('persona', pMeta, promptText),
                 { text: promptText, format: 'json' }
               );
             }
@@ -2674,7 +2781,7 @@ class RisuHelperApp {
       requestBinding: reqBinding,
     }).catch((err) => {
       if (err?.code === 'TARGET_CHANGED') throw err;
-      return { mentions: [], skillIds: [], fieldsShownFull: [], greetingsShownFull: [], itemsShownFull: [], readLorePins: [] };
+      return { mentions: [], skillIds: [], fieldsShownFull: [], greetingsShownFull: [], itemsShownFull: [], readLorePins: [], readItemPins: [] };
     });
 
     if (atResolved.mentions.length > 0) {
@@ -2809,6 +2916,10 @@ class RisuHelperApp {
     assembled.initialReadLorePins = [
       ...(Array.isArray(extraContext.initialReadLorePins) ? extraContext.initialReadLorePins : []),
       ...(Array.isArray(atResolved.readLorePins) ? atResolved.readLorePins : []),
+    ];
+    assembled.initialReadItemPins = [
+      ...(Array.isArray(extraContext.initialReadItemPins) ? extraContext.initialReadItemPins : []),
+      ...(Array.isArray(atResolved.readItemPins) ? atResolved.readItemPins : []),
     ];
     assembled.initialSkillIds = initialSkillIds;
     return assembled;
@@ -3217,6 +3328,7 @@ class RisuHelperApp {
         currentSourceExcerpt: targetSnapshot?.content || '',
         unlockEvidence: assembled._unlockEvidence || null,
         initialReadLorePins: assembled.initialReadLorePins || null,
+        initialReadItemPins: assembled.initialReadItemPins || null,
         maxCalls,
         maxRequestChars: this.settings.maxRequestChars,
         initialLoadedSkillIds: assembled.initialSkillIds || [],
@@ -3341,6 +3453,7 @@ class RisuHelperApp {
     assistantMsg.parseErrors = parsed.errors;
     assistantMsg._continuation = loopResult.canContinue ? loopResult.continuation : null;
     assistantMsg._readLorePins = Array.isArray(loopResult.readLorePins) ? [...loopResult.readLorePins] : [];
+    assistantMsg._readItemPins = Array.isArray(loopResult.readItemPins) ? [...loopResult.readItemPins] : [];
     assistantMsg.loopMeta = {
       callsUsed: loopResult.callsUsed,
       maxCalls: loopResult.maxCalls,
@@ -3364,7 +3477,7 @@ class RisuHelperApp {
         }
         continue;
       }
-      const { proposal: prop, preview, readLorePins: itemReadLorePins } = entry;
+      const { proposal: prop, preview, readLorePins: itemReadLorePins, readItemPins: itemReadItemPins } = entry;
       if (preserveApplied) {
         const sig = this._proposalDedupSignature(prop);
         if (sig && appliedSigs.has(sig)) continue;
@@ -3404,6 +3517,9 @@ class RisuHelperApp {
         ...(Array.isArray(itemReadLorePins) && itemReadLorePins.length > 0
           ? { readLorePins: JSON.parse(JSON.stringify(itemReadLorePins)) }
           : {}),
+        ...(Array.isArray(itemReadItemPins) && itemReadItemPins.length > 0
+          ? { readItemPins: JSON.parse(JSON.stringify(itemReadItemPins)) }
+          : {}),
         applied: false,
         undoId: null,
         bindToCurrentChat: Boolean(prop.bindToCurrentChat),
@@ -3427,6 +3543,7 @@ class RisuHelperApp {
       rawText: msg.rawText,
       proposals: Array.isArray(msg.proposals) ? [...msg.proposals] : [],
       readLorePins: Array.isArray(msg._readLorePins) ? JSON.parse(JSON.stringify(msg._readLorePins)) : [],
+      readItemPins: Array.isArray(msg._readItemPins) ? JSON.parse(JSON.stringify(msg._readItemPins)) : [],
       parseErrors: msg.parseErrors,
       loopMeta: msg.loopMeta,
     };
@@ -3533,6 +3650,8 @@ class RisuHelperApp {
       msg.content = prevSnapshot.content;
       msg.rawText = prevSnapshot.rawText;
       msg.proposals = prevSnapshot.proposals;
+      msg._readLorePins = prevSnapshot.readLorePins;
+      msg._readItemPins = prevSnapshot.readItemPins;
       msg.parseErrors = prevSnapshot.parseErrors;
       msg.loopMeta = prevSnapshot.loopMeta;
       msg._continuation = continuation;
@@ -3588,6 +3707,7 @@ class RisuHelperApp {
       rawText: msg.rawText,
       proposals: Array.isArray(msg.proposals) ? [...msg.proposals] : [],
       readLorePins: Array.isArray(msg._readLorePins) ? JSON.parse(JSON.stringify(msg._readLorePins)) : [],
+      readItemPins: Array.isArray(msg._readItemPins) ? JSON.parse(JSON.stringify(msg._readItemPins)) : [],
       parseErrors: msg.parseErrors,
       loopMeta: msg.loopMeta,
       continueError: msg.continueError,
@@ -3748,6 +3868,8 @@ class RisuHelperApp {
         msg.content = prevSnapshot.content;
         msg.rawText = prevSnapshot.rawText;
         msg.proposals = prevSnapshot.proposals;
+        msg._readLorePins = prevSnapshot.readLorePins;
+        msg._readItemPins = prevSnapshot.readItemPins;
         msg.parseErrors = prevSnapshot.parseErrors;
         msg.loopMeta = prevSnapshot.loopMeta;
         this.showToast('이어서 출력할 추가 내용이 없습니다.');
@@ -3771,6 +3893,7 @@ class RisuHelperApp {
         pinnedCtx,
         unlockEvidence: assembled._unlockEvidence || null,
         readLorePins: assembled.initialReadLorePins || [],
+        readItemPins: assembled.initialReadItemPins || [],
       });
       const contTracked = reconcileTrackingStateForMessages(contTracking, pinnedCtx, contMessages, {
         activeSnapshotText: targetSnapshot?.ok ? String(targetSnapshot.content ?? '') : '',
@@ -3809,22 +3932,39 @@ class RisuHelperApp {
         mergedContPins.push(conflictsPrior ? { ...np, conflictWithPrior: true } : np);
       }
 
-      // Preserve existing Turn-1 proposals (both applied and unapplied) along with their original
-      // hostBinding / pinnedLore / beforeFields / readLorePins so continuation NEVER discards Turn-1 pins!
-      const prevProposalQueues = new Map();
-      for (const existingItem of prevSnapshot.proposals || []) {
-        const sig = this._proposalDedupSignature(existingItem?.proposal);
-        if (!sig) continue;
-        if (!prevProposalQueues.has(sig)) prevProposalQueues.set(sig, []);
-        prevProposalQueues.get(sig).push(existingItem);
+      // Merge Turn-1 item pins with continuation item pins, flagging same-slot divergence
+      // so previewProposal fails closed with TARGET_CHANGED on any newly emitted proposal.
+      const mergedContItemPins = [...prevSnapshot.readItemPins];
+      for (const nip of assembled.initialReadItemPins || []) {
+        if (!nip || typeof nip !== 'object') continue;
+        const sameSlotPrev = mergedContItemPins.filter(ep =>
+          ep &&
+          ep.kind === nip.kind &&
+          ep.originalIndex === nip.originalIndex &&
+          (nip.kind !== 'regex' || ep.targetKind === nip.targetKind)
+        );
+        const alreadySame = sameSlotPrev.some(ep => sameItemPinEntry(ep, nip));
+        if (alreadySame) continue;
+        const conflictsPrior = sameSlotPrev.some(ep => !sameItemPinEntry(ep, nip));
+        mergedContItemPins.push(conflictsPrior ? { ...nip, conflictWithPrior: true } : nip);
       }
 
+      // Preserve ALL existing Turn-1 proposals (regular, chunked_rewrite, batch_proposals — applied
+      // or unapplied) along with their original hostBinding / pins, and only preview genuinely new
+      // proposals that appeared in the continuation output.
+      const existingSigCounts = new Map();
       const previewedProposals = [];
+      for (const existingItem of prevSnapshot.proposals || []) {
+        previewedProposals.push({ existingItem });
+        const sig = this._proposalDedupSignature(existingItem?.proposal);
+        if (sig) existingSigCounts.set(sig, (existingSigCounts.get(sig) || 0) + 1);
+      }
+
       for (const prop of parsed.proposals) {
         const sig = this._proposalDedupSignature(prop);
-        const existingQueue = sig ? prevProposalQueues.get(sig) : null;
-        if (existingQueue && existingQueue.length > 0) {
-          previewedProposals.push({ existingItem: existingQueue.shift() });
+        const remaining = sig ? (existingSigCounts.get(sig) || 0) : 0;
+        if (remaining > 0) {
+          existingSigCounts.set(sig, remaining - 1);
           continue;
         }
         let preview;
@@ -3835,12 +3975,13 @@ class RisuHelperApp {
             {
               ...(effectiveBinding ? { requestBinding: effectiveBinding } : {}),
               ...(mergedContPins.length > 0 ? { readLorePins: mergedContPins } : {}),
+              ...(mergedContItemPins.length > 0 ? { readItemPins: mergedContItemPins } : {}),
             }
           );
         } catch (err) {
           preview = { ok: false, error: err?.message || String(err), target: pinnedCtx };
         }
-        previewedProposals.push({ proposal: prop, preview, readLorePins: mergedContPins });
+        previewedProposals.push({ proposal: prop, preview, readLorePins: mergedContPins, readItemPins: mergedContItemPins });
       }
 
       const prevMeta = prevSnapshot.loopMeta || { callsUsed: 1, maxCalls: this.getEffectiveMaxCalls() };
@@ -3850,6 +3991,7 @@ class RisuHelperApp {
         previewedProposals,
         pinnedCtx,
         readLorePins: mergedContPins,
+        readItemPins: mergedContItemPins,
         canContinue: false,
         continuation: null,
         callsUsed: (Number(prevMeta.callsUsed) || 1) + 1,
@@ -3873,6 +4015,8 @@ class RisuHelperApp {
       msg.content = prevSnapshot.content;
       msg.rawText = prevSnapshot.rawText;
       msg.proposals = prevSnapshot.proposals;
+      msg._readLorePins = prevSnapshot.readLorePins;
+      msg._readItemPins = prevSnapshot.readItemPins;
       msg.parseErrors = prevSnapshot.parseErrors;
       msg.loopMeta = prevSnapshot.loopMeta;
       msg.error = '';
@@ -4217,6 +4361,9 @@ class RisuHelperApp {
     const readLorePins = Array.isArray(ownerMsg._readLorePins) && ownerMsg._readLorePins.length > 0
       ? ownerMsg._readLorePins
       : null;
+    const readItemPins = Array.isArray(ownerMsg._readItemPins) && ownerMsg._readItemPins.length > 0
+      ? ownerMsg._readItemPins
+      : null;
     for (const sibling of ownerMsg.proposals) {
       if (sibling === appliedItem || sibling.applied || sibling.preview?.ok) continue;
       // Strictly limit automatic sibling re-preview to prerequisite-missing dependency errors.
@@ -4228,12 +4375,16 @@ class RisuHelperApp {
         const siblingReadPins = Array.isArray(sibling.readLorePins) && sibling.readLorePins.length > 0
           ? sibling.readLorePins
           : readLorePins;
+        const siblingReadItemPins = Array.isArray(sibling.readItemPins) && sibling.readItemPins.length > 0
+          ? sibling.readItemPins
+          : readItemPins;
         const nextPreview = await this.adapter.previewProposal(
           sibling.proposal,
           previewTarget,
           {
             ...(expectedBinding ? { requestBinding: expectedBinding } : {}),
             ...(siblingReadPins ? { readLorePins: siblingReadPins } : {}),
+            ...(siblingReadItemPins ? { readItemPins: siblingReadItemPins } : {}),
           }
         );
         if (nextPreview?.code === 'TARGET_CHANGED' || (expectedBinding && nextPreview?.hostBinding && !this._isSameHostBinding(expectedBinding, nextPreview.hostBinding))) {

@@ -3324,13 +3324,27 @@ test('P0 Review #11 hardening: bound context assembly & continuation, continuati
       return proposalBlock({ action: 'update_lua', scope: 'character', code: 'CLOBBERED_LUA' });
     };
     await app.sendMessage('inspect and rewrite');
-    const item = app.messages.at(-1).proposals[0];
-    assert.equal(item.preview.ok, false, `${mode}: stale read_item unlock must NOT overwrite changed/reordered target`);
-    if (mode === 'persona-reorder') assert.equal(state.personas[0].personaPrompt, hiddenP1);
-    if (mode === 'greeting-reorder') assert.equal(state.chars[0].alternateGreetings[0], hiddenG1);
-    if (mode === 'desc-manual-edit') assert.equal(state.chars[0].desc, 'USER_MANUAL_DESC_EDIT');
-    if (mode === 'authorNote-manual-edit') assert.equal(state.chars[0].chats[0].note, 'USER_MANUAL_NOTE_EDIT');
-    if (mode === 'lua-manual-edit') assert.equal(state.chars[0].triggerscript[0].effect[0].code, 'USER_MANUAL_LUA_EDIT');
+    const msg = app.messages.at(-1);
+    const item = msg.proposals[0];
+    if (mode === 'persona-reorder') {
+      // With Review #12 High ④ in-flight item pinning, P0 is safely re-located to index 1 instead of touching P1!
+      assert.equal(item.preview.ok, true, 'persona-reorder: pinned P0 should be safely re-located to its new index');
+      assert.equal(item.pinnedTarget.personaIndex, 1);
+      await app.applyAllProposals(msg);
+      assert.equal(state.personas.find(p => p.id === 'P1_ID').personaPrompt, hiddenP1, 'P1 must NEVER be overwritten');
+      assert.equal(state.personas.find(p => p.id === 'P0_ID').personaPrompt, 'OVERWROTE_P1', 'pinned P0 should be updated');
+    } else if (mode === 'greeting-reorder') {
+      assert.equal(item.preview.ok, true, 'greeting-reorder: pinned ALT0 should be safely re-located to its new index');
+      assert.equal(item.pinnedTarget.greetingIndex, 1);
+      await app.applyAllProposals(msg);
+      assert.equal(state.chars[0].alternateGreetings[0], hiddenG1, 'HIDDEN_ALT_1 must NEVER be overwritten');
+      assert.equal(state.chars[0].alternateGreetings[1], 'OVERWROTE_ALT1', 'pinned ALT0 should be updated');
+    } else {
+      assert.equal(item.preview.ok, false, `${mode}: stale read_item unlock must NOT overwrite manually edited target`);
+      if (mode === 'desc-manual-edit') assert.equal(state.chars[0].desc, 'USER_MANUAL_DESC_EDIT');
+      if (mode === 'authorNote-manual-edit') assert.equal(state.chars[0].chats[0].note, 'USER_MANUAL_NOTE_EDIT');
+      if (mode === 'lua-manual-edit') assert.equal(state.chars[0].triggerscript[0].effect[0].code, 'USER_MANUAL_LUA_EDIT');
+    }
     await app.destroy();
   }
 
@@ -3386,6 +3400,458 @@ test('P0 Review #11 hardening: bound context assembly & continuation, continuati
     const pr = await ad.previewProposal(prop, { targetKind: 'general', freeTalk: true }, { requestBinding: reqBinding });
     assert.equal(pr.ok, true);
     assert.equal(pr.regexPreview?.cbsOutput, undefined, `${action}: CBS output from switched chat A1 must be discarded`);
+    await app.destroy();
+  }
+});
+
+test('P0 Review #12 hardening: chat_input/chat_message TOCTOU, referenceChat pinning, mixed persona overwrite, in-flight persona/greeting/regex pins, secondary chat bindings, and continuation card preservation', async () => {
+  const toolBlock = (tool, args = {}) =>
+    '```risuhelper-tool\n' + JSON.stringify([{ tool, args }]) + '\n```';
+  const planBlock = (obj) =>
+    '```risuhelper-plan\n' + JSON.stringify(obj) + '\n```';
+  const chunkReply = (txt) => `<<<CHUNK>>>\n${txt}\n<<<END_CHUNK>>>`;
+
+  function makeHost() {
+    const state = {
+      ci: 0,
+      ti: 0,
+      modules: [
+        {
+          id: 'MOD_0',
+          name: 'ModZero',
+          lorebook: [{ id: 'ML0', comment: 'ml0', key: 'k0', content: 'MOD_LORE_0' }],
+          regex: [
+            { comment: 'R0', type: 'editdisplay', in: 'aaa', out: 'zzz', flag: 'g', ableFlag: true },
+            { comment: 'R1', type: 'editdisplay', in: 'bbb', out: 'zzz', flag: 'g', ableFlag: true },
+          ],
+          trigger: [],
+        },
+      ],
+      personas: [
+        { id: 'P0_ID', name: 'Persona0', note: 'note0', personaPrompt: 'SHORT_P0' },
+        { id: 'P1_ID', name: 'Persona1', note: 'note1', personaPrompt: 'SHORT_P1' },
+      ],
+      selectedPersona: 0,
+      chars: ['A', 'B'].map(c => ({
+        chaId: c,
+        name: `Char${c}`,
+        desc: `DESC_${c}_ORIG`,
+        firstMessage: `FM_${c}_ORIG`,
+        alternateGreetings: [`ALT_${c}_0_SHORT`, `ALT_${c}_1_SHORT`],
+        triggerscript: [],
+        customscript: [
+          { comment: 'R0', type: 'editdisplay', in: 'aaa', out: 'zzz', flag: 'g', ableFlag: true },
+          { comment: 'R1', type: 'editdisplay', in: 'bbb', out: 'zzz', flag: 'g', ableFlag: true },
+        ],
+        chatPage: 0,
+        globalLore: [
+          { id: `${c}_L1`, comment: 'L1', key: 'k1', content: `LORE_${c}_1` },
+          { id: `${c}_L2`, comment: 'L2', key: 'k2', content: `LORE_${c}_2` },
+        ],
+        chats: [
+          {
+            id: `${c}_chat0`,
+            name: `Chat${c}0`,
+            note: `NOTE_${c}_0`,
+            fmIndex: -1,
+            bindedPersona: '',
+            modules: [],
+            localLore: [],
+            message: [{ role: 'user', data: `MSG_${c}_0`, chatId: `m_${c}_0` }],
+          },
+          {
+            id: `${c}_chat1`,
+            name: `Chat${c}1`,
+            note: `SECRET_NOTE_${c}_1`,
+            fmIndex: -1,
+            bindedPersona: '',
+            modules: [],
+            localLore: [],
+            message: [{ role: 'user', data: `REF_A1_SECRET_${c}`, chatId: `m_${c}_1` }],
+          },
+          {
+            id: `${c}_chat2`,
+            name: `Chat${c}2`,
+            note: `SECRET_NOTE_${c}_2`,
+            fmIndex: -1,
+            bindedPersona: '',
+            modules: [],
+            localLore: [],
+            message: [{ role: 'user', data: `REF_A2_WRONG_${c}`, chatId: `m_${c}_2` }],
+          },
+        ],
+      })),
+    };
+    const hooks = { afterSetChar: null, afterSetDb: null };
+    const api = {
+      pluginStorage: createMemoryStorage(),
+      getCurrentCharacterIndex: async () => state.ci,
+      getCurrentChatIndex: async () => state.ti,
+      getCharacter: async () => structuredClone(state.chars[state.ci]),
+      getCharacterFromIndex: async i => structuredClone(state.chars[i]),
+      setCharacter: async c => {
+        state.chars[state.ci] = structuredClone(c);
+        if (hooks.afterSetChar) hooks.afterSetChar();
+      },
+      setCharacterToIndex: async (i, c) => {
+        state.chars[i] = structuredClone(c);
+        if (hooks.afterSetChar) hooks.afterSetChar();
+      },
+      getChatFromIndex: async (i, j) => structuredClone(state.chars[i].chats[j]),
+      setChatToIndex: async (i, j, chat) => { state.chars[i].chats[j] = structuredClone(chat); },
+      getDatabase: async () => ({
+        modules: structuredClone(state.modules),
+        personas: structuredClone(state.personas),
+        selectedPersona: state.selectedPersona,
+        enabledModules: [],
+      }),
+      setDatabase: async (p) => {
+        if (p?.modules) state.modules = structuredClone(p.modules);
+        if (p?.personas) state.personas = structuredClone(p.personas);
+        if (hooks.afterSetDb) hooks.afterSetDb();
+      },
+    };
+    const app = new RisuHelperApp(api, createMockDocument());
+    app.settings.confirmLargePlan = false;
+    return { state, api, app, ad: app.adapter, hooks };
+  }
+
+  // 16a) High ①: chat_input & chat_message TOCTOU (even with includeCharSummary: false and A0->A1 right after validateRequestBinding)
+  for (const kind of ['chat_input', 'chat_message']) {
+    const { state, api, app } = makeHost();
+    app.settings.includeCharSummary = false;
+    app.settings.includeLoreSummary = false;
+    app.manualTarget = kind === 'chat_input'
+      ? { targetKind: 'chat_input' }
+      : { targetKind: 'chat_message', messageIndex: 0 };
+    app._maxCallsOverride = 1;
+    let calls = 0;
+    let leaked = false;
+    api.runLLMModel = async (req) => {
+      calls++;
+      const flat = JSON.stringify(req.messages);
+      if (flat.includes('SECRET_NOTE_A_1') || flat.includes('REF_A1_SECRET_A')) leaked = true;
+      return 'Turn 1 output.\n';
+    };
+    await app.sendMessage('draft');
+    assert.equal(calls, 1);
+    assert.equal(leaked, false);
+
+    // Mid-continuation TOCTOU: pass validateRequestBinding on A0, then switch A0->A1 BEFORE readTargetSnapshot
+    const origVal = app.adapter.validateRequestBinding.bind(app.adapter);
+    app.adapter.validateRequestBinding = async (...args) => {
+      const res = await origVal(...args);
+      state.ti = 1;
+      state.chars[0].chatPage = 1;
+      return res;
+    };
+    const msg = app.messages.at(-1);
+    await app.continueAssistantOutput(msg);
+    assert.equal(calls, 1, `${kind}: continuation must abort BEFORE LLM call on mid-snapshot A0->A1 switch`);
+    assert.equal(leaked, false, `${kind}: A1 messages/authorNote must NEVER leak`);
+    assert.ok(msg.continueError, `${kind}: continueError must report target change`);
+    await app.destroy();
+  }
+  {
+    // chat_message messageIndex: -1 forwards requestBinding to recursive char_alt_greeting / char_field snapshot
+    const { state, app, ad } = makeHost();
+    const rb = await ad.captureActiveRequestBinding();
+    state.ti = 1;
+    state.chars[0].chatPage = 1;
+    const snap = await ad.readTargetSnapshot({ targetKind: 'chat_message', messageIndex: -1 }, { requestBinding: rb });
+    assert.equal(snap.ok, false);
+    assert.equal(snap.code, 'TARGET_CHANGED');
+    await app.destroy();
+  }
+
+  // 16b) High ②: referenceChat pinning re-locates A1 after [A0,A1,A2]->[A0,A2,A1], and aborts on delete or duplicate ID
+  {
+    const { state, api, app } = makeHost();
+    app.manualTarget = { targetKind: 'general', freeTalk: true };
+    app._maxCallsOverride = 1;
+    await app.refreshContextSnapshot({ forceChatList: true });
+    app.setReferenceChat(1); // A1 (id: 'A_chat1')
+    const origCap = app.adapter.captureActiveRequestBinding.bind(app.adapter);
+    app.adapter.captureActiveRequestBinding = async () => {
+      const b = await origCap();
+      // Reorder [A0, A1, A2] -> [A0, A2, A1] right after binding capture!
+      const [c0, c1, c2] = state.chars[0].chats;
+      state.chars[0].chats = [c0, c2, c1];
+      return b;
+    };
+    let shipped = '';
+    api.runLLMModel = async (req) => {
+      shipped = JSON.stringify(req.messages);
+      return 'Checked reference chat.';
+    };
+    await app.sendMessage('summarize reference chat');
+    assert.ok(shipped.includes('REF_A1_SECRET_A'), 'reordered referenceChat must still send A1');
+    assert.equal(shipped.includes('REF_A2_WRONG_A'), false, 'reordered referenceChat must NEVER send A2');
+    await app.destroy();
+  }
+  for (const mutate of ['delete', 'duplicate']) {
+    const { state, api, app } = makeHost();
+    app.manualTarget = { targetKind: 'general', freeTalk: true };
+    app._maxCallsOverride = 1;
+    await app.refreshContextSnapshot({ forceChatList: true });
+    app.setReferenceChat(1); // A1
+    const origCap = app.adapter.captureActiveRequestBinding.bind(app.adapter);
+    app.adapter.captureActiveRequestBinding = async () => {
+      const b = await origCap();
+      if (mutate === 'delete') {
+        state.chars[0].chats.splice(1, 1);
+      } else {
+        state.chars[0].chats[2].id = state.chars[0].chats[1].id;
+      }
+      return b;
+    };
+    let calls = 0;
+    api.runLLMModel = async () => { calls++; return 'should not run'; };
+    await app.sendMessage('summarize reference chat');
+    assert.equal(calls, 0, `referenceChat ${mutate}: must abort BEFORE LLM call with TARGET_CHANGED`);
+    assert.ok(app.messages.at(-1).error);
+    await app.destroy();
+  }
+
+  // 16c) High ③: update_persona with fieldKey:'note'/'name' + personaPrompt:'NEW' on truncated 21.5K persona is BLOCKED in preview & apply; metadata-only note edit succeeds
+  {
+    const { state, app, ad } = makeHost();
+    const longPrompt = 'LONG_PERSONA_START-' + 'X'.repeat(21500) + '-LONG_END';
+    state.personas[0].personaPrompt = longPrompt;
+    const rb = await ad.captureActiveRequestBinding();
+    const extra = await app.gatherExtraContext({ targetKind: 'general', freeTalk: true }, '페르소나 메모 수정해줘', [], [], null, rb);
+    const pinnedCtx = {
+      targetKind: 'general',
+      freeTalk: true,
+      itemsShownFull: extra.itemsShownFull,
+      strictEntryBoundLore: true,
+      requestBinding: rb,
+    };
+    for (const fk of ['note', 'name']) {
+      const sneaky = { action: 'update_persona', personaIndex: 0, fieldKey: fk, [fk]: 'Changed', personaPrompt: 'WIPED' };
+      const pr = await ad.previewProposal(sneaky, pinnedCtx, { requestBinding: rb, readItemPins: extra.initialReadItemPins });
+      assert.equal(pr.ok, false, `fieldKey=${fk} + personaPrompt overwrite on truncated persona must FAIL preview`);
+      assert.equal(pr.code, 'TRUNCATED_OVERWRITE');
+      await assert.rejects(
+        () => ad.applyProposal(sneaky, pinnedCtx, { hostBinding: { personaId: 'P0_ID' } }),
+        /덮어쓰기를 차단|전문이 모델에 전달되지/,
+        `fieldKey=${fk} + personaPrompt overwrite must ALSO fail direct apply`
+      );
+      assert.equal(state.personas[0].personaPrompt, longPrompt, '21.5K personaPrompt must remain intact');
+    }
+    // Metadata-only note edit (NO personaPrompt) succeeds!
+    const metaOnly = { action: 'update_persona', personaIndex: 0, fieldKey: 'note', note: 'UPDATED_NOTE' };
+    const prOk = await ad.previewProposal(metaOnly, pinnedCtx, { requestBinding: rb, readItemPins: extra.initialReadItemPins });
+    assert.equal(prOk.ok, true, 'metadata-only note edit must succeed when personasSummary was shown');
+    await ad.applyProposal(metaOnly, prOk.target, { hostBinding: prOk.hostBinding });
+    assert.equal(state.personas[0].note, 'UPDATED_NOTE');
+    assert.equal(state.personas[0].personaPrompt, longPrompt, '21.5K personaPrompt must remain untouched after note edit');
+    await app.destroy();
+  }
+
+  // 16d) High ④: Short personas [P0, P1] and short greetings [ALT0, ALT1] reordered during LLM wait across overwrite / edits / metadata / delete NEVER touch P1 or ALT1
+  for (const variant of ['persona-overwrite', 'persona-edits', 'persona-meta', 'persona-delete', 'greeting-overwrite', 'greeting-edits', 'greeting-delete']) {
+    const { state, api, app } = makeHost();
+    app.manualTarget = { targetKind: 'general', freeTalk: true };
+    app._maxCallsOverride = 3;
+    let n = 0;
+    api.runLLMModel = async () => {
+      n++;
+      if (n === 1) {
+        if (variant.startsWith('persona-')) return toolBlock('read_item', { kind: 'persona', personaIndex: 0 });
+        return toolBlock('read_item', { kind: 'greeting', greetingIndex: 0 });
+      }
+      if (n === 2) {
+        if (variant.startsWith('persona-')) state.personas.reverse();
+        else state.chars[0].alternateGreetings.reverse();
+      }
+      if (variant === 'persona-overwrite') return proposalBlock({ action: 'update_persona', personaIndex: 0, personaPrompt: 'FOR_P0_ONLY' });
+      if (variant === 'persona-edits') return proposalBlock({ action: 'update_persona', personaIndex: 0, edits: [{ before: 'SHORT_P0', after: 'EDITED_P0' }] });
+      if (variant === 'persona-meta') return proposalBlock({ action: 'update_persona', personaIndex: 0, fieldKey: 'name', name: 'RenamedP0' });
+      if (variant === 'persona-delete') return proposalBlock({ action: 'delete_persona', personaIndex: 0 });
+      if (variant === 'greeting-overwrite') return proposalBlock({ action: 'update_greeting', greetingIndex: 0, content: 'FOR_ALT0_ONLY' });
+      if (variant === 'greeting-edits') return proposalBlock({ action: 'update_greeting', greetingIndex: 0, edits: [{ before: 'ALT_A_0_SHORT', after: 'EDITED_ALT0' }] });
+      return proposalBlock({ action: 'delete_greeting', greetingIndex: 0 });
+    };
+    await app.sendMessage(variant.startsWith('persona-') ? '페르소나 1번 작업해줘' : '추가 첫 메시지 1번 작업해줘');
+    const msg = app.messages.at(-1);
+    assert.equal(msg.proposals.length, 1, `${variant}: should produce 1 proposal`);
+    assert.equal(msg.proposals[0].preview.ok, true, `${variant}: pinned target should re-locate cleanly`);
+    await app.applyProposalItem(msg.proposals[0], { skipDeleteConfirm: true });
+    if (variant.startsWith('persona-')) {
+      const p1 = state.personas.find(p => p.id === 'P1_ID');
+      assert.ok(p1, `${variant}: P1 must still exist`);
+      assert.equal(p1.name, 'Persona1', `${variant}: P1 name must NEVER change`);
+      assert.equal(p1.personaPrompt, 'SHORT_P1', `${variant}: P1 prompt must NEVER change`);
+      if (variant === 'persona-delete') {
+        assert.equal(state.personas.find(p => p.id === 'P0_ID'), undefined, 'P0 should be deleted');
+      } else {
+        const p0 = state.personas.find(p => p.id === 'P0_ID');
+        assert.ok(p0);
+        if (variant === 'persona-overwrite') assert.equal(p0.personaPrompt, 'FOR_P0_ONLY');
+        if (variant === 'persona-edits') assert.equal(p0.personaPrompt, 'EDITED_P0');
+        if (variant === 'persona-meta') assert.equal(p0.name, 'RenamedP0');
+      }
+    } else {
+      assert.ok(state.chars[0].alternateGreetings.includes('ALT_A_1_SHORT'), `${variant}: ALT1 must NEVER be modified or deleted`);
+      if (variant === 'greeting-delete') {
+        assert.equal(state.chars[0].alternateGreetings.length, 1);
+      } else if (variant === 'greeting-overwrite') {
+        assert.ok(state.chars[0].alternateGreetings.includes('FOR_ALT0_ONLY'));
+      } else if (variant === 'greeting-edits') {
+        assert.ok(state.chars[0].alternateGreetings.includes('EDITED_ALT0'));
+      }
+    }
+    await app.destroy();
+  }
+
+  // 16e) High ⑤: Same-out regexes R0 (in:'aaa', out:'zzz') & R1 (in:'bbb', out:'zzz') across char & module scopes:
+  // in-flight reorder, post-preview reorder, post-preview manual edit, and delete_regex reorder
+  for (const scope of ['character', 'module']) {
+    for (const scenario of ['inflight-reorder', 'postpreview-reorder', 'postpreview-manual-edit', 'delete-inflight-reorder']) {
+      const { state, api, app } = makeHost();
+      const getList = () => (scope === 'module' ? state.modules[0].regex : state.chars[0].customscript);
+      app.manualTarget = { targetKind: 'general', freeTalk: true };
+      app._maxCallsOverride = 3;
+      let n = 0;
+      api.runLLMModel = async () => {
+        n++;
+        if (n === 1) {
+          return toolBlock('read_item', scope === 'module'
+            ? { kind: 'regex', scope: 'module', moduleIndex: 0, regexIndex: 0 }
+            : { kind: 'regex', scope: 'character', regexIndex: 0 });
+        }
+        if (n === 2 && (scenario === 'inflight-reorder' || scenario === 'delete-inflight-reorder')) {
+          getList().reverse(); // [R1 (in:'bbb'), R0 (in:'aaa')]
+        }
+        if (scenario === 'delete-inflight-reorder') {
+          return proposalBlock(scope === 'module'
+            ? { action: 'delete_regex', scope: 'module', moduleIndex: 0, regexIndex: 0 }
+            : { action: 'delete_regex', scope: 'character', regexIndex: 0 });
+        }
+        return proposalBlock({
+          action: 'upsert_regex',
+          scope,
+          ...(scope === 'module' ? { moduleIndex: 0 } : {}),
+          regexIndex: 0,
+          comment: 'R0',
+          type: 'editdisplay',
+          in: 'aaa',
+          out: 'NEW_FOR_R0',
+        });
+      };
+      await app.sendMessage('정규식 1번 작업해줘');
+      const msg = app.messages.at(-1);
+      const item = msg.proposals[0];
+      assert.equal(item.preview.ok, true, `${scope}/${scenario}: preview should succeed`);
+      if (scenario === 'postpreview-reorder') {
+        getList().reverse();
+      } else if (scenario === 'postpreview-manual-edit') {
+        getList()[0].in = 'aaa_manual';
+      }
+      await app.applyProposalItem(item, { skipDeleteConfirm: true });
+      const listAfter = getList();
+      const r1 = listAfter.find(r => r.in === 'bbb');
+      assert.ok(r1, `${scope}/${scenario}: R1 must still exist`);
+      assert.equal(r1.out, 'zzz', `${scope}/${scenario}: R1 must NEVER be overwritten`);
+      if (scenario === 'postpreview-manual-edit') {
+        assert.equal(item.applied, false, `${scope}/${scenario}: manual edit to R0.in must block apply`);
+        assert.equal(listAfter[0].in, 'aaa_manual');
+        assert.equal(listAfter[0].out, 'zzz');
+      } else if (scenario === 'delete-inflight-reorder') {
+        assert.equal(listAfter.length, 1);
+        assert.equal(listAfter[0].in, 'bbb', `${scope}/${scenario}: only R0 should be deleted`);
+      } else {
+        const r0 = listAfter.find(r => r.in === 'aaa');
+        assert.ok(r0);
+        assert.equal(r0.out, 'NEW_FOR_R0', `${scope}/${scenario}: R0 must receive the update`);
+      }
+      await app.destroy();
+    }
+  }
+
+  // 16f) High ⑥: Secondary chat mutations skip mutating switched chat A1 (before apply AND mid-compound)
+  for (const timing of ['before-apply', 'mid-compound']) {
+    for (const kind of ['create_greeting', 'create_persona', 'update_persona', 'create_module']) {
+      const { state, app, ad, hooks } = makeHost();
+      const rb = await ad.captureActiveRequestBinding();
+      const extra = await app.gatherExtraContext({ targetKind: 'general', freeTalk: true }, '페르소나 수정', [], [], null, rb);
+      const pinnedCtx = { targetKind: 'general', freeTalk: true, itemsShownFull: extra.itemsShownFull, strictEntryBoundLore: true, requestBinding: rb };
+      const prop = kind === 'create_greeting'
+        ? { action: 'create_greeting', content: 'NEW_GREETING', useInCurrentChat: true }
+        : kind === 'create_persona'
+          ? { action: 'create_persona', name: 'NewP', personaPrompt: 'P', bindToCurrentChat: true }
+          : kind === 'update_persona'
+            ? { action: 'update_persona', personaIndex: 0, personaPrompt: 'UPD_P0', bindToCurrentChat: true }
+            : { action: 'create_module', name: 'NewM', enableInCurrentChat: true };
+      const pr = await ad.previewProposal(prop, pinnedCtx, { requestBinding: rb, readItemPins: extra.initialReadItemPins });
+      assert.equal(pr.ok, true, `${kind}/${timing}: preview should succeed`);
+      const switchToA1 = () => { state.ti = 1; state.chars[0].chatPage = 1; };
+      if (timing === 'before-apply') {
+        switchToA1();
+      } else {
+        if (kind === 'create_greeting') hooks.afterSetChar = switchToA1;
+        else hooks.afterSetDb = switchToA1;
+      }
+      const res = await ad.applyProposal(prop, pr.target, {
+        hostBinding: pr.hostBinding,
+        useInCurrentChat: Boolean(prop.useInCurrentChat),
+        bindToCurrentChat: Boolean(prop.bindToCurrentChat),
+        enableInCurrentChat: Boolean(prop.enableInCurrentChat),
+      });
+      assert.equal(res.ok, true, `${kind}/${timing}: primary write succeeds`);
+      assert.equal(res.chatBindSkipped, true, `${kind}/${timing}: secondary chat write must be skipped`);
+      assert.match(res.summary, /건너뛰|전환/, `${kind}/${timing}: summary must report partial-success skip`);
+      assert.equal(state.chars[0].chats[1].fmIndex, -1, `${kind}/${timing}: A1 fmIndex must remain untouched`);
+      assert.equal(state.chars[0].chats[1].bindedPersona, '', `${kind}/${timing}: A1 bindedPersona must remain untouched`);
+      assert.deepEqual(state.chars[0].chats[1].modules, [], `${kind}/${timing}: A1 modules must remain untouched`);
+      await app.destroy();
+    }
+  }
+
+  // 16g) Medium: continueAssistantOutput appending "Done." preserves ALL unapplied proposal cards (regular, chunked_rewrite, batch_proposals)
+  for (const mode of ['regular', 'chunked_rewrite', 'batch_proposals']) {
+    const { state, api, app } = makeHost();
+    app.manualTarget = mode === 'chunked_rewrite'
+      ? { targetKind: 'char_field', fieldKey: 'desc' }
+      : { targetKind: 'general', freeTalk: true };
+    app._maxCallsOverride = 3;
+    let n = 0;
+    api.runLLMModel = async () => {
+      n++;
+      if (mode === 'regular') {
+        if (n === 1) return proposalBlock({ action: 'create_greeting', content: 'REG_G' });
+        return '\nDone.';
+      }
+      if (mode === 'chunked_rewrite') {
+        if (n === 1) return planBlock({ mode: 'chunked_rewrite', target: { kind: 'current' }, goal: 'rewrite desc', chunkSizeChars: 4000, step2Tasks: [] });
+        if (n === 2) return chunkReply('CHUNKED_DESC_AFTER');
+        return '\nDone.';
+      }
+      // batch_proposals (2 cards)
+      if (n === 1) {
+        return planBlock({
+          mode: 'batch_proposals',
+          goal: 'create 2 greetings',
+          step2Tasks: [],
+          step3Tasks: [
+            { label: 'batch 1', instruction: 'make greeting 1' },
+            { label: 'batch 2', instruction: 'make greeting 2' },
+          ],
+        });
+      }
+      if (n === 2) return proposalBlock({ action: 'create_greeting', content: 'BATCH_G_1' });
+      if (n === 3) return proposalBlock({ action: 'create_greeting', content: 'BATCH_G_2' });
+      return '\nDone.';
+    };
+    await app.sendMessage('run task');
+    const msg = app.messages.at(-1);
+    const expectedCount = mode === 'batch_proposals' ? 2 : 1;
+    assert.equal(msg.proposals.length, expectedCount, `${mode}: Turn 1 should produce ${expectedCount} card(s)`);
+    assert.equal(msg.proposals.every(p => p.preview?.ok && !p.applied), true);
+    await app.continueAssistantOutput(msg);
+    assert.equal(msg.proposals.length, expectedCount, `${mode}: continueAssistantOutput must preserve ALL ${expectedCount} unapplied card(s)`);
+    assert.ok(msg.rawText.includes('Done.'));
     await app.destroy();
   }
 });

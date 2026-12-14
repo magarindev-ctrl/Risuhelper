@@ -16,6 +16,8 @@ import {
   buildLoreEntryUnlockKey,
   buildContentBoundUnlockKey,
   buildPinnedLoreIdentity,
+  buildPinnedPersonaIdentity,
+  buildPinnedRegexIdentity,
   hashTextExact,
 } from './host-adapter.js';
 import {
@@ -636,8 +638,24 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
       raw = String(list[idx] ?? '');
     }
     const win = buildReadWindowPayload(raw, args, 'greeting', maxChars, 'content');
+    const charId = char?.chaId ?? char?.id ?? null;
+    if (idx >= 0 && Array.isArray(char.alternateGreetings) && Array.isArray(pendingUnlocks?.itemPins)) {
+      const altList = char.alternateGreetings;
+      const rawHash = hashTextExact(raw);
+      const exactCount = altList.filter(g => hashTextExact(String(g ?? '')) === rawHash).length;
+      pendingUnlocks.itemPins.push({
+        kind: 'greeting',
+        originalIndex: idx,
+        charIndex,
+        charId,
+        charName: char?.name ?? null,
+        contentHash: rawHash,
+        exactUniqueAtCapture: exactCount === 1,
+        isFull: win.isFull,
+        source: 'read_item',
+      });
+    }
     if (win.isFull) {
-      const charId = char?.chaId ?? char?.id ?? null;
       addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('greeting', { greetingIndex: idx, charIndex }), raw);
       addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildContentBoundUnlockKey('greeting', { charId, charIndex, greetingIndex: idx }, raw), raw);
       if (idx === -1) {
@@ -822,9 +840,25 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     if (!entry) return { ok: false, error: `정규식 #${regexIndex + 1}을(를) 찾을 수 없습니다. (총 ${list.length}개)` };
     const rawOut = String(entry.out ?? '');
     const win = buildReadWindowPayload(rawOut, args, 'regex', maxChars, 'out');
+    if (Array.isArray(pendingUnlocks?.itemPins)) {
+      const pinnedRegex = buildPinnedRegexIdentity(entry, regexIndex, list);
+      if (pinnedRegex) {
+        pendingUnlocks.itemPins.push({
+          kind: 'regex',
+          targetKind: scope === 'module' ? 'module_regex' : 'char_regex',
+          scope,
+          originalIndex: regexIndex,
+          ...boundOwnerOpts,
+          pinnedRegex,
+          contentHash: hashTextExact(rawOut),
+          isFull: win.isFull,
+          source: 'read_item',
+        });
+      }
+    }
     if (win.isFull) {
       addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('regex', unlockKeyOpts), rawOut);
-      addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildContentBoundUnlockKey('regex', boundOwnerOpts, rawOut), rawOut);
+      addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildContentBoundUnlockKey('regex', { ...boundOwnerOpts, entry }, rawOut), rawOut);
       if (isCurrentOwner && scope !== 'module') {
         addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('regex', { scope: 'character', regexIndex }), rawOut);
       }
@@ -851,12 +885,29 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     if (!p) return { ok: false, error: `페르소나 #${idx + 1}을(를) 찾을 수 없습니다. (총 ${personas.length}개)` };
     const rawPrompt = String(p.personaPrompt ?? '');
     const win = buildReadWindowPayload(rawPrompt, args, 'persona', maxChars, 'personaPrompt');
+    const pMeta = { personaId: p.id || null, name: p.name, note: p.note, largePortrait: p.largePortrait };
+    if (Array.isArray(pendingUnlocks?.itemPins)) {
+      const pinnedPersona = buildPinnedPersonaIdentity(p, idx, personas);
+      if (pinnedPersona) {
+        pendingUnlocks.itemPins.push({
+          kind: 'persona',
+          originalIndex: idx,
+          personaId: p.id || null,
+          pinnedPersona,
+          contentHash: hashTextExact(rawPrompt),
+          isFull: win.isFull,
+          source: 'read_item',
+        });
+      }
+    }
+    addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildContentBoundUnlockKey('persona', { ...pMeta, fieldKey: 'name' }, String(p.name ?? '')), String(p.name ?? ''));
+    addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildContentBoundUnlockKey('persona', { ...pMeta, fieldKey: 'note' }, String(p.note ?? '')), String(p.note ?? ''));
     if (win.isFull) {
       addPendingUnlock(pendingUnlocks, 'itemsShownFull', buildShownItemKey('persona', { personaIndex: idx }), rawPrompt);
       addPendingUnlock(
         pendingUnlocks,
         'itemsShownFull',
-        buildContentBoundUnlockKey('persona', { personaId: p.id || null, name: p.name, note: p.note, largePortrait: p.largePortrait }, rawPrompt),
+        buildContentBoundUnlockKey('persona', pMeta, rawPrompt),
         rawPrompt
       );
     }
@@ -2722,6 +2773,7 @@ async function executeReadTool(adapter, call, toolContext = {}, unlocks = null, 
     greetingsShownFull: [],
     itemsShownFull: [],
     lorePins: [],
+    itemPins: [],
     evidence: { fields: {}, greetings: {}, items: {} },
   };
 
@@ -2826,6 +2878,7 @@ async function executeReadToolBatch(adapter, calls = [], toolContext = {}) {
     greetingsShownFull: new Set(),
     itemsShownFull: new Set(),
     lorePins: [],
+    itemPins: [],
     evidence: { fields: {}, greetings: {}, items: {} },
   };
 
@@ -2885,6 +2938,12 @@ async function executeReadToolBatch(adapter, calls = [], toolContext = {}) {
           unlocks.evidence
         );
       }
+      const rawItemPins = Array.isArray(run._pendingUnlocks.itemPins) ? run._pendingUnlocks.itemPins : [];
+      if (rawItemPins.length > 0) {
+        for (const ip of rawItemPins) {
+          unlocks.itemPins.push({ ...ip, isFull: Boolean(ip.isFull && !clipped.truncated) });
+        }
+      }
     }
 
     if (usedChars >= MAX_BATCH_RESULT_CHARS && i < runs.length - 1) {
@@ -2903,6 +2962,7 @@ async function executeReadToolBatch(adapter, calls = [], toolContext = {}) {
     itemsShownFull: [...unlocks.itemsShownFull],
     unlockEvidence: unlocks.evidence,
     loreReadPins: unlocks.lorePins,
+    itemReadPins: unlocks.itemPins.slice(-48),
     droppedCount: Math.max(0, (Array.isArray(calls) ? calls.length : 0) - limited.length),
   };
 }
@@ -3079,9 +3139,11 @@ function createReadTrackingState({
   pinnedCtx = null,
   unlockEvidence = null,
   readLorePins = null,
+  readItemPins = null,
   loadedSkillIds = null,
 } = {}) {
   const pins = Array.isArray(readLorePins) ? readLorePins.map(p => ({ ...p })) : [];
+  const itemPins = Array.isArray(readItemPins) ? readItemPins.map(p => ({ ...p })) : [];
   const toolAcquiredItems = new Set();
   for (const p of pins) {
     for (const k of p?.unlockKeys || []) toolAcquiredItems.add(String(k));
@@ -3095,6 +3157,7 @@ function createReadTrackingState({
     toolAcquiredItems,
     unlockEvidence: cloneUnlockEvidence(unlockEvidence),
     readLorePins: pins,
+    readItemPins: itemPins,
     loadedSkillIds: new Set(Array.isArray(loadedSkillIds) ? loadedSkillIds : []),
   };
 }
@@ -3150,6 +3213,16 @@ function applyReadBatchToTrackingState(tracking, batch, pinnedCtx = null) {
       tracking.itemsShownFull,
       tracking.unlockEvidence
     );
+  }
+  const incomingItemPins = Array.isArray(batch.itemReadPins) ? batch.itemReadPins : [];
+  if (incomingItemPins.length > 0) {
+    if (!Array.isArray(tracking.readItemPins)) tracking.readItemPins = [];
+    for (const ip of incomingItemPins) {
+      if (ip && typeof ip === 'object') tracking.readItemPins.push({ ...ip });
+    }
+    if (tracking.readItemPins.length > 48) {
+      tracking.readItemPins = tracking.readItemPins.slice(-48);
+    }
   }
   if (pinnedCtx && typeof pinnedCtx === 'object') {
     pinnedCtx.fieldsShownFull = [...tracking.fieldsShownFull];
