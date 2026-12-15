@@ -1,17 +1,17 @@
 //@name risuhelper-eval
 //@display-name RisuHelper 실모델 평가기 (임시)
 //@api 3.0
-//@version 1.3.7
+//@version 1.3.8
 
 /*
- * RisuHelper 20-Scenario Evaluator Plugin (temporary dev tool, v1.3.7)
+ * RisuHelper 20-Scenario Evaluator Plugin (temporary dev tool, v1.3.8)
  * License: GPL-3.0-only
  */
 (() => {
   'use strict';
   const __modules = {
   "src/version.js"(__require, __exports) {
-const VERSION = '1.3.7';
+const VERSION = '1.3.8';
 const PLUGIN_NAME = 'risuhelper';
 const STORAGE_KEY = 'risuhelper_state_v1';
 const PRESET_STORAGE_KEY = 'risuhelper_preset_v1';
@@ -29967,18 +29967,113 @@ function extractProposalBlocks(rawText) {
  *   <<<END>>>
  */
 /**
- * Parses JSON with lightweight-model tolerance (repairs trailing commas before `}` or `]`).
+ * Repairs lightweight-model JSON syntax issues safely in a single string-aware scan:
+ * - Outside string literals (when `stripTrailingCommas` is true): strips trailing commas before `}` or `]`,
+ *   never mutating `,}` / `,]` inside strings (e.g. regex quantifiers like `[ ]{2,}`).
+ * - Inside string literals (when `escapeStringControls` is true): escapes raw U+0000..U+001F control chars.
  */
-function parseJsonTolerant(raw) {
+function repairJsonText(raw, { stripTrailingCommas = false, escapeStringControls = false } = {}) {
+  const str = String(raw ?? '');
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  let changed = false;
+
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+        out += ch;
+        continue;
+      }
+      if (ch === '\\') {
+        escaped = true;
+        out += ch;
+        continue;
+      }
+      if (ch === '"') {
+        inString = false;
+        out += ch;
+        continue;
+      }
+      if (escapeStringControls) {
+        const code = ch.charCodeAt(0);
+        if (code < 0x20) {
+          changed = true;
+          if (ch === '\n') {
+            out += '\\n';
+          } else if (ch === '\r') {
+            if (str[i + 1] === '\n') {
+              out += '\\n';
+              i++;
+            } else {
+              out += '\\r';
+            }
+          } else if (ch === '\t') {
+            out += '\\t';
+          } else if (ch === '\b') {
+            out += '\\b';
+          } else if (ch === '\f') {
+            out += '\\f';
+          } else {
+            out += '\\u' + code.toString(16).padStart(4, '0');
+          }
+          continue;
+        }
+      }
+      out += ch;
+    } else {
+      if (ch === '"') {
+        inString = true;
+        out += ch;
+        continue;
+      }
+      if (stripTrailingCommas && ch === ',') {
+        let j = i + 1;
+        while (j < str.length && (str[j] === ' ' || str[j] === '\t' || str[j] === '\n' || str[j] === '\r')) {
+          j++;
+        }
+        if (str[j] === '}' || str[j] === ']') {
+          changed = true;
+          continue;
+        }
+      }
+      out += ch;
+    }
+  }
+
+  return changed ? out : str;
+}
+
+/**
+ * Parses JSON with lightweight-model tolerance (repairs trailing commas outside string literals,
+ * and optionally escapes raw control characters inside string literals when `escapeStringControls` is true).
+ */
+function parseJsonTolerant(raw, { escapeStringControls = false } = {}) {
   const trimmed = String(raw ?? '').trim();
   try {
     return JSON.parse(trimmed);
   } catch (firstErr) {
-    const repaired = trimmed.replace(/,\s*([}\]])/g, '$1');
-    if (repaired !== trimmed) {
+    const noTrailing = repairJsonText(trimmed, { stripTrailingCommas: true });
+    if (noTrailing !== trimmed) {
       try {
-        return JSON.parse(repaired);
+        return JSON.parse(noTrailing);
       } catch {}
+    }
+    if (escapeStringControls) {
+      const escaped = repairJsonText(trimmed, { escapeStringControls: true });
+      if (escaped !== trimmed) {
+        try {
+          return JSON.parse(escaped);
+        } catch {}
+      }
+      const both = repairJsonText(trimmed, { stripTrailingCommas: true, escapeStringControls: true });
+      if (both !== trimmed && both !== noTrailing && both !== escaped) {
+        try {
+          return JSON.parse(both);
+        } catch {}
+      }
     }
     throw firstErr;
   }
@@ -30369,7 +30464,7 @@ function parseProposalPayload(rawBody) {
   if (firstMarkerIdx === -1) {
     const trimmed = normalized.trim();
     if (!trimmed) return [];
-    const parsed = parseJsonTolerant(trimmed);
+    const parsed = parseJsonTolerant(trimmed, { escapeStringControls: true });
     return Array.isArray(parsed) ? parsed : [parsed];
   }
 
@@ -30377,7 +30472,7 @@ function parseProposalPayload(rawBody) {
   if (!headerText) {
     throw new Error('원문 구분자 블록 앞에 JSON 헤더 객체가 필요합니다.');
   }
-  const header = parseJsonTolerant(headerText);
+  const header = parseJsonTolerant(headerText, { escapeStringControls: true });
   if (!header || typeof header !== 'object' || Array.isArray(header)) {
     throw new Error('원문 구분자 블록의 헤더는 JSON 객체여야 합니다.');
   }
@@ -31831,7 +31926,7 @@ ${extraBlocks.join('\n\n')}
 [수정·생성 제안 프로토콜]
 1. 단순 질문·상담·설명 요청일 때는 자연어 답변만 작성하고 제안 블록을 출력하지 마세요.
 2. 사용자가 편집·수정·덮어쓰기·새로 생성·삭제·설정 변경을 요청할 때는 설명과 함께 \`\`\`risuhelper-proposal 블록을 포함하세요. 사용자가 UI에서 Diff를 검토하고 "적용" 버튼을 눌러야 실제 반영됩니다.
-3. 삭제(\`delete_*\`) 제안은 사용자가 명시적으로 삭제·제거를 요청했을 때만 사용하고, 대상 인덱스를 목록에서 정확히 확인하세요. JSON 헤더 안에는 주석이나 trailing comma를 넣지 말고 유효한 JSON만 출력하세요.${dynamicRulesBlock}${dynamicSchemasBlock}${rawDelimiterBlock}${readToolsBlock}`;
+3. \`delete_*\`는 명시적 삭제 요청 시에만 목록의 인덱스를 확인해 사용하세요. JSON은 주석·trailing comma 없이 유효하게 출력하고 문자열 내 줄바꿈·탭은 \`\\n\`·\`\\t\`로 이스케이프하세요.${dynamicRulesBlock}${dynamicSchemasBlock}${rawDelimiterBlock}${readToolsBlock}`;
 
   const currentMultimodals = activeAttachments.length > 0
     ? buildMultimodalsFromAttachments(activeAttachments)
@@ -31956,6 +32051,16 @@ function buildAutoRepairFollowUpMessage({
     const errMsg = item?.preview?.error || '미리보기 실패';
     lines.push(`- 제안 #${i + 1} (${action}${title}) 미리보기 오류: ${errMsg}`);
   }
+  const hasJsonParseError = (parseErrors || []).some(err =>
+    /제안 블록 파싱 오류|계획 블록 파싱 오류|도구 블록 파싱 오류|JSON\.parse|control character|Unexpected token|Expected/i.test(String(err?.error || err || ''))
+  );
+  const hasPreviewFailure = (failedProposals || []).length > 0;
+  if (hasJsonParseError) {
+    lines.push(
+      '\n[JSON 형식 교정 안내] JSON 문자열 안에 실제 줄바꿈이나 탭을 그대로 넣지 말고 `\\n`·`\\t`로 이스케이프하세요. ' +
+      '최상위 `content`/`code`/`edits` 등 원문 구분자를 지원하는 필드는 JSON 헤더 아래 `<<<CONTENT>>>`·`<<<BEFORE>>>`/`<<<AFTER>>>` ... `<<<END>>>`로 분리할 수 있으며, 중첩 필드나 `text` 필드는 유효한 JSON 이스케이프를 유지하세요.'
+    );
+  }
   if (skillHintText) {
     lines.push('\n' + String(skillHintText).slice(0, 4500));
   }
@@ -31970,7 +32075,7 @@ function buildAutoRepairFollowUpMessage({
   }
   lines.push(
     '\n위 오류를 해결한 올바른 `risuhelper-proposal` 블록(들)으로 다시 작성해 주세요. ' +
-    '부분 편집 `before` 문자열이 원문과 1글자라도 다르면 실패하므로 원문과 정확히 일치시키세요. ' +
+    (hasPreviewFailure ? '부분 편집 `before` 문자열이 원문과 1글자라도 다르면 실패하므로 원문과 정확히 일치시키세요. ' : '') +
     '수행할 수 없는 요청이라면 무리하게 제안 블록을 만들지 말고 이유를 한국어로 안내하세요.' +
     (callNumber >= maxCalls ? ' (마지막 호출이므로 `risuhelper-tool`은 호출하지 마세요.)' : '')
   );
@@ -39783,6 +39888,35 @@ function collectMissingRepairSkillHint(adapter, failedProposals, parseErrors, kn
   return '';
 }
 
+function formatRepairReasons({
+  proposalErrors = [],
+  planErrors = [],
+  toolErrors = [],
+  failedProposals = [],
+} = {}) {
+  return [
+    ...(proposalErrors || []).map(e => `파싱 실패: ${e?.error || String(e)}`),
+    ...(planErrors || []).map(e => `계획 블록 오류: ${e?.error || String(e)}`),
+    ...(toolErrors || []).map(e => `도구 오류: ${e?.error || String(e)}`),
+    ...(failedProposals || []).map(item => {
+      const act = item?.proposal?.action || 'unknown';
+      const ttl = item?.proposal?.title ? ` (${item.proposal.title})` : '';
+      return `${act}${ttl}: ${item?.preview?.error || '미리보기 실패'}`;
+    }),
+  ];
+}
+
+function buildFailedParseBlockSignature(parsed) {
+  if (!parsed || (parsed.proposals || []).length > 0) return null;
+  const entries = [
+    ...(parsed.errors || []).map(e => ['proposal', String(e?.raw ?? '').trim(), String(e?.error ?? '')]),
+    ...(parsed.planErrors || []).map(e => ['plan', String(e?.raw ?? '').trim(), String(e?.error ?? '')]),
+    ...(parsed.toolErrors || []).map(e => ['tool', String(e?.raw ?? '').trim(), String(e?.error ?? '')]),
+  ];
+  if (entries.length === 0 || entries.every(([, raw]) => !raw)) return null;
+  return JSON.stringify(entries);
+}
+
 /**
  * Runs a single user request through a strictly bounded 1..6 call LLM loop (default 3), with:
  * - Automatic Read-Only tool execution + compact domain skill schema attachment
@@ -39841,7 +39975,8 @@ async function runAgentLoop({
   const repairHistory = Array.isArray(_resumeMeta?.repairHistory) ? [..._resumeMeta.repairHistory] : [];
   let repairedCount = Number(_resumeMeta?.repairedCount) || 0;
   let prevToolSig = _resumeMeta?.prevToolSig ?? null;
-  let prevFailedRawReply = null;
+  let prevFailedRawReply = _resumeMeta?.prevFailedRawReply ?? null;
+  let prevFailedBlockSig = _resumeMeta?.prevFailedBlockSig ?? null;
   let lastSourceExcerpt = String(currentSourceExcerpt || '');
   let nextPhase = _resumeMeta?.initialPhase || 'initial';
   const loopToolContext = {
@@ -40152,6 +40287,8 @@ async function runAgentLoop({
           autoSkillText: autoSkill.text,
         }),
       });
+      prevFailedRawReply = null;
+      prevFailedBlockSig = null;
       nextPhase = 'analyze';
       continue;
     }
@@ -40199,58 +40336,67 @@ async function runAgentLoop({
     const hasBlockingToolErrors = parsed.toolErrors.length > 0 && parsed.proposals.length === 0 && !parsed.prose;
     const needsRepair = hasParseErrors || hasPreviewFailures || hasBlockingToolErrors;
 
+    const hasPendingTools = localCall === budget && parsed.toolCalls.length > 0;
+    const currentTrimmedReply = String(rawReply || '').trim();
+    const currentFailedBlockSig = buildFailedParseBlockSignature(parsed);
+    const isRepeatedRawReply = prevFailedRawReply !== null && currentTrimmedReply === prevFailedRawReply.trim();
+    const isRepeatedFailedBlock = Boolean(
+      currentFailedBlockSig &&
+      prevFailedBlockSig &&
+      currentFailedBlockSig === prevFailedBlockSig
+    );
+    const isNoProgress = Boolean(needsRepair && !hasPendingTools && (isRepeatedRawReply || isRepeatedFailedBlock));
+
+    // Zero-progress guard (applies before both auto-repair and continuation cap):
+    // stop immediately when the model repeats the exact same failing reply or exact same failing parse block.
+    if (isNoProgress) {
+      steps.push({
+        call: displayCall,
+        phase: 'final_no_progress',
+        modelMode: activeMode,
+        promptChars,
+        proposalCount: previewedProposals.length,
+        failedCount: failedProposals.length,
+      });
+      return {
+        rawReply,
+        parsed,
+        previewedProposals,
+        pinnedCtx: livePinnedCtx,
+        callsUsed: displayCall,
+        attemptsUsed,
+        maxCalls: displayMaxCalls,
+        totalPromptChars,
+        budgetTrimmedNotes,
+        steps,
+        toolRuns,
+        repairedCount,
+        repairHistory,
+        loadedSkillIds: [...loadedSkillIds],
+        autoAttachedSkillIds: [...autoAttachedSkillIds],
+        fieldsShownFull: [...tracking.fieldsShownFull],
+        greetingsShownFull: [...tracking.greetingsShownFull],
+        itemsShownFull: [...tracking.itemsShownFull],
+        readLorePins: [...tracking.readLorePins],
+        readItemPins: [...tracking.readItemPins],
+        twoTier: buildTwoTierSummary(),
+        canContinue: false,
+        continueReason: null,
+        continuation: null,
+      };
+    }
+
     // Branch B: Auto-repair parse / validation / preview failures while local budget remains
     if (needsRepair && localCall < budget) {
-      // Zero-progress guard: avoid burning extra calls when a model/mock repeats the exact same failing reply
-      if (prevFailedRawReply !== null && String(rawReply || '').trim() === prevFailedRawReply.trim()) {
-        steps.push({
-          call: displayCall,
-          phase: 'final_no_progress',
-          modelMode: activeMode,
-          promptChars,
-          proposalCount: previewedProposals.length,
-          failedCount: failedProposals.length,
-        });
-        return {
-          rawReply,
-          parsed,
-          previewedProposals,
-          pinnedCtx: livePinnedCtx,
-          callsUsed: displayCall,
-          attemptsUsed,
-          maxCalls: displayMaxCalls,
-          totalPromptChars,
-          budgetTrimmedNotes,
-          steps,
-          toolRuns,
-          repairedCount,
-          repairHistory,
-          loadedSkillIds: [...loadedSkillIds],
-          autoAttachedSkillIds: [...autoAttachedSkillIds],
-          fieldsShownFull: [...tracking.fieldsShownFull],
-          greetingsShownFull: [...tracking.greetingsShownFull],
-          itemsShownFull: [...tracking.itemsShownFull],
-          readLorePins: [...tracking.readLorePins],
-          readItemPins: [...tracking.readItemPins],
-          twoTier: buildTwoTierSummary(),
-          canContinue: false,
-          continueReason: null,
-          continuation: null,
-        };
-      }
-
       prevFailedRawReply = String(rawReply || '');
+      prevFailedBlockSig = currentFailedBlockSig;
       repairedCount++;
-      const repairReasons = [
-        ...(parsed.errors || []).map(e => `파싱 실패: ${e?.error || String(e)}`),
-        ...(parsed.planErrors || []).map(e => `계획 블록 오류: ${e?.error || String(e)}`),
-        ...(parsed.toolErrors || []).map(e => `도구 오류: ${e?.error || String(e)}`),
-        ...repairableFailedProposals.map(item => {
-          const act = item?.proposal?.action || 'unknown';
-          const ttl = item?.proposal?.title ? ` (${item.proposal.title})` : '';
-          return `${act}${ttl}: ${item?.preview?.error || '미리보기 실패'}`;
-        }),
-      ];
+      const repairReasons = formatRepairReasons({
+        proposalErrors: parsed.errors,
+        planErrors: parsed.planErrors,
+        toolErrors: parsed.toolErrors,
+        failedProposals: repairableFailedProposals,
+      });
       repairHistory.push({ call: displayCall, reasons: repairReasons });
       steps.push({
         call: displayCall,
@@ -40288,7 +40434,6 @@ async function runAgentLoop({
     }
 
     // Branch C: Final result (budget completed or all checks passed)
-    const hasPendingTools = localCall === budget && parsed.toolCalls.length > 0;
     const hasUnresolvedRepair = localCall === budget && !hasPendingTools && needsRepair;
     const canContinue = Boolean(hasPendingTools || hasUnresolvedRepair);
     const continueReason = hasPendingTools ? 'pending_tools' : hasUnresolvedRepair ? 'needs_repair' : null;
@@ -40316,6 +40461,9 @@ async function runAgentLoop({
           pendingRepair: hasUnresolvedRepair
             ? {
                 parseErrors: [...parsed.errors, ...(parsed.planErrors || []), ...parsed.toolErrors],
+                proposalErrors: [...parsed.errors],
+                planErrors: [...(parsed.planErrors || [])],
+                toolErrors: [...parsed.toolErrors],
                 failedProposals: repairableFailedProposals,
               }
             : null,
@@ -40340,6 +40488,8 @@ async function runAgentLoop({
           repairedCount,
           repairHistory: [...repairHistory],
           prevToolSig,
+          prevFailedRawReply: hasUnresolvedRepair ? String(rawReply || '') : null,
+          prevFailedBlockSig: hasUnresolvedRepair ? currentFailedBlockSig : null,
           twoTierFallbackReason,
           discoveryCallsUsed,
         }
@@ -40431,6 +40581,8 @@ async function continueAgentLoop({
   let repairedCount = Number(continuation.repairedCount) || 0;
   let lastSourceExcerpt = String(continuation.lastSourceExcerpt || '');
   let prevToolSig = continuation.prevToolSig ?? null;
+  let resumeFailedRawReply = null;
+  let resumeFailedBlockSig = null;
   let initialPhase = 'analyze';
   const contToolContext = {
     ...(toolContext || {}),
@@ -40508,17 +40660,20 @@ async function continueAgentLoop({
     initialPhase = 'analyze';
   } else if (continuation.pendingRepair) {
     repairedCount++;
-    const parseErrors = continuation.pendingRepair.parseErrors || [];
-    const failedProposals = continuation.pendingRepair.failedProposals || [];
-    const repairReasons = [
-      ...parseErrors.map(e => `파싱/도구 오류: ${e?.error || String(e)}`),
-      ...failedProposals.map(item => {
-        const act = item?.proposal?.action || 'unknown';
-        const ttl = item?.proposal?.title ? ` (${item.proposal.title})` : '';
-        return `${act}${ttl}: ${item?.preview?.error || '미리보기 실패'}`;
-      }),
-    ];
+    const pr = continuation.pendingRepair;
+    const parseErrors = pr.parseErrors || [];
+    const failedProposals = pr.failedProposals || [];
+    const hasSplitErrors = Array.isArray(pr.proposalErrors) || Array.isArray(pr.planErrors) || Array.isArray(pr.toolErrors);
+    const repairReasons = formatRepairReasons({
+      proposalErrors: hasSplitErrors ? (pr.proposalErrors || []) : parseErrors,
+      planErrors: hasSplitErrors ? (pr.planErrors || []) : [],
+      toolErrors: hasSplitErrors ? (pr.toolErrors || []) : [],
+      failedProposals,
+    });
     repairHistory.push({ call: callOffset, reasons: repairReasons });
+
+    resumeFailedRawReply = continuation.prevFailedRawReply ?? (continuation.lastRawReply ? String(continuation.lastRawReply) : null);
+    resumeFailedBlockSig = continuation.prevFailedBlockSig ?? null;
 
     const skillHintText = collectMissingRepairSkillHint(adapter, failedProposals, parseErrors, knownSkillIds, loadedSkillIds);
     messages.push({ role: 'assistant', content: String(continuation.lastRawReply || '') });
@@ -40567,6 +40722,8 @@ async function continueAgentLoop({
       repairHistory,
       repairedCount,
       prevToolSig,
+      prevFailedRawReply: resumeFailedRawReply,
+      prevFailedBlockSig: resumeFailedBlockSig,
       loadedSkillIds: [...loadedSkillIds],
       autoAttachedSkillIds: [...autoAttachedSkillIds],
       initialPhase,

@@ -1,6 +1,6 @@
 # RisuHelper 아키텍처 및 RisuAI 포크 호환성 분석
 
-> 버전: `1.3.7` · 라이선스: `GPL-3.0-only` · 외부 런타임 의존성: 0개 · API 전수표: [`docs/api-coverage.md`](api-coverage.md)
+> 버전: `1.3.8` · 라이선스: `GPL-3.0-only` · 외부 런타임 의존성: 0개 · API 전수표: [`docs/api-coverage.md`](api-coverage.md)
 
 ---
 
