@@ -130,9 +130,9 @@ function renderPresetPanel(app) {
   const p = state.preset;
 
   const persistAndRender = async (msg) => {
-    await app.savePresetState();
-    if (msg) app.showToast(msg);
-    else app.render();
+    const ok = await app.savePresetState();
+    app.render();
+    if (ok && msg) app.showToast(msg);
   };
 
   const handleImport = async () => {
@@ -170,7 +170,10 @@ function renderPresetPanel(app) {
     if (!p) return;
     try {
       const data = normalizePreset(p);
-      data.promptTemplate = data.promptTemplate.filter(b => b.enabled !== false).map(b => {
+      const totalBlocks = data.promptTemplate.length;
+      const enabledBlocks = data.promptTemplate.filter(b => b.enabled !== false);
+      const disabledCount = totalBlocks - enabledBlocks.length;
+      data.promptTemplate = enabledBlocks.map(b => {
         const copy = { ...b };
         delete copy.enabled;
         return copy;
@@ -184,7 +187,11 @@ function renderPresetPanel(app) {
       a.click();
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 30000);
-      app.showToast('프리셋 JSON을 내보냈습니다.');
+      app.showToast(
+        disabledCount > 0
+          ? `프리셋 JSON을 내보냈습니다. (비활성 블록 ${disabledCount}개 제외)`
+          : '프리셋 JSON을 내보냈습니다.'
+      );
     } catch (err) {
       app.showToast(`내보내기 실패: ${err.message}`);
     }
@@ -194,6 +201,7 @@ function renderPresetPanel(app) {
     try {
       const catalog = await readInstalledModules(app.api);
       app.hostModuleCatalog = catalog;
+      app.render();
       app.showToast(`설치된 모듈 ${catalog.length}개를 불러왔습니다.`);
     } catch (err) {
       app.showToast(`모듈 목록 조회 실패: ${err.message}`);
@@ -213,6 +221,11 @@ function renderPresetPanel(app) {
       h(doc, 'button', {
         class: `rh-seg-btn${state.mode === 'preset' ? ' active' : ''}`,
         onclick: async () => {
+          if (!state.preset) {
+            state.mode = 'direct';
+            await persistAndRender('프리셋 파일을 먼저 가져오세요.');
+            return;
+          }
           state.mode = 'preset';
           await persistAndRender('프리셋 적용 모드로 전환했습니다.');
         },
@@ -224,6 +237,16 @@ function renderPresetPanel(app) {
       p && h(doc, 'button', {
         class: 'rh-btn danger',
         onclick: async () => {
+          if (typeof app.askConfirm === 'function') {
+            const ok = await app.askConfirm({
+              title: '프리셋을 제거할까요?',
+              message: `"${p.name || '프리셋'}"을(를) 제거하고 직접 보내기 모드로 전환합니다.`,
+              detail: 'RisuAI 본체 프리셋은 변경되지 않습니다.',
+              confirmLabel: '예, 제거합니다',
+              tone: 'danger',
+            });
+            if (!ok) return;
+          }
           state.preset = null;
           state.mode = 'direct';
           state.selectedBlock = 0;
@@ -335,15 +358,31 @@ function renderPresetPanel(app) {
                 }, isSelected ? '접기' : '편집')
               )
             ),
-            isSelected && ['plain', 'jailbreak', 'cot', 'chatML'].includes(block.type) && h(doc, 'textarea', {
-              class: 'rh-textarea',
-              style: 'min-height:90px;font-family:var(--rh-mono);font-size:11.5px;',
-              value: block.text ?? '',
-              onchange: async (e) => {
-                block.text = e.target.value;
-                await persistAndRender('블록 내용을 저장했습니다.');
-              },
-            })
+            isSelected && ['plain', 'jailbreak', 'cot', 'chatML'].includes(block.type) && (() => {
+              const blockTa = h(doc, 'textarea', {
+                class: 'rh-textarea',
+                style: 'min-height:90px;font-family:var(--rh-mono);font-size:11.5px;',
+                value: block.text ?? '',
+                onchange: async (e) => {
+                  block.text = e.target.value;
+                  await persistAndRender('블록 내용을 저장했습니다.');
+                },
+              });
+              return h(doc, 'div', { style: 'display:flex;flex-direction:column;gap:4px;' },
+                blockTa,
+                h(doc, 'div', { class: 'rh-row', style: 'justify-content:space-between;align-items:center;' },
+                  h(doc, 'span', { class: 'rh-field-help' }, '포커스를 벗어나거나 저장 버튼을 누르면 반영됩니다.'),
+                  h(doc, 'button', {
+                    type: 'button',
+                    class: 'rh-btn primary',
+                    onclick: async () => {
+                      block.text = blockTa.value;
+                      await persistAndRender('블록 내용을 저장했습니다.');
+                    },
+                  }, '저장')
+                )
+              );
+            })()
           )
         );
       }
@@ -484,7 +523,7 @@ function renderPresetPanel(app) {
       );
       for (const [idx, msg] of (preview.messages || []).entries()) {
         body.appendChild(
-          h(doc, 'details', { class: 'rh-preview-details' },
+          h(doc, 'details', { class: 'rh-preview-details', 'data-rh-details-key': `preset-preview-${idx}` },
             h(doc, 'summary', {}, `${idx + 1}. [${msg.role}]${msg.cachePoint ? ' ⚡cache' : ''} (${String(msg.content).length.toLocaleString()}자)`),
             h(doc, 'pre', { class: 'rh-preview-pre' }, String(msg.content).slice(0, 3000) + (String(msg.content).length > 3000 ? '\n... (생략)' : ''))
           )
@@ -493,7 +532,7 @@ function renderPresetPanel(app) {
     }
   }
 
-  return h(doc, 'div', { class: 'rh-settings-panel' }, modeBar, paneTabs, body);
+  return h(doc, 'div', { class: 'rh-settings-panel', 'data-panel': 'preset' }, modeBar, paneTabs, body);
 }
 
 export { renderPresetPanel };

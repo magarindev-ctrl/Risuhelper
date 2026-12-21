@@ -210,6 +210,12 @@ function toggleElementClass(el, cls, on) {
   el.className = parts.join(' ');
 }
 
+function formatModelModeLabel(mode) {
+  if (mode === 'submodel') return '보조 모델';
+  if (mode === 'otherAx') return '기타 보조 모델';
+  return '메인 모델';
+}
+
 class RisuHelperApp {
   constructor(api, doc) {
     this.api = api;
@@ -263,6 +269,8 @@ class RisuHelperApp {
     this.lastPresetPreview = null;
     this.busy = false;
     this.applyingGroup = false;
+    this._applyingCount = 0;
+    this._attachEpoch = 0;
     this.currentJob = null;
     this.detectedContext = null;
     this.manualTarget = null;
@@ -288,8 +296,17 @@ class RisuHelperApp {
     this.conversationsPanelOpen = false;
     this.conversationSearchQuery = '';
     this.editingTitle = false;
+    this._editingTitleDraft = null;
     this.editingListTitleId = null;
+    this._editingListTitleDraft = null;
     this.editingSummary = false;
+    this._editingSummaryDraft = null;
+    this._deferredFocusRender = false;
+    this._pendingMainComposerDraft = null;
+    this._attachingCount = 0;
+    this._mainEscapeHandler = null;
+    this._confirmPrevFocus = null;
+    this._confirmPrevFocusMeta = null;
     this._convSaveTimer = null;
     this._activeCharName = '';
     this.toastTimer = null;
@@ -333,22 +350,63 @@ class RisuHelperApp {
     ].join('|');
   }
 
+  _hasActiveEditOrBusy() {
+    return Boolean(
+      this.busy ||
+      this.editingTitle ||
+      this.editingSummary ||
+      this.editingListTitleId ||
+      this.editingLastUser
+    );
+  }
+
+  _flushDeferredFocusRender() {
+    if (!this._deferredFocusRender || this._destroyed || !this.isOpen) return;
+    if (this._hasActiveEditOrBusy()) return;
+    this._deferredFocusRender = false;
+    const ctx = this.detectedContext;
+    const nextSig = this._focusSignature(ctx);
+    this._lastLiveFocusSig = nextSig;
+    if (this.manualTarget) {
+      this.render();
+      return;
+    }
+    const seq = ++this._liveRefreshSeq;
+    this.refreshContextSnapshot({ expectedLiveSeq: seq }).then((applied) => {
+      if (!applied || seq !== this._liveRefreshSeq || !this.isOpen) return;
+      if (this._hasActiveEditOrBusy()) {
+        this._deferredFocusRender = true;
+        return;
+      }
+      this.render();
+    }).catch(() => {});
+  }
+
   async _handleLiveFocusChange(ctx) {
     this.detectedContext = ctx;
     if (!this.isOpen) return;
+
+    if (this._hasActiveEditOrBusy()) {
+      this._deferredFocusRender = true;
+      return;
+    }
 
     const nextSig = this._focusSignature(ctx);
     if (nextSig === this._lastLiveFocusSig) return;
     this._lastLiveFocusSig = nextSig;
 
     if (this.manualTarget) {
-      if (!this.busy) this.render();
+      this.render();
       return;
     }
 
     const seq = ++this._liveRefreshSeq;
-    await this.refreshContextSnapshot();
-    if (seq !== this._liveRefreshSeq || !this.isOpen) return;
+    const applied = await this.refreshContextSnapshot({ expectedLiveSeq: seq });
+    if (!applied || seq !== this._liveRefreshSeq || !this.isOpen) return;
+    if (this._hasActiveEditOrBusy()) {
+      this._deferredFocusRender = true;
+      return;
+    }
     this.render();
   }
 
@@ -364,6 +422,7 @@ class RisuHelperApp {
         this.markEvictedCards(info.evictedIds);
       }
       if (info?.evicted?.length) {
+        if (this.isOpen && !this._hasActiveEditOrBusy()) this.render();
         this.showToast(`되돌리기 기록이 가득 차 가장 오래된 ${info.evicted.length}건을 정리했습니다. (정리된 변경은 더 이상 되돌릴 수 없습니다)`);
       }
     };
@@ -409,6 +468,9 @@ class RisuHelperApp {
     // Wire & restore user-approved declarative resident extensions (zero arbitrary JS; respects Safe Mode setting)
     this.adapter.extensionRuntime.onAlert = (alert) => {
       const msg = `[${alert.label}] ${(alert.warnings || []).join(' · ')}`;
+      if (this.isOpen && (this.extensionsPanelOpen || this.menuOpen) && !this._hasActiveEditOrBusy()) {
+        this.render();
+      }
       this.showToast(msg);
     };
     this.adapter.extensionRuntime.readToolRunner = async (toolId, args) => {
@@ -507,6 +569,7 @@ class RisuHelperApp {
       shell.style.top = `${win.visualViewport.offsetTop}px`;
     };
     win.visualViewport.addEventListener('resize', this.viewportHandler);
+    win.visualViewport.addEventListener('scroll', this.viewportHandler);
   }
 
   async loadSettings() {
@@ -610,7 +673,7 @@ class RisuHelperApp {
     const liveIds = new Set((this.adapter.undoStack || []).map(r => r.id));
     for (const msg of this.messages) {
       for (const item of msg.proposals || []) {
-        if (item.applied && item.undoId && !liveIds.has(item.undoId)) {
+        if ((item.applied || item.partialApplied) && item.undoId && !liveIds.has(item.undoId)) {
           item.undoId = null;
         }
       }
@@ -714,8 +777,8 @@ class RisuHelperApp {
   }
 
   async startNewConversation({ saveCurrent = true, toast = '' } = {}) {
-    if (this.busy) {
-      this.showToast('응답 생성 중에는 새 대화를 시작할 수 없습니다.');
+    if (this.busy || this.applyingGroup || this._applyingCount > 0) {
+      this.showToast(this.applyingGroup || this._applyingCount > 0 ? '제안 적용 중에는 새 대화를 시작할 수 없습니다.' : '응답 생성 중에는 새 대화를 시작할 수 없습니다.');
       return;
     }
     if (saveCurrent && this.deletedTailStash.length > 0) {
@@ -724,6 +787,7 @@ class RisuHelperApp {
     if (saveCurrent && (this.messages.length > 0 || this.conversationSummary || this.conversationCustomTitle)) {
       await this.syncActiveConversationToStore({ touchTimestamp: false, persistNow: true });
     }
+    this._attachEpoch++;
     this.activeConversationId = null;
     this.messages = [];
     this.quickAskTurnIndex = null;
@@ -736,24 +800,27 @@ class RisuHelperApp {
     this.conversationCompactedCount = 0;
     this.conversationCompactedAt = null;
     this.editingTitle = false;
+    this._editingTitleDraft = null;
     this.editingListTitleId = null;
+    this._editingListTitleDraft = null;
     this.editingSummary = false;
+    this._editingSummaryDraft = null;
     this.conversationsPanelOpen = false;
     this.conversationStore = { ...this.conversationStore, activeId: null };
     this.scheduleSaveConversations();
+    this.render();
     if (toast) {
       this.showToast(toast);
-    } else {
-      this.render();
     }
+    this._flushDeferredFocusRender();
     if (this.quickAskOpen) {
       this._focusQuickAskInput();
     }
   }
 
   async loadConversationById(id) {
-    if (this.busy) {
-      this.showToast('응답 생성 중에는 다른 대화를 불러올 수 없습니다.');
+    if (this.busy || this.applyingGroup || this._applyingCount > 0) {
+      this.showToast(this.applyingGroup || this._applyingCount > 0 ? '제안 적용 중에는 다른 대화를 불러올 수 없습니다.' : '응답 생성 중에는 다른 대화를 불러올 수 없습니다.');
       return;
     }
     if (!id) return;
@@ -768,6 +835,7 @@ class RisuHelperApp {
       this.showToast('저장된 대화를 찾을 수 없습니다.');
       return;
     }
+    this._attachEpoch++;
     this._hydrateConversationRecord(target);
     this.pendingAttachments = [];
     this._clearTailRecoveryState({ restore: false });
@@ -775,11 +843,16 @@ class RisuHelperApp {
     this.conversationStore = { ...this.conversationStore, activeId: target.id };
     this.conversationsPanelOpen = false;
     this.editingTitle = false;
+    this._editingTitleDraft = null;
     this.editingListTitleId = null;
+    this._editingListTitleDraft = null;
     this.editingSummary = false;
+    this._editingSummaryDraft = null;
     await this.flushConversations();
+    this.render();
     this.showToast(`불러옴: ${target.title}`);
-    this.scrollChatToBottom();
+    this.scrollChatToBottom({ force: true });
+    this._flushDeferredFocusRender();
   }
 
   async setCurrentConversationTitle(rawTitle) {
@@ -792,13 +865,17 @@ class RisuHelperApp {
       this.conversationTitle = deriveConversationTitle(this.messages, '새 대화');
     }
     this.editingTitle = false;
+    this._editingTitleDraft = null;
     await this.syncActiveConversationToStore({ touchTimestamp: false, persistNow: true });
+    this.render();
     this.showToast(`대화 제목 저장: ${this.conversationTitle}`);
+    this._flushDeferredFocusRender();
   }
 
   async renameSavedConversation(id, rawTitle) {
     this.conversationStore = renameConversation(this.conversationStore, id, rawTitle);
     this.editingListTitleId = null;
+    this._editingListTitleDraft = null;
     if (this.activeConversationId === id) {
       const updated = this.conversationStore.conversations.find(c => c.id === id);
       if (updated) {
@@ -808,6 +885,7 @@ class RisuHelperApp {
     }
     await this.flushConversations();
     this.render();
+    this._flushDeferredFocusRender();
   }
 
   async togglePinSavedConversation(id) {
@@ -819,6 +897,10 @@ class RisuHelperApp {
   async deleteSavedConversation(id) {
     const target = this.conversationStore.conversations.find(c => c.id === id);
     if (!target) return;
+    if (this.applyingGroup || this._applyingCount > 0 || (this.activeConversationId === id && this.busy)) {
+      this.showToast('작업 진행 중(응답 생성·요약·적용)에는 현재 대화를 삭제할 수 없습니다.');
+      return;
+    }
     const confirmed = await this.askConfirm({
       title: '저장된 대화를 삭제할까요?',
       message: `${this._quoteLabel(target.title)} 대화를 목록에서 삭제합니다.`,
@@ -827,20 +909,39 @@ class RisuHelperApp {
       tone: 'danger',
     });
     if (!confirmed) return;
+    if (this.applyingGroup || this._applyingCount > 0 || (this.activeConversationId === id && this.busy)) {
+      this.showToast('작업 진행 중(응답 생성·요약·적용)에는 현재 대화를 삭제할 수 없습니다.');
+      return;
+    }
     this.conversationStore = deleteConversation(this.conversationStore, id);
-    if (this.activeConversationId === id) {
+    const wasActive = this.activeConversationId === id;
+    if (wasActive) {
+      this._attachEpoch++;
+      this._clearTailRecoveryState({ restore: false });
       this.activeConversationId = null;
       this.messages = [];
+      this.pendingAttachments = [];
+      this.quickAskTurnIndex = null;
+      this.closeImageLightbox({ render: false });
       this.conversationTitle = '';
       this.conversationCustomTitle = false;
       this.conversationSummary = '';
       this.conversationCompactedCount = 0;
       this.conversationCompactedAt = null;
       this.editingTitle = false;
+      this._editingTitleDraft = null;
+      this.editingListTitleId = null;
+      this._editingListTitleDraft = null;
       this.editingSummary = false;
+      this._editingSummaryDraft = null;
+    } else if (this.editingListTitleId === id) {
+      this.editingListTitleId = null;
+      this._editingListTitleDraft = null;
     }
     await this.flushConversations();
+    this.render();
     this.showToast(`삭제됨: ${target.title}`);
+    if (wasActive || !this._hasActiveEditOrBusy()) this._flushDeferredFocusRender();
   }
 
   async exportSavedConversation(id = null) {
@@ -903,23 +1004,53 @@ class RisuHelperApp {
       return { ok: false, error: '요약할 이전 대화가 충분하지 않습니다.' };
     }
 
-    let prevBusy = this.busy;
+    const prevBusy = this.busy;
+    let manualJob = null;
     if (manual) {
+      manualJob = {
+        cancelled: false,
+        cancelReason: '',
+        _activeStop: null,
+        stop(reason = '사용자가 요약을 중단했습니다.') {
+          this.cancelled = true;
+          this.cancelReason = reason;
+          if (typeof this._activeStop === 'function') this._activeStop(reason);
+        },
+      };
+      this.currentJob = manualJob;
       this.busy = true;
+      this.render();
       this.showToast('🗜️ 이전 대화를 요약하는 중...');
+    }
+    const callJob = {
+      cancelled: false,
+      stop: null,
+      reader: null,
+      _touchActivity: null,
+    };
+    if (manualJob) {
+      manualJob._activeStop = (reason) => {
+        callJob.cancelled = true;
+        callJob.stop?.(reason);
+      };
     }
     try {
       const res = await compactConversationMessages({
         api: this.api,
         callModel: callRisuModel,
         modelOptions: { mode: this.settings.modelMode, timeoutSeconds: this.settings.timeoutSeconds },
-        job: {},
+        job: callJob,
+        isUserCancelled: manualJob ? () => Boolean(manualJob.cancelled) : null,
         messages: this.messages,
         compactedCount: this.conversationCompactedCount,
         existingSummary: this.conversationSummary,
         keepRecent: effectiveKeep,
         title: this.conversationTitle || deriveConversationTitle(this.messages),
       });
+      if (manualJob?.cancelled || res.cancelled) {
+        if (!silent) this.showToast('요약을 중단했습니다.');
+        return { ...res, ok: false, cancelled: true };
+      }
       if (res.ok) {
         this.conversationSummary = res.summary;
         this.conversationCompactedCount = res.compactedCount;
@@ -936,9 +1067,12 @@ class RisuHelperApp {
       }
       return res;
     } finally {
+      if (manualJob) manualJob._activeStop = null;
       if (manual) {
+        if (this.currentJob === manualJob) this.currentJob = null;
         this.busy = prevBusy;
         this.render();
+        this._flushDeferredFocusRender();
       }
     }
   }
@@ -952,8 +1086,11 @@ class RisuHelperApp {
     this.conversationSummary = cleaned;
     this.conversationCompactedAt = Date.now();
     this.editingSummary = false;
+    this._editingSummaryDraft = null;
     await this.syncActiveConversationToStore({ touchTimestamp: false, persistNow: true });
+    this.render();
     this.showToast('누적 요약을 수정했습니다.');
+    this._flushDeferredFocusRender();
   }
 
   async clearCurrentConversationSummary() {
@@ -961,8 +1098,11 @@ class RisuHelperApp {
     this.conversationCompactedCount = 0;
     this.conversationCompactedAt = null;
     this.editingSummary = false;
+    this._editingSummaryDraft = null;
     await this.syncActiveConversationToStore({ touchTimestamp: false, persistNow: true });
+    this.render();
     this.showToast('누적 요약을 해제했습니다. (다음 요청부터 전체 대화 기록 기준)');
+    this._flushDeferredFocusRender();
   }
 
   /** Marks cards whose undo records were evicted so they stay applied without a dead Undo button. */
@@ -1031,6 +1171,7 @@ class RisuHelperApp {
       : groupId
         ? '✓ 묶음 변경을 확정하고 되돌리기 기록을 비웠습니다.'
         : `✓ 변경 ${res.clearedUnits}건을 확정하고 되돌리기 기록을 비웠습니다.`;
+    this.render();
     this.showToast(toast);
   }
 
@@ -1091,45 +1232,146 @@ class RisuHelperApp {
     );
   }
 
-  /** Applies every applicable proposal of one reply as a single undo unit. */
+  pendingDependencyTargets(msg) {
+    return (msg.proposals || []).filter(
+      item =>
+        !item.applied &&
+        !item.partialApplied &&
+        !item.sent &&
+        item.preview?.code === 'DEPENDENCY_MISSING' &&
+        item.preview?.repreviewable === true
+    );
+  }
+
+  _hasLiveUndoGroup(groupId) {
+    if (!groupId) return false;
+    return Array.isArray(this.adapter?.undoStack) && this.adapter.undoStack.some(r => r && r.groupId === groupId);
+  }
+
+  _collectRevertedModuleItems(res, explicitIds = null) {
+    const ids = explicitIds
+      ? new Set(explicitIds)
+      : new Set(
+          Array.isArray(res?.fullyRevertedIds)
+            ? res.fullyRevertedIds
+            : (Array.isArray(res?.revertedIds) ? res.revertedIds : [])
+        );
+    const matched = [];
+    if (ids.size === 0) return matched;
+    for (const msg of this.messages) {
+      for (const item of msg.proposals || []) {
+        if (item?.undoId && ids.has(item.undoId) && item.moduleDbSaved) {
+          matched.push(item);
+        }
+      }
+    }
+    return matched;
+  }
+
+  _recordRevertedModuleMutations(items) {
+    for (const item of items || []) {
+      const undoPinnedTarget = item.pinnedTarget || item.preview?.target;
+      const undoHostBinding = item.hostBinding || item.preview?.hostBinding || null;
+      this._recordModuleEditorMutation(undoPinnedTarget, item.proposal, undoHostBinding, item.moduleSyncMeta || null, { forUndo: true });
+    }
+  }
+
+  async _syncRevertedModuleItems(items) {
+    const editorOpen = this._isModuleEditorOpen();
+    for (const item of items || []) {
+      item.moduleDbSaved = false;
+      item.moduleDomSynced = false;
+      const pinnedTarget = item.pinnedTarget || item.preview?.target;
+      const hostBinding = item.hostBinding || item.preview?.hostBinding || null;
+      if (this.settings.autoFillModuleEditor && this.tracker?.enabled && this._isModuleDomFillable(pinnedTarget, item.proposal)) {
+        const restoredRes = await this._resolveCommittedModuleSyncText(pinnedTarget, hostBinding, {
+          syncMeta: item.moduleSyncMeta || null,
+          forUndo: true,
+        });
+        if (restoredRes.ok) {
+          const syncRes = await this.syncOpenModuleEditor(pinnedTarget, restoredRes.text, {
+            moduleId: hostBinding?.moduleId || this.activeSnapshot?.hostBinding?.moduleId || null,
+            hostBinding,
+            expectedEntryPin: this._moduleEditorPinFromBinding(pinnedTarget?.targetKind, hostBinding),
+          });
+          item.moduleSyncNotice = syncRes.ok
+            ? syncRes.message
+            : (editorOpen ? '⚠️ DB에서 되돌렸습니다. 열려 있는 편집 화면(임시 본문 · tempModule)에 이전 내용이 남아 있으면 하단 "모듈 수정"을 누르지 말고 다른 설정 탭을 다녀오세요.' : '');
+        } else {
+          item.moduleSyncNotice = editorOpen ? `⚠️ DB에서 되돌렸습니다. (${restoredRes.reason}) 다른 설정 탭을 다녀와 다시 여세요.` : '';
+        }
+      } else {
+        item.moduleSyncNotice = editorOpen ? '⚠️ DB에서 되돌렸습니다. 열려 있는 편집 화면(임시 본문 · tempModule)에 이전 내용이 남아 있으면 하단 "모듈 수정"을 누르지 말고 다른 설정 탭을 다녀오세요.' : '';
+      }
+    }
+  }
+
+  /** Applies every applicable proposal of one reply as a single undo unit (fixed to click-time targets). */
   async applyAllProposals(msg) {
-    if (this.busy || this.applyingGroup) return;
+    if (this.busy || this.applyingGroup || this._applyingCount > 0) return;
     const initialTargets = this.applicableProposals(msg);
     if (initialTargets.length === 0) return;
-    const deleteTargets = initialTargets.filter(item => requiresConfirmation(item.proposal));
+    const confirmTargets = initialTargets.filter(item => requiresConfirmation(item.proposal));
+    const mergeTargets = confirmTargets.filter(item => item.proposal?.action === 'control_dusk' && item.proposal?.method === 'memory.mergeSplits');
+    const deleteTargets = confirmTargets.filter(item => !mergeTargets.includes(item));
     const confirmedDeletes = new Set();
-    if (deleteTargets.length > 0) {
-      const names = deleteTargets.slice(0, 3).map(i => i.proposal?.title || i.preview?.label || i.proposal?.action).join(', ');
-      const suffix = deleteTargets.length > 3 ? ` 외 ${deleteTargets.length - 3}건` : '';
+    if (confirmTargets.length > 0) {
+      const names = confirmTargets.slice(0, 3).map(i => i.proposal?.title || i.preview?.label || i.proposal?.action).join(', ');
+      const suffix = confirmTargets.length > 3 ? ` 외 ${confirmTargets.length - 3}건` : '';
+      let title = '삭제가 포함된 묶음을 적용할까요?';
+      let message = `선택된 ${initialTargets.length}건 중 삭제 작업 ${deleteTargets.length}건(${names}${suffix})이 포함되어 있습니다.`;
+      let detail = '실제 RisuAI 데이터에서 항목이 제거됩니다. 적용 직후에는 "묶음 되돌리기"로 복구할 수 있습니다.';
+      if (mergeTargets.length > 0 && deleteTargets.length > 0) {
+        title = '삭제·기억 병합이 포함된 묶음을 적용할까요?';
+        message = `선택된 ${initialTargets.length}건 중 삭제 ${deleteTargets.length}건, 기억 병합 ${mergeTargets.length}건(${names}${suffix})이 포함되어 있습니다.`;
+        detail = '삭제는 적용 직후 "묶음 되돌리기"로 복구할 수 있으나, 기억 병합은 자동 되돌리기로 복구할 수 없습니다.';
+      } else if (mergeTargets.length > 0) {
+        title = '기억 병합이 포함된 묶음을 적용할까요?';
+        message = `선택된 ${initialTargets.length}건 중 기억 병합 ${mergeTargets.length}건(${names}${suffix})이 포함되어 있습니다.`;
+        detail = '기억 병합은 실행 후 자동 되돌리기로 복구할 수 없습니다.';
+      }
       const confirmed = await this.askConfirm({
-        title: '삭제가 포함된 묶음을 적용할까요?',
-        message: `선택된 ${initialTargets.length}건 중 삭제 작업 ${deleteTargets.length}건(${names}${suffix})이 포함되어 있습니다.`,
-        detail: '실제 RisuAI 데이터에서 항목이 제거됩니다. 적용 직후에는 "묶음 되돌리기"로 복구할 수 있습니다.',
+        title,
+        message,
+        detail,
         confirmLabel: '예, 모두 적용합니다',
         tone: 'danger',
       });
-      if (!confirmed || this.busy || this.applyingGroup) return;
-      for (const item of deleteTargets) confirmedDeletes.add(item);
+      if (!confirmed || this.busy || this.applyingGroup || this._applyingCount > 0) return;
+      for (const item of confirmTargets) confirmedDeletes.add(item);
     }
 
+    const dependencyTargets = this.pendingDependencyTargets(msg);
+    const allowedSet = new Set([...initialTargets, ...dependencyTargets]);
     this.applyingGroup = true;
     const attempted = new Set();
     try {
       const { groupId } = await this.adapter.runGroup(`묶음 적용`, async () => {
         for (let guard = 0; guard < 200; guard++) {
-          const next = this.applicableProposals(msg).find(item => !attempted.has(item));
+          const next = this.applicableProposals(msg).find(item => allowedSet.has(item) && !attempted.has(item));
           if (!next) break;
           attempted.add(next);
           await this.applyProposalItem(next, {
             skipDeleteConfirm: confirmedDeletes.has(next),
             advanceGroupBindings: true,
+            fromGroup: true,
           });
         }
       });
       const appliedCount = [...attempted].filter(item => item.applied).length;
+      const undoableCount = [...attempted].filter(item => item.applied && item.undoId).length;
+      const failedCount = [...attempted].filter(item => !item.applied && !item.sent).length;
+      const newlyAvailable = this.applicableProposals(msg).filter(item => !attempted.has(item)).length;
+      const hasGroupUndo = undoableCount > 0 || this._hasLiveUndoGroup(groupId);
       if (appliedCount > 0) {
-        msg.groupId = groupId;
-        this.showToast(`${appliedCount}건을 한 번에 적용했습니다. "묶음 되돌리기" 한 번으로 모두 되돌릴 수 있습니다.`);
+        if (hasGroupUndo) msg.groupId = groupId;
+        await this.syncActiveConversationToStore({ touchTimestamp: false, persistNow: true });
+        const parts = [`${appliedCount}건 적용`];
+        if (hasGroupUndo) parts.push('"묶음 되돌리기" 가능');
+        else parts.push('자동 되돌리기 불가 항목만 적용됨');
+        if (newlyAvailable > 0) parts.push(`추가 검토 가능 ${newlyAvailable}건`);
+        if (failedCount > 0) parts.push(`실패 ${failedCount}건`);
+        this.showToast(parts.join(' · '));
       } else {
         this.showToast('적용된 제안이 없습니다. 각 카드의 오류 또는 확인 체크를 확인해 주세요.');
       }
@@ -1146,6 +1388,16 @@ class RisuHelperApp {
    */
   askConfirm({ title, message, detail = '', confirmLabel = '확인', tone = 'danger' }) {
     this._closeConfirm(false);
+    const prev = this.doc?.activeElement || null;
+    this._confirmPrevFocus = prev;
+    this._confirmPrevFocusMeta = prev?.tagName
+      ? {
+          tagName: String(prev.tagName).toUpperCase(),
+          className: String(prev.className || ''),
+          ariaLabel: String(prev.getAttribute?.('aria-label') ?? ''),
+          textContent: String(prev.textContent || ''),
+        }
+      : null;
     return new Promise(resolve => {
       let onKeyDown = null;
       if (typeof this.doc.addEventListener === 'function') {
@@ -1160,7 +1412,55 @@ class RisuHelperApp {
       }
       this.confirmDialog = { title, message, detail, confirmLabel, tone, resolve, onKeyDown };
       this.render();
+      if (tone === 'danger') {
+        try { this.doc.querySelector('.rh-modal-cancel')?.focus?.(); } catch {}
+      }
     });
+  }
+
+  _isElementConnected(el) {
+    if (!el || typeof el.focus !== 'function') return false;
+    if (typeof el.isConnected === 'boolean') return el.isConnected;
+    const root = this.doc?.body;
+    if (!root) return false;
+    if (typeof root.contains === 'function') {
+      try { return Boolean(root.contains(el)); } catch {}
+    }
+    const stack = [root];
+    while (stack.length > 0) {
+      const node = stack.pop();
+      if (node === el) return true;
+      const kids = node?.children;
+      if (Array.isArray(kids)) {
+        for (let i = 0; i < kids.length; i++) stack.push(kids[i]);
+      }
+    }
+    return false;
+  }
+
+  _findUniqueFocusMatch(meta) {
+    const root = this.doc?.body;
+    if (!root || !meta?.tagName) return null;
+    if (!meta.ariaLabel && !meta.className && !meta.textContent) return null;
+    const matches = [];
+    const stack = [root];
+    while (stack.length > 0) {
+      const node = stack.pop();
+      if (node && typeof node.focus === 'function' && String(node.tagName || '').toUpperCase() === meta.tagName) {
+        const isMatch = meta.ariaLabel
+          ? String(node.getAttribute?.('aria-label') ?? '') === meta.ariaLabel
+          : (String(node.className || '') === meta.className && String(node.textContent || '') === meta.textContent);
+        if (isMatch) {
+          matches.push(node);
+          if (matches.length > 1) return null;
+        }
+      }
+      const kids = node?.children;
+      if (Array.isArray(kids)) {
+        for (let i = 0; i < kids.length; i++) stack.push(kids[i]);
+      }
+    }
+    return matches.length === 1 ? matches[0] : null;
   }
 
   _closeConfirm(result, { render = true } = {}) {
@@ -1170,7 +1470,17 @@ class RisuHelperApp {
     if (dialog.onKeyDown && typeof this.doc.removeEventListener === 'function') {
       this.doc.removeEventListener('keydown', dialog.onKeyDown);
     }
+    const prevFocus = this._confirmPrevFocus;
+    const prevMeta = this._confirmPrevFocusMeta;
+    this._confirmPrevFocus = null;
+    this._confirmPrevFocusMeta = null;
     if (render) this.render();
+    const target = this._isElementConnected(prevFocus)
+      ? prevFocus
+      : (prevMeta ? this._findUniqueFocusMatch(prevMeta) : null);
+    if (target) {
+      try { target.focus(); } catch {}
+    }
     dialog.resolve(Boolean(result));
   }
 
@@ -1214,8 +1524,11 @@ class RisuHelperApp {
     if (!confirmed || this.applyingGroup || this.adapter.undoUnitCount() === 0) return;
     try {
       const res = await this.adapter.undo();
+      const revertedModuleItems = this._collectRevertedModuleItems(res);
       this.syncAppliedCards(res);
+      if (revertedModuleItems.length > 0) this._recordRevertedModuleMutations(revertedModuleItems);
       await this.refreshContextSnapshot();
+      if (revertedModuleItems.length > 0) await this._syncRevertedModuleItems(revertedModuleItems);
       this.syncActiveConversationToStore({ touchTimestamp: false });
       this.showToast(this.describeUndoResult(res));
     } catch (err) {
@@ -1242,8 +1555,11 @@ class RisuHelperApp {
     if (!confirmed || !msg.groupId || this.applyingGroup) return;
     try {
       const res = await this.adapter.undoGroup(msg.groupId);
+      const revertedModuleItems = this._collectRevertedModuleItems(res);
       this.syncAppliedCards(res);
+      if (revertedModuleItems.length > 0) this._recordRevertedModuleMutations(revertedModuleItems);
       await this.refreshContextSnapshot();
+      if (revertedModuleItems.length > 0) await this._syncRevertedModuleItems(revertedModuleItems);
       this.syncActiveConversationToStore({ touchTimestamp: false });
       this.showToast(this.describeUndoResult(res));
     } catch (err) {
@@ -1298,10 +1614,14 @@ class RisuHelperApp {
 
   async savePresetState() {
     this.presetState = validatePresetState(this.presetState);
-    if (!this.api.pluginStorage?.setItem) return;
+    if (!this.api.pluginStorage?.setItem) return true;
     try {
       await this.api.pluginStorage.setItem(PRESET_STORAGE_KEY, JSON.stringify(this.presetState));
-    } catch {}
+      return true;
+    } catch (err) {
+      this._reportStorageSaveError('프리셋', err);
+      return false;
+    }
   }
 
   getEffectiveContext() {
@@ -1333,7 +1653,7 @@ class RisuHelperApp {
           version: VERSION,
           doc: this.doc,
           fields: [
-            { key: 'modelMode', label: '모델 모드', type: 'select', options: ['model', 'submodel'], default: 'model' },
+            { key: 'modelMode', label: '모델 모드', type: 'select', options: ['model', 'submodel', 'otherAx'], default: 'model' },
             { key: 'discoveryModelMode', label: '2-Tier 탐색 모델', type: 'select', options: ['same', 'submodel', 'otherAx'], default: 'same' },
             { key: 'showFloatingChip', label: '플로팅 버튼 표시', type: 'toggle', default: true },
             { key: 'chipEdgeSnap', label: '플로팅 버튼 오른쪽 벽 붙이기', type: 'toggle', default: false },
@@ -1347,7 +1667,7 @@ class RisuHelperApp {
           apply: async (values) => {
             this._applyingDuskPatch = true;
             try {
-              if (values.modelMode === 'model' || values.modelMode === 'submodel') {
+              if (values.modelMode === 'model' || values.modelMode === 'submodel' || values.modelMode === 'otherAx') {
                 this.settings.modelMode = values.modelMode;
               }
               if (values.discoveryModelMode === 'same' || values.discoveryModelMode === 'submodel' || values.discoveryModelMode === 'otherAx') {
@@ -1450,6 +1770,82 @@ class RisuHelperApp {
       this.doc.removeEventListener('keydown', this._quickAskKeyHandler);
     }
     this._quickAskKeyHandler = null;
+  }
+
+  _bindMainEscapeKey() {
+    this._unbindMainEscapeKey();
+    if (typeof this.doc.addEventListener !== 'function') return;
+    this._mainEscapeHandler = (e) => {
+      if (!this.isOpen || this.quickAskOpen) return;
+      if (e?.key !== 'Escape') return;
+      if (this.confirmDialog || this.lightboxImage) return;
+      if (this._acState?.open) {
+        e.preventDefault?.();
+        e.stopPropagation?.();
+        this._closeAutocomplete({ surface: 'main', syncSize: false });
+        return;
+      }
+      if (this.editingTitle) {
+        e.preventDefault?.();
+        e.stopPropagation?.();
+        this.editingTitle = false;
+        this._editingTitleDraft = null;
+        this.render();
+        this._flushDeferredFocusRender();
+        return;
+      }
+      if (this.editingListTitleId) {
+        e.preventDefault?.();
+        e.stopPropagation?.();
+        this.editingListTitleId = null;
+        this._editingListTitleDraft = null;
+        this.render();
+        this._flushDeferredFocusRender();
+        return;
+      }
+      if (this.editingSummary) {
+        e.preventDefault?.();
+        e.stopPropagation?.();
+        this.editingSummary = false;
+        this._editingSummaryDraft = null;
+        this.render();
+        this._flushDeferredFocusRender();
+        return;
+      }
+      if (this.editingLastUser) {
+        e.preventDefault?.();
+        e.stopPropagation?.();
+        this.cancelEditLastUserMessage();
+        return;
+      }
+      if (
+        this.menuOpen ||
+        this.settingsOpen ||
+        this.conversationsPanelOpen ||
+        this.presetPanelOpen ||
+        this.extensionsPanelOpen
+      ) {
+        e.preventDefault?.();
+        e.stopPropagation?.();
+        this.menuOpen = false;
+        this.settingsOpen = false;
+        this.conversationsPanelOpen = false;
+        this.editingListTitleId = null;
+        this._editingListTitleDraft = null;
+        this.presetPanelOpen = false;
+        this.extensionsPanelOpen = false;
+        this.render();
+        this._flushDeferredFocusRender();
+      }
+    };
+    this.doc.addEventListener('keydown', this._mainEscapeHandler);
+  }
+
+  _unbindMainEscapeKey() {
+    if (this._mainEscapeHandler && typeof this.doc.removeEventListener === 'function') {
+      this.doc.removeEventListener('keydown', this._mainEscapeHandler);
+    }
+    this._mainEscapeHandler = null;
   }
 
   _focusQuickAskInput() {
@@ -1695,6 +2091,12 @@ class RisuHelperApp {
   }
 
   async openQuickAsk() {
+    if (!this.quickAskOpen) {
+      const curMainVal = String(this.doc.querySelector('.rh-composer-input')?.value ?? '');
+      if (curMainVal && !this._pendingMainComposerDraft) {
+        this._pendingMainComposerDraft = curMainVal;
+      }
+    }
     await this._endQuickWidgetDrag({ commit: false });
     if (this.isDocked) {
       await this.tracker.releaseDock({ restoreChip: true });
@@ -1709,6 +2111,8 @@ class RisuHelperApp {
     this.settingsOpen = false;
     this.presetPanelOpen = false;
     this.conversationsPanelOpen = false;
+    this.editingListTitleId = null;
+    this._editingListTitleDraft = null;
     this.extensionsPanelOpen = false;
     await this.syncHostTheme();
     await this._ensureDuskInteropHost().catch(() => {});
@@ -1740,6 +2144,10 @@ class RisuHelperApp {
   }
 
   async switchQuickAskToMain() {
+    const liveQuickDraft = String(this.doc.querySelector('.rh-quick-input')?.value ?? this.quickAskInput ?? '');
+    if (liveQuickDraft.trim()) {
+      this._pendingMainComposerDraft = liveQuickDraft;
+    }
     await this._endQuickWidgetDrag({ commit: false });
     this._unbindQuickAskKeys();
     if (this.isQuickFloating) {
@@ -1752,7 +2160,7 @@ class RisuHelperApp {
     await this.open();
   }
 
-  async submitQuickAsk(rawText) {
+  async submitQuickAsk(rawText, { preserveDraft = false } = {}) {
     const trimmed = String(rawText || '').trim();
     if (!trimmed || this.busy) return;
     if (trimmed.length > MAX_USER_INPUT_CHARS) {
@@ -1762,10 +2170,12 @@ class RisuHelperApp {
     if (this.quickAskTurnIndex === null || this.quickAskTurnIndex > this.messages.length) {
       this.quickAskTurnIndex = this.messages.length;
     }
-    this.quickAskInput = '';
-    const inputEl = this.doc.querySelector('.rh-quick-input');
-    if (inputEl) inputEl.value = '';
-    await this.sendMessage(trimmed);
+    if (!preserveDraft) {
+      this.quickAskInput = '';
+      const inputEl = this.doc.querySelector('.rh-quick-input');
+      if (inputEl) inputEl.value = '';
+    }
+    await this.sendMessage(trimmed, { skipPendingAttachments: true, skipFetchLog: true });
   }
 
   async open() {
@@ -1779,6 +2189,7 @@ class RisuHelperApp {
     this.quickAskInput = '';
     this.quickAskTurnIndex = null;
     this.isOpen = true;
+    this._bindMainEscapeKey();
     await this.syncHostTheme();
     await this._ensureDuskInteropHost().catch(() => {});
     // Non-blocking silent liveness verification when Dusk was previously authorized (never prompts user)
@@ -1856,10 +2267,17 @@ class RisuHelperApp {
     this.quickAskInput = '';
     this.quickAskTurnIndex = null;
     this.menuOpen = false;
+    this.settingsOpen = false;
+    this.presetPanelOpen = false;
+    this.extensionsPanelOpen = false;
     this.conversationsPanelOpen = false;
     this.editingTitle = false;
+    this._editingTitleDraft = null;
     this.editingListTitleId = null;
+    this._editingListTitleDraft = null;
     this.editingSummary = false;
+    this._editingSummaryDraft = null;
+    this._unbindMainEscapeKey();
     this.isOpen = false;
     this.tracker.onPanelClose();
     if (this.isQuickFloating) {
@@ -1886,17 +2304,24 @@ class RisuHelperApp {
     });
   }
 
-  async refreshContextSnapshot({ forceChatList = false } = {}) {
+  async refreshContextSnapshot({ forceChatList = false, expectedLiveSeq = null } = {}) {
+    const seq = expectedLiveSeq ?? ++this._liveRefreshSeq;
     const ctx = this.getEffectiveContext();
+    let nextSnapshot;
     try {
-      this.activeSnapshot = await this.adapter.readTargetSnapshot(ctx);
+      nextSnapshot = await this.adapter.readTargetSnapshot(ctx);
     } catch (err) {
-      this.activeSnapshot = { ok: false, reason: err.message, content: '' };
+      nextSnapshot = { ok: false, reason: err.message, content: '' };
     }
-    this.moduleHintSnapshot = await this._readModuleHintSnapshot(ctx);
+    if (seq !== this._liveRefreshSeq) return false;
+    this.activeSnapshot = nextSnapshot;
+    const nextHint = await this._readModuleHintSnapshot(ctx);
+    if (seq !== this._liveRefreshSeq) return false;
+    this.moduleHintSnapshot = nextHint;
     this._syncOpenModuleEditorBinding();
     this._mentionCatalogAt = 0;
     await this.refreshChatList({ force: forceChatList });
+    return seq === this._liveRefreshSeq;
   }
 
   /** Reloads the active character's chat list and drops a reference chat that no longer exists. */
@@ -1962,6 +2387,7 @@ class RisuHelperApp {
     }
     this.attachedFetchLog = res.log;
     this.menuOpen = false;
+    this.render();
     this.showToast(`🔍 최근 요청 로그(HTTP ${res.log.status ?? '?'})를 첨부했습니다. 다음 1회 전송 후 자동 해제됩니다.`);
     return true;
   }
@@ -2284,13 +2710,33 @@ class RisuHelperApp {
     return String(snap.content ?? '');
   }
 
+  _syncToastDom() {
+    const doc = this.doc;
+    if (!doc?.body) return;
+    const existing = typeof doc.querySelector === 'function' ? doc.querySelector('.rh-toast') : null;
+    if (!this.toastText) {
+      if (existing) {
+        existing.textContent = '';
+        existing.remove?.();
+        if (existing.style) existing.style.display = 'none';
+      }
+      return;
+    }
+    if (existing) {
+      if (existing.style) existing.style.display = '';
+      existing.textContent = this.toastText;
+      return;
+    }
+    doc.body.appendChild(h(doc, 'div', { class: 'rh-toast' }, this.toastText));
+  }
+
   showToast(message) {
     this.toastText = message;
     clearTimeout(this.toastTimer);
-    this.render();
+    this._syncToastDom();
     this.toastTimer = setTimeout(() => {
       this.toastText = '';
-      this.render();
+      this._syncToastDom();
     }, 2800);
   }
 
@@ -2408,31 +2854,49 @@ class RisuHelperApp {
   async addAttachmentsFromFiles(fileList, source = 'file') {
     const files = Array.from(fileList || []).filter(Boolean);
     if (files.length === 0) return { added: 0, errors: [] };
+    const epoch = this._attachEpoch;
+    this._attachingCount = (this._attachingCount || 0) + 1;
+    if (this.isOpen) this.render();
     let added = 0;
+    let discarded = false;
     const errors = [];
     const notes = [];
-    for (const f of files) {
-      if (this.pendingAttachments.length >= MAX_ATTACHMENTS_PER_MESSAGE) {
-        errors.push(`메시지당 최대 ${MAX_ATTACHMENTS_PER_MESSAGE}개까지 첨부 가능해 나머지 파일은 건너뛰었습니다.`);
-        break;
+    try {
+      for (const f of files) {
+        if (epoch !== this._attachEpoch) {
+          discarded = true;
+          break;
+        }
+        if (this.pendingAttachments.length >= MAX_ATTACHMENTS_PER_MESSAGE) {
+          errors.push(`메시지당 최대 ${MAX_ATTACHMENTS_PER_MESSAGE}개까지 첨부 가능해 나머지 파일은 건너뛰었습니다.`);
+          break;
+        }
+        const res = await processFileLike(f, { doc: this.doc, source });
+        if (epoch !== this._attachEpoch) {
+          discarded = true;
+          break;
+        }
+        if (!res.ok) {
+          errors.push(res.error || '파일 첨부에 실패했습니다.');
+          continue;
+        }
+        const pushRes = this._appendPendingAttachment(res.attachment);
+        if (!pushRes.ok) {
+          errors.push(pushRes.error);
+          continue;
+        }
+        added++;
+        if (res.attachment.truncated) {
+          notes.push(`${res.attachment.name} 앞부분만 로드됨`);
+        } else if (res.attachment.resized) {
+          notes.push(`${res.attachment.name} 자동 리사이즈(${res.attachment.width}×${res.attachment.height})`);
+        }
       }
-      const res = await processFileLike(f, { doc: this.doc, source });
-      if (!res.ok) {
-        errors.push(res.error || '파일 첨부에 실패했습니다.');
-        continue;
-      }
-      const pushRes = this._appendPendingAttachment(res.attachment);
-      if (!pushRes.ok) {
-        errors.push(pushRes.error);
-        continue;
-      }
-      added++;
-      if (res.attachment.truncated) {
-        notes.push(`${res.attachment.name} 앞부분만 로드됨`);
-      } else if (res.attachment.resized) {
-        notes.push(`${res.attachment.name} 자동 리사이즈(${res.attachment.width}×${res.attachment.height})`);
-      }
+    } finally {
+      this._attachingCount = Math.max(0, (this._attachingCount || 1) - 1);
+      if (this.isOpen) this.render();
     }
+    if (discarded) return { added: 0, errors: [] };
     if (added > 0 && errors.length === 0) {
       const noteText = notes.length > 0 ? ` (${notes[0]})` : '';
       this.showToast(`첨부됨: ${added}건${noteText}`);
@@ -2440,8 +2904,6 @@ class RisuHelperApp {
       this.showToast(`${added}건 첨부됨 · 일부 실패: ${errors[0]}`);
     } else if (errors.length > 0) {
       this.showToast(errors[0]);
-    } else {
-      this.render();
     }
     return { added, errors };
   }
@@ -2506,7 +2968,7 @@ class RisuHelperApp {
     return out;
   }
 
-  async gatherExtraContext(ctx, userInput = '', historyMessages = [], userAttachments = [], snapshotOverride = null, requestBinding = null) {
+  async gatherExtraContext(ctx, userInput = '', historyMessages = [], userAttachments = [], snapshotOverride = null, requestBinding = null, opts = {}) {
     const snap = snapshotOverride ?? this.activeSnapshot;
     const extra = {};
     extra.itemsShownFull = [];
@@ -3136,7 +3598,7 @@ class RisuHelperApp {
       } catch {}
     }
 
-    if (this.attachedFetchLog) {
+    if (!opts.skipFetchLog && this.attachedFetchLog) {
       extra.attachedFetchLog = this.attachedFetchLog;
     }
     if (this.conversationSummary) {
@@ -3156,10 +3618,11 @@ class RisuHelperApp {
     const effectiveHistory = compactedOffset > 0 ? historyMessages.slice(compactedOffset) : historyMessages;
     const userAttachments = Array.isArray(opts.userAttachments) ? opts.userAttachments : [];
     const reqBinding = opts.requestBinding || null;
-    const extraContext = await this.gatherExtraContext(ctx, userInput, effectiveHistory, userAttachments, snap, reqBinding);
+    const skipFetchLog = Boolean(opts.skipFetchLog || opts.allowFetchLog === false);
+    const extraContext = await this.gatherExtraContext(ctx, userInput, effectiveHistory, userAttachments, snap, reqBinding, { skipFetchLog });
     const maxCalls = this.getEffectiveMaxCalls();
     const enableTools = opts.enableTools !== undefined ? Boolean(opts.enableTools) : maxCalls > 1;
-    const allowFetchLog = Boolean(opts.allowFetchLog ?? this.attachedFetchLog);
+    const allowFetchLog = opts.allowFetchLog !== undefined ? Boolean(opts.allowFetchLog) : (!skipFetchLog && Boolean(this.attachedFetchLog));
     await this.adapter.refreshDuskCapability().catch(() => {});
     const capabilities = this.adapter.getCapabilities();
 
@@ -3405,7 +3868,9 @@ class RisuHelperApp {
       : removed.error
         ? '실패한 응답'
         : 'RisuHelper 응답';
+    this.render();
     this.showToast(`${who} 삭제됨 (확정 전 — 복구 가능 · ${this.deletedTailStash.length}건 대기)`);
+    this._flushDeferredFocusRender();
     return true;
   }
 
@@ -3416,8 +3881,10 @@ class RisuHelperApp {
     this.editingLastUser = false;
     this.editingLastUserText = '';
     this.editingLastUserAttachments = [];
+    this.render();
     this.showToast('마지막 삭제를 복구했습니다.');
-    this.scrollChatToBottom();
+    this.scrollChatToBottom({ force: true });
+    this._flushDeferredFocusRender();
     return true;
   }
 
@@ -3425,8 +3892,10 @@ class RisuHelperApp {
     if (this.busy || this.deletedTailStash.length === 0) return false;
     const count = this.deletedTailStash.length;
     this._clearTailRecoveryState({ restore: true });
+    this.render();
     this.showToast(`삭제 대기 ${count}건을 모두 복구했습니다.`);
-    this.scrollChatToBottom();
+    this.scrollChatToBottom({ force: true });
+    this._flushDeferredFocusRender();
     return true;
   }
 
@@ -3435,7 +3904,9 @@ class RisuHelperApp {
     const count = this.deletedTailStash.length;
     this._clearTailRecoveryState({ restore: false });
     await this.syncActiveConversationToStore({ touchTimestamp: true, persistNow: true });
+    this.render();
     this.showToast(count > 0 ? `✓ 대화 ${count}건 삭제를 확정했습니다.` : '삭제를 확정했습니다.');
+    this._flushDeferredFocusRender();
     return true;
   }
 
@@ -3453,7 +3924,8 @@ class RisuHelperApp {
     this.editingLastUserText = String(lastMsg.content ?? '');
     this.editingLastUserAttachments = Array.isArray(lastMsg.attachments) ? [...lastMsg.attachments] : [];
     this.render();
-    this.scrollChatToBottom();
+    this.scrollChatToBottom({ force: true });
+    try { this.doc.querySelector('.rh-user-edit-textarea')?.focus?.(); } catch {}
     return true;
   }
 
@@ -3463,6 +3935,7 @@ class RisuHelperApp {
     this.editingLastUserText = '';
     this.editingLastUserAttachments = [];
     this.render();
+    this._flushDeferredFocusRender();
   }
 
   removeEditingLastUserAttachment(id) {
@@ -3471,26 +3944,65 @@ class RisuHelperApp {
     this.render();
   }
 
+  _prepareResendAttachments(text, attachments) {
+    const rawList = Array.isArray(attachments) ? attachments.filter(Boolean) : [];
+    const usable = [];
+    let missingImages = 0;
+    let hasTruncatedText = false;
+    for (const att of rawList) {
+      if (att.kind === 'image' && !att.base64) {
+        missingImages++;
+        continue;
+      }
+      if (att.kind === 'text' && att.truncated) {
+        hasTruncatedText = true;
+      }
+      usable.push(att);
+    }
+    const trimmed = String(text ?? '').trim();
+    if (!trimmed && usable.length === 0) {
+      return {
+        ok: false,
+        error: missingImages > 0
+          ? '새로고침 후 이미지 원본이 저장소에서 제외되어 재송신할 수 없습니다. 이미지를 다시 첨부해 주세요.'
+          : '재송신할 메시지 내용이나 첨부 파일이 필요합니다.',
+      };
+    }
+    const notices = [];
+    if (missingImages > 0) {
+      notices.push(`원본이 제외된 이미지 ${missingImages}장은 생략`);
+    }
+    if (hasTruncatedText) {
+      notices.push('잘린 텍스트 첨부는 앞 24,000자 기준 전송');
+    }
+    return {
+      ok: true,
+      attachments: usable,
+      notice: notices.length > 0 ? `ℹ️ 재송신 안내: ${notices.join(' · ')}` : '',
+    };
+  }
+
   async submitEditedLastUserMessage(nextText = null) {
     if (this.busy || this.messages.length === 0) return;
     const lastMsg = this.messages[this.messages.length - 1];
     if (!lastMsg || lastMsg.role !== 'user') return;
     const rawText = nextText !== null
       ? String(nextText)
-      : String(this.doc.querySelector('.rh-edit-user-textarea')?.value ?? this.editingLastUserText ?? '');
+      : String(this.doc.querySelector('.rh-user-edit-textarea')?.value ?? this.editingLastUserText ?? '');
     const trimmed = rawText.trim();
-    const nextAttachments = [...this.editingLastUserAttachments];
-    if (!trimmed && nextAttachments.length === 0) {
-      this.showToast('재송신할 메시지 내용이나 첨부 파일이 필요합니다.');
-      return;
-    }
     if (trimmed.length > MAX_USER_INPUT_CHARS) {
       this.showToast(`한 요청은 최대 ${MAX_USER_INPUT_CHARS.toLocaleString()}자까지 전송할 수 있습니다 (현재 ${trimmed.length.toLocaleString()}자).`);
       return;
     }
+    const prep = this._prepareResendAttachments(trimmed, this.editingLastUserAttachments);
+    if (!prep.ok) {
+      this.showToast(prep.error);
+      return;
+    }
     this._clearTailRecoveryState({ restore: false });
     this.messages.pop();
-    await this.sendMessage(trimmed, { attachments: nextAttachments });
+    if (prep.notice) this.showToast(prep.notice);
+    await this.sendMessage(trimmed, { attachments: prep.attachments });
   }
 
   async resendLastUserMessage() {
@@ -3498,14 +4010,15 @@ class RisuHelperApp {
     const lastMsg = this.messages[this.messages.length - 1];
     if (!lastMsg || lastMsg.role !== 'user') return;
     const text = String(lastMsg.content ?? '');
-    const attachments = Array.isArray(lastMsg.attachments) ? [...lastMsg.attachments] : [];
-    if (!text.trim() && attachments.length === 0) {
-      this.showToast('재송신할 메시지 내용이 비어 있습니다.');
+    const prep = this._prepareResendAttachments(text, lastMsg.attachments);
+    if (!prep.ok) {
+      this.showToast(prep.error);
       return;
     }
     this._clearTailRecoveryState({ restore: false });
     this.messages.pop();
-    await this.sendMessage(text, { attachments });
+    if (prep.notice) this.showToast(prep.notice);
+    await this.sendMessage(text, { attachments: prep.attachments });
   }
 
   async retryFailedLastTurn() {
@@ -3514,6 +4027,11 @@ class RisuHelperApp {
     const prevMsg = this.messages[this.messages.length - 2];
     if (!lastMsg || lastMsg.role !== 'assistant' || !lastMsg.error) return;
     if (!prevMsg || prevMsg.role !== 'user') return;
+    const prep = this._prepareResendAttachments(prevMsg.content, prevMsg.attachments);
+    if (!prep.ok) {
+      this.showToast(prep.error);
+      return;
+    }
     this._clearTailRecoveryState({ restore: false });
     this.messages.pop();
     await this.resendLastUserMessage();
@@ -3521,9 +4039,11 @@ class RisuHelperApp {
 
   async sendMessage(text, opts = {}) {
     const trimmed = String(text || '').trim();
+    const skipPendingAttachments = Boolean(opts.skipPendingAttachments);
+    const skipFetchLog = Boolean(opts.skipFetchLog);
     const turnAttachments = Array.isArray(opts.attachments)
       ? opts.attachments.filter(Boolean)
-      : [...this.pendingAttachments];
+      : (skipPendingAttachments ? [] : [...this.pendingAttachments]);
     if ((!trimmed && turnAttachments.length === 0) || this.busy) return;
     if (trimmed.length > MAX_USER_INPUT_CHARS) {
       this.showToast(`한 요청은 최대 ${MAX_USER_INPUT_CHARS.toLocaleString()}자까지 전송할 수 있습니다 (현재 ${trimmed.length.toLocaleString()}자).`);
@@ -3531,7 +4051,7 @@ class RisuHelperApp {
     }
     this._unlockNotificationAudio();
     this.busy = true;
-    if (!opts.attachments) this.pendingAttachments = [];
+    if (!opts.attachments && !skipPendingAttachments) this.pendingAttachments = [];
     // Sending a new or resent message finalizes any pending tail deletions and closes edit mode.
     this._clearTailRecoveryState({ restore: false });
 
@@ -3576,6 +4096,7 @@ class RisuHelperApp {
       }
     } catch (initErr) {
       this.busy = false;
+      this._flushDeferredFocusRender();
       throw initErr;
     }
 
@@ -3608,15 +4129,16 @@ class RisuHelperApp {
 
     this.messages.push(userMsg, assistantMsg);
     this.render();
-    this.scrollChatToBottom();
+    this.scrollChatToBottom({ force: true });
 
     let lastChunkRenderAt = 0;
     let chunkRenderTimer = null;
     const flushChunkRender = () => {
       chunkRenderTimer = null;
       lastChunkRenderAt = Date.now();
+      const wasNearBottom = this._isChatNearBottom();
       if (!this.updateStreamingBody(assistantMsg)) this.render();
-      this.scrollChatToBottom();
+      this.scrollChatToBottom({ force: false, wasNearBottom });
     };
 
     const job = {
@@ -3647,8 +4169,8 @@ class RisuHelperApp {
     this.currentJob = job;
 
     try {
-      const hadOptInFetchLog = Boolean(this.attachedFetchLog);
-      const optInLogSnapshot = this.attachedFetchLog ? { ...this.attachedFetchLog } : null;
+      const hadOptInFetchLog = !skipFetchLog && Boolean(this.attachedFetchLog);
+      const optInLogSnapshot = hadOptInFetchLog ? { ...this.attachedFetchLog } : null;
       const priorMessages = this.messages.slice(0, -2);
 
       // Antigravity-style automatic compaction: when uncompacted conversation grows past threshold,
@@ -3666,22 +4188,34 @@ class RisuHelperApp {
         assistantMsg.content = assistantMsg.progressLabel;
         this.render();
         this.scrollChatToBottom();
-        const compactJob = {
-          get cancelled() { return job.cancelled; },
-          set _activeStop(fn) { job._activeStop = fn; },
+        const callJob = {
+          cancelled: false,
+          stop: null,
+          reader: null,
+          _touchActivity: null,
         };
-        const compactRes = await compactConversationMessages({
-          api: this.api,
-          callModel: callRisuModel,
-          modelOptions: { mode: this.settings.modelMode, timeoutSeconds: this.settings.timeoutSeconds },
-          job: compactJob,
-          messages: priorMessages,
-          compactedCount: this.conversationCompactedCount,
-          existingSummary: this.conversationSummary,
-          keepRecent: DEFAULT_COMPACT_KEEP_RECENT,
-          title: this.conversationTitle || deriveConversationTitle(priorMessages),
-        });
-        if (job.cancelled) {
+        job._activeStop = (reason) => {
+          callJob.cancelled = true;
+          callJob.stop?.(reason);
+        };
+        let compactRes;
+        try {
+          compactRes = await compactConversationMessages({
+            api: this.api,
+            callModel: callRisuModel,
+            modelOptions: { mode: this.settings.modelMode, timeoutSeconds: this.settings.timeoutSeconds },
+            job: callJob,
+            isUserCancelled: () => Boolean(job.cancelled),
+            messages: priorMessages,
+            compactedCount: this.conversationCompactedCount,
+            existingSummary: this.conversationSummary,
+            keepRecent: DEFAULT_COMPACT_KEEP_RECENT,
+            title: this.conversationTitle || deriveConversationTitle(priorMessages),
+          });
+        } finally {
+          job._activeStop = null;
+        }
+        if (job.cancelled || compactRes?.cancelled) {
           throw new Error(job.cancelReason || '사용자가 요청을 중단했습니다.');
         }
         if (compactRes.ok) {
@@ -3697,6 +4231,7 @@ class RisuHelperApp {
 
       const assembled = await this.assembleRequestPayload(ctx, priorMessages, trimmed, {
         enableTools: maxCalls > 1,
+        skipFetchLog,
         allowFetchLog: hadOptInFetchLog,
         userAttachments: turnAttachments,
         snapshot: targetSnapshot,
@@ -3707,7 +4242,7 @@ class RisuHelperApp {
         throw new Error('프리셋 요청 점검에서 중단되었습니다:\n- ' + assembled.issues.join('\n- '));
       }
       // 1-shot diagnostic log attachment: consume immediately once the request is actually sent
-      if (this.attachedFetchLog) {
+      if (!skipFetchLog && this.attachedFetchLog) {
         this.attachedFetchLog = null;
       }
 
@@ -3795,8 +4330,9 @@ class RisuHelperApp {
             }
             assistantMsg.content = info.label;
           }
+          const wasNearBottom = this._isChatNearBottom();
           this.render();
-          this.scrollChatToBottom();
+          this.scrollChatToBottom({ force: false, wasNearBottom });
         },
       });
 
@@ -3810,7 +4346,7 @@ class RisuHelperApp {
       const rawErr = err.message || String(err);
       const hasImages = turnAttachments.some(a => a.kind === 'image');
       if (hasImages && !job.cancelled && !/중단|취소|프리셋 요청 점검/.test(rawErr)) {
-        const modelLabel = this.settings.modelMode === 'submodel' ? '보조 모델' : '메인 모델';
+        const modelLabel = formatModelModeLabel(this.settings.modelMode);
         assistantMsg.error = `${rawErr}\n(이미지 첨부 요청 실패: 현재 RisuAI에서 선택된 ${modelLabel}이 이미지/Vision 입력을 지원하는지 확인해 주세요.)`;
       } else {
         assistantMsg.error = rawErr;
@@ -3822,8 +4358,10 @@ class RisuHelperApp {
       this.busy = false;
       this.currentJob = null;
       await this.syncActiveConversationToStore({ touchTimestamp: true, persistNow: true });
+      const wasNearBottom = this._isChatNearBottom();
       this.render();
-      this.scrollChatToBottom();
+      this.scrollChatToBottom({ force: false, wasNearBottom });
+      this._flushDeferredFocusRender();
       if (shouldNotify) {
         await this._notifyLlmComplete(assistantMsg, { kind: 'reply' });
       }
@@ -3973,16 +4511,18 @@ class RisuHelperApp {
     msg.continueError = '';
     msg.progressLabel = `${(Number(continuation.callsUsed) || 1) + 1}/${nextMax} · 이어서 탐색 중...`;
     this.busy = true;
+    const initNearBottom = this._isChatNearBottom();
     this.render();
-    this.scrollChatToBottom();
+    this.scrollChatToBottom({ force: false, wasNearBottom: initNearBottom });
 
     let lastChunkRenderAt = 0;
     let chunkRenderTimer = null;
     const flushChunkRender = () => {
       chunkRenderTimer = null;
       lastChunkRenderAt = Date.now();
+      const wasNearBottom = this._isChatNearBottom();
       if (!this.updateStreamingBody(msg)) this.render();
-      this.scrollChatToBottom();
+      this.scrollChatToBottom({ force: false, wasNearBottom });
     };
 
     const job = {
@@ -4058,8 +4598,9 @@ class RisuHelperApp {
             }
             msg.content = info.label;
           }
+          const wasNearBottom = this._isChatNearBottom();
           this.render();
-          this.scrollChatToBottom();
+          this.scrollChatToBottom({ force: false, wasNearBottom });
         },
       });
       this._applyLoopResultToMessage(msg, loopResult, { preserveApplied: true });
@@ -4090,8 +4631,10 @@ class RisuHelperApp {
       this.busy = false;
       this.currentJob = null;
       await this.syncActiveConversationToStore({ touchTimestamp: true, persistNow: true });
+      const wasNearBottom = this._isChatNearBottom();
       this.render();
-      this.scrollChatToBottom();
+      this.scrollChatToBottom({ force: false, wasNearBottom });
+      this._flushDeferredFocusRender();
       if (shouldNotify) {
         await this._notifyLlmComplete(msg, { kind: 'continue_search' });
       }
@@ -4138,16 +4681,18 @@ class RisuHelperApp {
     msg.continueError = '';
     msg.progressLabel = `이어서 출력 중... (현재 ${baseContent.length.toLocaleString()}자)`;
     this.busy = true;
+    const initNearBottom = this._isChatNearBottom();
     this.render();
-    this.scrollChatToBottom();
+    this.scrollChatToBottom({ force: false, wasNearBottom: initNearBottom });
 
     let lastChunkRenderAt = 0;
     let chunkRenderTimer = null;
     const flushChunkRender = () => {
       chunkRenderTimer = null;
       lastChunkRenderAt = Date.now();
+      const wasNearBottom = this._isChatNearBottom();
       if (!this.updateStreamingBody(msg)) this.render();
-      this.scrollChatToBottom();
+      this.scrollChatToBottom({ force: false, wasNearBottom });
     };
 
     const job = {
@@ -4490,8 +5035,10 @@ class RisuHelperApp {
       this.busy = false;
       this.currentJob = null;
       await this.syncActiveConversationToStore({ touchTimestamp: true, persistNow: true });
+      const wasNearBottom = this._isChatNearBottom();
       this.render();
-      this.scrollChatToBottom();
+      this.scrollChatToBottom({ force: false, wasNearBottom });
+      this._flushDeferredFocusRender();
       if (shouldNotify) {
         await this._notifyLlmComplete(msg, { kind: 'continue_reply', skipPanelToast: true });
       }
@@ -4627,7 +5174,7 @@ class RisuHelperApp {
       'aria-label': isSkill ? '내장 스킬 자동완성' : '워크스페이스 대상 자동완성',
     },
       h(doc, 'div', { class: 'rh-ac-head' },
-        h(doc, 'span', {}, isSkill ? '⚡ 스킬 직접 지정 (/) — 1회 호출로 스키마 즉시 로드' : '🎯 대상 직접 지정 (@) — 0토큰 원문 즉시 로드'),
+        h(doc, 'span', {}, isSkill ? '⚡ 스킬 지정 · 바로 양식 첨부 (/)' : '🎯 @ 자료 첨부 · 추가 모델 호출 없이 조회'),
         h(doc, 'span', {}, '↑↓ · Enter/Tab')
       ),
       h(doc, 'div', { class: 'rh-ac-list' },
@@ -4655,6 +5202,7 @@ class RisuHelperApp {
       )
     );
     slot.appendChild(pop);
+    try { pop.querySelector?.('.rh-ac-item.active')?.scrollIntoView?.({ block: 'nearest' }); } catch {}
     if (surface === 'quick') this._syncQuickAskFrameSize();
   }
 
@@ -4697,6 +5245,7 @@ class RisuHelperApp {
       return true;
     }
     if (e.key === 'Enter' || e.key === 'Tab') {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) return false;
       e.preventDefault?.();
       e.stopPropagation?.();
       const chosen = st.items[st.selectedIndex] || st.items[0];
@@ -4972,18 +5521,37 @@ class RisuHelperApp {
     }
   }
 
-  async applyProposalItem(item, { skipDeleteConfirm = false, advanceGroupBindings = false } = {}) {
+  _isModuleEditorOpen() {
+    return Boolean(this.detectedContext?.moduleEditorOpen || this.detectedContext?.moduleDomHints?.tab);
+  }
+
+  async applyProposalItem(item, { skipDeleteConfirm = false, advanceGroupBindings = false, fromGroup = false } = {}) {
+    if (item._applying || item.applied || item.sent || (!fromGroup && this.applyingGroup)) return;
+    const isMergeSplits = item.proposal?.action === 'control_dusk' && item.proposal?.method === 'memory.mergeSplits';
     if (requiresConfirmation(item.proposal) && !skipDeleteConfirm) {
-      const confirmed = await this.askConfirm({
-        title: '항목을 삭제할까요?',
-        message: `${this._quoteLabel(item.proposal?.title || item.preview?.label)} 삭제 제안을 적용합니다.`,
-        detail: '실제 RisuAI 데이터에서 항목이 제거됩니다. 적용 직후에는 "되돌리기"로 복구할 수 있습니다.',
-        confirmLabel: '예, 삭제합니다',
-        tone: 'danger',
-      });
-      if (!confirmed || item.applied) return;
+      const confirmed = await this.askConfirm(
+        isMergeSplits
+          ? {
+              title: '기억 병합을 실행할까요?',
+              message: `${this._quoteLabel(item.proposal?.title || item.preview?.label)} 기억 병합을 실행합니다.`,
+              detail: '실행 후에는 자동 되돌리기로 복구할 수 없습니다.',
+              confirmLabel: '예, 병합합니다',
+              tone: 'danger',
+            }
+          : {
+              title: '항목을 삭제할까요?',
+              message: `${this._quoteLabel(item.proposal?.title || item.preview?.label)} 삭제 제안을 적용합니다.`,
+              detail: '실제 RisuAI 데이터에서 항목이 제거됩니다. 적용 직후에는 "되돌리기"로 복구할 수 있습니다.',
+              confirmLabel: '예, 삭제합니다',
+              tone: 'danger',
+            }
+      );
+      if (!confirmed || item._applying || item.applied || item.sent || (!fromGroup && this.applyingGroup)) return;
     }
 
+    item._applying = true;
+    this._applyingCount++;
+    this.render();
     const pinnedTarget = item.pinnedTarget || item.preview?.target;
     const hostBinding = item.hostBinding || item.preview?.hostBinding || null;
     try {
@@ -4996,10 +5564,33 @@ class RisuHelperApp {
         requireDestructiveConfirm: Boolean(item.preview?.requiresConfirm),
         destructiveConfirmed: Boolean(item.destructiveConfirmed),
       });
+      const summaryText = String(res.summary || res.message || '적용 완료');
+      const summaryLines = summaryText.split('\n');
+      const toastSummary = summaryLines[0].slice(0, 140);
+      const duskResultBody =
+        item.proposal?.action === 'control_dusk' && (item.proposal?.method === 'ai.run' || item.proposal?.method === 'memory.ask')
+          ? (typeof res.result === 'string' && res.result.trim()
+              ? res.result.trim()
+              : (res.result && typeof res.result === 'object' && typeof res.result.answer === 'string' && res.result.answer.trim()
+                  ? res.result.answer.trim()
+                  : null))
+          : null;
+      const rawResultBody = duskResultBody
+        ?? res.resultText
+        ?? (typeof res.reply === 'string' ? res.reply : null)
+        ?? (typeof res.text === 'string' ? res.text : null)
+        ?? (item.proposal?.action === 'control_dusk' && (item.proposal?.method === 'ai.run' || item.proposal?.method === 'memory.ask') && res.data !== undefined
+          ? (typeof res.data === 'string' ? res.data : JSON.stringify(res.data, null, 2))
+          : null)
+        ?? (summaryLines.length > 1 ? summaryText : null);
+      if (rawResultBody) {
+        const strBody = String(rawResultBody);
+        item.resultText = strBody.length > 20000 ? `${strBody.slice(0, 20000)}\n... (일부 생략)` : strBody;
+      }
       item.applied = true;
       item.partialApplied = false;
       item.undoId = res.undoId;
-      item.statusMessage = res.summary;
+      item.statusMessage = summaryLines.length > 1 ? toastSummary : summaryText;
       if (advanceGroupBindings && res?._chatBindingTransition) {
         this._advanceBatchChatBindings(item, res._chatBindingTransition);
       }
@@ -5019,6 +5610,7 @@ class RisuHelperApp {
         item.moduleDbSaved = true;
         item.moduleDomSynced = false;
         item.moduleSyncMeta = res?._moduleSyncMeta || null;
+        const editorOpen = this._isModuleEditorOpen();
         const canFillDom = this.tracker?.enabled && this._isModuleDomFillable(pinnedTarget, item.proposal);
         if (this.settings.autoFillModuleEditor && canFillDom) {
           const syncTextRes = await this._resolveCommittedModuleSyncText(pinnedTarget, hostBinding, {
@@ -5035,20 +5627,29 @@ class RisuHelperApp {
               item.moduleDomSynced = true;
               item.moduleSyncNotice = syncRes.message;
               this.showToast('✅ DB 저장 + 입력칸 채우기 완료! tempModule 반영은 스페이스→백스페이스 1회 또는 창 닫기');
+            } else if (editorOpen) {
+              item.moduleSyncNotice = '⚠️ DB에 저장 완료! 열려 있는 편집 화면(임시 본문 · tempModule)에는 이전 내용이 남아 있습니다. 하단 "모듈 수정" 버튼을 누르면 되돌아가니 누르지 말고 다른 설정 탭을 다녀와 다시 여세요.';
+              this.showToast(`${toastSummary} — ⚠️ 하단 "모듈 수정" 버튼을 누르지 마세요!`);
             } else {
-              item.moduleSyncNotice = '⚠️ DB에 저장 완료! 열려 있는 "모듈 수정" 화면(tempModule)에는 이전 내용이 남아 있습니다. 하단 "모듈 수정" 버튼을 누르면 되돌아가니 누르지 말고 다른 설정 탭을 다녀와 다시 여세요.';
-              this.showToast(`${res.summary} — ⚠️ 하단 "모듈 수정" 버튼을 누르지 마세요!`);
+              item.moduleSyncNotice = '';
+              this.showToast(toastSummary);
             }
-          } else {
+          } else if (editorOpen) {
             item.moduleSyncNotice = `⚠️ DB에 저장 완료! (${syncTextRes.reason}) 하단 "모듈 수정" 버튼을 누르지 말고 다른 설정 탭을 다녀와 다시 여세요.`;
-            this.showToast(`${res.summary} — ⚠️ 입력칸 자동 채우기 건너뜀 (다른 탭을 다녀와 다시 여세요)`);
+            this.showToast(`${toastSummary} — ⚠️ 입력칸 자동 채우기 건너뜀 (다른 탭을 다녀와 다시 여세요)`);
+          } else {
+            item.moduleSyncNotice = '';
+            this.showToast(toastSummary);
           }
+        } else if (editorOpen) {
+          item.moduleSyncNotice = '⚠️ DB에 저장 완료! 열려 있는 편집 화면(임시 본문 · tempModule)에는 이전 내용이 남아 있습니다. 하단 "모듈 수정" 버튼을 누르면 이전 값으로 덮어써지니 누르지 말고 다른 설정 탭을 다녀와 다시 여세요.';
+          this.showToast(`${toastSummary} — ⚠️ 하단 "모듈 수정" 버튼을 누르지 마세요!`);
         } else {
-          item.moduleSyncNotice = '⚠️ DB에 저장 완료! 열려 있는 "모듈 수정" 화면(tempModule)에는 이전 내용이 남아 있습니다. 하단 "모듈 수정" 버튼을 누르면 이전 값으로 덮어써지니 누르지 말고 다른 설정 탭을 다녀와 다시 여세요.';
-          this.showToast(`${res.summary} — ⚠️ 하단 "모듈 수정" 버튼을 누르지 마세요!`);
+          item.moduleSyncNotice = '';
+          this.showToast(toastSummary);
         }
       } else {
-        this.showToast(res.summary);
+        this.showToast(toastSummary);
       }
       this.syncActiveConversationToStore({ touchTimestamp: false });
     } catch (err) {
@@ -5067,6 +5668,9 @@ class RisuHelperApp {
       }
       item.statusMessage = `적용 실패: ${err.message}`;
       this.showToast(`적용 실패: ${err.message}`);
+    } finally {
+      item._applying = false;
+      this._applyingCount = Math.max(0, (this._applyingCount || 1) - 1);
     }
     this.render();
   }
@@ -5086,43 +5690,14 @@ class RisuHelperApp {
       const fullyReverted = Array.isArray(res?.fullyRevertedIds)
         ? res.fullyRevertedIds.includes(targetUndoId)
         : Array.isArray(res?.revertedIds) && res.revertedIds.includes(targetUndoId);
+      const revertedModuleItems = fullyReverted && item.moduleDbSaved ? [item] : [];
       this.syncAppliedCards(res);
       if (fullyReverted) {
         item.statusMessage = `되돌림 완료 (${res.label})`;
       }
-      const undoPinnedTarget = item.pinnedTarget || item.preview?.target;
-      const undoHostBinding = item.hostBinding || item.preview?.hostBinding || null;
-      if (fullyReverted && item.moduleDbSaved) {
-        this._recordModuleEditorMutation(undoPinnedTarget, item.proposal, undoHostBinding, item.moduleSyncMeta || null, { forUndo: true });
-      }
+      if (revertedModuleItems.length > 0) this._recordRevertedModuleMutations(revertedModuleItems);
       await this.refreshContextSnapshot();
-
-      if (fullyReverted && item.moduleDbSaved) {
-        item.moduleDbSaved = false;
-        item.moduleDomSynced = false;
-        const pinnedTarget = undoPinnedTarget;
-        const hostBinding = undoHostBinding;
-        if (this.settings.autoFillModuleEditor && this.tracker?.enabled && this._isModuleDomFillable(pinnedTarget, item.proposal)) {
-          const restoredRes = await this._resolveCommittedModuleSyncText(pinnedTarget, hostBinding, {
-            syncMeta: item.moduleSyncMeta || null,
-            forUndo: true,
-          });
-          if (restoredRes.ok) {
-            const syncRes = await this.syncOpenModuleEditor(pinnedTarget, restoredRes.text, {
-              moduleId: hostBinding?.moduleId || this.activeSnapshot?.hostBinding?.moduleId || null,
-              hostBinding,
-              expectedEntryPin: this._moduleEditorPinFromBinding(pinnedTarget?.targetKind, hostBinding),
-            });
-            item.moduleSyncNotice = syncRes.ok
-              ? syncRes.message
-              : '⚠️ DB에서 되돌렸습니다. 열려 있는 "모듈 수정" 화면에 이전 내용이 남아 있으면 하단 "모듈 수정"을 누르지 말고 다른 설정 탭을 다녀오세요.';
-          } else {
-            item.moduleSyncNotice = `⚠️ DB에서 되돌렸습니다. (${restoredRes.reason}) 다른 설정 탭을 다녀와 다시 여세요.`;
-          }
-        } else {
-          item.moduleSyncNotice = '⚠️ DB에서 되돌렸습니다. 열려 있는 "모듈 수정" 화면에 이전 내용이 남아 있으면 하단 "모듈 수정"을 누르지 말고 다른 설정 탭을 다녀오세요.';
-        }
-      }
+      if (revertedModuleItems.length > 0) await this._syncRevertedModuleItems(revertedModuleItems);
       this.syncActiveConversationToStore({ touchTimestamp: false });
       this.showToast(this.describeUndoResult(res));
     } catch (err) {
@@ -5257,7 +5832,14 @@ class RisuHelperApp {
     }
   }
 
-  scrollChatToBottom() {
+  _isChatNearBottom(el = null, threshold = 80) {
+    const chat = el || this.doc.querySelector('.rh-chat') || this.doc.querySelector('.rh-quick-results');
+    if (!chat || !chat.clientHeight) return true;
+    return (chat.scrollHeight - chat.scrollTop - chat.clientHeight) <= threshold;
+  }
+
+  scrollChatToBottom({ force = false, wasNearBottom = true } = {}) {
+    if (!force && !wasNearBottom) return;
     const chat = this.doc.querySelector('.rh-chat') || this.doc.querySelector('.rh-quick-results');
     if (chat) chat.scrollTop = chat.scrollHeight;
   }
@@ -5269,38 +5851,38 @@ class RisuHelperApp {
           : this.detectedContext.labelText)
       : '자유대화';
     const opts = [
-      { value: 'auto', label: `📍 자동감지: ${autoLabel}` },
-      { value: 'chat_input:', label: '채팅 · 입력창 (유저 대필)' },
-      { value: 'char_field:desc', label: '캐릭터 · 설명 (Description)' },
-      { value: 'char_field:additionalText', label: '캐릭터 · 추가 디스크립션' },
-      { value: 'char_field:firstMessage', label: '캐릭터 · 첫 메시지 (First Message)' },
-      { value: 'char_alt_greeting:', label: '캐릭터 · 추가 첫 메시지 (Alternate Greetings)' },
-      { value: 'chat_note:', label: "채팅 · 작가의 노트 (Author's Note)" },
-      { value: 'chat_message:', label: '채팅 · 메시지 수정 (말풍선)' },
-      { value: 'char_field:systemPrompt', label: '캐릭터 · 시스템 프롬프트' },
-      { value: 'char_field:replaceGlobalNote', label: '캐릭터 · 글로벌 노트 덮어쓰기' },
-      { value: 'char_field:depthPrompt', label: '캐릭터 · 깊이 프롬프트 (Depth Prompt)' },
-      { value: 'char_field:defaultVariables', label: '캐릭터 · 기본 변수 (Default Variables)' },
-      { value: 'char_field:customModuleToggle', label: '캐릭터 · 커스텀 토글' },
-      { value: 'char_field:translatorNote', label: '캐릭터 · 번역가의 노트' },
-      { value: 'char_field:creatorNotes', label: '캐릭터 · 제작자 코멘트' },
-      { value: 'char_field:nickname', label: '캐릭터 · 닉네임' },
-      { value: 'char_field:backgroundHTML', label: '캐릭터 · 백그라운드 임베딩 (HTML)' },
-      { value: 'char_lorebook:', label: '캐릭터 로어북 (목록 / 생성)' },
-      { value: 'chat_lorebook:', label: '채팅 로컬 로어북 (목록 / 생성)' },
-      { value: 'char_lua:', label: '캐릭터 Lua 트리거 스크립트' },
-      { value: 'char_regex:', label: '캐릭터 정규식 스크립트' },
-      { value: 'persona:', label: '페르소나 (목록 / 생성 · 수정)' },
-      { value: 'module_field:backgroundEmbedding', label: '모듈 · 백그라운드 임베딩 (HTML)' },
-      { value: 'module_field:customModuleToggle', label: '모듈 · 커스텀 토글' },
-      { value: 'module_field:description', label: '모듈 · 설명' },
-      { value: 'module_lorebook:', label: '모듈 로어북' },
-      { value: 'module_lua:', label: '모듈 Lua 트리거 스크립트' },
-      { value: 'module_regex:', label: '모듈 정규식 스크립트' },
-      { value: 'config:', label: 'RisuAI 설정 / 컨피그 진단' },
-      { value: 'config:customCSS', label: '설정 · 커스텀 CSS (customCSS)' },
-      { value: 'config:guiHTML', label: '설정 · 채팅 HTML (guiHTML)' },
-      { value: 'general:', label: '자유대화 (대상 지정 없음)' },
+      { group: '자동 · 자유', value: 'auto', label: `📍 자동감지: ${autoLabel}` },
+      { group: '자동 · 자유', value: 'general:', label: '자유대화 (대상 지정 없음)' },
+      { group: '채팅', value: 'chat_input:', label: '채팅 · 입력창 (유저 대필)' },
+      { group: '채팅', value: 'chat_note:', label: "채팅 · 작가의 노트 (Author's Note)" },
+      { group: '채팅', value: 'chat_message:', label: '채팅 · 메시지 수정 (말풍선)' },
+      { group: '캐릭터', value: 'char_field:desc', label: '캐릭터 · 설명 (Description)' },
+      { group: '캐릭터', value: 'char_field:additionalText', label: '캐릭터 · 추가 디스크립션' },
+      { group: '캐릭터', value: 'char_field:firstMessage', label: '캐릭터 · 첫 메시지 (First Message)' },
+      { group: '캐릭터', value: 'char_alt_greeting:', label: '캐릭터 · 추가 첫 메시지 (Alternate Greetings)' },
+      { group: '캐릭터', value: 'char_field:systemPrompt', label: '캐릭터 · 시스템 프롬프트' },
+      { group: '캐릭터', value: 'char_field:replaceGlobalNote', label: '캐릭터 · 글로벌 노트 덮어쓰기' },
+      { group: '캐릭터', value: 'char_field:depthPrompt', label: '캐릭터 · 깊이 프롬프트 (Depth Prompt)' },
+      { group: '캐릭터', value: 'char_field:defaultVariables', label: '캐릭터 · 기본 변수 (Default Variables)' },
+      { group: '캐릭터', value: 'char_field:customModuleToggle', label: '캐릭터 · 커스텀 토글' },
+      { group: '캐릭터', value: 'char_field:translatorNote', label: '캐릭터 · 번역가의 노트' },
+      { group: '캐릭터', value: 'char_field:creatorNotes', label: '캐릭터 · 제작자 코멘트' },
+      { group: '캐릭터', value: 'char_field:nickname', label: '캐릭터 · 닉네임' },
+      { group: '캐릭터', value: 'char_field:backgroundHTML', label: '캐릭터 · 백그라운드 임베딩 (HTML)' },
+      { group: '로어북 · 스크립트 · 페르소나', value: 'char_lorebook:', label: '캐릭터 로어북 (목록 / 생성)' },
+      { group: '로어북 · 스크립트 · 페르소나', value: 'chat_lorebook:', label: '채팅 로컬 로어북 (목록 / 생성)' },
+      { group: '로어북 · 스크립트 · 페르소나', value: 'char_lua:', label: '캐릭터 Lua 트리거 스크립트' },
+      { group: '로어북 · 스크립트 · 페르소나', value: 'char_regex:', label: '캐릭터 정규식 스크립트' },
+      { group: '로어북 · 스크립트 · 페르소나', value: 'persona:', label: '페르소나 (목록 / 생성 · 수정)' },
+      { group: '모듈 · 설정', value: 'module_field:backgroundEmbedding', label: '모듈 · 백그라운드 임베딩 (HTML)' },
+      { group: '모듈 · 설정', value: 'module_field:customModuleToggle', label: '모듈 · 커스텀 토글' },
+      { group: '모듈 · 설정', value: 'module_field:description', label: '모듈 · 설명' },
+      { group: '모듈 · 설정', value: 'module_lorebook:', label: '모듈 로어북' },
+      { group: '모듈 · 설정', value: 'module_lua:', label: '모듈 Lua 트리거 스크립트' },
+      { group: '모듈 · 설정', value: 'module_regex:', label: '모듈 정규식 스크립트' },
+      { group: '모듈 · 설정', value: 'config:', label: 'RisuAI 설정 / 컨피그 진단' },
+      { group: '모듈 · 설정', value: 'config:customCSS', label: '설정 · 커스텀 CSS (customCSS)' },
+      { group: '모듈 · 설정', value: 'config:guiHTML', label: '설정 · 채팅 HTML (guiHTML)' },
     ];
     return opts;
   }
@@ -5398,8 +5980,14 @@ class RisuHelperApp {
     const doc = this.doc;
     const { proposal, preview } = item;
     const isChatInputDraft = (item.pinnedTarget?.targetKind || preview.target?.targetKind) === 'chat_input' && proposal.action === 'replace_text';
-    const isDelete = requiresConfirmation(proposal) || Boolean(preview.isDelete);
-    const actionLabel = isChatInputDraft ? '유저 대필' : (ACTION_LABELS[proposal.action] || proposal.action);
+    const isMergeSplits = proposal.action === 'control_dusk' && proposal.method === 'memory.mergeSplits';
+    const isDelete = !isMergeSplits && (requiresConfirmation(proposal) || Boolean(preview.isDelete));
+    const isDuskWriteOrAi = proposal.action === 'control_dusk';
+    const actionLabel = isChatInputDraft
+      ? '유저 대필'
+      : isMergeSplits
+        ? '기억 병합'
+        : (ACTION_LABELS[proposal.action] || proposal.action);
     const cardKey = item.cardKey || `card-${proposal.action}`;
     const bodyChildren = [];
 
@@ -5472,8 +6060,30 @@ class RisuHelperApp {
         );
       }
 
-      const diff = buildDiffPreview(preview.before, preview.after, 140);
-      const diffEl = h(doc, 'div', { class: 'rh-diff' });
+      const diffMaxLines = item._diffExpanded ? 5000 : 140;
+      const diff = buildDiffPreview(preview.before, preview.after, diffMaxLines);
+      const compactDiff = item._diffExpanded ? buildDiffPreview(preview.before, preview.after, 140) : diff;
+      const diffEl = h(doc, 'div', { class: `rh-diff${item._diffExpanded ? ' expanded' : ''}` });
+      if (diff.added > 0 || diff.removed > 0) {
+        diffEl.appendChild(
+          h(doc, 'div', { class: 'rh-diff-summary' },
+            h(doc, 'span', {},
+              h(doc, 'span', { class: 'rh-diff-summary-add' }, `+${diff.added}`),
+              ' / ',
+              h(doc, 'span', { class: 'rh-diff-summary-del' }, `−${diff.removed}`)
+            ),
+            (compactDiff.truncated || item._diffExpanded) && h(doc, 'button', {
+              type: 'button',
+              class: 'rh-btn ghost rh-diff-toggle',
+              style: 'padding:1px 6px;font-size:11px;',
+              onclick: () => {
+                item._diffExpanded = !item._diffExpanded;
+                this.render();
+              },
+            }, item._diffExpanded ? '접기' : '전체 Diff 보기')
+          )
+        );
+      }
       if (diff.lines.length === 0) {
         diffEl.appendChild(
           h(doc, 'div', { class: 'rh-diff-line meta' },
@@ -5490,6 +6100,15 @@ class RisuHelperApp {
         }
       }
       bodyChildren.push(diffEl);
+
+      if (typeof preview.after === 'string' && preview.after.length > 1200) {
+        bodyChildren.push(
+          h(doc, 'details', { class: 'rh-preview-details', 'data-rh-details-key': `${cardKey}-after-full` },
+            h(doc, 'summary', {}, `변경 후 전체 보기 (${preview.after.length.toLocaleString()}자)`),
+            h(doc, 'pre', { class: 'rh-preview-pre' }, preview.after)
+          )
+        );
+      }
 
       if (preview.regexPreview && preview.regexPreview.entry) {
         const liveRp = item._regexLive || preview.regexPreview;
@@ -5526,7 +6145,7 @@ class RisuHelperApp {
           preEl.textContent = this._formatRegexPreviewLines(nextRp);
         };
         sampleInput.addEventListener('keydown', (e) => {
-          if (e.key === 'Enter') {
+          if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
             e.preventDefault();
             runRegexTest();
           }
@@ -5564,7 +6183,31 @@ class RisuHelperApp {
       );
     }
 
-    if (item.moduleSyncNotice) {
+    if (item.applied && item.undoId && !item.sent) {
+      bodyChildren.push(
+        h(doc, 'div', { class: 'rh-field-help', title: '이미 저장되었습니다. 확정하면 되돌리기 기록만 정리됩니다.' },
+          '적용 완료 · 되돌리기 가능 (이미 저장되었습니다. 확정하면 되돌리기 기록만 정리됩니다.)')
+      );
+    }
+
+    if (item.resultText) {
+      bodyChildren.push(
+        h(doc, 'div', { style: 'display:flex;flex-direction:column;gap:4px;' },
+          h(doc, 'div', { class: 'rh-row', style: 'justify-content:space-between;align-items:center;' },
+            h(doc, 'span', { class: 'rh-field-help' }, '실행 결과'),
+            h(doc, 'button', {
+              type: 'button',
+              class: 'rh-btn ghost',
+              style: 'padding:2px 6px;font-size:11px;',
+              onclick: () => this.copyText(item.resultText),
+            }, '결과 복사')
+          ),
+          h(doc, 'pre', { class: 'rh-preview-pre' }, item.resultText)
+        )
+      );
+    }
+
+    if (item.moduleSyncNotice && (this._isModuleEditorOpen() || (!item.moduleSyncNotice.includes('모듈 수정') && !item.moduleSyncNotice.includes('tempModule')))) {
       bodyChildren.push(
         h(doc, 'div', { class: 'rh-banner' }, item.moduleSyncNotice)
       );
@@ -5652,7 +6295,16 @@ class RisuHelperApp {
         h(doc, 'button', {
           class: 'rh-btn',
           disabled: this.busy,
-          onclick: () => this.sendMessage(`방금 제안한 "${proposal.title || actionLabel}" 적용 검증에서 다음 오류가 발생했어:\n${preview.error}\n현재 원문을 기준으로 정확한 수정안을 다시 제안해 줘.`),
+          onclick: () => {
+            const retryPrompt = `방금 제안한 "${proposal.title || actionLabel}" 적용 검증에서 다음 오류가 발생했어:\n${preview.error}\n현재 원문을 기준으로 정확한 수정안을 다시 제안해 줘.`;
+            if (this.quickAskOpen) {
+              const qaInput = this.doc.querySelector('.rh-quick-input');
+              if (qaInput && qaInput.value !== undefined) this.quickAskInput = String(qaInput.value);
+              this.submitQuickAsk(retryPrompt, { preserveDraft: true });
+            } else {
+              this.sendMessage(retryPrompt);
+            }
+          },
         }, '자동 재요청')
       );
     } else if (item.sent) {
@@ -5700,8 +6352,8 @@ class RisuHelperApp {
       if (item.undoId) {
         rightControls.push(
           h(doc, 'button', {
-            class: 'rh-btn ok',
-            title: '이 변경을 확정하고 되돌리기 단추를 제거합니다',
+            class: 'rh-btn ghost',
+            title: '이미 저장되었습니다. 확정하면 되돌리기 기록만 정리됩니다.',
             onclick: () => this.commitUndoHistory({ undoId: item.undoId, label: item.proposal?.title || item.preview?.label }),
           }, '✓ 확정'),
           h(doc, 'button', {
@@ -5711,17 +6363,25 @@ class RisuHelperApp {
         );
       }
     } else {
+      const applyLabel = item._applying
+        ? (isDuskWriteOrAi ? 'Dusk 승인/실행 중…' : '적용 중…')
+        : isChatInputDraft
+          ? '💬 채팅에 추가'
+          : isMergeSplits
+            ? '기억 병합 실행'
+            : (isDelete ? '삭제 적용' : '적용');
       rightControls.push(
         h(doc, 'button', {
-          class: isDelete ? 'rh-btn danger' : 'rh-btn primary',
-          disabled: Boolean(preview.requiresConfirm && !item.destructiveConfirmed),
+          class: (isDelete || isMergeSplits) ? 'rh-btn danger' : 'rh-btn primary',
+          disabled: Boolean((preview.requiresConfirm && !item.destructiveConfirmed) || item._applying || this.applyingGroup),
           onclick: () => this.applyProposalItem(item),
-        }, isChatInputDraft ? '💬 채팅에 추가' : (isDelete ? '삭제 적용' : '적용'))
+        }, applyLabel)
       );
       if (isChatInputDraft && typeof this.api.sendChat === 'function') {
         rightControls.push(
           h(doc, 'button', {
             class: 'rh-btn ok',
+            disabled: Boolean(item._applying || this.applyingGroup),
             title: '대필 내용을 현재 채팅에 유저 메시지로 전송하고 캐릭터의 다음 응답을 생성합니다',
             onclick: () => this.sendDraftProposalItem(item),
           }, '🚀 바로 전송')
@@ -5730,8 +6390,8 @@ class RisuHelperApp {
       if (item.partialApplied && item.undoId) {
         rightControls.push(
           h(doc, 'button', {
-            class: 'rh-btn ok',
-            title: '부분 적용된 선행 변경의 되돌리기 기록을 확정하고 제거합니다',
+            class: 'rh-btn ghost',
+            title: '이미 저장되었습니다. 확정하면 되돌리기 기록만 정리됩니다.',
             onclick: () => this.commitUndoHistory({ undoId: item.undoId, label: item.proposal?.title || item.preview?.label }),
           }, '✓ 확정'),
           h(doc, 'button', {
@@ -5742,7 +6402,17 @@ class RisuHelperApp {
       }
     }
 
-    return h(doc, 'div', { class: 'rh-proposal' },
+    const status = item.partialApplied
+      ? 'partial'
+      : !preview.ok || /^(적용|전송) 실패/.test(item.statusMessage || '')
+        ? 'error'
+        : item.sent
+          ? 'sent'
+          : item.applied
+            ? 'applied'
+            : 'pending';
+
+    return h(doc, 'div', { class: 'rh-proposal', 'data-state': status },
       h(doc, 'div', { class: 'rh-proposal-head' },
         h(doc, 'span', { class: 'rh-proposal-title' }, proposal.title || preview.label || actionLabel),
         h(doc, 'span', { class: `rh-pill${isDelete ? ' danger' : ''}` }, actionLabel)
@@ -5859,16 +6529,45 @@ class RisuHelperApp {
       );
     }
 
+    if (ctx.targetKind === 'char_regex') {
+      const regexList = this.activeSnapshot.fullRegexList || this.activeSnapshot.regexList;
+      if (Array.isArray(regexList)) {
+        const selectedRegexIdx = ctx.regexIndex ?? this.activeSnapshot.target?.regexIndex ?? null;
+        return h(doc, 'select', {
+          class: 'rh-select',
+          onchange: async (e) => {
+            const val = e.target.value;
+            const base = this.manualTarget || { ...ctx };
+            base.regexIndex = val === '' ? null : Number(val);
+            this.manualTarget = base;
+            await this.refreshContextSnapshot();
+            this.render();
+          },
+        },
+          h(doc, 'option', { value: '', selected: selectedRegexIdx === null || selectedRegexIdx === undefined }, '정규식 항목 선택 (미선택 시 전체/신규 생성)'),
+          ...regexList.map((r, i) =>
+            h(doc, 'option', {
+              value: String(i),
+              selected: selectedRegexIdx === i,
+            }, `#${i + 1} ${r?.comment || '(무제)'}${r?.type ? ` · ${r.type}` : ''}`)
+          )
+        );
+      }
+    }
+
     if (
       (ctx.targetKind === 'module_field' || ctx.targetKind === 'module_lorebook' || ctx.targetKind === 'module_lua' || ctx.targetKind === 'module_regex') &&
       Array.isArray(this.activeSnapshot.modulesSummary)
     ) {
-      const selectedModIdx = ctx.moduleIndex ?? this.activeSnapshot.target?.moduleIndex ?? 0;
+      const uncertain = Boolean(this.activeSnapshot.moduleUncertain);
+      const selectedModIdx = uncertain ? null : (ctx.moduleIndex ?? this.activeSnapshot.target?.moduleIndex ?? 0);
       const modSel = h(doc, 'select', {
         class: 'rh-select',
         onchange: async (e) => {
+          const val = e.target.value;
+          if (val === '') return;
           const base = this.manualTarget || { ...ctx };
-          base.moduleIndex = Number(e.target.value);
+          base.moduleIndex = Number(val);
           if (ctx.targetKind === 'module_lorebook') base.loreIndex = null;
           if (ctx.targetKind === 'module_regex') base.regexIndex = null;
           delete base.moduleDomHints;
@@ -5877,6 +6576,7 @@ class RisuHelperApp {
           this.render();
         },
       },
+        uncertain && h(doc, 'option', { value: '', selected: true }, '편집할 모듈을 선택하세요'),
         ...this.activeSnapshot.modulesSummary.map(item =>
           h(doc, 'option', {
             value: String(item.index),
@@ -5911,6 +6611,32 @@ class RisuHelperApp {
         return [modSel, loreSel];
       }
 
+      if (ctx.targetKind === 'module_regex' && Array.isArray(this.activeSnapshot.regexList)) {
+        const selectedRegexIdx = ctx.regexIndex ?? this.activeSnapshot.target?.regexIndex ?? null;
+        const regexSel = h(doc, 'select', {
+          class: 'rh-select',
+          onchange: async (e) => {
+            const val = e.target.value;
+            const base = this.manualTarget || { ...ctx };
+            base.moduleIndex = selectedModIdx;
+            base.regexIndex = val === '' ? null : Number(val);
+            delete base.moduleDomHints;
+            this.manualTarget = base;
+            await this.refreshContextSnapshot();
+            this.render();
+          },
+        },
+          h(doc, 'option', { value: '', selected: selectedRegexIdx === null || selectedRegexIdx === undefined }, '정규식 항목 선택 (미선택 시 전체/신규 생성)'),
+          ...this.activeSnapshot.regexList.map((r, i) =>
+            h(doc, 'option', {
+              value: String(i),
+              selected: selectedRegexIdx === i,
+            }, `#${i + 1} ${r?.comment || '(무제)'}${r?.type ? ` · ${r.type}` : ''}`)
+          )
+        );
+        return [modSel, regexSel];
+      }
+
       return modSel;
     }
     return null;
@@ -5919,134 +6645,148 @@ class RisuHelperApp {
   renderSettingsPanel() {
     const doc = this.doc;
     return h(doc, 'div', { class: 'rh-settings-panel' },
-      h(doc, 'div', { class: 'rh-settings-grid' },
-        h(doc, 'div', { class: 'rh-field' },
-          h(doc, 'span', {}, '사용 모델 (RisuAI 설정)'),
-          h(doc, 'select', {
-            class: 'rh-select',
-            onchange: async (e) => {
-              this.settings.modelMode = e.target.value;
-              await this.saveSettings();
+      h(doc, 'div', { class: 'rh-settings-section' },
+        h(doc, 'div', { class: 'rh-settings-section-title' }, '모델 · 예산'),
+        h(doc, 'div', { class: 'rh-settings-grid' },
+          h(doc, 'div', { class: 'rh-field' },
+            h(doc, 'span', {}, '사용 모델'),
+            h(doc, 'span', { class: 'rh-field-help' }, 'RisuAI에 등록된 모델을 사용합니다.'),
+            h(doc, 'select', {
+              class: 'rh-select',
+              onchange: async (e) => {
+                this.settings.modelMode = e.target.value;
+                await this.saveSettings();
+              },
             },
-          },
-            h(doc, 'option', { value: 'model', selected: this.settings.modelMode === 'model' }, '메인 모델 (model)'),
-            h(doc, 'option', { value: 'submodel', selected: this.settings.modelMode === 'submodel' }, '보조 모델 (submodel)'),
-            h(doc, 'option', { value: 'otherAx', selected: this.settings.modelMode === 'otherAx' }, '기타 보조 모델 (otherAx)')
-          )
-        ),
-        h(doc, 'div', { class: 'rh-field' },
-          h(doc, 'span', {}, '응답 무응답 대기 제한 (초 · 스트리밍 중 자동 연장)'),
-          h(doc, 'input', {
-            class: 'rh-input',
-            type: 'number',
-            value: String(this.settings.timeoutSeconds),
-            onchange: async (e) => {
-              const v = Math.max(15, Math.min(1800, Number(e.target.value) || 120));
-              this.settings.timeoutSeconds = v;
-              await this.saveSettings();
-            },
-          })
-        ),
-        h(doc, 'div', { class: 'rh-field' },
-          h(doc, 'span', {}, '2-Tier 탐색 모델 (선택 · 도구 탐색만 보조 모델, 최종 작성은 메인 모델)'),
-          h(doc, 'select', {
-            class: 'rh-select',
-            'data-setting': 'discoveryModelMode',
-            onchange: async (e) => {
-              const v = e.target.value;
-              this.settings.discoveryModelMode = (v === 'submodel' || v === 'otherAx') ? v : 'same';
-              await this.saveSettings();
-              this.render();
-            },
-          },
-            h(doc, 'option', { value: 'same', selected: (this.settings.discoveryModelMode || 'same') === 'same' }, '사용 안 함 (기본 · 모든 단계 메인 모델)'),
-            h(doc, 'option', { value: 'submodel', selected: this.settings.discoveryModelMode === 'submodel' }, '보조 모델로 탐색 → 메인 모델 최종 작성 (submodel)'),
-            h(doc, 'option', { value: 'otherAx', selected: this.settings.discoveryModelMode === 'otherAx' }, '기타 보조 모델로 탐색 → 메인 모델 최종 작성 (otherAx)')
-          )
-        ),
-        h(doc, 'div', { class: 'rh-field' },
-          h(doc, 'span', {}, '모델에 보내는 원문 길이 (초과분은 잘리고 전체 덮어쓰기가 막힘)'),
-          h(doc, 'select', {
-            class: 'rh-select',
-            onchange: async (e) => {
-              this.settings.maxContentChars = Number(e.target.value);
-              this.applyContentLimit();
-              await this.saveSettings();
-              await this.refreshContextSnapshot();
-              this.render();
-            },
-          },
-            ...MAX_CONTENT_CHAR_OPTIONS.map(n =>
-              h(doc, 'option', { value: String(n), selected: this.settings.maxContentChars === n },
-                `${n.toLocaleString()}자${n === DEFAULT_MAX_CONTENT_CHARS ? ' (기본)' : n === MAX_CONTENT_CHAR_OPTIONS[0] ? ' (컨텍스트가 작은 모델용)' : ''}`)
-            )
-          )
-        ),
-        h(doc, 'div', { class: 'rh-field' },
-          h(doc, 'span', {}, '어시스턴트 총 요청 예산 (한 요청 최대 100,000자 · 답변 최대 100,000자)'),
-          h(doc, 'select', {
-            class: 'rh-select',
-            'data-setting': 'maxRequestChars',
-            onchange: async (e) => {
-              this.settings.maxRequestChars = Number(e.target.value);
-              this.applyContentLimit();
-              await this.saveSettings();
-              this.render();
-            },
-          },
-            ...MAX_REQUEST_CHAR_OPTIONS.map(n =>
-              h(doc, 'option', { value: String(n), selected: this.settings.maxRequestChars === n },
-                `${n.toLocaleString()}자${n === DEFAULT_MAX_REQUEST_CHARS ? ' (기본)' : ''}`)
+              h(doc, 'option', { value: 'model', selected: this.settings.modelMode === 'model' }, '메인 모델 (model)'),
+              h(doc, 'option', { value: 'submodel', selected: this.settings.modelMode === 'submodel' }, '보조 모델 (submodel)'),
+              h(doc, 'option', { value: 'otherAx', selected: this.settings.modelMode === 'otherAx' }, '기타 보조 모델 (otherAx)')
             )
           ),
-          h(doc, 'span', { class: 'rh-muted', style: 'font-size:11px;' },
-            '단일 답변 길이는 RisuAI 본체의 최대 응답 토큰(maxResponse)에도 영향받으며, 중간에 끊기면 말풍선의 "이어서 출력"으로 최대 100,000자까지 이어 쓸 수 있습니다.')
-        ),
-        h(doc, 'div', { class: 'rh-field' },
-          h(doc, 'span', {}, '긴 대화 자동 요약 기준 (초과 시 이전 턴 자동 압축)'),
-          h(doc, 'select', {
-            class: 'rh-select',
-            'data-setting': 'compactThresholdChars',
-            onchange: async (e) => {
-              this.settings.compactThresholdChars = Number(e.target.value);
-              this.applyContentLimit();
-              await this.saveSettings();
-              this.render();
+          h(doc, 'div', { class: 'rh-field' },
+            h(doc, 'span', {}, '응답 대기 제한 (초)'),
+            h(doc, 'span', { class: 'rh-field-help' }, '스트리밍 중에는 자동으로 연장됩니다.'),
+            h(doc, 'input', {
+              class: 'rh-input',
+              type: 'number',
+              value: String(this.settings.timeoutSeconds),
+              onchange: async (e) => {
+                const raw = Number(e.target.value) || 120;
+                const v = Math.max(15, Math.min(1800, raw));
+                this.settings.timeoutSeconds = v;
+                if (e.target) e.target.value = String(v);
+                await this.saveSettings();
+                if (v !== raw) {
+                  this.showToast(`응답 대기 제한은 15~1800초 범위로 보정되었습니다 (${v}초).`);
+                }
+              },
+            })
+          ),
+          h(doc, 'div', { class: 'rh-field' },
+            h(doc, 'span', {}, '2-Tier 탐색 모델'),
+            h(doc, 'span', { class: 'rh-field-help' }, '도구 탐색에만 보조 모델을 사용합니다.'),
+            h(doc, 'select', {
+              class: 'rh-select',
+              'data-setting': 'discoveryModelMode',
+              onchange: async (e) => {
+                const v = e.target.value;
+                this.settings.discoveryModelMode = (v === 'submodel' || v === 'otherAx') ? v : 'same';
+                await this.saveSettings();
+                this.render();
+              },
             },
-          },
-            ...COMPACT_THRESHOLD_CHAR_OPTIONS.map(n =>
-              h(doc, 'option', { value: String(n), selected: this.settings.compactThresholdChars === n },
-                `${n.toLocaleString()}자${n === DEFAULT_COMPACT_THRESHOLD_CHARS ? ' (기본)' : ''}`)
+              h(doc, 'option', { value: 'same', selected: (this.settings.discoveryModelMode || 'same') === 'same' }, '사용 안 함 (기본 · 모든 단계 메인 모델)'),
+              h(doc, 'option', { value: 'submodel', selected: this.settings.discoveryModelMode === 'submodel' }, '보조 모델로 탐색 → 메인 모델 최종 작성 (submodel)'),
+              h(doc, 'option', { value: 'otherAx', selected: this.settings.discoveryModelMode === 'otherAx' }, '기타 보조 모델로 탐색 → 메인 모델 최종 작성 (otherAx)')
+            )
+          ),
+          h(doc, 'div', { class: 'rh-field' },
+            h(doc, 'span', {}, '모델에 보내는 원문 길이'),
+            h(doc, 'span', { class: 'rh-field-help' }, '한도 초과 시 전체 덮어쓰기가 차단됩니다.'),
+            h(doc, 'select', {
+              class: 'rh-select',
+              onchange: async (e) => {
+                this.settings.maxContentChars = Number(e.target.value);
+                this.applyContentLimit();
+                await this.saveSettings();
+                await this.refreshContextSnapshot();
+                this.render();
+              },
+            },
+              ...MAX_CONTENT_CHAR_OPTIONS.map(n =>
+                h(doc, 'option', { value: String(n), selected: this.settings.maxContentChars === n },
+                  `${n.toLocaleString()}자${n === DEFAULT_MAX_CONTENT_CHARS ? ' (기본)' : n === MAX_CONTENT_CHAR_OPTIONS[0] ? ' (컨텍스트가 작은 모델용)' : ''}`)
+              )
+            )
+          ),
+          h(doc, 'div', { class: 'rh-field' },
+            h(doc, 'span', {}, '어시스턴트 총 요청 예산'),
+            h(doc, 'span', { class: 'rh-field-help' }, '요청과 답변은 각각 최대 100,000자입니다.'),
+            h(doc, 'select', {
+              class: 'rh-select',
+              'data-setting': 'maxRequestChars',
+              onchange: async (e) => {
+                this.settings.maxRequestChars = Number(e.target.value);
+                this.applyContentLimit();
+                await this.saveSettings();
+                this.render();
+              },
+            },
+              ...MAX_REQUEST_CHAR_OPTIONS.map(n =>
+                h(doc, 'option', { value: String(n), selected: this.settings.maxRequestChars === n },
+                  `${n.toLocaleString()}자${n === DEFAULT_MAX_REQUEST_CHARS ? ' (기본)' : ''}`)
+              )
+            ),
+            h(doc, 'span', { class: 'rh-field-help' },
+              '단일 답변 길이는 RisuAI 본체의 최대 응답 토큰(maxResponse)에도 영향받으며, 중간에 끊기면 말풍선의 "이어서 출력"으로 최대 100,000자까지 이어 쓸 수 있습니다.')
+          ),
+          h(doc, 'div', { class: 'rh-field' },
+            h(doc, 'span', {}, '긴 대화 자동 요약 기준'),
+            h(doc, 'span', { class: 'rh-field-help' }, '기준을 넘으면 이전 대화를 요약합니다.'),
+            h(doc, 'select', {
+              class: 'rh-select',
+              'data-setting': 'compactThresholdChars',
+              onchange: async (e) => {
+                this.settings.compactThresholdChars = Number(e.target.value);
+                this.applyContentLimit();
+                await this.saveSettings();
+                this.render();
+              },
+            },
+              ...COMPACT_THRESHOLD_CHAR_OPTIONS.map(n =>
+                h(doc, 'option', { value: String(n), selected: this.settings.compactThresholdChars === n },
+                  `${n.toLocaleString()}자${n === DEFAULT_COMPACT_THRESHOLD_CHARS ? ' (기본)' : ''}`)
+              )
             )
           )
-        )
-      ),
-      h(doc, 'div', { class: 'rh-checks', style: 'margin-bottom:8px;' },
-        h(doc, 'label', {},
-          h(doc, 'input', {
-            type: 'checkbox',
-            'data-setting': 'confirmLargePlan',
-            checked: this.settings.confirmLargePlan !== false,
-            onchange: async (e) => {
-              this.settings.confirmLargePlan = Boolean(e.target.checked);
-              await this.saveSettings();
-              this.render();
-            },
-          }),
-          '4회 이상 대용량 다단계 작업 시작 전 확인창 표시 (권장)'
         ),
-        h(doc, 'label', {},
-          h(doc, 'input', {
-            type: 'checkbox',
-            'data-setting': 'autoCompactChat',
-            checked: this.settings.autoCompactChat !== false,
-            onchange: async (e) => {
-              this.settings.autoCompactChat = Boolean(e.target.checked);
-              await this.saveSettings();
-              this.render();
-            },
-          }),
-          '대화가 길어지면 이전 대화 자동 요약 (최근 4건 원문 유지)'
+        h(doc, 'div', { class: 'rh-checks' },
+          h(doc, 'label', {},
+            h(doc, 'input', {
+              type: 'checkbox',
+              'data-setting': 'confirmLargePlan',
+              checked: this.settings.confirmLargePlan !== false,
+              onchange: async (e) => {
+                this.settings.confirmLargePlan = Boolean(e.target.checked);
+                await this.saveSettings();
+                this.render();
+              },
+            }),
+            '4회 이상 대용량 다단계 작업 시작 전 확인창 표시 (권장)'
+          ),
+          h(doc, 'label', {},
+            h(doc, 'input', {
+              type: 'checkbox',
+              'data-setting': 'autoCompactChat',
+              checked: this.settings.autoCompactChat !== false,
+              onchange: async (e) => {
+                this.settings.autoCompactChat = Boolean(e.target.checked);
+                await this.saveSettings();
+                this.render();
+              },
+            }),
+            '대화가 길어지면 이전 대화 자동 요약 (최근 4건 원문 유지)'
+          )
         )
       ),
       (() => {
@@ -6060,202 +6800,213 @@ class RisuHelperApp {
             : perm === 'default'
               ? '켜면 브라우저 알림 권한 요청 (미허용 시 화면 배너로 표시)'
               : '화면 배너 · 패널 토스트로 알림 표시';
-        return h(doc, 'div', { class: 'rh-field' },
-          h(doc, 'span', {}, 'LLM 응답 완료 알림 (기본 꺼짐)'),
+        return h(doc, 'div', { class: 'rh-settings-section' },
+          h(doc, 'div', { class: 'rh-settings-section-title' }, '응답 완료 알림'),
+          h(doc, 'div', { class: 'rh-field' },
+            h(doc, 'span', {}, 'LLM 응답 완료 알림 (기본 꺼짐)'),
+            h(doc, 'div', { class: 'rh-checks' },
+              h(doc, 'label', {},
+                h(doc, 'input', {
+                  type: 'checkbox',
+                  'data-setting': 'notifyOnComplete',
+                  checked: notifyOn,
+                  onchange: async (e) => {
+                    const next = Boolean(e.target.checked);
+                    this.settings.notifyOnComplete = next;
+                    await this.saveSettings();
+                    if (next) {
+                      if (this.settings.notifySound !== false) this.notifier?.unlockAudio?.();
+                      if (this.notifier?.getBrowserPermissionState?.() === 'default') {
+                        await this.notifier.requestBrowserPermission();
+                      }
+                      this.showToast(
+                        this.settings.notifySound !== false
+                          ? '🔔 LLM 응답 완료 알림(알림 + 소리)을 켰습니다.'
+                          : '🔔 LLM 응답 완료 알림(무음)을 켰습니다.'
+                      );
+                    } else {
+                      this.showToast('LLM 응답 완료 알림을 껐습니다.');
+                    }
+                    this.render();
+                  },
+                }),
+                'LLM 응답 완료 시 알림 받기 (알림 + 소리)'
+              ),
+              h(doc, 'label', { style: notifyOn ? 'padding-left:18px;' : 'padding-left:18px;opacity:0.55;' },
+                h(doc, 'input', {
+                  type: 'checkbox',
+                  'data-setting': 'notifySound',
+                  checked: soundOn,
+                  disabled: !notifyOn,
+                  onchange: async (e) => {
+                    this.settings.notifySound = Boolean(e.target.checked);
+                    if (this.settings.notifySound) this.notifier?.unlockAudio?.();
+                    await this.saveSettings();
+                    this.render();
+                  },
+                }),
+                '응답 완료 시 알림 소리(차임벨) 함께 재생'
+              )
+            ),
+            h(doc, 'div', { class: 'rh-row', style: 'flex-wrap:wrap;gap:8px;margin-top:4px;align-items:center;' },
+              h(doc, 'button', {
+                class: 'rh-btn',
+                'data-action': 'test-notify',
+                onclick: async () => {
+                  await this.testCompletionNotification();
+                },
+              }, '🔔 알림 · 소리 테스트'),
+              h(doc, 'span', { style: 'font-size:11px;color:var(--rh-muted);' }, permLabel)
+            )
+          )
+        );
+      })(),
+      h(doc, 'div', { class: 'rh-settings-section' },
+        h(doc, 'div', { class: 'rh-settings-section-title' }, 'PC 오른쪽 도킹'),
+        h(doc, 'div', { class: 'rh-field' },
+          h(doc, 'span', {}, 'PC 오른쪽 도킹 설정 (PC 기본 화면 · RisuAI 동시 조작 + 실시간 커서 추적 · mainDom 필요)'),
           h(doc, 'div', { class: 'rh-checks' },
             h(doc, 'label', {},
               h(doc, 'input', {
                 type: 'checkbox',
-                'data-setting': 'notifyOnComplete',
-                checked: notifyOn,
+                checked: this.settings.autoOpenDocked,
                 onchange: async (e) => {
-                  const next = Boolean(e.target.checked);
-                  this.settings.notifyOnComplete = next;
+                  this.settings.autoOpenDocked = Boolean(e.target.checked);
                   await this.saveSettings();
-                  if (next) {
-                    if (this.settings.notifySound !== false) this.notifier?.unlockAudio?.();
-                    if (this.notifier?.getBrowserPermissionState?.() === 'default') {
-                      await this.notifier.requestBrowserPermission();
-                    }
-                    this.showToast(
-                      this.settings.notifySound !== false
-                        ? '🔔 LLM 응답 완료 알림(알림 + 소리)을 켰습니다.'
-                        : '🔔 LLM 응답 완료 알림(무음)을 켰습니다.'
-                    );
-                  } else {
-                    this.showToast('LLM 응답 완료 알림을 껐습니다.');
-                  }
                   this.render();
                 },
               }),
-              'LLM 응답 완료 시 알림 받기 (알림 + 소리)'
+              'PC에서 시작 시 오른쪽에 자동으로 띄우기'
             ),
-            h(doc, 'label', { style: notifyOn ? 'padding-left:18px;' : 'padding-left:18px;opacity:0.55;' },
+            h(doc, 'label', {},
               h(doc, 'input', {
                 type: 'checkbox',
-                'data-setting': 'notifySound',
-                checked: soundOn,
-                disabled: !notifyOn,
+                checked: this.settings.dockPushLayout,
                 onchange: async (e) => {
-                  this.settings.notifySound = Boolean(e.target.checked);
-                  if (this.settings.notifySound) this.notifier?.unlockAudio?.();
+                  this.settings.dockPushLayout = Boolean(e.target.checked);
                   await this.saveSettings();
+                  await this._applyLiveDockSettings();
                   this.render();
                 },
               }),
-              '응답 완료 시 알림 소리(차임벨) 함께 재생'
+              'RisuAI 화면 자동 분할 (오른쪽 사이드바가 가려지지 않게 폭 조정)'
             )
           ),
-          h(doc, 'div', { class: 'rh-row', style: 'flex-wrap:wrap;gap:8px;margin-top:4px;align-items:center;' },
-            h(doc, 'button', {
-              class: 'rh-btn',
-              'data-action': 'test-notify',
+          h(doc, 'div', { class: 'rh-row', style: 'flex-wrap:wrap;gap:6px;margin-top:4px;' },
+            ...[
+              { label: '좁게 (360px)', w: 360 },
+              { label: '표준 (420px)', w: 420 },
+              { label: '넓게 (500px)', w: 500 },
+            ].map(opt => h(doc, 'button', {
+              class: `rh-btn${Number(this.settings.dockWidth) === opt.w ? ' primary' : ''}`,
               onclick: async () => {
-                await this.testCompletionNotification();
-              },
-            }, '🔔 알림 · 소리 테스트'),
-            h(doc, 'span', { style: 'font-size:11px;color:var(--rh-muted);' }, permLabel)
-          )
-        );
-      })(),
-      h(doc, 'div', { class: 'rh-field' },
-        h(doc, 'span', {}, 'PC 오른쪽 도킹 설정 (PC 기본 화면 · RisuAI 동시 조작 + 실시간 커서 추적 · mainDom 필요)'),
-        h(doc, 'div', { class: 'rh-checks' },
-          h(doc, 'label', {},
-            h(doc, 'input', {
-              type: 'checkbox',
-              checked: this.settings.autoOpenDocked,
-              onchange: async (e) => {
-                this.settings.autoOpenDocked = Boolean(e.target.checked);
-                await this.saveSettings();
-                this.render();
-              },
-            }),
-            'PC에서 시작 시 오른쪽에 자동으로 띄우기'
-          ),
-          h(doc, 'label', {},
-            h(doc, 'input', {
-              type: 'checkbox',
-              checked: this.settings.dockPushLayout,
-              onchange: async (e) => {
-                this.settings.dockPushLayout = Boolean(e.target.checked);
+                this.settings.dockWidth = opt.w;
                 await this.saveSettings();
                 await this._applyLiveDockSettings();
                 this.render();
+                this.showToast(`도킹 패널 폭을 ${opt.w}px로 변경했습니다.`);
               },
-            }),
-            'RisuAI 화면 자동 분할 (오른쪽 사이드바가 가려지지 않게 폭 조정)'
-          )
-        ),
-        h(doc, 'div', { class: 'rh-row', style: 'flex-wrap:wrap;gap:6px;margin-top:4px;' },
-          ...[
-            { label: '좁게 (360px)', w: 360 },
-            { label: '표준 (420px)', w: 420 },
-            { label: '넓게 (500px)', w: 500 },
-          ].map(opt => h(doc, 'button', {
-            class: `rh-btn${Number(this.settings.dockWidth) === opt.w ? ' primary' : ''}`,
-            onclick: async () => {
-              this.settings.dockWidth = opt.w;
-              await this.saveSettings();
-              await this._applyLiveDockSettings();
-              this.showToast(`도킹 패널 폭을 ${opt.w}px로 변경했습니다.`);
-            },
-          }, opt.label))
-        )
-      ),
-      h(doc, 'div', { class: 'rh-row', style: 'justify-content:space-between;' },
-        h(doc, 'div', { class: 'rh-checks' },
-          h(doc, 'label', {},
-            h(doc, 'input', {
-              type: 'checkbox',
-              checked: this.settings.showFloatingChip,
-              onchange: async (e) => {
-                this.settings.showFloatingChip = Boolean(e.target.checked);
-                await this.saveSettings();
-                await this.tracker.setChipVisible(this.settings.showFloatingChip);
-                this.render();
-              },
-            }),
-            '화면에 플로팅 버튼 표시 (드래그·오른쪽 벽 붙이기 · 클릭: 도킹(PC)/메인 · 더블클릭: 빠른 질문 위젯 · mainDom 필요)'
-          ),
-          h(doc, 'label', {},
-            h(doc, 'input', {
-              type: 'checkbox',
-              checked: this.settings.showDetectDiagnostics,
-              onchange: async (e) => {
-                this.settings.showDetectDiagnostics = Boolean(e.target.checked);
-                this.tracker.diagnostics = this.settings.showDetectDiagnostics;
-                await this.saveSettings();
-                if (this.tracker.enabled) await this.tracker.scanNow({ force: true });
-                this.render();
-              },
-            }),
-            '감지 근거 표시 (대상이 잘못 잡힐 때 원인 확인용)'
-          ),
-          h(doc, 'label', {},
-            h(doc, 'input', {
-              type: 'checkbox',
-              checked: this.settings.autoFillModuleEditor,
-              onchange: async (e) => {
-                this.settings.autoFillModuleEditor = Boolean(e.target.checked);
-                await this.saveSettings();
-                this.render();
-              },
-            }),
-            '모듈 적용/되돌리기 시 열려 있는 본문 입력칸에 자동 채우기 (반영 후 스페이스→백스페이스 1회 필요)'
-          ),
-          h(doc, 'label', {},
-            h(doc, 'input', {
-              type: 'checkbox',
-              checked: this.settings.autoRestoreExtensions !== false,
-              onchange: async (e) => {
-                this.settings.autoRestoreExtensions = Boolean(e.target.checked);
-                await this.saveSettings();
-                this.showToast(this.settings.autoRestoreExtensions
-                  ? '시작 시 승인된 상주 확장을 자동 복원합니다.'
-                  : '안전 모드: 다음 시작 시 상주 확장을 자동 복원하지 않습니다.');
-                this.render();
-              },
-            }),
-            '시작 시 승인된 상주 확장 자동 복원 (끄면 안전 모드)'
+            }, opt.label))
           )
         )
       ),
-      this.settings.showFloatingChip && h(doc, 'div', { class: 'rh-field' },
-        h(doc, 'span', {}, '플로팅 버튼 빠른 위치 이동 · 오른쪽 벽 붙이기/떼기 (PC·모바일 직접 드래그 지원)'),
-        h(doc, 'div', { class: 'rh-row', style: 'flex-wrap:wrap;gap:6px;' },
-          ...[
-            { label: '⇥ 오른쪽 벽 붙이기', pos: { edge: 'right', top: null } },
-            { label: '↖ 좌상', pos: { anchor: 'tl' } },
-            { label: '↗ 우상', pos: { anchor: 'tr' } },
-            { label: '← 좌중앙', pos: { anchor: 'ml' } },
-            { label: '→ 우중앙', pos: { anchor: 'mr' } },
-            { label: '↙ 좌하', pos: { anchor: 'bl' } },
-            { label: '↘ 우하 (기본)', pos: null },
-          ].map(preset => {
-            const cur = this.settings.floatingChipPos;
-            const isActive = preset.pos === null
-              ? (!cur || cur.anchor === 'br')
-              : preset.pos.edge === 'right'
-                ? (cur?.edge === 'right')
-                : (cur?.anchor === preset.pos.anchor);
-            return h(doc, 'button', {
-              class: `rh-btn${isActive ? ' primary' : ''}`,
-              onclick: async () => {
-                this.settings.floatingChipPos = preset.pos;
-                await this.saveSettings();
-                await this.tracker.setChipPosition(preset.pos);
-                this.showToast(
-                  preset.pos?.edge === 'right'
-                    ? '플로팅 버튼을 오른쪽 벽에 붙였습니다. (왼쪽으로 끌어내면 떨어집니다)'
-                    : `플로팅 버튼을 ${preset.label} 위치로 옮겼습니다.`
-                );
-              },
-            }, preset.label);
-          })
+      h(doc, 'div', { class: 'rh-settings-section' },
+        h(doc, 'div', { class: 'rh-settings-section-title' }, '플로팅 버튼 · 기타'),
+        h(doc, 'div', { class: 'rh-row', style: 'justify-content:space-between;' },
+          h(doc, 'div', { class: 'rh-checks' },
+            h(doc, 'label', {},
+              h(doc, 'input', {
+                type: 'checkbox',
+                checked: this.settings.showFloatingChip,
+                onchange: async (e) => {
+                  this.settings.showFloatingChip = Boolean(e.target.checked);
+                  await this.saveSettings();
+                  await this.tracker.setChipVisible(this.settings.showFloatingChip);
+                  this.render();
+                },
+              }),
+              '화면에 플로팅 버튼 표시 (드래그·오른쪽 벽 붙이기 · 클릭: 도킹(PC)/메인 · 더블클릭: 빠른 질문 위젯 · mainDom 필요)'
+            ),
+            h(doc, 'label', {},
+              h(doc, 'input', {
+                type: 'checkbox',
+                checked: this.settings.showDetectDiagnostics,
+                onchange: async (e) => {
+                  this.settings.showDetectDiagnostics = Boolean(e.target.checked);
+                  this.tracker.diagnostics = this.settings.showDetectDiagnostics;
+                  await this.saveSettings();
+                  if (this.tracker.enabled) await this.tracker.scanNow({ force: true });
+                  this.render();
+                },
+              }),
+              '감지 근거 표시 (대상이 잘못 잡힐 때 원인 확인용)'
+            ),
+            h(doc, 'label', {},
+              h(doc, 'input', {
+                type: 'checkbox',
+                checked: this.settings.autoFillModuleEditor,
+                onchange: async (e) => {
+                  this.settings.autoFillModuleEditor = Boolean(e.target.checked);
+                  await this.saveSettings();
+                  this.render();
+                },
+              }),
+              '모듈 적용/되돌리기 시 열려 있는 본문 입력칸에 자동 채우기 (반영 후 스페이스→백스페이스 1회 필요)'
+            ),
+            h(doc, 'label', {},
+              h(doc, 'input', {
+                type: 'checkbox',
+                checked: this.settings.autoRestoreExtensions !== false,
+                onchange: async (e) => {
+                  this.settings.autoRestoreExtensions = Boolean(e.target.checked);
+                  await this.saveSettings();
+                  this.showToast(this.settings.autoRestoreExtensions
+                    ? '시작 시 승인된 상주 확장을 자동 복원합니다.'
+                    : '안전 모드: 다음 시작 시 상주 확장을 자동 복원하지 않습니다.');
+                  this.render();
+                },
+              }),
+              '시작 시 승인된 상주 확장 자동 복원 (끄면 안전 모드)'
+            )
+          )
         ),
-        h(doc, 'span', { style: 'font-size:11px;color:var(--rh-muted);margin-top:2px;' },
-          '오른쪽 가장자리로 드래그하면 슬림 탭으로 착 붙고, 왼쪽으로 끌어내면 다시 떨어집니다. · 한 번 클릭: PC 도킹 / 모바일 메인 · 두 번 빠르게 클릭: 빠른 질문 위젯'
+        this.settings.showFloatingChip && h(doc, 'div', { class: 'rh-field' },
+          h(doc, 'span', {}, '플로팅 버튼 빠른 위치 이동 · 오른쪽 벽 붙이기/떼기 (PC·모바일 직접 드래그 지원)'),
+          h(doc, 'div', { class: 'rh-row', style: 'flex-wrap:wrap;gap:6px;' },
+            ...[
+              { label: '⇥ 오른쪽 벽 붙이기', pos: { edge: 'right', top: null } },
+              { label: '↖ 좌상', pos: { anchor: 'tl' } },
+              { label: '↗ 우상', pos: { anchor: 'tr' } },
+              { label: '← 좌중앙', pos: { anchor: 'ml' } },
+              { label: '→ 우중앙', pos: { anchor: 'mr' } },
+              { label: '↙ 좌하', pos: { anchor: 'bl' } },
+              { label: '↘ 우하 (기본)', pos: null },
+            ].map(preset => {
+              const cur = this.settings.floatingChipPos;
+              const isActive = preset.pos === null
+                ? (!cur || cur.anchor === 'br')
+                : preset.pos.edge === 'right'
+                  ? (cur?.edge === 'right')
+                  : (cur?.anchor === preset.pos.anchor);
+              return h(doc, 'button', {
+                class: `rh-btn${isActive ? ' primary' : ''}`,
+                onclick: async () => {
+                  this.settings.floatingChipPos = preset.pos;
+                  await this.saveSettings();
+                  await this.tracker.setChipPosition(preset.pos);
+                  this.render();
+                  this.showToast(
+                    preset.pos?.edge === 'right'
+                      ? '플로팅 버튼을 오른쪽 벽에 붙였습니다. (왼쪽으로 끌어내면 떨어집니다)'
+                      : `플로팅 버튼을 ${preset.label} 위치로 옮겼습니다.`
+                  );
+                },
+              }, preset.label);
+            })
+          ),
+          h(doc, 'span', { style: 'font-size:11px;color:var(--rh-muted);margin-top:2px;' },
+            '오른쪽 가장자리로 드래그하면 슬림 탭으로 착 붙고, 왼쪽으로 끌어내면 다시 떨어집니다. · 한 번 클릭: PC 도킹 / 모바일 메인 · 두 번 빠르게 클릭: 빠른 질문 위젯'
+          )
         )
       )
     );
@@ -6278,10 +7029,11 @@ class RisuHelperApp {
         h(doc, 'span', { class: 'rh-pill' },
           this.presetState.mode === 'preset'
             ? (this.presetState.preset ? `프리셋: ${this.presetState.preset.name}` : '프리셋 미설정')
-            : `모델: ${this.settings.modelMode}`
+            : `모델: ${formatModelModeLabel(this.settings.modelMode)}`
         )
       ),
       h(doc, 'div', { class: 'rh-actions' },
+        h(doc, 'div', { class: 'rh-menu-section-label' }, '빠른 작업'),
         h(doc, 'button', {
           class: 'rh-btn',
           title: '독립 플로팅 빠른 질문 위젯으로 전환합니다 (플로팅 버튼 더블클릭)',
@@ -6308,10 +7060,13 @@ class RisuHelperApp {
               this.menuOpen = false;
               this.settingsOpen = false;
               this.conversationsPanelOpen = false;
+              this.editingListTitleId = null;
+              this._editingListTitleDraft = null;
               this.extensionsPanelOpen = false;
               if (this.presetState.pane === 'preview') await this.refreshPresetPreview();
             }
             this.render();
+            this._flushDeferredFocusRender();
           },
         }, this.presetState.mode === 'preset' ? '프리셋 · 적용' : '프리셋 · 직접'),
         h(doc, 'button', {
@@ -6321,15 +7076,18 @@ class RisuHelperApp {
             await this.tracker.scanNow({ force: true });
             this.manualTarget = null;
             await this.refreshContextSnapshot({ forceChatList: true });
+            this.render();
             this.showToast(this.detectedContext ? `감지됨: ${this.detectedContext.labelText}` : '현재 포커스된 입력칸이 없습니다.');
           },
         }, '커서 재감지'),
+        h(doc, 'div', { class: 'rh-menu-section-label' }, '도구 · 진단'),
         typeof this.api?.getFetchLogs === 'function' && h(doc, 'button', {
           class: `rh-btn${this.attachedFetchLog ? ' primary' : ''}`,
           title: 'RisuAI의 가장 최근 LLM 요청/응답 로그 1건을 민감정보 마스킹 후 다음 질문에 1회만 첨부합니다 (자동 전송 안 함)',
           onclick: async () => {
             if (this.attachedFetchLog) {
               this.attachedFetchLog = null;
+              this.render();
               this.showToast('첨부된 요청 로그를 해제했습니다.');
             } else {
               await this.attachLatestFetchLog();
@@ -6346,8 +7104,11 @@ class RisuHelperApp {
               this.presetPanelOpen = false;
               this.settingsOpen = false;
               this.conversationsPanelOpen = false;
+              this.editingListTitleId = null;
+              this._editingListTitleDraft = null;
             }
             this.render();
+            this._flushDeferredFocusRender();
           },
         }, `🧩 상주 확장 (${this.adapter.extensionRuntime?.list?.().filter(r => r.enabled).length || 0})`),
         h(doc, 'button', {
@@ -6455,21 +7216,25 @@ class RisuHelperApp {
             class: `rh-seg-btn${this.presetState.mode === 'direct' ? ' active' : ''}`,
             onclick: async () => {
               this.presetState.mode = 'direct';
-              await this.savePresetState();
-              this.showToast('직접 보내기 모드');
+              const ok = await this.savePresetState();
+              this.render();
+              if (ok) this.showToast('직접 보내기 모드');
             },
           }, '직접 보내기'),
           h(doc, 'button', {
             class: `rh-seg-btn${this.presetState.mode === 'preset' ? ' active' : ''}`,
             onclick: async () => {
-              this.presetState.mode = 'preset';
-              await this.savePresetState();
               if (!this.presetState.preset) {
+                this.presetState.mode = 'direct';
                 this.menuOpen = false;
                 this.presetPanelOpen = true;
+                this.render();
                 this.showToast('프리셋 파일을 먼저 가져오세요.');
               } else {
-                this.showToast(`프리셋 적용 모드 (${this.presetState.preset.name})`);
+                this.presetState.mode = 'preset';
+                const ok = await this.savePresetState();
+                this.render();
+                if (ok) this.showToast(`프리셋 적용 모드 (${this.presetState.preset.name})`);
               }
             },
           }, '프리셋 적용')
@@ -6573,19 +7338,26 @@ class RisuHelperApp {
         class: 'rh-conv-title-input',
         type: 'text',
         placeholder: '대화 제목 입력 (비우면 자동 제목)',
-        value: this.conversationCustomTitle ? this.conversationTitle : displayTitle,
+        value: this._editingTitleDraft !== null
+          ? this._editingTitleDraft
+          : (this.conversationCustomTitle ? this.conversationTitle : displayTitle),
+        oninput: (e) => {
+          this._editingTitleDraft = e?.target?.value ?? titleInput.value;
+        },
         onkeydown: (e) => {
-          if (e.key === 'Enter') {
+          if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
             e.preventDefault();
             this.setCurrentConversationTitle(titleInput.value);
           } else if (e.key === 'Escape') {
             e.preventDefault();
             this.editingTitle = false;
+            this._editingTitleDraft = null;
             this.render();
+            this._flushDeferredFocusRender();
           }
         },
       });
-      titleArea = h(doc, 'div', { class: 'rh-conv-title-area' },
+      titleArea = h(doc, 'div', { class: 'rh-conv-title-area', 'data-editing': '1' },
         titleInput,
         h(doc, 'button', {
           class: 'rh-btn primary',
@@ -6595,7 +7367,9 @@ class RisuHelperApp {
           class: 'rh-btn ghost',
           onclick: () => {
             this.editingTitle = false;
+            this._editingTitleDraft = null;
             this.render();
+            this._flushDeferredFocusRender();
           },
         }, '취소')
       );
@@ -6606,6 +7380,7 @@ class RisuHelperApp {
           title: '클릭하여 대화 제목 설정·변경',
           onclick: () => {
             this.editingTitle = true;
+            this._editingTitleDraft = this.conversationCustomTitle ? this.conversationTitle : displayTitle;
             this.render();
             const inp = this.doc.querySelector('.rh-conv-title-input');
             inp?.focus?.();
@@ -6626,8 +7401,12 @@ class RisuHelperApp {
             this.settingsOpen = false;
             this.presetPanelOpen = false;
             this.extensionsPanelOpen = false;
+          } else {
+            this.editingListTitleId = null;
+            this._editingListTitleDraft = null;
           }
           this.render();
+          this._flushDeferredFocusRender();
         },
       }, `📚 대화 (${savedCount})`),
       titleArea,
@@ -6671,17 +7450,25 @@ class RisuHelperApp {
           const inp = h(doc, 'input', {
             class: 'rh-conv-title-input',
             type: 'text',
-            value: conv.title,
+            'data-conv-id': conv.id,
+            value: (this._editingListTitleDraft && this._editingListTitleDraft.id === conv.id)
+              ? this._editingListTitleDraft.text
+              : conv.title,
             placeholder: '대화 제목 입력',
             onclick: (e) => e.stopPropagation(),
+            oninput: (e) => {
+              this._editingListTitleDraft = { id: conv.id, text: e?.target?.value ?? inp.value };
+            },
             onkeydown: (e) => {
-              if (e.key === 'Enter') {
+              if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
                 e.preventDefault();
                 this.renameSavedConversation(conv.id, inp.value);
               } else if (e.key === 'Escape') {
                 e.preventDefault();
                 this.editingListTitleId = null;
+                this._editingListTitleDraft = null;
                 this.render();
+                this._flushDeferredFocusRender();
               }
             },
           });
@@ -6694,7 +7481,13 @@ class RisuHelperApp {
               }, '저장'),
               h(doc, 'button', {
                 class: 'rh-btn ghost',
-                onclick: (e) => { e.stopPropagation(); this.editingListTitleId = null; this.render(); },
+                onclick: (e) => {
+                  e.stopPropagation();
+                  this.editingListTitleId = null;
+                  this._editingListTitleDraft = null;
+                  this.render();
+                  this._flushDeferredFocusRender();
+                },
               }, '취소')
             )
           );
@@ -6731,7 +7524,13 @@ class RisuHelperApp {
                 onclick: (e) => {
                   e.stopPropagation();
                   this.editingListTitleId = conv.id;
+                  this._editingListTitleDraft = { id: conv.id, text: conv.title };
                   this.render();
+                  try {
+                    const el = this.doc.querySelector('.rh-conv-panel')?.querySelector?.('.rh-conv-title-input');
+                    el?.focus?.();
+                    el?.select?.();
+                  } catch {}
                 },
               }, '✏️'),
               h(doc, 'button', {
@@ -6768,7 +7567,9 @@ class RisuHelperApp {
             onclick: () => {
               this.conversationsPanelOpen = false;
               this.editingListTitleId = null;
+              this._editingListTitleDraft = null;
               this.render();
+              this._flushDeferredFocusRender();
             },
           }, '닫기')
         )
@@ -6795,7 +7596,22 @@ class RisuHelperApp {
     if (this.editingSummary) {
       const ta = h(doc, 'textarea', {
         class: 'rh-compaction-textarea',
-        value: this.conversationSummary,
+        value: this._editingSummaryDraft !== null ? this._editingSummaryDraft : this.conversationSummary,
+        oninput: (e) => {
+          this._editingSummaryDraft = e?.target?.value ?? ta.value;
+        },
+        onkeydown: (e) => {
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            this.editingSummary = false;
+            this._editingSummaryDraft = null;
+            this.render();
+            this._flushDeferredFocusRender();
+          } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+            e.preventDefault();
+            this.updateCurrentConversationSummary(ta.value);
+          }
+        },
       });
       body.appendChild(ta);
       body.appendChild(
@@ -6804,7 +7620,9 @@ class RisuHelperApp {
             class: 'rh-btn ghost',
             onclick: () => {
               this.editingSummary = false;
+              this._editingSummaryDraft = null;
               this.render();
+              this._flushDeferredFocusRender();
             },
           }, '취소'),
           h(doc, 'button', {
@@ -6825,7 +7643,9 @@ class RisuHelperApp {
             class: 'rh-btn',
             onclick: () => {
               this.editingSummary = true;
+              this._editingSummaryDraft = this.conversationSummary;
               this.render();
+              try { this.doc.querySelector('.rh-compaction-textarea')?.focus?.(); } catch {}
             },
           }, '✏️ 요약 편집'),
           uncompacted.count >= 4 && h(doc, 'button', {
@@ -6939,10 +7759,22 @@ class RisuHelperApp {
   }
 
   renderPendingAttachmentsTray() {
-    if (!this.pendingAttachments || this.pendingAttachments.length === 0) return null;
+    const hasPending = this.pendingAttachments && this.pendingAttachments.length > 0;
+    const isAttaching = (this._attachingCount || 0) > 0;
+    if (!hasPending && !isAttaching) return null;
     const doc = this.doc;
+    const attachingChip = isAttaching
+      ? h(doc, 'div', { class: 'rh-attach-chip rh-attaching-chip' },
+          h(doc, 'span', { class: 'rh-attach-icon' }, '⏳'),
+          h(doc, 'div', { class: 'rh-attach-info' },
+            h(doc, 'span', { class: 'rh-attach-name' }, '첨부 준비 중…')
+          )
+        )
+      : null;
+    if (!hasPending) return attachingChip;
     return h(doc, 'div', { class: 'rh-attach-tray' },
-      ...this.pendingAttachments.map(att => {
+      attachingChip,
+      ...(this.pendingAttachments || []).map(att => {
         const isImg = att.kind === 'image';
         const thumbSrc = isImg ? (att.thumbDataUrl || att.base64 || '') : '';
         const meta = isImg
@@ -7130,7 +7962,7 @@ class RisuHelperApp {
     const targetLabel = this.activeSnapshot?.label || ctx.labelText || '자유대화';
     const modelLabel = this.presetState.mode === 'preset'
       ? (this.presetState.preset ? `프리셋: ${this.presetState.preset.name}` : '프리셋')
-      : (this.settings.modelMode === 'submodel' ? '보조 모델' : '메인 모델');
+      : formatModelModeLabel(this.settings.modelMode);
 
     const triggerQuickSubmit = () => {
       const val = String(inputEl.value || '').trim();
@@ -7213,10 +8045,15 @@ class RisuHelperApp {
         h(doc, 'button', {
           type: 'button',
           class: 'rh-btn ghost rh-quick-clear',
-          title: '현재 대화를 비우고 새 대화를 시작합니다 (저장된 대화 목록은 유지됩니다)',
+          title: '빠른 질문 화면만 비웁니다 (메인 대화 기록은 유지됩니다)',
           disabled: this.busy,
           onclick: () => {
-            this.startNewConversation({ saveCurrent: false, toast: '대화를 비웠습니다.' });
+            if (this.busy) return;
+            this.quickAskTurnIndex = this.messages.length;
+            this.quickAskInput = '';
+            this.render();
+            this.showToast('빠른 질문 화면을 비웠습니다.');
+            this._focusQuickAskInput();
           },
         }, '대화 비우기'),
         h(doc, 'button', {
@@ -7239,6 +8076,15 @@ class RisuHelperApp {
       inputEl,
       actionBtn
     );
+
+    const quickStatusParts = [];
+    if (this.quickAskTurnIndex > 0) quickStatusParts.push('기존 대화 이어서');
+    if (this.referenceChat) quickStatusParts.push('참조 채팅 포함');
+    if (this.pendingAttachments?.length > 0) quickStatusParts.push(`메인 대기 첨부 ${this.pendingAttachments.length}개 미전송`);
+    if (this.attachedFetchLog) quickStatusParts.push('메인 요청 로그 미전송');
+    const quickStatusEl = quickStatusParts.length > 0
+      ? h(doc, 'div', { class: 'rh-quick-status' }, quickStatusParts.join(' · '))
+      : null;
 
     const quickAcSlot = h(doc, 'div', { class: 'rh-ac-slot rh-quick-ac-slot' });
 
@@ -7370,19 +8216,25 @@ class RisuHelperApp {
           const applicable = this.applicableProposals(msg);
           const showApplyAll = applicable.length >= 2 &&
             !applicable.every(item => (item.pinnedTarget?.targetKind || item.preview?.target?.targetKind) === 'chat_input');
-          if (showApplyAll || msg.groupId) {
+          const depCount = showApplyAll ? this.pendingDependencyTargets(msg).length : 0;
+          const applyAllLabel = depCount > 0
+            ? `모두 적용 (${applicable.length} + 연계 ${depCount})`
+            : `모두 적용 (${applicable.length})`;
+          const hasGroupUndo = this._hasLiveUndoGroup(msg.groupId);
+          if (showApplyAll || hasGroupUndo) {
             msgWrap.appendChild(
               h(doc, 'div', { class: 'rh-row', style: 'gap:6px;flex-wrap:wrap;' },
                 showApplyAll && h(doc, 'button', {
                   class: 'rh-btn primary',
-                  disabled: this.busy || this.applyingGroup,
+                  disabled: this.busy || this.applyingGroup || this._applyingCount > 0,
                   onclick: () => this.applyAllProposals(msg),
-                }, `모두 적용 (${applicable.length})`),
-                msg.groupId && h(doc, 'button', {
-                  class: 'rh-btn ok',
+                }, applyAllLabel),
+                hasGroupUndo && h(doc, 'button', {
+                  class: 'rh-btn ghost',
+                  title: '이미 저장되었습니다. 확정하면 되돌리기 기록만 정리됩니다.',
                   onclick: () => this.commitUndoHistory({ groupId: msg.groupId }),
                 }, '✓ 묶음 확정'),
-                msg.groupId && h(doc, 'button', {
+                hasGroupUndo && h(doc, 'button', {
                   class: 'rh-btn danger',
                   onclick: () => this.undoProposalGroup(msg),
                 }, '묶음 되돌리기')
@@ -7408,12 +8260,14 @@ class RisuHelperApp {
 
     const card = h(doc, 'section', {
       class: cardClass,
+      'data-pc-quick': isPcQuick ? '1' : null,
       style: fallbackPos ? `left:${fallbackPos.left}px;top:${fallbackPos.top}px;` : null,
       role: 'dialog',
       'aria-label': 'RisuHelper 빠른 질문 위젯',
       onclick: (e) => e.stopPropagation(),
     },
       dragBar,
+      quickStatusEl,
       topBar,
       quickAcSlot,
       bodyEl
@@ -7429,9 +8283,7 @@ class RisuHelperApp {
 
     doc.body.appendChild(shell);
 
-    if (this.toastText) {
-      doc.body.appendChild(h(doc, 'div', { class: 'rh-toast' }, this.toastText));
-    }
+    this._syncToastDom();
 
     if (prevQuickScroll !== null) {
       const nextResults = doc.querySelector('.rh-quick-results');
@@ -7439,6 +8291,7 @@ class RisuHelperApp {
     }
 
     this._syncQuickAskFrameSize();
+    this.viewportHandler?.();
   }
 
   render() {
@@ -7449,11 +8302,47 @@ class RisuHelperApp {
     const doc = this.doc;
     this._streamingBody = null;
     this._acState = { open: false, surface: null, trigger: null, items: [], selectedIndex: 0 };
-    const prevInput = doc.querySelector('.rh-composer-input')?.value ?? '';
-    const prevEditUserInput = doc.querySelector('.rh-edit-user-textarea')?.value;
+    const handedOffDraft = this._pendingMainComposerDraft;
+    this._pendingMainComposerDraft = null;
+    const prevInput = handedOffDraft !== null ? handedOffDraft : (doc.querySelector('.rh-composer-input')?.value ?? '');
+    const prevEditUserInput = doc.querySelector('.rh-user-edit-textarea')?.value;
     if (this.editingLastUser && prevEditUserInput !== undefined) {
       this.editingLastUserText = prevEditUserInput;
     }
+    const prevTitleInput = this.editingTitle
+      ? doc.querySelector('.rh-conv-bar')?.querySelector?.('.rh-conv-title-input')
+      : null;
+    if (this.editingTitle && prevTitleInput?.value !== undefined) {
+      this._editingTitleDraft = prevTitleInput.value;
+    }
+    const prevListTitleInput = this.editingListTitleId
+      ? doc.querySelector('.rh-conv-panel')?.querySelector?.('.rh-conv-title-input')
+      : null;
+    if (
+      this.editingListTitleId &&
+      prevListTitleInput?.value !== undefined &&
+      prevListTitleInput.getAttribute?.('data-conv-id') === this.editingListTitleId
+    ) {
+      this._editingListTitleDraft = { id: this.editingListTitleId, text: prevListTitleInput.value };
+    }
+    const prevSummaryDraft = this.editingSummary
+      ? doc.querySelector('.rh-compaction-textarea')?.value
+      : undefined;
+    if (this.editingSummary && prevSummaryDraft !== undefined) {
+      this._editingSummaryDraft = prevSummaryDraft;
+    }
+    const findSettingsPanelEl = () => {
+      if (typeof doc.querySelectorAll === 'function') {
+        for (const el of doc.querySelectorAll('.rh-settings-panel')) {
+          if (el?.getAttribute?.('data-panel') !== 'preset') return el;
+        }
+        return null;
+      }
+      const single = doc.querySelector('.rh-settings-panel');
+      return single && single.getAttribute?.('data-panel') !== 'preset' ? single : null;
+    };
+    const prevSettingsScroll = findSettingsPanelEl()?.scrollTop ?? null;
+    const prevConvScroll = doc.querySelector('.rh-conv-panel')?.scrollTop ?? null;
     const prevPresetScroll = doc.querySelector('.rh-preset-body')?.scrollTop ?? null;
     const prevChatScroll = doc.querySelector('.rh-chat')?.scrollTop ?? null;
     const prevDetailsOpen = new Map();
@@ -7489,9 +8378,12 @@ class RisuHelperApp {
                 this.settingsOpen = false;
                 this.presetPanelOpen = false;
                 this.conversationsPanelOpen = false;
+                this.editingListTitleId = null;
+                this._editingListTitleDraft = null;
                 this.extensionsPanelOpen = false;
               }
               this.render();
+              this._flushDeferredFocusRender();
             },
           }, '☰'),
           h(doc, 'div', { class: 'rh-logo' }, 'RH'),
@@ -7509,20 +8401,27 @@ class RisuHelperApp {
                 this.menuOpen = false;
                 this.presetPanelOpen = false;
                 this.conversationsPanelOpen = false;
+                this.editingListTitleId = null;
+                this._editingListTitleDraft = null;
                 this.extensionsPanelOpen = false;
               }
               this.render();
+              this._flushDeferredFocusRender();
             },
           }, '설정'),
           h(doc, 'button', {
             class: 'rh-btn ghost',
+            disabled: this.busy,
             title: '현재 화면을 비우고 새 대화를 시작합니다 (저장된 대화 목록은 유지됩니다)',
             onclick: () => {
-              this.startNewConversation({ saveCurrent: false });
+              this.startNewConversation({
+                saveCurrent: false,
+                toast: '화면을 비웠습니다. 이전 대화는 📚 대화에서 다시 열 수 있습니다.',
+              });
             },
           }, '대화 비우기'),
           h(doc, 'button', {
-            class: 'rh-btn',
+            class: 'rh-btn ghost',
             onclick: () => this.close(),
           }, '닫기')
         )
@@ -7534,12 +8433,29 @@ class RisuHelperApp {
           onclick: () => this.undoLatest(),
         }, `되돌리기 (${this.adapter.undoUnitCount()})`),
         h(doc, 'button', {
-          class: 'rh-btn ok',
-          title: '적용한 변경을 모두 확정하고 되돌리기 기록을 비웁니다 (실수 롤백 방지)',
+          class: 'rh-btn ghost',
+          title: '이미 저장되었습니다. 확정하면 되돌리기 기록만 정리됩니다.',
           onclick: () => this.commitUndoHistory(),
         }, '✓ 변경 확정')
       )
     );
+
+    const topLevelOpts = [];
+    const pickerGroups = [];
+    const groupMap = new Map();
+    for (const o of pickerOpts) {
+      if (o.value === 'auto' || o.value === 'general:') {
+        topLevelOpts.push(o);
+        continue;
+      }
+      const gName = o.group || '기타';
+      if (!groupMap.has(gName)) {
+        const arr = [];
+        groupMap.set(gName, arr);
+        pickerGroups.push({ label: gName, options: arr });
+      }
+      groupMap.get(gName).push(o);
+    }
 
     const contextBarChildren = [
       h(doc, 'div', { class: 'rh-row' },
@@ -7547,10 +8463,50 @@ class RisuHelperApp {
           class: 'rh-select rh-target-select',
           onchange: (e) => this.onSelectTarget(e.target.value),
         },
-          ...pickerOpts.map(o => h(doc, 'option', { value: o.value, selected: o.value === this.currentPickerValue() }, o.label))
+          ...topLevelOpts.map(o => h(doc, 'option', { value: o.value, selected: o.value === this.currentPickerValue() }, o.label)),
+          ...pickerGroups.map(g =>
+            h(doc, 'optgroup', { label: g.label },
+              ...g.options.map(o => h(doc, 'option', { value: o.value, selected: o.value === this.currentPickerValue() }, o.label))
+            )
+          )
         )
       ),
     ];
+
+    if (this.manualTarget) {
+      contextBarChildren.push(
+        h(doc, 'div', { class: 'rh-ref-bar' },
+          h(doc, 'span', {}, '📌 수동 고정 중'),
+          h(doc, 'button', {
+            type: 'button',
+            class: 'rh-btn ghost',
+            onclick: () => this.onSelectTarget('auto'),
+          }, '자동감지로 복귀')
+        )
+      );
+    }
+
+    const isNonDefaultModelOrMode =
+      this.presetState.mode === 'preset' ||
+      this.settings.modelMode !== 'model' ||
+      Boolean(this.settings.discoveryModelMode && this.settings.discoveryModelMode !== 'same');
+    if (isNonDefaultModelOrMode) {
+      const infoParts = [];
+      if (this.presetState.mode === 'preset') {
+        infoParts.push(this.presetState.preset ? `프리셋 적용 (${this.presetState.preset.name})` : '프리셋 모드');
+      }
+      if (this.settings.modelMode !== 'model') {
+        infoParts.push(`모델: ${formatModelModeLabel(this.settings.modelMode)}`);
+      }
+      if (this.settings.discoveryModelMode && this.settings.discoveryModelMode !== 'same') {
+        infoParts.push(`탐색: ${formatModelModeLabel(this.settings.discoveryModelMode)}`);
+      }
+      contextBarChildren.push(
+        h(doc, 'div', { class: 'rh-ref-bar rh-mode-info-bar' },
+          h(doc, 'span', {}, infoParts.join(' · '))
+        )
+      );
+    }
 
     if (subPicker) {
       const rows = Array.isArray(subPicker) ? subPicker : [subPicker];
@@ -7646,6 +8602,7 @@ class RisuHelperApp {
                   const res = await this.adapter.recoverOrphanedLorebooks(rescueTarget, { hostBinding: rescueHostBinding });
                   await this.refreshContextSnapshot();
                   const isMod = rescueTarget?.loreScope === 'module' || rescueTarget?.targetKind === 'module_lorebook';
+                  this.render();
                   this.showToast(
                     isMod
                       ? `${res.summary} — ⚠️ 하단 "모듈 수정"을 누르지 말고 다른 설정 탭을 다녀와 다시 여세요!`
@@ -7709,9 +8666,10 @@ class RisuHelperApp {
       const content = this.activeSnapshot.content;
       const lineCount = content.split('\n').length;
       const previewHeading = this._isModuleTarget(this.activeSnapshot.target) ? '현재 DB 원문 보기' : '현재 원문 보기';
+      const outlineSuffix = content.length > LARGE_TARGET_OUTLINE_THRESHOLD ? ' · 목차 우선 전달' : '';
       contextBarChildren.push(
         h(doc, 'details', { class: 'rh-preview-details', 'data-rh-details-key': 'active-source-preview' },
-          h(doc, 'summary', {}, `${previewHeading} (${this.activeSnapshot.label} · ${content.length.toLocaleString()}자 / ${lineCount}줄)`),
+          h(doc, 'summary', {}, `${previewHeading} (${this.activeSnapshot.label} · ${content.length.toLocaleString()}자 / ${lineCount}줄${outlineSuffix})`),
           h(doc, 'pre', { class: 'rh-preview-pre' }, content.slice(0, 4000) + (content.length > 4000 ? '\n... (일부 생략)' : ''))
         )
       );
@@ -7724,15 +8682,31 @@ class RisuHelperApp {
       }
       chatEl.appendChild(
         h(doc, 'div', { class: 'rh-empty' },
+          h(doc, 'div', { class: 'rh-empty-badge', 'aria-hidden': 'true' }, 'RH'),
           h(doc, 'div', { style: 'font-size:15px;font-weight:700;color:var(--rh-text);' }, `현재 대상: ${this.activeSnapshot?.label || ctx.labelText}`),
           h(doc, 'div', { style: 'max-width:360px;font-size:12.5px;' }, '사용법·설정을 질문하거나, 현재 커서가 위치한 설명·로어북·Lua·정규식·페르소나의 부분 편집, 덮어쓰기, 새로 생성을 요청해 보세요.'),
           h(doc, 'div', { class: 'rh-quick-chips' },
             ...quickPrompts.map(q =>
               h(doc, 'button', {
                 class: 'rh-chip',
-                onclick: () => this.sendMessage(q.prompt),
+                onclick: () => {
+                  if (this.busy) {
+                    this.showToast('현재 응답이 끝난 뒤 전송할 수 있습니다.');
+                    return;
+                  }
+                  if ((this._attachingCount || 0) > 0) {
+                    this.showToast('첨부 파일을 준비하는 중입니다. 잠시 후 다시 전송해 주세요.');
+                    return;
+                  }
+                  this.sendMessage(q.prompt);
+                },
               }, q.label)
             )
+          ),
+          h(doc, 'div', { class: 'rh-empty-hint' },
+            "'/' 스킬 · '@' 자료 첨부",
+            h(doc, 'span', { class: 'rh-hide-mobile' }, ' · Ctrl+Enter 전송'),
+            ' · 플로팅 버튼 더블클릭: 빠른 질문'
           )
         )
       );
@@ -7801,7 +8775,7 @@ class RisuHelperApp {
               const attemptsSuffix = Number(m.attemptsUsed) > Number(m.callsUsed) ? ` (시도 ${m.attemptsUsed}회)` : '';
               const metaParts = m.pipeline?.used
                 ? [
-                    `계획형 ${m.callsUsed}회 (S2:${m.pipeline.step2Executed}·S3:${m.pipeline.step3Executed})${attemptsSuffix}`,
+                    `계획형 ${m.callsUsed}회 (탐색 ${m.pipeline.step2Executed}·실행 ${m.pipeline.step3Executed})${attemptsSuffix}`,
                     ...(m.pipeline.cancelled ? ['취소됨'] : m.pipeline.partial ? ['부분 완료'] : []),
                   ]
                 : [`호출 ${m.callsUsed}/${m.maxCalls}${attemptsSuffix}`];
@@ -7886,6 +8860,15 @@ class RisuHelperApp {
                     class: 'rh-btn primary rh-btn-retry-failed',
                     onclick: () => this.retryFailedLastTurn(),
                   }, '↻ 바로 재시도'),
+                  hasPrevUser && delCheck.ok && h(doc, 'button', {
+                    type: 'button',
+                    class: 'rh-btn rh-btn-edit-retry',
+                    onclick: () => {
+                      if (this.deleteLastMessage()) {
+                        this.startEditLastUserMessage();
+                      }
+                    },
+                  }, '✏️ 질문 수정'),
                   delCheck.ok && h(doc, 'button', {
                     type: 'button',
                     class: 'rh-btn danger rh-btn-delete-last',
@@ -7961,20 +8944,25 @@ class RisuHelperApp {
           const applicable = this.applicableProposals(msg);
           const showApplyAll = applicable.length >= 2 &&
             !applicable.every(i => (i.pinnedTarget?.targetKind || i.preview?.target?.targetKind) === 'chat_input');
-          if (showApplyAll || msg.groupId) {
+          const depCount = showApplyAll ? this.pendingDependencyTargets(msg).length : 0;
+          const applyAllLabel = depCount > 0
+            ? `모두 적용 (${applicable.length} + 연계 ${depCount})`
+            : `모두 적용 (${applicable.length})`;
+          const hasGroupUndo = this._hasLiveUndoGroup(msg.groupId);
+          if (showApplyAll || hasGroupUndo) {
             msgWrap.appendChild(
               h(doc, 'div', { class: 'rh-row', style: 'gap:6px;flex-wrap:wrap;' },
                 showApplyAll && h(doc, 'button', {
                   class: 'rh-btn primary',
-                  disabled: this.busy || this.applyingGroup,
+                  disabled: this.busy || this.applyingGroup || this._applyingCount > 0,
                   onclick: () => this.applyAllProposals(msg),
-                }, `모두 적용 (${applicable.length})`),
-                msg.groupId && h(doc, 'button', {
-                  class: 'rh-btn ok',
-                  title: '이 묶음 적용을 확정하고 묶음 되돌리기 기록을 비웁니다',
+                }, applyAllLabel),
+                hasGroupUndo && h(doc, 'button', {
+                  class: 'rh-btn ghost',
+                  title: '이미 저장되었습니다. 확정하면 되돌리기 기록만 정리됩니다.',
                   onclick: () => this.commitUndoHistory({ groupId: msg.groupId }),
                 }, '✓ 묶음 확정'),
-                msg.groupId && h(doc, 'button', {
+                hasGroupUndo && h(doc, 'button', {
                   class: 'rh-btn danger',
                   onclick: () => this.undoProposalGroup(msg),
                 }, '묶음 되돌리기')
@@ -8010,6 +8998,14 @@ class RisuHelperApp {
     };
 
     const triggerSend = () => {
+      if (this.busy) {
+        this.showToast('현재 응답이 끝난 뒤 전송할 수 있습니다.');
+        return;
+      }
+      if ((this._attachingCount || 0) > 0) {
+        this.showToast('첨부 파일을 준비하는 중입니다. 잠시 후 다시 전송해 주세요.');
+        return;
+      }
       const val = textarea.value;
       const trimmedVal = String(val || '').trim();
       if (!trimmedVal && this.pendingAttachments.length === 0) return;
@@ -8025,7 +9021,7 @@ class RisuHelperApp {
 
     const textarea = h(doc, 'textarea', {
       class: 'rh-textarea rh-composer-input',
-      placeholder: '질문·편집 요청 (최대 100,000자) · /스킬 · @대상 자동완성 · 파일 드래그 · Ctrl+V 이미지 (Ctrl+Enter 전송)',
+      placeholder: '질문·편집 요청  /스킬  @대상',
       value: prevInput,
       onpaste: (e) => {
         this.handleComposerPaste(e);
@@ -8036,7 +9032,7 @@ class RisuHelperApp {
       },
       onkeydown: (e) => {
         if (this._handleAutocompleteKeydown(e, 'main', textarea)) return;
-        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
           e.preventDefault();
           triggerSend();
         }
@@ -8059,6 +9055,7 @@ class RisuHelperApp {
         }, '중단')
       : h(doc, 'button', {
           class: 'rh-btn primary',
+          title: '전송 (Ctrl+Enter)',
           onclick: triggerSend,
         }, '전송');
 
@@ -8137,9 +9134,7 @@ class RisuHelperApp {
 
     doc.body.appendChild(shell);
 
-    if (this.toastText) {
-      doc.body.appendChild(h(doc, 'div', { class: 'rh-toast' }, this.toastText));
-    }
+    this._syncToastDom();
 
     // Restore collapsible details states and scroll positions so toggles/toasts never jump to top
     if (prevDetailsOpen.size > 0 && typeof doc.querySelectorAll === 'function') {
@@ -8152,6 +9147,14 @@ class RisuHelperApp {
         }
       }
     }
+    if (prevSettingsScroll !== null) {
+      const settingsPanel = findSettingsPanelEl();
+      if (settingsPanel) settingsPanel.scrollTop = prevSettingsScroll;
+    }
+    if (prevConvScroll !== null) {
+      const convPanel = doc.querySelector('.rh-conv-panel');
+      if (convPanel) convPanel.scrollTop = prevConvScroll;
+    }
     if (prevPresetScroll !== null) {
       const presetBody = doc.querySelector('.rh-preset-body');
       if (presetBody) presetBody.scrollTop = prevPresetScroll;
@@ -8160,6 +9163,10 @@ class RisuHelperApp {
       const nextChat = doc.querySelector('.rh-chat');
       if (nextChat) nextChat.scrollTop = prevChatScroll;
     }
+    if (handedOffDraft !== null) {
+      try { doc.querySelector('.rh-composer-input')?.focus?.(); } catch {}
+    }
+    this.viewportHandler?.();
   }
 
   async runWorkspaceAuditUi() {
@@ -8169,6 +9176,7 @@ class RisuHelperApp {
       this.menuOpen = false;
       const r = res.result || {};
       if (!r.ok) {
+        this.render();
         this.showToast(r.error || '건강검진 실행 실패');
         return;
       }
@@ -8193,6 +9201,7 @@ class RisuHelperApp {
       }
       await this.syncActiveConversationToStore({ touchTimestamp: true, persistNow: true });
       this.render();
+      this.scrollChatToBottom({ force: true });
     } catch (err) {
       this.showToast(err?.message || '건강검진 중 오류 발생');
     }
@@ -8283,7 +9292,7 @@ class RisuHelperApp {
                   `${r.name} `,
                   h(doc, 'span', { style: 'font-size:11px;color:var(--rh-muted);font-weight:400;' }, `(${r.typeLabel})`)
                 ),
-                h(doc, 'div', { style: `font-size:11px;color:${r.trippedReason ? 'var(--rh-danger, #e05252)' : 'var(--rh-muted)'};` },
+                h(doc, 'div', { style: `font-size:11px;color:${r.trippedReason ? 'var(--rh-err-text)' : 'var(--rh-muted)'};` },
                   r.trippedReason
                     ? `⚠️ ${r.trippedReason}`
                     : (r.supported ? (r.enabled ? '활성 · 호스트 훅 연결됨' : '비활성') : '현재 호스트 미지원')
@@ -8313,6 +9322,14 @@ class RisuHelperApp {
                 h(doc, 'button', {
                   class: 'rh-btn danger',
                   onclick: async () => {
+                    const ok = await this.askConfirm({
+                      title: '상주 확장 규칙을 삭제할까요?',
+                      message: `${this._quoteLabel(r.name)} 상주 확장 규칙을 삭제합니다.`,
+                      detail: '연결된 호스트 훅이 즉시 해제됩니다.',
+                      confirmLabel: '예, 삭제합니다',
+                      tone: 'danger',
+                    });
+                    if (!ok) return;
                     try {
                       await rt.remove(r.id);
                       this.showToast(`${r.name} 규칙 삭제 완료`);
@@ -8336,6 +9353,7 @@ class RisuHelperApp {
     this._destroyed = true;
     await this._endQuickWidgetDrag({ commit: false });
     this._unbindQuickAskKeys();
+    this._unbindMainEscapeKey();
     this._closeConfirm(false, { render: false });
     clearTimeout(this.toastTimer);
     this.notifier?.dispose?.();
@@ -8357,6 +9375,7 @@ class RisuHelperApp {
     const win = this.doc.defaultView;
     if (win?.visualViewport && this.viewportHandler) {
       win.visualViewport.removeEventListener('resize', this.viewportHandler);
+      win.visualViewport.removeEventListener('scroll', this.viewportHandler);
     }
     if (typeof this.api.unregisterUIPart === 'function') {
       for (const id of this.registeredIds) {

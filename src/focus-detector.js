@@ -490,6 +490,7 @@ function toFreeTalk(ctx) {
     warnings: Array.isArray(base.warnings) ? base.warnings : [],
   };
   if (base.moduleDomHints) out.moduleDomHints = base.moduleDomHints;
+  if (base.moduleEditorOpen) out.moduleEditorOpen = true;
   if (base.diagnostics) out.diagnostics = base.diagnostics;
   return out;
 }
@@ -682,7 +683,12 @@ function classifyDomSignalsRaw(signals) {
   // 2. Module settings / edit screen
   const isModuleEdit = matchAny(headingText, ['모듈 수정', 'edit module', '모듈 생성', 'create module']);
   const isModuleScreen = isModuleEdit || matchAny(headingText, ['모듈', 'modules']) || normSettingId.startsWith('module.');
-  const modHintsExtra = isModuleScreen && moduleDomHints ? { moduleDomHints } : {};
+  const modHintsExtra = isModuleScreen
+    ? {
+        ...(moduleDomHints ? { moduleDomHints } : {}),
+        ...(isModuleEdit ? { moduleEditorOpen: true } : {}),
+      }
+    : {};
 
   if (isModuleEdit) {
     warnings.push('모듈 편집 화면(tempModule)이 열려 있습니다. 플러그인에서 모듈을 저장한 뒤 하단 "모듈 수정" 버튼을 누르면 플러그인 변경이 덮어써질 수 있으니, 편집창을 닫고 다시 확인하세요.');
@@ -765,6 +771,7 @@ function classifyDomSignalsRaw(signals) {
         labelText: `${scopeName} #${loreIdx + 1}${nearbyLabel ? ` · ${nearbyLabel.slice(0, 20)}` : ''} (편집 대상 아님)`,
         placeholder,
         liveTextPreview,
+        ...(isModuleEdit ? { moduleEditorOpen: true } : {}),
         warnings,
       };
     }
@@ -807,7 +814,7 @@ function classifyDomSignalsRaw(signals) {
     const hasExplicitModuleField =
       isExplicitBgEmbed || isExplicitToggle || isExplicitNamespace || isExplicitName || isExplicitDesc;
 
-    if (!hasExplicitModuleField) {
+    if (!hasExplicitModuleField && (!tag || tag === 'textarea' || isContentEditable)) {
       const modTab = moduleDomHints?.tab || detectModuleTabKind(activeTabs);
       if (modTab === 'lorebook') {
         const openIdx = Number.isInteger(moduleDomHints?.openIdx) ? moduleDomHints.openIdx : null;
@@ -1609,10 +1616,10 @@ function buildChipStyle({ pos = null, left = null, top = null, dragging = false 
     return (
       `position:fixed;${posCss}z-index:999;display:inline-flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;box-sizing:border-box;` +
       `width:${CHIP_EDGE_TAB_W}px;min-height:${CHIP_EDGE_TAB_H}px;padding:8px 3px;border-radius:12px 0 0 12px;` +
-      `background:${dragging ? 'rgba(30,41,59,0.96)' : 'rgba(24,24,27,0.88)'};color:#f4f4f5;` +
-      `border:1px solid ${dragging ? 'rgba(92,141,255,0.9)' : 'rgba(161,161,170,0.45)'};border-right:none;` +
+      `background:${dragging ? 'rgba(30, 34, 44, 0.96)' : 'rgba(22, 24, 30, 0.90)'};color:#f4f4f5;` +
+      `border:1px solid ${dragging ? 'rgba(99, 132, 248, 0.72)' : 'rgba(255, 255, 255, 0.14)'};border-right:none;` +
       'font-size:12px;font-weight:700;line-height:1.15;white-space:pre-line;text-align:center;' +
-      `box-shadow:${dragging ? '-4px 0 18px rgba(92,141,255,0.42)' : '-3px 0 14px rgba(0,0,0,0.32)'};` +
+      `box-shadow:${dragging ? '-4px 0 16px rgba(0, 0, 0, 0.36)' : '-2px 0 12px rgba(0, 0, 0, 0.28)'};` +
       `cursor:${dragging ? 'grabbing' : 'grab'};touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent;` +
       'overflow:hidden;backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);'
     );
@@ -1626,8 +1633,8 @@ function buildChipStyle({ pos = null, left = null, top = null, dragging = false 
   return (
     `position:fixed;${posCss}z-index:999;display:inline-flex;align-items:center;box-sizing:border-box;` +
     'padding:7px 12px;border-radius:999px;' +
-    'background:rgba(24,24,27,0.92);color:#f4f4f5;border:1px solid rgba(161,161,170,0.45);' +
-    'font-size:12px;font-weight:600;line-height:1.2;box-shadow:0 6px 20px rgba(0,0,0,0.32);' +
+    'background:rgba(22, 24, 30, 0.90);color:#f4f4f5;border:1px solid rgba(255, 255, 255, 0.14);' +
+    'font-size:12px;font-weight:600;line-height:1.2;box-shadow:0 4px 16px rgba(0, 0, 0, 0.28);' +
     `cursor:${dragging ? 'grabbing' : 'grab'};touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent;` +
     'max-width:240px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);'
   );
@@ -2812,6 +2819,7 @@ class FocusTracker {
       // Use <div> instead of <button> so grabbing/dragging never steals :focus from the active editor
       const chip = await this.rootDoc.createElement('div');
       await chip.setAttribute(CHIP_ATTR, '1');
+      try { await chip.setAttribute('title', '클릭: 열기 · 더블클릭: 빠른 질문 · 드래그: 위치 이동'); } catch {}
       if (this.chipPos?.edge === 'right' && Number.isFinite(this.chipPos.top)) {
         const view = await this._getViewportSize();
         this.chipPos = { edge: 'right', top: clampEdgeTop(this.chipPos.top, CHIP_EDGE_TAB_H, view.height) };

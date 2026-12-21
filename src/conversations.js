@@ -307,7 +307,10 @@ function serializeProposalForStorage(item) {
     ...(item.partialApplied ? { partialApplied: true } : {}),
     ...(item.moduleDbSaved ? { moduleDbSaved: true } : {}),
     ...(item.moduleDomSynced ? { moduleDomSynced: true } : {}),
-    ...(item.moduleSyncNotice ? { moduleSyncNotice: String(item.moduleSyncNotice) } : {}),
+    ...(typeof item.moduleSyncNotice === 'string' && item.moduleSyncNotice ? { moduleSyncNotice: String(item.moduleSyncNotice) } : {}),
+    ...(typeof item.resultText === 'string' && item.resultText
+      ? { resultText: item.resultText.length > 20000 ? `${item.resultText.slice(0, 20000)}\n... (일부 생략)` : item.resultText }
+      : {}),
     sent: Boolean(item.sent),
     undoId: item.undoId || null,
     bindToCurrentChat: Boolean(item.bindToCurrentChat),
@@ -339,6 +342,9 @@ function deserializeProposalFromStorage(raw, nextCardKey) {
     moduleDbSaved: Boolean(raw.moduleDbSaved || (raw.applied && raw.moduleSyncMeta)),
     moduleDomSynced: Boolean(raw.moduleDomSynced),
     ...(raw.moduleSyncNotice ? { moduleSyncNotice: String(raw.moduleSyncNotice) } : {}),
+    ...(typeof raw.resultText === 'string' && raw.resultText
+      ? { resultText: raw.resultText.length > 20000 ? `${raw.resultText.slice(0, 20000)}\n... (일부 생략)` : raw.resultText }
+      : {}),
     sent: Boolean(raw.sent),
     undoId: raw.undoId || null,
     bindToCurrentChat: Boolean(raw.bindToCurrentChat),
@@ -1079,6 +1085,7 @@ function buildLocalFallbackSummary(opts = {}) {
  *   callModel?: Function,
  *   modelOptions?: Record<string, any>,
  *   job?: any,
+ *   isUserCancelled?: (() => boolean) | null,
  *   messages?: any[],
  *   compactedCount?: number,
  *   existingSummary?: string,
@@ -1091,6 +1098,7 @@ async function compactConversationMessages({
   callModel = callRisuModel,
   modelOptions = {},
   job = null,
+  isUserCancelled = null,
   messages = [],
   compactedCount = 0,
   existingSummary = '',
@@ -1151,6 +1159,17 @@ async function compactConversationMessages({
       error: '',
     };
   } catch (err) {
+    if (typeof isUserCancelled === 'function' && isUserCancelled()) {
+      return {
+        ok: false,
+        cancelled: true,
+        summary: existingSummary,
+        compactedCount: start,
+        newlyCompactedCount: 0,
+        usedFallback: false,
+        error: err?.message || '사용자가 요약을 중단했습니다.',
+      };
+    }
     const fb = buildLocalFallbackSummaryWithMeta({ existingSummary, messagesToCompact: includedMessages });
     const fbIncluded = Math.max(1, Math.min(fb.includedCount, actuallyIncluded));
     const fbCompactedCount =

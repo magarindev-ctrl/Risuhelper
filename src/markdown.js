@@ -70,6 +70,68 @@ function isSafeHttpUrl(raw) {
   }
 }
 
+const TOKENS_REGEX_RULES = [
+  [/\\(?:[dDwWsSbBnrt0\\/.+*?^$()[\]{}|]|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2})/y, 'op'],
+  [/\[(?:\\.|[^\]\\])*\]/y, 'str'],
+  [/\{\d+(?:,\d*)?\}|[+*?]/y, 'num'],
+  [/[()|]/y, 'kw'],
+  [/[\^$]/y, 'fn'],
+];
+
+const TOKENS_HTML_RULES = [
+  [/<!--[\s\S]*?-->/y, 'cmt'],
+  [/\{\{[\s\S]*?\}\}/y, 'op'],
+  [/<\/?[a-zA-Z][a-zA-Z0-9:-]*/y, 'fn'],
+  [/\/?>/y, 'fn'],
+  [/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/y, 'str'],
+  [/[a-zA-Z_:@-][a-zA-Z0-9_.:@-]*(?==)/y, 'kw'],
+];
+
+const TOKENS_CSS_RULES = [
+  [/\/\*[\s\S]*?\*\//y, 'cmt'],
+  [/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/y, 'str'],
+  [/@[a-zA-Z-]+/y, 'kw'],
+  [/#[0-9a-fA-F]{3,8}\b/y, 'op'],
+  [/[a-zA-Z-]+(?=\s*:)/y, 'fn'],
+  [/-?\d+(?:\.\d+)?(?:px|rem|em|vh|vw|dvh|%|ms|s|deg)?\b/y, 'num'],
+];
+
+const TOKENS_LUA_RULES = [
+  [/--\[\[[\s\S]*?(?:\]\]|$)/y, 'cmt'],
+  [/--[^\n]*/y, 'cmt'],
+  [/\[\[[\s\S]*?(?:\]\]|$)/y, 'str'],
+  [/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/y, 'str'],
+  [/\{\{[\s\S]*?\}\}/y, 'op'],
+  [/0x[0-9a-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y, 'num'],
+  [/[a-zA-Z_][a-zA-Z0-9_]*/y, (m) => {
+    if (LUA_KEYWORDS.has(m)) return 'kw';
+    if (LUA_RISU_APIS.has(m)) return 'fn';
+    return 'plain';
+  }],
+];
+
+const TOKENS_JSON_RULES = [
+  [/<<<[A-Z_]+>>>/y, 'op'],
+  [/"(?:\\.|[^"\\])*"(?=\s*:)/y, 'fn'],
+  [/"(?:\\.|[^"\\])*"/y, 'str'],
+  [/-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b/y, 'num'],
+  [/\b(?:true|false|null)\b/y, 'kw'],
+];
+
+const TOKENS_JS_RULES = [
+  [/\/\*[\s\S]*?(?:\*\/|$)/y, 'cmt'],
+  [/\/\/[^\n]*/y, 'cmt'],
+  [/`(?:\\.|[^`\\])*`|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/y, 'str'],
+  [/0x[0-9a-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b/y, 'num'],
+  [/[a-zA-Z_$][a-zA-Z0-9_$]*/y, (m) => (JS_KEYWORDS.has(m) ? 'kw' : 'plain')],
+];
+
+const TOKENS_DEFAULT_RULES = [
+  [/\{\{[\s\S]*?\}\}/y, 'op'],
+  [/@@[a-zA-Z0-9_]+/y, 'kw'],
+  [/"(?:\\.|[^"\\])*"/y, 'str'],
+];
+
 /**
  * Lightweight single-pass syntax tokenizer returning `{ type, text }` tokens.
  * Types map to `.rh-tok-<type>` CSS classes (kw, str, num, cmt, fn, op, add, del, plain).
@@ -99,85 +161,25 @@ function tokenizeCode(code, lang) {
   }
 
   // Regex blocks
-  if (norm === 'regex') {
-    return scanRegexTokens(src, [
-      [/^\\(?:[dDwWsSbBnrt0\\/.+*?^$()[\]{}|]|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2})/, 'op'],
-      [/^\[(?:\\.|[^\]\\])*\]/, 'str'],
-      [/^\{\d+(?:,\d*)?\}|^[+*?]/, 'num'],
-      [/^[()|]/, 'kw'],
-      [/^[\^$]/, 'fn'],
-    ]);
-  }
+  if (norm === 'regex') return scanRegexTokens(src, TOKENS_REGEX_RULES);
 
   // HTML / XML / Svelte
-  if (norm === 'html' || norm === 'svelte') {
-    return scanRegexTokens(src, [
-      [/^<!--[\s\S]*?-->/, 'cmt'],
-      [/^\{\{[\s\S]*?\}\}/, 'op'],
-      [/^<\/?[a-zA-Z][a-zA-Z0-9:-]*/, 'fn'],
-      [/^\/?>/, 'fn'],
-      [/^"(?:\\.|[^"\\])*"|^'(?:\\.|[^'\\])*'/, 'str'],
-      [/^[a-zA-Z_:@-][a-zA-Z0-9_.:@-]*(?==)/, 'kw'],
-    ]);
-  }
+  if (norm === 'html' || norm === 'svelte') return scanRegexTokens(src, TOKENS_HTML_RULES);
 
   // CSS
-  if (norm === 'css') {
-    return scanRegexTokens(src, [
-      [/^\/\*[\s\S]*?\*\//, 'cmt'],
-      [/^"(?:\\.|[^"\\])*"|^'(?:\\.|[^'\\])*'/, 'str'],
-      [/^@[a-zA-Z-]+/, 'kw'],
-      [/^#[0-9a-fA-F]{3,8}\b/, 'op'],
-      [/^[a-zA-Z-]+(?=\s*:)/, 'fn'],
-      [/^-?\d+(?:\.\d+)?(?:px|rem|em|vh|vw|dvh|%|ms|s|deg)?\b/, 'num'],
-    ]);
-  }
+  if (norm === 'css') return scanRegexTokens(src, TOKENS_CSS_RULES);
 
   // Lua
-  if (norm === 'lua') {
-    return scanRegexTokens(src, [
-      [/^--\[\[[\s\S]*?(?:\]\]|$)/, 'cmt'],
-      [/^--[^\n]*/, 'cmt'],
-      [/^\[\[[\s\S]*?(?:\]\]|$)/, 'str'],
-      [/^"(?:\\.|[^"\\])*"|^'(?:\\.|[^'\\])*'/, 'str'],
-      [/^\{\{[\s\S]*?\}\}/, 'op'],
-      [/^0x[0-9a-fA-F]+|^\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/, 'num'],
-      [/^[a-zA-Z_][a-zA-Z0-9_]*/, (m) => {
-        if (LUA_KEYWORDS.has(m)) return 'kw';
-        if (LUA_RISU_APIS.has(m)) return 'fn';
-        return 'plain';
-      }],
-    ]);
-  }
+  if (norm === 'lua') return scanRegexTokens(src, TOKENS_LUA_RULES);
 
   // JSON / Streaming RisuHelper proposal block
-  if (norm === 'json' || norm === 'proposal') {
-    return scanRegexTokens(src, [
-      [/^<<<[A-Z_]+>>>/, 'op'],
-      [/^"(?:\\.|[^"\\])*"(?=\s*:)/, 'fn'],
-      [/^"(?:\\.|[^"\\])*"/, 'str'],
-      [/^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b/, 'num'],
-      [/^\b(?:true|false|null)\b/, 'kw'],
-    ]);
-  }
+  if (norm === 'json' || norm === 'proposal') return scanRegexTokens(src, TOKENS_JSON_RULES);
 
   // JavaScript / TypeScript
-  if (norm === 'js' || norm === 'ts') {
-    return scanRegexTokens(src, [
-      [/^\/\*[\s\S]*?(?:\*\/|$)/, 'cmt'],
-      [/^\/\/[^\n]*/, 'cmt'],
-      [/^`(?:\\.|[^`\\])*`|^"(?:\\.|[^"\\])*"|^'(?:\\.|[^'\\])*'/, 'str'],
-      [/^0x[0-9a-fA-F]+|^\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b/, 'num'],
-      [/^[a-zA-Z_$][a-zA-Z0-9_$]*/, (m) => (JS_KEYWORDS.has(m) ? 'kw' : 'plain')],
-    ]);
-  }
+  if (norm === 'js' || norm === 'ts') return scanRegexTokens(src, TOKENS_JS_RULES);
 
   // CBS / Lorebook / Generic text: highlight RisuAI CBS {{...}} macros & @@decorators
-  return scanRegexTokens(src, [
-    [/^\{\{[\s\S]*?\}\}/, 'op'],
-    [/^@@[a-zA-Z0-9_]+/, 'kw'],
-    [/^"(?:\\.|[^"\\])*"/, 'str'],
-  ]);
+  return scanRegexTokens(src, TOKENS_DEFAULT_RULES);
 }
 
 function scanRegexTokens(src, rules) {
@@ -193,10 +195,10 @@ function scanRegexTokens(src, rules) {
   };
 
   while (pos < src.length) {
-    const rest = src.slice(pos);
     let matched = false;
     for (const [re, kind] of rules) {
-      const m = rest.match(re);
+      re.lastIndex = pos;
+      const m = re.exec(src);
       if (m && m[0].length > 0) {
         const text = m[0];
         const type = typeof kind === 'function' ? kind(text) : kind;
@@ -725,6 +727,9 @@ function renderMarkdown(doc, container, rawText, options = {}) {
       const baseIndent = listMatch[1].length;
       const isOrdered = Boolean(listMatch[3]);
       const listEl = el(doc, isOrdered ? 'ol' : 'ul', `rh-md-list${isOrdered ? ' ordered' : ''}`);
+      if (isOrdered && listMatch[3] !== '1') {
+        listEl.setAttribute('start', String(Number(listMatch[3])));
+      }
       let lastLi = null;
 
       while (i < lines.length) {
@@ -741,6 +746,9 @@ function renderMarkdown(doc, container, rawText, options = {}) {
           let subList = lastLi._rhSubList;
           if (!subList) {
             subList = el(doc, itemOrdered ? 'ol' : 'ul', `rh-md-list nested${itemOrdered ? ' ordered' : ''}`);
+            if (itemOrdered && m[3] !== '1') {
+              subList.setAttribute('start', String(Number(m[3])));
+            }
             lastLi.appendChild(subList);
             lastLi._rhSubList = subList;
           }

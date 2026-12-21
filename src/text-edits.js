@@ -305,8 +305,23 @@ function buildDiffPreview(beforeText, afterText, maxLines = 180) {
   if (ctxEnd < a.length) out.push({ type: 'meta', text: `... (${a.length - ctxEnd}줄 생략)` });
 
   const truncated = out.length > maxLines;
+  let lines = out;
+  if (truncated) {
+    if (maxLines >= 4) {
+      const headLen = Math.floor((maxLines - 1) / 2);
+      const tailLen = maxLines - 1 - headLen;
+      const skipped = out.length - headLen - tailLen;
+      lines = [
+        ...out.slice(0, headLen),
+        { type: 'meta', text: `... (중간 ${skipped}줄 생략)` },
+        ...out.slice(out.length - tailLen),
+      ];
+    } else {
+      lines = out.slice(0, maxLines);
+    }
+  }
   return {
-    lines: truncated ? out.slice(0, maxLines) : out,
+    lines,
     added,
     removed,
     truncated,

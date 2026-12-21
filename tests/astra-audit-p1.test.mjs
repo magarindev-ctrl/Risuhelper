@@ -1107,6 +1107,7 @@ test('P1-11 (Review #4 regressions): shared syncOpenModuleEditor boundary blocks
     });
     app.detectedContext = {
       screen: 'module',
+      moduleEditorOpen: true,
       targetKind: free ? 'general' : kind,
       ...(free ? { freeTalk: true } : { moduleIndex: 0, fieldKey: isRegex ? 'out' : 'content', loreIndex: 0, regexIndex: 0 }),
       liveTextPreview: 'Text A',
