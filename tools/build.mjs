@@ -24,6 +24,7 @@ const HEADER_LINES = [
   `//@version ${VERSION}`,
   '//@update-url https://raw.githubusercontent.com/magarindev-ctrl/Risuhelper/main/dist/risuhelper.js',
   '//@link https://github.com/magarindev-ctrl/Risuhelper RisuHelper GitHub',
+  '//@allowed-ipc dusk_atelier',
 ];
 
 function assert(ok, message) {

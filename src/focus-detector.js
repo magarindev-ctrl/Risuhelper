@@ -5,6 +5,15 @@ const CHAT_INPUT_SELECTOR = 'textarea.text-input-area, textarea#messageInputTran
 const CHIP_ATTR = 'x-risuhelper-chip';
 const TOAST_ATTR = 'x-risuhelper-toast';
 const DRAG_THRESHOLD_PX = 6;
+const DUSK_UI_ATTRS = [
+  'x-dusk', 'data-dusk', 'x-dusk-ai-stop', 'x-dusk-as',
+  'x-dusk-update-toast', 'x-dusk-retry-toast', 'data-dusk-widgethome',
+];
+
+function isDuskUiNode(attrs) {
+  if (!attrs || attrs._tag === 'body' || attrs._tag === 'html') return false;
+  return DUSK_UI_ATTRS.some(key => attrs[key] !== undefined);
+}
 
 // Detection diagnostics (opt-in). The detector swallows SafeElement errors on purpose — hosts
 // differ in which calls they support — but a wrong detection must be explainable. While a
@@ -1093,8 +1102,7 @@ async function inspectFocusedElement(rootDoc, options = {}) {
       attrs[CHIP_ATTR] !== undefined ||
       attrs[TOAST_ATTR] !== undefined ||
       attrs[FRAME_ATTR] !== undefined ||
-      attrs['x-dusk'] !== undefined ||
-      attrs['data-dusk'] !== undefined
+      isDuskUiNode(attrs)
     ) {
       return null;
     }
@@ -1150,8 +1158,7 @@ async function inspectFocusedElement(rootDoc, options = {}) {
         pAttrs[CHIP_ATTR] !== undefined ||
         pAttrs[TOAST_ATTR] !== undefined ||
         pAttrs[FRAME_ATTR] !== undefined ||
-        pAttrs['x-dusk'] !== undefined ||
-        pAttrs['data-dusk'] !== undefined
+        isDuskUiNode(pAttrs)
       ) {
         return null;
       }

@@ -39,7 +39,7 @@ import {
   applyM3Proposal,
   revertHostApiRecord,
 } from './m3-actions.js';
-import { DuskInteropClient } from './dusk-interop.js';
+import { DuskInteropClient, ensureRisuNestDuskIpc, stopRisuNestDuskIpc } from './dusk-interop.js';
 
 const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const DB_PERMISSION_ERROR =
@@ -2681,6 +2681,7 @@ class HostAdapter {
     this._lastMatchedModuleId = null;
     this._chatPanelState = null;
     this._duskManifest = null;
+    this.onDuskManifest = null;
     this.dusk = new DuskInteropClient(api, {
       onUnresponsive: () => {
         if (this._duskManifest) {
@@ -2857,20 +2858,31 @@ class HostAdapter {
     return this._probedFlavor;
   }
 
+  async startDuskIpc() {
+    if (!this._probedFlavor) await this.probeHostFlavor().catch(() => {});
+    return ensureRisuNestDuskIpc(this.api, this._runtimeInfo, {
+      clientId: this.dusk.clientId,
+      onManifest: async () => {
+        const manifest = await this.refreshDuskCapability();
+        this.onDuskManifest?.(manifest);
+      },
+    });
+  }
+
+  stopDuskIpc() {
+    this.onDuskManifest = null;
+    return stopRisuNestDuskIpc(this.api);
+  }
+
   /**
    * Re-checks `da_interop:dusk` in `pluginStorage` dynamically (handles Dusk Atelier starting
    * after RisuHelper, turning off/uninstalling, or toggling long-term memory / custom addons).
-   * @param {{ forceProbe?: boolean, verifyLiveness?: boolean, timeoutMs?: number }} [options]
+   * @param {{ forceProbe?: boolean, verifyLiveness?: boolean, allowUnverifiedPing?: boolean, timeoutMs?: number }} [options]
    */
-  async refreshDuskCapability({ forceProbe = false, verifyLiveness = false, timeoutMs = undefined } = {}) {
-    let manifest = await this.dusk.getManifest({ force: forceProbe });
-    if (verifyLiveness && manifest?.present && !manifest.blocked && (manifest.available || forceProbe)) {
-      const probe = await this.dusk.probeLiveness({
-        force: forceProbe,
-        ...(timeoutMs ? { timeoutMs } : {}),
-      });
-      manifest = probe.manifest || manifest;
-    }
+  async refreshDuskCapability({ forceProbe = false, verifyLiveness = false, allowUnverifiedPing = false, timeoutMs = undefined } = {}) {
+    const manifest = verifyLiveness
+      ? (await this.dusk.probeLiveness({ force: forceProbe, allowUnverifiedPing, timeoutMs })).manifest
+      : await this.dusk.getManifest({ force: forceProbe });
     this._duskManifest = manifest;
     this._setDuskInteropCapability(Boolean(manifest?.available));
     return manifest;

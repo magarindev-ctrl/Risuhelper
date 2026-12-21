@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Dusk Atelier DA Interop v1 bridge client (① createDuskClient protocol) and optional
-// bidirectional host registration (② registerInterop protocol), using only RisuAI Plugin v3
-// `pluginStorage` API (no sandbox bypass, no eval/Function, zero external dependencies).
+// bidirectional registration over pluginStorage and RisuNest's da-interop channel.
 //
 // Reference: https://github.com/Pyser08/Dusk-Atelier/blob/main/docs/interop/dusk-api.md
 
@@ -18,6 +17,7 @@ const DUSK_CLIENT_ID = 'risuhelper';
 const DUSK_ID_RE = /^[a-z0-9][a-z0-9._-]{1,63}$/;
 const DUSK_METHOD_NAME_RE = /^[a-z][a-z0-9]*(?:\.[a-zA-Z][a-zA-Z0-9]*)+$/;
 const DUSK_KEY_RE = /^(dusk[.\-]|rbm:|risupot\.)/;
+const DUSK_SECRET_KEY_RE = /protlink\.links|password|secret|token|apikey|api[._-]?key|cellar\.(auth|key)/i;
 // Matches upstream Dusk Atelier `interopSnippet.js` action key rule (no dots).
 const DUSK_ACTION_KEY_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const DUSK_KINDS = new Set(['read', 'write', 'ai', 'ui']);
@@ -88,7 +88,7 @@ async function readStorageJson(api, key, fallback = null) {
  */
 async function inspectRawStorageKey(api, key) {
   const ps = api?.pluginStorage;
-  if (!ps || typeof ps.getItem !== 'function') {
+  if (isRisuNestIpcActive(api) || !ps || typeof ps.getItem !== 'function') {
     return { readable: false, exists: false, raw: null, isRawNonJson: false, isJsonNull: false, parsed: null };
   }
   try {
@@ -110,12 +110,77 @@ async function inspectRawStorageKey(api, key) {
   }
 }
 
+const DUSK_CHANNEL = 'da-interop';
+const DUSK_PLUGIN = 'dusk_atelier';
+const duskIpc = new WeakMap();
+
+function isRisuNestIpcActive(api, clientId = null) {
+  const s = duskIpc.get(api);
+  return !!s?.active && (clientId === null || s.clientId === clientId);
+}
+
+async function ensureRisuNestDuskIpc(api, runtime, { clientId = DUSK_CLIENT_ID, onManifest = null } = {}) {
+  if (runtime?.app?.id !== 'risunest' ||
+      typeof api?.postPluginChannelMessage !== 'function' ||
+      typeof api?.addPluginChannelListener !== 'function' ||
+      !api.pluginStorage?.setItem || !DUSK_ID_RE.test(clientId)) return false;
+
+  const prev = duskIpc.get(api);
+  if (prev) return prev.clientId === clientId && prev.ready;
+  const incoming = new Set([DUSK_BRIDGE_KEY, DUSK_REPLY_PREFIX + clientId,
+    DUSK_PATCH_PREFIX + clientId, DUSK_ACTION_PREFIX + clientId]);
+  const s = { clientId, active: false, stopped: false };
+  s.listener = async (msg, info) => {
+    if (s.stopped || info?.sender !== DUSK_PLUGIN) return;
+    const { k, v } = msg ?? {};
+    if (!incoming.has(k) || typeof v !== 'string' || v.length > DUSK_RESULT_MAX) return;
+    if (v.length > DUSK_RESULT_MAX / 3 && new TextEncoder().encode(v).byteLength > DUSK_RESULT_MAX) return;
+    try {
+      await api.pluginStorage.setItem(k, v);
+      if (!s.stopped && k === DUSK_BRIDGE_KEY) await onManifest?.();
+    } catch (err) { console.warn('[DA Interop] IPC 수신 실패', err); }
+  };
+  duskIpc.set(api, s);
+  s.ready = (async () => {
+    try {
+      s.off = await api.addPluginChannelListener(DUSK_CHANNEL, s.listener);
+      s.active = !s.stopped;
+      return s.active;
+    } catch {
+      duskIpc.delete(api);
+      return false;
+    }
+  })();
+  return s.ready;
+}
+
+async function stopRisuNestDuskIpc(api) {
+  const s = duskIpc.get(api);
+  if (!s || s.stopped) return;
+  s.stopped = true;
+  s.active = false;
+  await s.ready;
+  try {
+    if (typeof s.off === 'function') await s.off();
+    else await api.removePluginChannelListener?.(DUSK_CHANNEL, s.listener);
+  } catch {}
+  duskIpc.delete(api);
+}
+
 async function writeStorageJson(api, key, value) {
   const ps = api?.pluginStorage;
   if (!ps || typeof ps.setItem !== 'function') {
     throw new Error('[DA Interop] pluginStorage.setItem을 찾을 수 없습니다.');
   }
-  await ps.setItem(key, JSON.stringify(value));
+  const v = JSON.stringify(value);
+  await ps.setItem(key, v);
+  const s = duskIpc.get(api);
+  if (!s?.active || (key !== DUSK_REG_PREFIX + s.clientId && key !== DUSK_CALL_PREFIX + s.clientId)) return;
+  try {
+    await api.postPluginChannelMessage(DUSK_PLUGIN, DUSK_CHANNEL, { k: key, v });
+  } catch (err) {
+    if (key === DUSK_CALL_PREFIX + s.clientId) throw err;
+  }
 }
 
 /**
@@ -156,7 +221,29 @@ function validateDuskStorageKey(key) {
   if (!DUSK_KEY_RE.test(k)) {
     return { ok: false, error: `Dusk 전용 키(dusk.*, rbm:*, risupot.*)만 접근할 수 있습니다: ${k}` };
   }
+  if (DUSK_SECRET_KEY_RE.test(k) || k === DUSK_PERMS_KEY || k === 'dusk-interop-bind' || k === 'dusk.web.v1') {
+    return { ok: false, error: 'Dusk 비밀 키와 연동 내부 키는 조회·변경할 수 없습니다.' };
+  }
   return { ok: true, key: k };
+}
+
+async function readDuskCurrentChat(adapter, target = {}, options = {}) {
+  const cur = await adapter.dusk.call('memory.current', null, options);
+  if (!cur || typeof cur !== 'object' || cur.chaId || cur.chatId) return cur;
+  if (typeof adapter?.readActiveChat !== 'function') return null;
+  let active = null;
+  try {
+    active = await adapter.readActiveChat();
+  } catch {
+    return null;
+  }
+  const { char, chat } = active || {};
+  if (!char?.chaId || !chat?.id) return null;
+  const chaId = String(char.chaId), chatId = String(chat.id);
+  if ((chat.risupotWikiScopeId && String(chat.risupotWikiScopeId) !== chatId) ||
+      (target?.chaId && String(target.chaId) !== chaId) ||
+      (target?.chatId && String(target.chatId) !== chatId)) return null;
+  return { chaId, chatId };
 }
 
 /**
@@ -277,7 +364,7 @@ async function readDuskManifest(api, { clientId = DUSK_CLIENT_ID } = {}) {
 function formatDuskBridgeError(rawError, method = '') {
   const msg = String(rawError || '알 수 없는 오류').replace(/^\[DA Interop\]\s*/i, '').trim();
   if (/^denied$/i.test(msg)) {
-    return `Dusk Atelier 연동 요청(${method || '호출'})이 거절되었습니다. 리스 화면 오른쪽 위 Dusk 허용 알림을 눌러 허용해 주세요. (차단했다면 Dusk 설정 → 플러그인 연동에서 허용을 초기화할 수 있습니다.)`;
+    return `Dusk Atelier 연동 요청(${method || '호출'})이 거절되었습니다. 리스 화면 오른쪽 위 Dusk 허용 알림을 눌러 허용해 주세요. (차단했다면 Dusk 관리 → 플러그인 → 연동 설정 → Dusk 기능 허용에서 허용을 초기화할 수 있습니다.)`;
   }
   if (/^expired$/i.test(msg)) {
     return `Dusk Atelier가 30초 내에 요청(${method || '호출'})을 처리하지 못했습니다. Dusk 플러그인이 활성화되어 있고 현재 화면이 열려 있는지 확인해 주세요.`;
@@ -360,28 +447,45 @@ class DuskInteropClient {
     return kind ? m.methods.filter(item => item.kind === kind) : m.methods;
   }
 
-  /**
-   * Non-intrusive liveness check:
-   * - If `dusk.bridge.perms.v1[clientId].allow === true`, silently pings `dusk.info` (never prompts user).
-   * - If not yet authorized, relies strictly on read-only manifest & stale-call state without prompting.
-   */
-  async probeLiveness({ timeoutMs = DEFAULT_LIVENESS_TIMEOUT_MS, cacheMs = 60000, force = false } = {}) {
+  async probeLiveness({ timeoutMs = undefined, cacheMs = 60000, force = false, allowUnverifiedPing = false } = {}) {
     const manifest = await this.getManifest({ force });
-    if (!manifest.present) return { alive: false, reason: 'missing', manifest };
+    const manual = force && allowUnverifiedPing && isRisuNestIpcActive(this.api, this.clientId);
+    if (!manifest.present && !manual) return { alive: false, reason: 'missing', manifest };
     if (manifest.blocked) return { alive: false, reason: 'blocked', manifest };
     if (!force && !manifest.available) return { alive: false, reason: manifest.offlineReason || 'unresponsive', manifest };
     if (!force && this._lastAliveAt > 0 && (Date.now() - this._lastAliveAt) < cacheMs && !this.isMarkedUnresponsive(manifest)) {
       return { alive: true, cached: true, manifest };
     }
-    if (!manifest.authorized) {
+    if (!manifest.authorized && !manual) {
       return { alive: Boolean(manifest.available), verified: false, reason: manifest.offlineReason || null, manifest };
     }
     try {
-      await this.call('dusk.info', null, { timeoutMs });
-      const fresh = await this.getManifest();
-      return { alive: true, verified: true, reason: null, manifest: fresh };
+      const info = await this.call('dusk.info', null, {
+        timeoutMs: timeoutMs ?? (manual ? 35000 : DEFAULT_LIVENESS_TIMEOUT_MS),
+      });
+      let fresh = await this.getManifest();
+      if (
+        manual &&
+        Array.isArray(info?.methods) &&
+        info.methods.length &&
+        (!fresh.present || fresh.version !== String(info.version ?? '') || fresh.methods.length !== info.methods.length)
+      ) {
+        await writeStorageJson(this.api, DUSK_BRIDGE_KEY, {
+          spec: DUSK_SPEC, version: info.version ?? '', methods: info.methods, at: Date.now(),
+        });
+        fresh = await this.getManifest();
+      }
+      return { alive: fresh.available, verified: true, reason: fresh.offlineReason, manifest: fresh };
     } catch (err) {
       const fresh = await this.getManifest();
+      if (manual) {
+        this._unresponsive = true;
+        this._unresponsiveManifestAt = Number(fresh.at) || Date.now();
+        return {
+          alive: false, verified: true, reason: 'probe_failed', error: String(err),
+          manifest: { ...fresh, available: false, offlineReason: 'probe_failed' },
+        };
+      }
       return { alive: false, verified: true, reason: 'timeout', error: err?.message || String(err), manifest: fresh };
     }
   }
@@ -421,7 +525,9 @@ class DuskInteropClient {
       readStorageJson(this.api, callKey, null),
       readStorageJson(this.api, replyKey, null),
     ]);
-    const rev = Math.max(Number(prevCall?.rev) || 0, Number(prevReply?.rev) || 0) + 1;
+    // Dusk may retain the last reply after RisuHelper's local storage is reset.
+    const floor = !prevCall && !prevReply && isRisuNestIpcActive(this.api, this.clientId) ? Date.now() : 0;
+    const rev = Math.max(floor, Number(prevCall?.rev) || 0, Number(prevReply?.rev) || 0) + 1;
 
     await writeStorageJson(this.api, callKey, {
       rev,
@@ -463,7 +569,7 @@ class DuskInteropClient {
 /**
  * Bidirectional ② DA Interop host registration (`da_interop:reg:risuhelper`) so Dusk Atelier's
  * plugin settings screen can view/adjust RisuHelper settings and trigger safe actions (e.g. open).
- * Only registers when `da_interop:dusk` already exists and is active in `pluginStorage`.
+ * RisuNest can register first to obtain da_interop:dusk.
  * `stop()` halts RisuHelper's local polling timers cleanly on plugin unload while preserving
  * `da_interop:reg:risuhelper` per DA Interop v1 convention (Dusk lets users prune stale entries).
  */
@@ -487,7 +593,7 @@ async function startRisuHelperInteropHost(api, {
   if (!DUSK_ID_RE.test(String(id || ''))) return null;
   if (requireDuskPresent) {
     const manifest = await readDuskManifest(api, { clientId: id });
-    if (!manifest.available) return null;
+    if (!manifest.available && (manifest.present || !isRisuNestIpcActive(api, id))) return null;
   }
 
   const validActions = (Array.isArray(actions) ? actions : []).filter(
@@ -700,6 +806,10 @@ export {
   DEFAULT_LIVENESS_TIMEOUT_MS,
   DEFAULT_AI_TIMEOUT_MS,
   LONG_TERM_MEMORY_METHODS,
+  ensureRisuNestDuskIpc,
+  stopRisuNestDuskIpc,
+  isRisuNestIpcActive,
+  readDuskCurrentChat,
   inspectRawStorageKey,
   validateDuskPath,
   validateDuskStorageKey,

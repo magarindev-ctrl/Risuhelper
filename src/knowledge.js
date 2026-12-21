@@ -139,9 +139,8 @@ const KNOWLEDGE_SECTIONS = {
 - RisuNest에서는 \`list_items\`/\`read_chat\`이 \`queryCharacters\`/\`queryConversations\`/\`queryConversationMessages\` 페이지네이션 고속 경로를 우선 사용합니다.
 - \`patch_risunest_conversation\`: \`risunestReadConversationContext\`로 현재 상태를 확인한 뒤 \`risunestPatchConversation\`으로 메시지(\`messages[]\`)·변수(\`chatVariables\`)를 \`mutationId\`/\`messageId\` 기반으로 원자 패치합니다.`,
 
-  dusk_interop: `[Dusk Atelier DA Interop v1 (v2.3.0 · 장기기억 1.0.0 호환 — read_dusk · control_dusk)]
-- \`read_dusk\`: 읽기 전용(\`kind:"read"\`) 조회(\`method\` 생략 시 전체 메서드·애드온 목록 반환; 본체 \`dusk.info\`/\`dusk.addons\`/\`memory.current\`/\`index\`/\`folder\`/\`storage.keys\`/\`get\`/\`lore.settings\`, 장기기억 \`memory.people\`/\`wiki\`/\`scenes\`/\`search\`/\`health\`/\`candidates\`/\`settings\`/\`status\` 등 — 채팅별 기억 끄기·버릇 교정·장르 로어·캐시 설정도 \`memory.index\`/\`memory.settings\`/\`storage.get\`으로 조회 가능).
-- \`control_dusk\`: 쓰기·AI·UI(\`memory.patch\`/\`storage.set\`/\`lore.saveSettings\`/\`memory.candidate\`/\`mergeSplits\`/\`retry\`/\`ask\`/\`ai.run\`/\`ui.open\`/\`toast\`·커스텀) 승인 카드 제안(\`memory.patch\`는 \`path\` 수정·\`delete:true\` 삭제, \`chaId\`/\`chatId\` 자동).`,
+  dusk_interop: `[Dusk Atelier]
+위치·켜는 법은 read_dusk({method:"ui.guide",query:"기능명"})로 찾고 상태는 추정하지 않는다. method 생략은 메서드 목록, dusk.addons는 설치·켜짐, memory.settings는 기억 설정이다. memory.patch는 path로 수정, delete:true로 삭제, 채팅 ID는 자동 지정한다.`,
 };
 
 function buildKnowledgeForContext(context) {

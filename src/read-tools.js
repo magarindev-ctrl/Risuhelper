@@ -7,7 +7,8 @@ import { ALLOWED_CHAR_FIELDS, ALLOWED_MODULE_FIELDS } from './version.js';
 import { AUTHOR_NOTE_FIELD } from './fields.js';
 import { listChats, chatName, isColdStoredChat } from './chat-transfer.js';
 import { loadSkillPack, findMatchingSkills } from './skills.js';
-import { validateDuskStorageKey, inspectRawStorageKey } from './dusk-interop.js';
+import { DUSK_UI_QUERY_RE, searchDuskUiGuide } from './dusk-ui-guide.js';
+import { validateDuskStorageKey, inspectRawStorageKey, readDuskCurrentChat } from './dusk-interop.js';
 import {
   extractLuaFromTriggers,
   findOrphanedLorebooks,
@@ -2524,6 +2525,20 @@ function filterDuskPayloadByQuery(data, query) {
  *   approval-gated `control_dusk` proposal action.
  */
 async function runReadDusk(adapter, args = {}, toolContext = {}) {
+  const method = String(args.method ?? '').trim();
+  if (method === 'ui.guide') {
+    const supported = typeof adapter.hasCapability === 'function'
+      ? adapter.hasCapability('duskInterop')
+      : Boolean(adapter.getCapabilities?.()?.duskInterop ?? adapter.getDuskManifest?.()?.available);
+    if (!supported) {
+      return { ok: false, error: 'Dusk Atelier 연동을 사용할 수 없습니다.' };
+    }
+    return searchDuskUiGuide(args.query ?? args.params?.query, {
+      manifest: adapter.getDuskManifest?.(),
+      addons: toolContext._readCache?.get('duskAddonsSnapshot'),
+      limit: args.limit ?? args.params?.limit,
+    });
+  }
   const manifest = await adapter.refreshDuskCapability();
   if (!manifest?.available) {
     return {
@@ -2532,7 +2547,6 @@ async function runReadDusk(adapter, args = {}, toolContext = {}) {
     };
   }
 
-  const method = String(args.method ?? '').trim();
   const maxChars = Math.max(1000, Math.min(40000, Number(args.maxChars) || 12000));
   if (!method || method === 'discover' || method === 'methods') {
     const readMethods = manifest.methods
@@ -2547,6 +2561,7 @@ async function runReadDusk(adapter, args = {}, toolContext = {}) {
       version: manifest.version,
       hasLongTermMemory: manifest.hasLongTermMemory,
       totalMethods: manifest.methods.length,
+      localMethods: [{ name: 'ui.guide', desc: '메뉴 경로·필요 조건 검색. 빈 검색어는 전체 개요', params: { query: '기능명 또는 초성' } }],
       readMethods,
       controlMethods,
       note: 'readMethods는 read_dusk로 즉시 조회 가능하고, controlMethods(write/ai/ui)는 control_dusk 승인 카드로 제안해야 합니다.',
@@ -2585,7 +2600,7 @@ async function runReadDusk(adapter, args = {}, toolContext = {}) {
     mergedParams.key = keyCheck.key;
   }
   if (method === 'memory.folder' && (!mergedParams.chaId || !mergedParams.chatId)) {
-    const cur = await adapter.dusk.call('memory.current', null, { isCancelled: toolContext?.isCancelled });
+    const cur = await readDuskCurrentChat(adapter, mergedParams, { isCancelled: toolContext?.isCancelled });
     if (!cur?.chaId || !cur?.chatId) {
       return { ok: false, error: '현재 열린 채팅의 Dusk chaId/chatId를 확인할 수 없습니다. memory.chats로 채팅 목록을 먼저 조회하세요.' };
     }
@@ -2594,19 +2609,28 @@ async function runReadDusk(adapter, args = {}, toolContext = {}) {
   }
 
   const callParams = Object.keys(mergedParams).length > 0 ? mergedParams : null;
-  const rawResult = await adapter.dusk.call(method, callParams, { isCancelled: toolContext?.isCancelled });
+  const rawResult = method === 'memory.current'
+    ? await readDuskCurrentChat(adapter, mergedParams, { isCancelled: toolContext?.isCancelled })
+    : await adapter.dusk.call(method, callParams, { isCancelled: toolContext?.isCancelled });
+  if (method === 'dusk.addons' && Array.isArray(rawResult)) {
+    toolContext._readCache?.set(
+      'duskAddonsSnapshot',
+      rawResult.map(({ id, version, on }) => ({ id, version, on }))
+    );
+  }
   let normalizedResult = rawResult;
   // Dusk v2.3.0 / 장기기억 1.0.0 splits embedding vector caches into many sharded keys (e.g. `.vec.`, `.m`, shard suffixes).
   // Ordering config/state keys ahead of vector shard keys ensures maxChars clipping never hides real setting keys.
-  if (method === 'storage.keys' && Array.isArray(rawResult) && rawResult.length > 1) {
+  if (method === 'storage.keys' && Array.isArray(rawResult)) {
     const isVecShard = (k) => /(?:^|[.:_-])(?:vec|emb(?:ed)?|shard)(?:[.:_-]|$)|\.m$/i.test(String(k || ''));
     const primaryKeys = [];
     const shardKeys = [];
     for (const k of rawResult) {
+      if (!validateDuskStorageKey(k).ok) continue;
       if (isVecShard(k)) shardKeys.push(k);
       else primaryKeys.push(k);
     }
-    if (shardKeys.length > 0) normalizedResult = [...primaryKeys, ...shardKeys];
+    normalizedResult = [...primaryKeys, ...shardKeys];
   }
   let rawNonJsonMeta = null;
   if (method === 'storage.get' && normalizedResult === null && mergedParams.key) {
@@ -2665,7 +2689,11 @@ function splitSearchTokens(query) {
   return tokens;
 }
 
-const DUSK_EXPLICIT_QUERY_RE = /dusk|더스크|루네|rune|memory\.|storage\.|lore\.|장기기억|장르\s*로어|버릇\s*교정|연애\s*범위|기억\s*카드/i;
+const DUSK_EXPLICIT_QUERY_RE = new RegExp(
+  /dusk|더스크|루네|rune|memory\.|storage\.|lore\.|장기\s*기억|장르\s*로어|버릇\s*교정|연애\s*범위|기억\s*카드/.source +
+  '|' + DUSK_UI_QUERY_RE.source,
+  'i'
+);
 
 function cachedRead(cache, key, loader) {
   if (!(cache instanceof Map)) return loader();
@@ -3085,13 +3113,24 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}, pendingU
   // In scope='all', require full phrase / all tokens / explicit Dusk keyword so generic words like
   // "설정" or "목록" don't falsely surface Dusk methods and crowd out primary workspace skills.
   let matchedDuskMethods = [];
+  let matchedDuskUi = [];
+  let guideVersionNote;
   if ((scope === 'all' || want('dusk')) && capabilities?.duskInterop) {
+    const explicitDusk = scope === 'dusk' || DUSK_EXPLICIT_QUERY_RE.test(query);
+    if (explicitDusk && !primaryRegex) {
+      const guide = searchDuskUiGuide(query, {
+        manifest: adapter.getDuskManifest?.(),
+        addons: readCache?.get('duskAddonsSnapshot'),
+        limit: 3,
+      });
+      matchedDuskUi = guide.matches;
+      guideVersionNote = guide.guideVersionNote;
+    }
     try {
       const manifest = await cachedRead(readCache, 'duskManifest', () => adapter.refreshDuskCapability());
       if (manifest?.available && Array.isArray(manifest.methods)) {
         const qLower = query.toLowerCase();
         const qTokens = splitSearchTokens(query).map(t => t.toLowerCase());
-        const explicitDusk = scope === 'dusk' || DUSK_EXPLICIT_QUERY_RE.test(query);
         const duskHits = [];
         for (const m of manifest.methods) {
           const hay = `${m.name || ''} ${m.desc || ''} ${m.kind || ''}`.toLowerCase();
@@ -3259,6 +3298,7 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}, pendingU
     ...(matchedByTokens ? { matchedByTokens: true, fallbackTokens } : {}),
     ...(matchedSkills.length > 0 ? { matchedSkills } : {}),
     ...(matchedDuskMethods.length > 0 ? { matchedDuskMethods } : {}),
+    ...(matchedDuskUi.length ? { matchedDuskUi, ...(guideVersionNote ? { guideVersionNote } : {}) } : {}),
     matches: passRes.matches,
   };
 }
@@ -3332,7 +3372,7 @@ function inferSkillsFromToolBatch(batch, capabilities = null) {
     }
     if (tool === 'search_workspace') {
       const isExplicitDusk = res.scope === 'dusk' || DUSK_EXPLICIT_QUERY_RE.test(String(res.query || ''));
-      if (isExplicitDusk && Array.isArray(res.matchedDuskMethods) && res.matchedDuskMethods.length > 0 && capabilities?.duskInterop) {
+      if (isExplicitDusk && capabilities?.duskInterop && (res.matchedDuskUi?.length || res.matchedDuskMethods?.length)) {
         add('dusk_interop');
       }
       for (const s of res.matchedSkills || []) add(s?.id);

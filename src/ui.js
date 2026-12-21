@@ -106,7 +106,7 @@ import {
   formatAttachmentsForPrompt,
   extractAttachmentRoutingHints,
 } from './attachments.js';
-import { startRisuHelperInteropHost } from './dusk-interop.js';
+import { startRisuHelperInteropHost, isRisuNestIpcActive } from './dusk-interop.js';
 import { CompletionNotifier, buildCompletionNoticeText } from './notifier.js';
 
 const DEFAULT_SETTINGS = {
@@ -395,8 +395,16 @@ class RisuHelperApp {
     this.tracker.diagnostics = Boolean(this.settings.showDetectDiagnostics);
     this.tracker.chipPos = normalizeChipPos(this.settings.floatingChipPos);
     const trackerStarted = await this.tracker.start().catch(() => false);
+    this.adapter.onDuskManifest = (manifest) => {
+      if (this._destroyed) return;
+      if (manifest?.available && !this._duskInteropHost) this._ensureDuskInteropHost().catch(() => {});
+      if (this.isOpen && this.menuOpen) this.render();
+    };
     await this.adapter.probeHostFlavor(this.tracker.rootDoc).catch(() => {});
-    await this._ensureDuskInteropHost().catch(() => {});
+    if (!this._destroyed) {
+      await this.adapter.startDuskIpc().catch(() => {});
+      await this._ensureDuskInteropHost().catch(() => {});
+    }
 
     // Wire & restore user-approved declarative resident extensions (zero arbitrary JS; respects Safe Mode setting)
     this.adapter.extensionRuntime.onAlert = (alert) => {
@@ -1319,7 +1327,8 @@ class RisuHelperApp {
     this._duskInteropHostPromise = (async () => {
       try {
         const manifest = await this.adapter.refreshDuskCapability();
-        if (!manifest?.available || this._destroyed) return null;
+        const bootstrap = !manifest?.present && isRisuNestIpcActive(this.api);
+        if (this._destroyed || (!manifest?.available && !bootstrap)) return null;
         const host = await startRisuHelperInteropHost(this.api, {
           version: VERSION,
           doc: this.doc,
@@ -1404,6 +1413,17 @@ class RisuHelperApp {
   _stopDuskInteropHost() {
     try { this._duskInteropHost?.stop?.(); } catch {}
     this._duskInteropHost = null;
+  }
+
+  async _reconnectDusk() {
+    const ipc = isRisuNestIpcActive(this.api);
+    const manifest = await this.adapter.refreshDuskCapability({
+      forceProbe: true, verifyLiveness: true, allowUnverifiedPing: ipc,
+    });
+    if (ipc && manifest?.available && this._duskInteropHost) {
+      await this._duskInteropHost.refresh().catch(() => {});
+    }
+    return manifest;
   }
 
   _bindQuickAskKeys() {
@@ -6357,9 +6377,9 @@ class RisuHelperApp {
           },
         }, '💾 진단 리포트 저장')
       ),
-      this.adapter.getDuskManifest()?.present && (() => {
+      (this.adapter.getDuskManifest()?.present || isRisuNestIpcActive(this.api)) && (() => {
         const dm = this.adapter.getDuskManifest();
-        if (dm.available) {
+        if (dm?.available) {
           return h(doc, 'div', { class: 'rh-row', style: 'justify-content:space-between;gap:6px;flex-wrap:wrap;' },
             h(doc, 'span', { class: 'rh-pill rh-dusk-pill' },
               `🌙 Dusk Atelier${dm.version ? ` v${dm.version}` : ''} · 메서드 ${dm.methods.length}개${dm.hasLongTermMemory ? ' · 장기기억' : ''}`
@@ -6386,7 +6406,7 @@ class RisuHelperApp {
                 class: 'rh-btn ghost',
                 title: 'Dusk Atelier 응답 및 메서드 목록 다시 확인',
                 onclick: async () => {
-                  const m = await this.adapter.refreshDuskCapability({ forceProbe: true, verifyLiveness: true });
+                  const m = await this._reconnectDusk();
                   if (m?.available) {
                     await this._ensureDuskInteropHost().catch(() => {});
                     this.showToast(`Dusk v${m.version || '?'} 연동 확인 (${m.methods.length}개 메서드)`);
@@ -6402,9 +6422,11 @@ class RisuHelperApp {
             )
           );
         }
-        const statusText = dm.blocked
-          ? '🌙 Dusk Atelier · 연동 차단됨'
-          : '🌙 Dusk Atelier · 비활성(응답 없음)';
+        const statusText = !dm?.present
+          ? '🌙 Dusk Atelier · 미연결'
+          : dm.blocked
+            ? '🌙 Dusk Atelier · 연동 차단됨'
+            : '🌙 Dusk Atelier · 비활성(응답 없음)';
         return h(doc, 'div', { class: 'rh-row', style: 'justify-content:space-between;gap:6px;flex-wrap:wrap;' },
           h(doc, 'span', { class: 'rh-pill rh-dusk-pill', style: 'opacity:0.7;' }, statusText),
           h(doc, 'button', {
@@ -6412,13 +6434,13 @@ class RisuHelperApp {
             class: 'rh-btn ghost',
             title: 'Dusk Atelier 재연결 확인',
             onclick: async () => {
-              const m = await this.adapter.refreshDuskCapability({ forceProbe: true, verifyLiveness: true });
+              const m = await this._reconnectDusk();
               if (m?.available) {
                 await this._ensureDuskInteropHost().catch(() => {});
                 this.showToast(`Dusk v${m.version || '?'} 다시 연결됨 (${m.methods.length}개 메서드)`);
               } else {
                 this.showToast(m?.blocked
-                  ? 'Dusk 설정 → 플러그인 연동에서 차단을 해제해 주세요.'
+                  ? 'Dusk 관리 → 플러그인 → 연동 설정 → Dusk 기능 허용에서 차단을 해제해 주세요.'
                   : 'Dusk Atelier가 아직 응답하지 않습니다.');
               }
               this.render();
@@ -8325,6 +8347,7 @@ class RisuHelperApp {
     }
     this.currentJob?.stop?.('플러그인이 언로드되었습니다.');
     this._stopDuskInteropHost();
+    await this.adapter.stopDuskIpc();
     try { await this.adapter.extensionRuntime?.dispose?.(); } catch {}
     for (const unsub of this._risunestCleanups || []) {
       try { await unsub(); } catch {}
