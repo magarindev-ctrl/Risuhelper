@@ -24,6 +24,7 @@ import {
 } from './dusk-interop.js';
 import { describeDuskTab } from './dusk-ui-guide.js';
 import { cloneDeep } from './undo-journal.js';
+import { bytesToBase64 } from './attachments.js';
 
 const M3_ACTIONS = new Set([
   'update_theme',
@@ -455,12 +456,19 @@ async function planRegisterAsset(adapter, proposal, target, binding = null, opti
 
   if (mode === 'inlay') {
     if (!adapter.hasCapability('createInlay') || typeof adapter.api?.createInlay !== 'function') {
-      return { ok: false, error: '현재 호스트는 createInlay API를 지원하지 않습니다(원본 RisuAI · PocketRisu v1.18+ 지원).' };
+      return { ok: false, error: '현재 호스트는 createInlay API를 지원하지 않습니다(원본 RisuAI · PocketRisu v1.18+ · RisuBard v1.1.5+ · RisuNest v1.6+ 지원).' };
     }
     if (typeof proposal.content !== 'string' || !proposal.content.trim()) {
       return { ok: false, error: 'inlay 등록에는 content(SVG/텍스트/data URL)가 필요합니다.' };
     }
     const decoded = decodeTextAssetBytes(proposal.content, proposal.mimeType || 'image/svg+xml');
+    const hostFlavor = adapter.detectHostFlavor?.()?.name || '';
+    if (hostFlavor === 'RisuBard' && /^image\/svg\+xml\b/i.test(String(decoded.mimeType || ''))) {
+      return {
+        ok: false,
+        error: 'RisuBard의 createInlay는 래스터 이미지(PNG/JPEG/WEBP/GIF/AVIF)만 지원합니다. SVG는 character_asset/module_asset으로 등록하세요.',
+      };
+    }
     return {
       ok: true,
       mode,
@@ -3087,9 +3095,24 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
       }
 
       if (plan.mode === 'inlay') {
-        // Exact upstream signature: createInlay(data: Uint8Array | string, options?: { name?: string }): Promise<string | null>
-        // Pass a fresh Uint8Array copy because upstream transfers/detaches the ArrayBuffer.
-        const inlayRes = await api.createInlay(new Uint8Array(plan.decoded.bytes), { name: plan.name });
+        // Upstream signature: createInlay(data: Uint8Array | string, options?: { name?: string }): Promise<string | null>
+        // RisuNest preserves SVG MIME only when given a data:image/svg+xml;base64,... URI string.
+        // Pass a fresh Uint8Array copy for non-SVG/other hosts because upstream transfers/detaches the ArrayBuffer.
+        const hostFlavor = adapter.detectHostFlavor?.()?.name || '';
+        const isSvg = /^image\/svg\+xml\b/i.test(String(plan.decoded.mimeType || ''));
+        const inlayPayload =
+          hostFlavor === 'RisuNest' && isSvg
+            ? `data:image/svg+xml;base64,${bytesToBase64(plan.decoded.bytes)}`
+            : new Uint8Array(plan.decoded.bytes);
+        let inlayRes;
+        try {
+          inlayRes = await api.createInlay(inlayPayload, { name: plan.name });
+        } catch (err) {
+          if (/not found|not supported|not a function/i.test(String(err?.message || err || ''))) {
+            throw new Error('현재 호스트는 createInlay API를 지원하지 않습니다(예: HaejeokRisuai). 에셋 등록에는 character_asset/module_asset 모드를 사용하세요.');
+          }
+          throw err;
+        }
         if (!inlayRes || (typeof inlayRes !== 'string' && typeof inlayRes?.id !== 'string')) {
           throw new Error('인레이 생성 권한이 거부되었거나 호스트가 이미지 데이터 변환에 실패했습니다.');
         }

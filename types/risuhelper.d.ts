@@ -170,6 +170,26 @@ interface RisuDatabase {
   [key: string]: any;
 }
 
+interface GetDatabaseOptions {
+  /** Optional host-specific read options for upstream getDatabase(includeOnly, options). */
+  [key: string]: any;
+}
+
+interface RunLLMModelOptions {
+  mode: string;
+  messages: any[];
+  allowPlugins?: boolean;
+  abortSignal?: AbortSignal;
+  staticModel?: string;
+  [key: string]: any;
+}
+
+interface CreateInlayOptions {
+  name?: string;
+  ext?: string;
+  [key: string]: any;
+}
+
 interface RisuaiApi {
   pluginStorage?: RisuStorageDriver;
   safeLocalStorage?: RisuStorageDriver;
@@ -188,15 +208,19 @@ interface RisuaiApi {
   getCurrentChatIndex?(): Promise<number>;
   getChatFromIndex?(charIdx: number, chatIdx?: number): Promise<RisuChat | null>;
   setChatToIndex?(charIdx: number, chatIdx: number, chat: RisuChat): Promise<any>;
-  getDatabase?(keys?: string[]): Promise<RisuDatabase | null>;
+  getDatabase?(includeOnly?: string[] | 'all', options?: GetDatabaseOptions): Promise<RisuDatabase | null>;
+  patchDatabase?(operations: Array<Record<string, any>>): Promise<any>;
   setDatabase?(db: Partial<RisuDatabase>): Promise<any>;
   setDatabaseLite?(db: Partial<RisuDatabase>): Promise<any>;
-  runLLMModel?(args: Record<string, any>): Promise<any>;
+  runLLMModel?(args: RunLLMModelOptions): Promise<any>;
   requestPluginLLM?(args: Record<string, any>): Promise<any>;
+  similaritySearchScored?(...args: any[]): Promise<any>;
+  createEmbeddingIndex?(...args: any[]): Promise<any>;
   nativeFetch?(url: string, options?: Record<string, any>): Promise<any>;
   risuFetch?(url: string, options?: Record<string, any>): Promise<any>;
   getAsset?(path: string): Promise<any>;
   saveAsset?(bytes: Uint8Array, name?: string, ext?: string): Promise<any>;
+  createInlay?(data: Uint8Array | string, options?: CreateInlayOptions): Promise<string | null>;
   [key: string]: any;
 }
 

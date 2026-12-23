@@ -208,7 +208,7 @@ test('probeHostCapabilities identifies RisuNest on catch-all Proxy via getRuntim
   assert.equal(info.activePersonaAutoSyncs, true);
   assert.equal(info.syncLiteCharError, true);
   assert.equal(info.capabilities.risunestQuery, true);
-  assert.equal(info.capabilities.createInlay, false);
+  assert.equal(info.capabilities.createInlay, true, 'RisuNest v1.6+ supports createInlay');
   assert.equal(info.capabilities.getCharacterFromIndex, true);
   assert.equal(info.runtime?.app?.id, 'risunest');
 });
@@ -231,7 +231,7 @@ test('probeHostCapabilities distinguishes upstream RisuAI vs PocketRisu, RisuBar
   const bard = await probeHostCapabilities(proxyNoRuntime, makeTitleDoc('RisuBard'));
   assert.equal(bard.name, 'RisuBard');
   assert.equal(bard.capabilities.bardWiki, true);
-  assert.equal(bard.capabilities.createInlay, false);
+  assert.equal(bard.capabilities.createInlay, true, 'RisuBard v1.1.5+ supports createInlay');
   assert.equal(bard.capabilities.dbWritePermission, false);
 
   const haejeok = await probeHostCapabilities(proxyNoRuntime, makeTitleDoc('해적 RisuAI'));

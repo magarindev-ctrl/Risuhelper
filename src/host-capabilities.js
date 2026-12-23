@@ -83,6 +83,7 @@ const HOST_PROFILES = {
     syncLiteCharError: false,
     capabilities: {
       ...MODERN_BASE_CAPABILITIES,
+      createInlay: true,
       bardWiki: true,
     },
   },
@@ -92,6 +93,7 @@ const HOST_PROFILES = {
     syncLiteCharError: true,
     capabilities: {
       ...MODERN_BASE_CAPABILITIES,
+      createInlay: true,
       dbWritePermission: true,
       risunestQuery: true,
       risunestPatch: true,

@@ -44,6 +44,19 @@ import { DuskInteropClient, ensureRisuNestDuskIpc, stopRisuNestDuskIpc } from '.
 const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const DB_PERMISSION_ERROR =
   'DB 읽기 권한(db)이 필요합니다. 이전에 권한을 거부(취소)했다면 RisuAI/PocketRisu 설정 → 플러그인에서 권한 초기화 후 다시 허용해 주세요.';
+const AMBIGUOUS_PERSONA_ERROR =
+  '현재 페르소나 편집 화면의 대상을 자동으로 확정할 수 없습니다(전역/채팅 바인딩/캐릭터 전용 구분 불가). 대상 선택기에서 페르소나를 직접 선택하거나 personaIndex를 지정해 주세요.';
+
+function isAmbiguousPersonaTarget(proposal, target) {
+  return Boolean(
+    target?.screen === 'persona' &&
+    target?.targetKind === 'general' &&
+    target?.freeTalk &&
+    !Number.isInteger(proposal?.personaIndex) &&
+    !Number.isInteger(target?.personaIndex) &&
+    !(typeof proposal?.personaId === 'string' && proposal.personaId.trim())
+  );
+}
 
 const LORE_META_SPECS = [
   ['comment', '이름'],
@@ -9697,6 +9710,9 @@ class HostAdapter {
     }
 
     if (proposal.action === 'update_persona') {
+      if (isAmbiguousPersonaTarget(proposal, target)) {
+        return { ok: false, error: AMBIGUOUS_PERSONA_ERROR };
+      }
       const fieldKey = proposal.fieldKey || 'personaPrompt';
       const fieldErr = validateAllowedFieldKey('persona', fieldKey);
       if (fieldErr) return { ok: false, error: fieldErr };
@@ -12879,6 +12895,9 @@ class HostAdapter {
   }
 
   async _applyUpdatePersona(proposal, target, options) {
+    if (isAmbiguousPersonaTarget(proposal, target)) {
+      throw new Error(AMBIGUOUS_PERSONA_ERROR);
+    }
     const { personas, selectedPersona, permissionDenied } = await this.readPersonas();
     if (permissionDenied) throw new Error(DB_PERMISSION_ERROR);
     const rawIdx = Number.isInteger(proposal.personaIndex)

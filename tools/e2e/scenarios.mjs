@@ -336,9 +336,63 @@ const E2E_SCENARIOS = [
     },
   },
   {
-    id: 'm3-risubard-inlay-guard',
-    title: 'M3 미지원 포크(RisuBard)에서 createInlay 제안 안전 차단 확인',
+    id: 'm3-risubard-inlay',
+    title: 'M3 RisuBard v1.1.5+ createInlay 래스터 PNG 인레이 등록 지원 확인',
     onlyHosts: ['risubard'],
+    requiresLLM: true,
+    prompt: 'PNG 인레이 하나 등록해 줘',
+    scriptedReplies: [
+      proposalBlock({
+        action: 'register_asset',
+        title: 'RisuBard PNG 인레이 등록',
+        mode: 'inlay',
+        name: 'bard-png-inlay',
+        content: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+      }),
+    ],
+    async verify({ ui, state, assert }) {
+      await ui.click(/^적용$/);
+      assert.ok(
+        Array.isArray(state.hostMeta.createdInlays) &&
+        state.hostMeta.createdInlays.some(x => x.id === 'inlay_bard-png-inlay' && x.kind === 'bytes'),
+        'RisuBard createInlay must receive raster bytes'
+      );
+      assert.match(ui.bodyText(), /되돌리기 \(1\)/);
+    },
+  },
+  {
+    id: 'm3-risunest-inlay',
+    title: 'M3 RisuNest v1.6+ createInlay SVG data URI 전달 확인',
+    onlyHosts: ['risunest'],
+    requiresLLM: true,
+    prompt: 'SVG 인레이 하나 등록해 줘',
+    scriptedReplies: [
+      proposalBlock({
+        action: 'register_asset',
+        title: 'RisuNest SVG 인레이 등록',
+        mode: 'inlay',
+        name: 'nest-svg-inlay',
+        content: '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"></svg>',
+      }),
+    ],
+    async verify({ ui, state, assert }) {
+      await ui.click(/^적용$/);
+      assert.ok(
+        Array.isArray(state.hostMeta.createdInlays) &&
+        state.hostMeta.createdInlays.some(
+          x => x.id === 'inlay_nest-svg-inlay' &&
+            x.kind === 'data-uri' &&
+            String(x.dataPrefix || '').startsWith('data:image/svg+xml;base64,')
+        ),
+        'RisuNest createInlay must receive SVG as data:image/svg+xml;base64,... URI'
+      );
+      assert.match(ui.bodyText(), /되돌리기 \(1\)/);
+    },
+  },
+  {
+    id: 'm3-haejeok-inlay-guard',
+    title: 'M3 미지원 포크(HaejeokRisuai)에서 createInlay 제안 안전 차단 확인',
+    onlyHosts: ['haejeok'],
     requiresLLM: true,
     prompt: '인레이 하나 등록해 줘',
     scriptedReplies: [
@@ -349,7 +403,7 @@ const E2E_SCENARIOS = [
         name: 'test-inlay',
         content: '<svg></svg>',
       }),
-      'RisuBard에서는 createInlay를 지원하지 않아 안내만 드립니다.',
+      'HaejeokRisuai에서는 createInlay를 지원하지 않아 안내만 드립니다.',
     ],
     async verify({ ui, assert }) {
       assert.match(ui.bodyText(), /createInlay/);

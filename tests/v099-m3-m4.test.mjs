@@ -333,8 +333,8 @@ function makeFullHost(flavor = 'RisuAI', overrides = {}) {
     async unregisterUIPart(id) {
       state.meta.risunestEventIds.delete(id);
     },
-    ...(flavor === 'RisuAI' || flavor === 'PocketRisu' ? {
-      // Strict upstream / PocketRisu v1.18+ createInlay(data: Uint8Array | string, options?: { name?: string })
+    ...(flavor === 'RisuAI' || flavor === 'PocketRisu' || flavor === 'RisuBard' || flavor === 'RisuNest' ? {
+      // Strict upstream / PocketRisu v1.18+ / RisuBard v1.1.5+ / RisuNest v1.6+ createInlay(data: Uint8Array | string, options?: { name?: string })
       async createInlay(data, options = {}) {
         if (!(data instanceof Uint8Array) && typeof data !== 'string') {
           throw new Error('data must be a Uint8Array or an image data URI string');
@@ -1008,25 +1008,35 @@ test('M3 fork capability gating hides fork-only skills & tools on non-matching h
   assert.ok(!getSkillCatalog(pCaps, []).some(s => s.id === 'bard_wiki' || s.id === 'risunest_native'));
   assert.equal(loadSkillPack(['bard_wiki', 'risunest_native'], pCaps).ok, false);
 
-  // RisuBard: createInlay blocked; read_bard_wiki works and invokes 0 writes
+  // RisuBard v1.1.5+: createInlay enabled (raster only); read_bard_wiki works and invokes 0 writes
   const bard = makeFullHost('RisuBard');
   const bardAdapter = new HostAdapter(bard.api);
   await bardAdapter.probeHostFlavor(null);
   const bCaps = bardAdapter.getCapabilities();
-  assert.equal(bCaps.createInlay, false);
-  const bInlayPrev = await bardAdapter.previewProposal({ action: 'register_asset', mode: 'inlay', name: 'x', content: '<svg/>' }, null);
-  assert.equal(bInlayPrev.ok, false);
-  assert.match(bInlayPrev.error, /createInlay/);
+  assert.equal(bCaps.createInlay, true);
+  const bInlayPrev = await bardAdapter.previewProposal({
+    action: 'register_asset',
+    mode: 'inlay',
+    name: 'x',
+    content: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+  }, null);
+  assert.equal(bInlayPrev.ok, true);
+  const bSvgPrev = await bardAdapter.previewProposal({ action: 'register_asset', mode: 'inlay', name: 'x', content: '<svg/>' }, null);
+  assert.equal(bSvgPrev.ok, false);
   const bwRead = await executeReadTool(bardAdapter, { tool: 'read_bard_wiki', args: {} });
   assert.equal(bwRead.ok, true);
   assert.equal(bwRead.result.totalDocuments, 1);
   assert.equal(bwRead.result.documents[0].contentHash, 'hash-bw-1-v1');
   assert.equal(bard.writeCalls.length, 0);
 
-  // RisuNest: queryConversations + queryConversationMessages + inspect_host_tools work and invoke 0 writes
+  // RisuNest v1.6+: createInlay enabled; queryConversations + queryConversationMessages + inspect_host_tools work and invoke 0 writes
   const nest = makeFullHost('RisuNest');
   const nestAdapter = new HostAdapter(nest.api);
   await nestAdapter.probeHostFlavor(null);
+  const nCaps = nestAdapter.getCapabilities();
+  assert.equal(nCaps.createInlay, true);
+  const nInlayPrev = await nestAdapter.previewProposal({ action: 'register_asset', mode: 'inlay', name: 'x', content: '<svg/>' }, null);
+  assert.equal(nInlayPrev.ok, true);
   const rnChats = await executeReadTool(nestAdapter, { tool: 'list_items', args: { kind: 'chat' } });
   assert.equal(rnChats.ok, true);
   assert.equal(rnChats.result.usedQueryConversations, true);
@@ -1034,6 +1044,16 @@ test('M3 fork capability gating hides fork-only skills & tools on non-matching h
   assert.equal(rnTools.ok, true);
   assert.equal(rnTools.result.total, 1);
   assert.equal(nest.writeCalls.length, 0);
+
+  // HaejeokRisuai: createInlay safely blocked
+  const haejeok = makeFullHost('HaejeokRisuai');
+  const haejeokAdapter = new HostAdapter(haejeok.api);
+  await haejeokAdapter.probeHostFlavor(null);
+  const hCaps = haejeokAdapter.getCapabilities();
+  assert.equal(hCaps.createInlay, false);
+  const hInlayPrev = await haejeokAdapter.previewProposal({ action: 'register_asset', mode: 'inlay', name: 'x', content: '<svg/>' }, null);
+  assert.equal(hInlayPrev.ok, false);
+  assert.match(hInlayPrev.error, /createInlay/);
 
   // Upstream RisuAI: execute ALL 13 upstream Read-Only tools -> strictly 0 write API calls
   const up = makeFullHost('RisuAI');

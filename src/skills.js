@@ -402,7 +402,7 @@ const SKILL_DEFS = [
     },
     knowledge: ['assets_repair'],
     rules: [
-      'SVG/텍스트 에셋·기존 연결·이름 변경·인레이(원본·PocketRisu v1.18+)에는 `register_asset`을, `checkCharOrder`·고아 로어북·누락 chat.id·깨진 정규식 플래그 수리에는 `repair_workspace`를 사용하세요.',
+      'SVG/텍스트 에셋·기존 연결·이름 변경·인레이(원본·PocketRisu·RisuBard·RisuNest 지원)에는 `register_asset`을, `checkCharOrder`·고아 로어북·누락 chat.id·깨진 정규식 플래그 수리에는 `repair_workspace`를 사용하세요.',
     ],
     schemas: [
       '- 에셋·인레이 등록/수정: {"action":"register_asset","title":"설명","mode":"character_asset|module_asset|inlay|bind_asset|rename_asset","name":"badge","content":"<svg ...>...</svg>","ext":"svg","targetField":"additionalAssets"}',

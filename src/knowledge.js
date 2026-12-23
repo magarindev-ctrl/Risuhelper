@@ -45,7 +45,7 @@ const KNOWLEDGE_SECTIONS = {
 - 주요 내장 Lua API (첫 인자 triggerId 전달):
   - 상태 변수: getChatVar(id, key), setChatVar(id, key, val), getGlobalVar(id, key)
   - 채팅 조작: getChat(id, idx), setChat(id, idx, text), getChatRole(id, idx), setChatRole(id, idx, role), getChatLength(id), getFullChat(id), setFullChat(id, tbl), addChat(id, role, text), insertChat(id, idx, role, text), removeChat(id, idx), cutChat(id, start, end), getCharacterLastMessage(id), getUserLastMessage(id)
-  - 캐릭터/페르소나: getName(id), setName(id, name), getDescription(id), setDescription(id, desc), getCharacterFirstMessage(id), setCharacterFirstMessage(id, text), getPersonaName(id), getPersonaDescription(id), getAuthorsNote(id), getBackgroundEmbedding(id), setBackgroundEmbedding(id, html)
+  - 캐릭터/페르소나: getName(id), setName(id, name), getDescription(id), setDescription(id, desc), getCharacterFirstMessage(id, idx?), setCharacterFirstMessage(id, text), getPersonaName(id), getPersonaDescription(id), getAuthorsNote(id), getBackgroundEmbedding(id), setBackgroundEmbedding(id, html) (원본 PR #1700: idx로 대체 첫 메시지 조회 가능, getCharacterLastMessage는 fmIndex 폴백 지원)
   - 로어북: getLoreBooks(id, search), upsertLocalLoreBook(id, name, content, options), loadLoreBooks(id, reserveTokens)
   - LLM/유틸: LLM(id, messages, multimodal, opts), axLLM(id, messages, multimodal, opts), simpleLLM(id, prompt), cbs(text), getTokens(id, text), sleep(id, ms), reloadDisplay(id), reloadChat(id, idx), stopChat(id), log(msg)
   - UI 알림: alertNormal(id, msg), alertError(id, msg), alertInput(id, msg, def), alertSelect(id, opts), alertConfirm(id, msg)
@@ -114,7 +114,7 @@ const KNOWLEDGE_SECTIONS = {
 - \`set_chat_panel\`: 채팅 화면에 정화된 HTML/CSS/CBS 라이브 HUD 패널을 띄우거나(\`html\`) 닫습니다(\`clear: true\`). 보안상 \`<script>\`·\`<iframe>\`·이벤트 핸들러는 자동 제거됩니다.`,
 
   assets_repair: `[에셋 · 인레이 · 워크스페이스 건강검진 수리]
-- \`register_asset\`: SVG·텍스트 에셋(\`character_asset\`/\`module_asset\`), 기존 연결(\`bind_asset\`), 이름 수정(\`rename_asset\`), 인레이(\`inlay\`, 원본·PocketRisu v1.18+ 지원)를 등록합니다. 바이너리 원문 생성 금지.
+- \`register_asset\`: SVG·텍스트 에셋(\`character_asset\`/\`module_asset\`), 기존 연결(\`bind_asset\`), 이름 수정(\`rename_asset\`), 인레이(\`inlay\`, 원본·PocketRisu·RisuBard·RisuNest 지원)를 등록합니다. 바이너리 원문 생성 금지.
 - \`repair_workspace\`: \`checkCharOrder\`(캐릭터 순서 정합성 복구), 고아 로어북 루트 복구(\`fixOrphanLore\`), 누락된 \`chat.id\` UUID 부여(\`fixMissingChatIds\`), 깨진 정규식 플래그 정화(\`fixRegexFlags\`)를 원클릭으로 수리합니다.`,
 
   chat_advanced: `[채팅 메시지 · Hypa/Supa 메모리 · 채팅 폴더]

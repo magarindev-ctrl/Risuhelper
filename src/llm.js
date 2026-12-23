@@ -23,6 +23,7 @@ import {
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024; // 4 MiB safety limit (comfortably supports 100,000+ Korean/Unicode chars)
 const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const RAW_SECTION_RE = /^<<<(CONTENT|CODE|BEFORE|AFTER|IN|OUT|END)>>>[ \t]*$/;
+const NO_ABORT_SIGNAL_APIS = new WeakSet();
 
 function byteLength(str) {
   return new TextEncoder().encode(String(str)).length;
@@ -120,7 +121,11 @@ async function callRisuModel(api, messages, options = {}, job = {}) {
   if (typeof api?.runLLMModel !== 'function') {
     throw new Error('현재 RisuAI 버전은 Plugin v3 runLLMModel API를 지원하지 않습니다.');
   }
+  if (job.cancelled) {
+    throw new Error(job.cancelReason || '요청을 중단했습니다.');
+  }
 
+  const abortController = typeof AbortController === 'function' ? new AbortController() : null;
   let idleTimer = null;
   let hardTimer = null;
   const clearTimers = () => {
@@ -131,8 +136,10 @@ async function callRisuModel(api, messages, options = {}, job = {}) {
   const abortPromise = new Promise((_, reject) => {
     job.stop = (reason = '요청을 중단했습니다.') => {
       job.cancelled = true;
+      job.cancelReason = reason;
       clearTimers();
-      try { job.reader?.cancel(); } catch {}
+      try { Promise.resolve(job.reader?.cancel?.()).catch(() => {}); } catch {}
+      try { abortController?.abort(new Error(reason)); } catch {}
       reject(new Error(reason));
     };
     const armIdleTimer = () => {
@@ -146,8 +153,36 @@ async function callRisuModel(api, messages, options = {}, job = {}) {
     hardTimer = setTimeout(() => job.stop('장시간 스트림 최대 허용 시간을 초과했습니다.'), hardTimeoutMs);
   });
 
+  const invokeModel = async (withSignal) => {
+    const req = { mode, messages, allowPlugins: true };
+    if (withSignal && abortController) {
+      req.abortSignal = abortController.signal;
+    }
+    return await api.runLLMModel(req);
+  };
+  const shouldSendSignal = Boolean(abortController && !NO_ABORT_SIGNAL_APIS.has(api));
+
   const workPromise = Promise.resolve()
-    .then(() => api.runLLMModel({ mode, messages, allowPlugins: true }))
+    .then(async () => {
+      try {
+        return await invokeModel(shouldSendSignal);
+      } catch (err) {
+        const msg = String(err?.message || '');
+        const isAbortSignalCloneErr =
+          (err?.name === 'DataCloneError' && /AbortSignal/i.test(msg)) ||
+          /AbortSignal.*(?:clone|serializ)|(?:clone|serializ).*AbortSignal/i.test(msg);
+        if (
+          shouldSendSignal &&
+          abortController &&
+          !job.cancelled &&
+          isAbortSignalCloneErr
+        ) {
+          NO_ABORT_SIGNAL_APIS.add(api);
+          return await invokeModel(false);
+        }
+        throw err;
+      }
+    })
     .then(res => readModelResponse(res, job));
   workPromise.catch(() => {});
 

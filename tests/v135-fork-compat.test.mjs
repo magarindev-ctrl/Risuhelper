@@ -444,3 +444,22 @@ test('RisuBard data-inline-editing contenteditable element is detected as chat m
   assert.equal(standaloneInfo.screen, 'chat');
   assert.equal(standaloneInfo.freeTalk, true);
 });
+
+test('RisuBard v1.1.5+ & RisuNest v1.6+ enable createInlay while HaejeokRisuai blocks it safely', async () => {
+  const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  for (const [flavor, content] of [['RisuBard', png], ['RisuNest', '<svg/>']]) {
+    const { api } = makeDbWriteHost(flavor);
+    const adapter = new HostAdapter(api);
+    await adapter.probeHostFlavor(makeTitleDoc(flavor));
+    assert.equal(adapter.getCapabilities().createInlay, true, `${flavor} should enable createInlay`);
+    const prev = await adapter.previewProposal({ action: 'register_asset', mode: 'inlay', name: 'ok', content }, null);
+    assert.equal(prev.ok, true, `${flavor} should allow createInlay preview`);
+  }
+  const { api: hjApi } = makeDbWriteHost('HaejeokRisuai');
+  const hjAdapter = new HostAdapter(hjApi);
+  await hjAdapter.probeHostFlavor(makeTitleDoc('HaejeokRisuai'));
+  assert.equal(hjAdapter.getCapabilities().createInlay, false);
+  const hjPrev = await hjAdapter.previewProposal({ action: 'register_asset', mode: 'inlay', name: 'blocked', content: '<svg/>' }, null);
+  assert.equal(hjPrev.ok, false);
+  assert.match(hjPrev.error, /createInlay/);
+});

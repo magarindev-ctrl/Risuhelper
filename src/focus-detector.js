@@ -115,6 +115,20 @@ function isChatElementAttrs(attrs) {
   );
 }
 
+function readPersonaAttr(attrs, { allowDescSource = false } = {}) {
+  if (!attrs || typeof attrs !== 'object') return '';
+  if (allowDescSource && attrs['data-persona-description-source'] !== undefined) {
+    return 'personaPrompt';
+  }
+  if (attrs['data-persona-description'] !== undefined) {
+    return 'personaPrompt';
+  }
+  const pf = String(attrs['data-persona-field'] || '').trim().toLowerCase();
+  if (pf === 'name') return 'name';
+  if (pf === 'note') return 'note';
+  return '';
+}
+
 function hasUsableRect(rect) {
   return Boolean(
     rect &&
@@ -500,10 +514,15 @@ function toFreeTalk(ctx) {
  * cursor (`signals.tag` is the focused element) and it maps to one concrete place; signals
  * gathered without a focused input describe the screen and always yield free talk.
  */
+/** @returns {any} */
 function classifyDomSignals(signals) {
   const raw = classifyDomSignalsRaw(signals);
   const hasFocusedInput = signals?.focused ?? Boolean(signals?.tag);
   if (hasFocusedInput && isWritableTarget(raw)) return raw;
+  if (hasFocusedInput && raw?.preserveFreeTalkLabel) {
+    const { preserveFreeTalkLabel: _drop, ...rest } = raw;
+    return rest;
+  }
   return toFreeTalk(raw);
 }
 
@@ -528,6 +547,7 @@ function classifyDomSignalsRaw(signals) {
     tableRowIndex = null,
     moduleDomHints = null,
     loreTabLabel = '',
+    personaField = '',
   } = signals || {};
 
   const headingText = headings.join(' | ');
@@ -634,6 +654,25 @@ function classifyDomSignalsRaw(signals) {
   }
 
   // 1. Persona settings screen
+  if (personaField) {
+    return {
+      detectedAt: Date.now(),
+      screen: 'persona',
+      targetKind: 'general',
+      fieldKey: null,
+      loreIndex: null,
+      loreScope: null,
+      freeTalk: true,
+      preserveFreeTalkLabel: true,
+      labelText: '페르소나 화면 (편집 중 · 대상 직접 선택)',
+      placeholder,
+      liveTextPreview: '',
+      warnings: [
+        'RisuBard에서는 전역/채팅 바인딩/캐릭터 전용 페르소나가 별도로 열릴 수 있어 자동 수정 대상을 고정하지 않습니다. 대상 선택기에서 페르소나를 직접 선택하세요.',
+      ],
+    };
+  }
+
   const isPersonaScreen =
     matchAny(headingText, ['페르소나', 'persona']) ||
     placeholder.toLowerCase().includes('description of this persona') ||
@@ -1134,6 +1173,7 @@ async function inspectFocusedElement(rootDoc, options = {}) {
     let nearbyLabel = '';
     let loreIdx = null;
     let settingId = attrs['data-setting-id'] || '';
+    let personaField = readPersonaAttr(attrs, { allowDescSource: tag === 'textarea' || isContentEditable });
     let chatIndex = null;
     let tableRowIndex = null;
     let luaButtonActive = false;
@@ -1180,6 +1220,10 @@ async function inspectFocusedElement(rootDoc, options = {}) {
 
       if (!settingId && pAttrs['data-setting-id']) {
         settingId = pAttrs['data-setting-id'];
+      }
+
+      if (!personaField) {
+        personaField = readPersonaAttr(pAttrs, { allowDescSource: false });
       }
 
       if (chatIndex === null && pAttrs['data-chat-index'] !== undefined) {
@@ -1434,6 +1478,7 @@ async function inspectFocusedElement(rootDoc, options = {}) {
       tableRowIndex,
       moduleDomHints,
       loreTabLabel,
+      personaField,
     };
     const classified = classifyDomSignals(signals);
     if (diag && classified) {

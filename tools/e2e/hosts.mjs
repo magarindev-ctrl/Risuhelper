@@ -24,7 +24,7 @@ const FORK_HOSTS = {
     repo: 'PocketRisu/PocketRisu',
     defaultUrl: 'http://localhost:5175',
     title: 'PocketRisu',
-    catchAllProxy: true,
+    catchAllProxy: false,
     expectedFlavor: 'pocketrisu',
     supportsLLM: true,
     enforcesDbWrite: true,
@@ -464,17 +464,49 @@ function createSimulatedForkApi(hostId, state, { storage, runLLMModel, registere
     };
     handlers.addTTSPreprocessor = async (fn) => { state.hostMeta.ttsPre.push(fn); };
     handlers.parseRisuChat = async (text) => String(text ?? '');
+    handlers.getLocalPluginStorage = async () => storage;
+    handlers.readInlay = async (id) => ({
+      id,
+      type: 'image',
+      data: 'data:image/png;base64,AA==',
+      ext: 'png',
+      created: 1733500000000,
+    });
     handlers.sendChat = async () => {};
     handlers.runLLMModel = runLLMModel;
   }
-  if (hostId === 'risuai' || hostId === 'pocketrisu') {
+  if (hostId === 'pocketrisu') {
+    handlers.getFetchLogs = async () => [];
+    handlers.readImage = async () => new Uint8Array([1, 2, 3]);
+    handlers.getCurrentLorebookEntries = async () => [];
+    handlers.getTranslationCache = async () => ({});
+    handlers.searchTranslationCache = async () => [];
+    handlers.registerMCP = async () => {};
+    handlers.unregisterMCP = async () => {};
+    handlers.addPluginChannelListener = async () => () => {};
+    handlers.postPluginChannelMessage = async () => {};
+  }
+  if (hostId === 'risuai' || hostId === 'pocketrisu' || hostId === 'risubard' || hostId === 'risunest') {
     handlers.createInlay = async (data, options = {}) => {
       if (!(data instanceof Uint8Array) && typeof data !== 'string') {
         throw new Error('data must be a Uint8Array or an image data URI string');
       }
+      if (hostId === 'risubard') {
+        const isSvgUri = typeof data === 'string' && /^data:image\/svg\+xml\b/i.test(data);
+        const isSvgBytes = data instanceof Uint8Array && /^\s*(?:<\?xml|<svg\b)/i.test(new TextDecoder().decode(data.slice(0, 64)));
+        if (isSvgUri || isSvgBytes) {
+          throw new Error('RisuBard parseInlayImageInput supports raster images only');
+        }
+      }
       const id = `inlay_${options?.name || 'e2e'}`;
       if (!Array.isArray(state.hostMeta.createdInlays)) state.hostMeta.createdInlays = [];
-      state.hostMeta.createdInlays.push({ id, name: options?.name || 'e2e', bytes: data.length });
+      state.hostMeta.createdInlays.push({
+        id,
+        name: options?.name || 'e2e',
+        kind: typeof data === 'string' ? 'data-uri' : 'bytes',
+        dataPrefix: typeof data === 'string' ? data.slice(0, 32) : null,
+        bytes: data.length,
+      });
       return id;
     };
   }
