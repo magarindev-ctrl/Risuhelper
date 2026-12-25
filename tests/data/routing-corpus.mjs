@@ -436,6 +436,8 @@ const ROUTING_CORPUS = [
   { expectedSkill: 'plugin_dev', context: CHAT_FREE_TALK, userInput: '플러그인 디버깅하고 오류 원인 찾아 줘' },
   { expectedSkill: 'plugin_dev', context: CHAT_FREE_TALK, userInput: '플러그인 검증해서 위험 API 쓰는지 확인해 줘' },
   { expectedSkill: 'plugin_dev', context: CHAT_FREE_TALK, userInput: 'RisuAI 플러그인에서 runLLMModel abortSignal 어떻게 넘겨?' },
+  { expectedSkill: 'plugin_dev', context: CHAT_FREE_TALK, userInput: '현재 켜진 플러그인들 기능중에 겹치는거 없는지 확인 해봐' },
+  { expectedSkill: 'plugin_dev', context: CHAT_FREE_TALK, userInput: '설치된 플러그인끼리 충돌 나는 거 있나 점검해 줘' },
   { expectedSkill: 'plugin_dev', context: CHAT_FREE_TALK, userInput: '앱에 붙는 작은 자바스크립트 확장 파일을 처음부터 짜고 싶어', expectL2Fallback: true },
 ];
 

@@ -565,7 +565,7 @@ const SKILL_DEFS = [
   {
     id: 'plugin_dev',
     label: '플러그인',
-    summary: 'API v3 플러그인 생성·편집·설치·.js 내보내기(upsert_plugin)',
+    summary: 'API v3 플러그인 조회·기능/충돌 점검·생성·편집·설치·.js 내보내기(upsert_plugin)',
     requiresCapabilities: [],
     actions: ['upsert_plugin'],
     tools: ['list_items', 'read_item', 'host_info'],
@@ -573,14 +573,14 @@ const SKILL_DEFS = [
     triggers: {
       screens: ['plugin'],
       targetKinds: ['plugin_v3'],
-      keywords: /플러그인[^\n]{0,18}(?:개발|제작|만들|작성|수정|편집|설치|업데이트|코드|소스|목록|조회|디버깅|고쳐|내보내기|다운로드|패키징|검증)|api\s*3(?:\.0)?\s*플러그인|v3\s*플러그인|risuai\s*플러그인|plugin[\s_-]*(?:dev|v3|api)|upsert_plugin/i,
+      keywords: /플러그인(?!\s*채널)[^\n]{0,24}(?:개발|제작|만들|작성|수정|편집|설치|업데이트|코드|소스|목록|조회|디버깅|고쳐|내보내기|다운로드|패키징|검증|기능|겹치|중복|충돌|비교|분석|점검|확인|진단|상태|활성|비활성|켜|꺼|정리|호환|오류|버그|문제|권한|역할|뭐|어떤)|(?:켜진|활성|꺼진|비활성|설치된|설치한|깔린|사용\s*중인|현재|내)\s*플러그인(?!\s*채널)|api\s*3(?:\.0)?\s*플러그인|v3\s*플러그인|risuai\s*플러그인|plugin[\s_-]*(?:dev|v3|api)|upsert_plugin/i,
       contextKeys: [],
       freeTalkSchemaBaseline: false,
     },
     knowledge: ['plugin_dev'],
     rules: [
       'API v3 플러그인 생성·수정·설치·내보내기에는 반드시 `upsert_plugin`만 사용하세요(`patch_text`/`replace_text` 금지).',
-      '기존 플러그인 목록은 `list_items({kind:"plugin"})`, 소스는 `read_item({kind:"plugin",pluginName:"..."})`로 확인하며 `realArg` 비밀값은 노출·전달되지 않습니다.',
+      '플러그인(`db.plugins`, `.js`)과 모듈(`db.modules`, `.risum`)을 혼동하지 마세요. 설치·활성 플러그인 목록과 정적 hooks·capabilities 요약은 `list_items({kind:"plugin"})`(활성만 볼 때는 `enabledOnly:true`), 세부 코드는 `read_item({kind:"plugin",pluginName:"...",outlineOnly:true})` 또는 `aroundText`로 확인하며 `realArg` 비밀값은 노출·전달되지 않습니다.',
       '긴 소스는 `<<<CODE>>>`...`<<<END>>>`, 기존 V3 플러그인 부분 수정은 `<<<BEFORE>>>`...`<<<AFTER>>>`...`<<<END>>>` 원문 구분자를 사용하세요.',
     ],
     schemas: [

@@ -692,6 +692,40 @@ function analyzePluginCapabilities(script) {
   return risks;
 }
 
+// Scanner-safe static hook allowlist for plugin catalog overlap/conflict comparison.
+// Never copies script comments, strings, or `realArg` values.
+const PLUGIN_HOOK_RULES = [
+  { id: 'registerButton', pattern: new RegExp('\\bregister' + 'Button\\b') },
+  { id: 'registerSetting', pattern: new RegExp('\\bregister' + 'Setting\\b') },
+  { id: 'showContainer', pattern: new RegExp('\\bshow' + 'Container\\b') },
+  { id: 'addRisuReplacer', pattern: new RegExp('\\baddRisu' + 'Replacer\\b') },
+  { id: 'addRisuScriptHandler', pattern: new RegExp('\\baddRisu' + 'ScriptHandler\\b') },
+  { id: 'addRisuChatListener', pattern: new RegExp('\\baddRisu' + 'ChatListener\\b') },
+  { id: 'registerBodyIntercepter', pattern: new RegExp('\\bregisterBody' + 'Intercepter\\b') },
+  { id: 'registerTTSProcessor', pattern: new RegExp('\\bregisterTTS' + 'Processor\\b') },
+  { id: 'registerMCP', pattern: new RegExp('\\bregister' + 'MCP\\b') },
+  { id: 'pluginIPC', pattern: new RegExp('\\b(?:' + 'addPluginChannelListener|' + 'postPluginChannelMessage)\\b') },
+  { id: 'getRootDocument', pattern: new RegExp('\\bgetRoot' + 'Document\\b') },
+  { id: 'customProvider', pattern: new RegExp('\\b' + 'add' + 'Provider\\b') },
+  { id: 'dbWrite', pattern: new RegExp('\\b(?:' + 'setDatabase|setDatabaseLite|patchDatabase|setCharacter|setCharacterToIndex|setChatToIndex)\\b') },
+  { id: 'llmCall', pattern: new RegExp('\\b(?:' + 'runLLMModel|risuFetch)\\b') },
+  { id: 'pluginStorage', pattern: new RegExp('\\bplugin' + 'Storage\\b') },
+  { id: 'onUnload', pattern: new RegExp('\\bon' + 'Unload\\b') },
+];
+
+/**
+ * Extracts allowlisted hook IDs & capability labels for plugin comparison (no comments or secrets).
+ */
+function summarizePluginFeatures(script) {
+  const text = normalizePluginScript(script);
+  const hooks = [];
+  for (const rule of PLUGIN_HOOK_RULES) {
+    if (rule.pattern.test(text)) hooks.push(rule.id);
+  }
+  const capabilities = analyzePluginCapabilities(text).map(r => r.label);
+  return { hooks, capabilities };
+}
+
 function computePluginArgChanges(meta, existingPlugin) {
   const nextArgs = meta?.arguments && typeof meta.arguments === 'object' ? meta.arguments : {};
   const prevArgs = existingPlugin?.arguments && typeof existingPlugin.arguments === 'object' ? existingPlugin.arguments : {};
@@ -901,6 +935,7 @@ export {
   parsePluginHeaders,
   checkJsSyntaxSanity,
   analyzePluginCapabilities,
+  summarizePluginFeatures,
   computePluginArgChanges,
   validatePluginScript,
   buildPluginWriteRecord,

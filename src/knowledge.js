@@ -2,7 +2,7 @@
 
 const KNOWLEDGE_SECTIONS = {
   core: `[RisuAI 기본]
-- 캐릭터(CCv2/v3)·로어북·모듈(.risum)·페르소나·정규식·Lua·프롬프트 조합 클라이언트.
+- 캐릭터(CCv2/v3)·로어북·모듈(.risum, db.modules)·플러그인(.js, db.plugins)·페르소나·정규식·Lua·프롬프트 조합 클라이언트.
 - 포크: 원본(Risuai), PocketRisu, RisuBard(+BardWiki), HaejeokRisuai(해적리스), RisuNest.`,
 
   character: `[캐릭터 필드]

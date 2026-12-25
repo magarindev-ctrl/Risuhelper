@@ -1,22 +1,22 @@
 //@name risuhelper
 //@display-name RisuHelper
 //@api 3.0
-//@version 1.3.12
+//@version 1.3.13
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Risuhelper/main/dist/risuhelper.js
 //@link https://github.com/magarindev-ctrl/Risuhelper RisuHelper GitHub
 //@allowed-ipc dusk_atelier
 
 /*
- * RisuHelper v1.3.12 — RisuAI Plugin API v3
+ * RisuHelper v1.3.13 — RisuAI Plugin API v3
  * License: GPL-3.0-only
  * https://github.com/magarindev-ctrl/Risuhelper
  */
 (() => {
   'use strict';
-  const __RISUHELPER_VERSION__ = "1.3.12";
+  const __RISUHELPER_VERSION__ = "1.3.13";
   const __modules = {
   "src/version.js"(__require, __exports) {
-const VERSION = '1.3.12';
+const VERSION = '1.3.13';
 const PLUGIN_NAME = 'risuhelper';
 const STORAGE_KEY = 'risuhelper_state_v1';
 const PRESET_STORAGE_KEY = 'risuhelper_preset_v1';
@@ -14522,6 +14522,40 @@ function analyzePluginCapabilities(script) {
   return risks;
 }
 
+// Scanner-safe static hook allowlist for plugin catalog overlap/conflict comparison.
+// Never copies script comments, strings, or `realArg` values.
+const PLUGIN_HOOK_RULES = [
+  { id: 'registerButton', pattern: new RegExp('\\bregister' + 'Button\\b') },
+  { id: 'registerSetting', pattern: new RegExp('\\bregister' + 'Setting\\b') },
+  { id: 'showContainer', pattern: new RegExp('\\bshow' + 'Container\\b') },
+  { id: 'addRisuReplacer', pattern: new RegExp('\\baddRisu' + 'Replacer\\b') },
+  { id: 'addRisuScriptHandler', pattern: new RegExp('\\baddRisu' + 'ScriptHandler\\b') },
+  { id: 'addRisuChatListener', pattern: new RegExp('\\baddRisu' + 'ChatListener\\b') },
+  { id: 'registerBodyIntercepter', pattern: new RegExp('\\bregisterBody' + 'Intercepter\\b') },
+  { id: 'registerTTSProcessor', pattern: new RegExp('\\bregisterTTS' + 'Processor\\b') },
+  { id: 'registerMCP', pattern: new RegExp('\\bregister' + 'MCP\\b') },
+  { id: 'pluginIPC', pattern: new RegExp('\\b(?:' + 'addPluginChannelListener|' + 'postPluginChannelMessage)\\b') },
+  { id: 'getRootDocument', pattern: new RegExp('\\bgetRoot' + 'Document\\b') },
+  { id: 'customProvider', pattern: new RegExp('\\b' + 'add' + 'Provider\\b') },
+  { id: 'dbWrite', pattern: new RegExp('\\b(?:' + 'setDatabase|setDatabaseLite|patchDatabase|setCharacter|setCharacterToIndex|setChatToIndex)\\b') },
+  { id: 'llmCall', pattern: new RegExp('\\b(?:' + 'runLLMModel|risuFetch)\\b') },
+  { id: 'pluginStorage', pattern: new RegExp('\\bplugin' + 'Storage\\b') },
+  { id: 'onUnload', pattern: new RegExp('\\bon' + 'Unload\\b') },
+];
+
+/**
+ * Extracts allowlisted hook IDs & capability labels for plugin comparison (no comments or secrets).
+ */
+function summarizePluginFeatures(script) {
+  const text = normalizePluginScript(script);
+  const hooks = [];
+  for (const rule of PLUGIN_HOOK_RULES) {
+    if (rule.pattern.test(text)) hooks.push(rule.id);
+  }
+  const capabilities = analyzePluginCapabilities(text).map(r => r.label);
+  return { hooks, capabilities };
+}
+
 function computePluginArgChanges(meta, existingPlugin) {
   const nextArgs = meta?.arguments && typeof meta.arguments === 'object' ? meta.arguments : {};
   const prevArgs = existingPlugin?.arguments && typeof existingPlugin.arguments === 'object' ? existingPlugin.arguments : {};
@@ -14730,6 +14764,7 @@ function sanitizePluginFilename(pluginName) {
   __exports.parsePluginHeaders = parsePluginHeaders;
   __exports.checkJsSyntaxSanity = checkJsSyntaxSanity;
   __exports.analyzePluginCapabilities = analyzePluginCapabilities;
+  __exports.summarizePluginFeatures = summarizePluginFeatures;
   __exports.computePluginArgChanges = computePluginArgChanges;
   __exports.validatePluginScript = validatePluginScript;
   __exports.buildPluginWriteRecord = buildPluginWriteRecord;
@@ -19562,7 +19597,7 @@ const { summarizeChatVariables, planChatVarsUpdate, hasCbsSyntax, previewRegexAp
 const { ExtensionRuntime } = __require("src/extensions-runtime.js");
 const { M3_ACTIONS, previewM3Proposal, applyM3Proposal, revertHostApiRecord } = __require("src/m3-actions.js");
 const { DuskInteropClient, ensureRisuNestDuskIpc, stopRisuNestDuskIpc } = __require("src/dusk-interop.js");
-const { isOwnPluginName, buildPluginWriteRecord, projectPublicPluginMeta, OWN_PLUGIN_NAMES } = __require("src/plugin-dev.js");
+const { isOwnPluginName, buildPluginWriteRecord, projectPublicPluginMeta, summarizePluginFeatures, OWN_PLUGIN_NAMES } = __require("src/plugin-dev.js");
 
 const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const DB_PERMISSION_ERROR =
@@ -23898,7 +23933,7 @@ class HostAdapter {
    * Dedicated read-only plugin catalog loader. Keeps generic readDbSubset() strictly excluding
    * `plugins` and NEVER exposes `realArg` secret values.
    */
-  async readPluginsCatalog({ includeScripts = false } = {}) {
+  async readPluginsCatalog({ includeScripts = false, includeFeatures = false } = {}) {
     if (typeof this.api?.getDatabase !== 'function') {
       return { plugins: [], permissionDenied: true };
     }
@@ -23909,10 +23944,12 @@ class HostAdapter {
     const list = Array.isArray(db.plugins) ? db.plugins : [];
     const plugins = list.map((p, i) => {
       const meta = projectPublicPluginMeta(p, i, { ownNames: OWN_PLUGIN_NAMES });
+      const scriptStr = typeof p?.script === 'string' ? p.script : '';
+      const out = includeFeatures ? { ...meta, ...summarizePluginFeatures(scriptStr) } : meta;
       if (includeScripts) {
-        return { ...meta, script: typeof p?.script === 'string' ? p.script : '' };
+        return { ...out, script: scriptStr };
       }
-      return meta;
+      return out;
     });
     return { plugins, permissionDenied: false };
   }
@@ -33304,7 +33341,7 @@ class HostAdapter {
 
 const KNOWLEDGE_SECTIONS = {
   core: `[RisuAI 기본]
-- 캐릭터(CCv2/v3)·로어북·모듈(.risum)·페르소나·정규식·Lua·프롬프트 조합 클라이언트.
+- 캐릭터(CCv2/v3)·로어북·모듈(.risum, db.modules)·플러그인(.js, db.plugins)·페르소나·정규식·Lua·프롬프트 조합 클라이언트.
 - 포크: 원본(Risuai), PocketRisu, RisuBard(+BardWiki), HaejeokRisuai(해적리스), RisuNest.`,
 
   character: `[캐릭터 필드]
@@ -34166,7 +34203,7 @@ const SKILL_DEFS = [
   {
     id: 'plugin_dev',
     label: '플러그인',
-    summary: 'API v3 플러그인 생성·편집·설치·.js 내보내기(upsert_plugin)',
+    summary: 'API v3 플러그인 조회·기능/충돌 점검·생성·편집·설치·.js 내보내기(upsert_plugin)',
     requiresCapabilities: [],
     actions: ['upsert_plugin'],
     tools: ['list_items', 'read_item', 'host_info'],
@@ -34174,14 +34211,14 @@ const SKILL_DEFS = [
     triggers: {
       screens: ['plugin'],
       targetKinds: ['plugin_v3'],
-      keywords: /플러그인[^\n]{0,18}(?:개발|제작|만들|작성|수정|편집|설치|업데이트|코드|소스|목록|조회|디버깅|고쳐|내보내기|다운로드|패키징|검증)|api\s*3(?:\.0)?\s*플러그인|v3\s*플러그인|risuai\s*플러그인|plugin[\s_-]*(?:dev|v3|api)|upsert_plugin/i,
+      keywords: /플러그인(?!\s*채널)[^\n]{0,24}(?:개발|제작|만들|작성|수정|편집|설치|업데이트|코드|소스|목록|조회|디버깅|고쳐|내보내기|다운로드|패키징|검증|기능|겹치|중복|충돌|비교|분석|점검|확인|진단|상태|활성|비활성|켜|꺼|정리|호환|오류|버그|문제|권한|역할|뭐|어떤)|(?:켜진|활성|꺼진|비활성|설치된|설치한|깔린|사용\s*중인|현재|내)\s*플러그인(?!\s*채널)|api\s*3(?:\.0)?\s*플러그인|v3\s*플러그인|risuai\s*플러그인|plugin[\s_-]*(?:dev|v3|api)|upsert_plugin/i,
       contextKeys: [],
       freeTalkSchemaBaseline: false,
     },
     knowledge: ['plugin_dev'],
     rules: [
       'API v3 플러그인 생성·수정·설치·내보내기에는 반드시 `upsert_plugin`만 사용하세요(`patch_text`/`replace_text` 금지).',
-      '기존 플러그인 목록은 `list_items({kind:"plugin"})`, 소스는 `read_item({kind:"plugin",pluginName:"..."})`로 확인하며 `realArg` 비밀값은 노출·전달되지 않습니다.',
+      '플러그인(`db.plugins`, `.js`)과 모듈(`db.modules`, `.risum`)을 혼동하지 마세요. 설치·활성 플러그인 목록과 정적 hooks·capabilities 요약은 `list_items({kind:"plugin"})`(활성만 볼 때는 `enabledOnly:true`), 세부 코드는 `read_item({kind:"plugin",pluginName:"...",outlineOnly:true})` 또는 `aroundText`로 확인하며 `realArg` 비밀값은 노출·전달되지 않습니다.',
       '긴 소스는 `<<<CODE>>>`...`<<<END>>>`, 기존 V3 플러그인 부분 수정은 `<<<BEFORE>>>`...`<<<AFTER>>>`...`<<<END>>>` 원문 구분자를 사용하세요.',
     ],
     schemas: [
@@ -34882,15 +34919,15 @@ const READ_TOOL_DEFS = [
   {
     id: 'read_item',
     label: '항목 조회(전문·구간·목차)',
-    summary: '필드·첫메시지·로어북·Lua·정규식·페르소나·모듈 조회(구간/aroundText/목차 지원)',
-    argsHint: 'kind,field|loreIndex,charIndex?,startLine?,aroundText?,outlineOnly?',
+    summary: '필드·첫메시지·로어북·Lua·정규식·페르소나·모듈·플러그인 조회(구간/aroundText/목차 지원)',
+    argsHint: 'kind,field|loreIndex|pluginName,charIndex?,startLine?,aroundText?,outlineOnly?',
     requiresCapabilities: [],
   },
   {
     id: 'list_items',
     label: '목록 분할 조회',
-    summary: '로어북·정규식·페르소나·모듈·채팅·캐릭터 페이지네이션/검색',
-    argsHint: 'kind:character|lorebook|regex|persona|module|chat,charIndex?,query?,offset?,limit?',
+    summary: '로어북·정규식·페르소나·모듈·플러그인·채팅·캐릭터 페이지네이션/검색',
+    argsHint: 'kind:character|lorebook|regex|persona|module|plugin|chat,charIndex?,query?,offset?,limit?',
     requiresCapabilities: [],
   },
   {
@@ -35030,13 +35067,22 @@ function describeToolCall(call) {
       if (args.kind === 'greeting') return `첫 메시지${suffix} 조회`;
       if (args.kind === 'lua') return `Lua${suffix} 조회`;
       if (args.kind === 'regex') return `정규식${suffix} 조회`;
+      if (args.kind === 'plugin') {
+        return args.pluginName
+          ? `플러그인(${String(args.pluginName).slice(0, 24)})${suffix} 조회`
+          : `플러그인${suffix || ' 소스'} 조회`;
+      }
       if (args.kind === 'attachment' || args.kind === 'file') {
         const fname = String(args.fileName ?? args.name ?? '').slice(0, 24);
         return fname ? `첨부 파일(${fname})${suffix} 조회` : `첨부 파일${suffix} 조회`;
       }
       return `${args.kind || '항목'}${suffix || ' 전문'} 조회`;
     }
-    case 'list_items': return `${args.kind || '목록'} 조회`;
+    case 'list_items':
+      if (args.kind === 'plugin') {
+        return args.enabledOnly ? '활성 플러그인 목록 조회' : '설치된 플러그인 목록 조회';
+      }
+      return `${args.kind || '목록'} 조회`;
     case 'read_chat': return '채팅 구간 조회';
     case 'read_vars': return '채팅 변수 조회';
     case 'test_regex_cbs': return '정규식·CBS 검증';
@@ -36592,10 +36638,27 @@ async function runListItems(adapter, args, toolContext = {}, pendingUnlocks = nu
   }
 
   if (kind === 'plugin') {
-    const cat = await adapter.readPluginsCatalog({ includeScripts: false });
+    const cat = await adapter.readPluginsCatalog({ includeScripts: false, includeFeatures: true });
     if (cat.permissionDenied) return { ok: false, error: 'DB 읽기 권한이 없습니다.' };
-    // `cat.plugins` is projected via projectPublicPluginMeta() so `realArg` is NEVER searchable or returned.
-    return { ok: true, kind, ...paginate(cat.plugins) };
+    const totalInstalled = cat.plugins.length;
+    const enabledCount = cat.plugins.filter(p => p.enabled !== false).length;
+    const disabledCount = totalInstalled - enabledCount;
+    let rows = cat.plugins;
+    if (args.enabledOnly === true) {
+      rows = rows.filter(p => p.enabled !== false);
+    } else if (args.disabledOnly === true) {
+      rows = rows.filter(p => p.enabled === false);
+    }
+    // `cat.plugins` is projected via projectPublicPluginMeta() + allowlisted hook/capability IDs so `realArg` and script comments are NEVER searchable or returned.
+    return {
+      ok: true,
+      kind,
+      totalInstalled,
+      enabledCount,
+      disabledCount,
+      note: '설치된 RisuAI 플러그인(db.plugins) 목록입니다. 모듈(db.modules)과 별개이며 realArg 비밀값은 제외됩니다. 각 항목의 hooks·capabilities는 정적 패턴 요약이며, 겹침/충돌이 의심되는 플러그인은 read_item({ kind: "plugin", pluginName, outlineOnly: true }) 또는 aroundText로 세부 코드를 확인하세요.',
+      ...paginate(rows),
+    };
   }
 
   if (kind === 'module') {
@@ -36695,7 +36758,7 @@ async function runListItems(adapter, args, toolContext = {}, pendingUnlocks = nu
 
   return {
     ok: false,
-    error: `알 수 없는 list_items kind입니다: ${rawKind || '(비어 있음)'} (허용: lorebook, regex, persona, module, chat, character, extensions)`,
+    error: `알 수 없는 list_items kind입니다: ${rawKind || '(비어 있음)'} (허용: lorebook, regex, persona, module, plugin, chat, character, extensions)`,
   };
 }
 

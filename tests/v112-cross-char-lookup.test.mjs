@@ -236,9 +236,9 @@ test('v1.1.2 list_items & read_item accept plural/shorthand kind aliases, resolv
 
 test('v1.1.2 tool catalog & char_create_port skill advertise list_items kinds and charIndex?', () => {
   const catalog = formatReadToolCatalog();
-  assert.match(catalog, /list_items\(kind:character\|lorebook\|regex\|persona\|module\|chat,charIndex\?/);
+  assert.match(catalog, /list_items\(kind:character\|lorebook\|regex\|persona\|module\|plugin\|chat,charIndex\?/);
   assert.match(catalog, /search_workspace\(query,scope\?,charIndex\?,useRegex\?\)/);
-  assert.match(catalog, /read_item\(kind,field\|loreIndex,charIndex\?/);
+  assert.match(catalog, /read_item\(kind,field\|loreIndex\|pluginName,charIndex\?/);
   assert.match(catalog, /read_chat\(charIndex\?,chatIndex\?/);
   assert.match(catalog, /read_vars\(charIndex\?,chatIndex\?/);
 

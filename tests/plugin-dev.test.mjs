@@ -15,12 +15,13 @@ import {
   parsePluginHeaders,
   checkJsSyntaxSanity,
   analyzePluginCapabilities,
+  summarizePluginFeatures,
   validatePluginScript,
   buildPluginWriteRecord,
   sanitizePluginFilename,
 } from '../src/plugin-dev.js';
 import { HostAdapter, hashTextExact, buildPluginUnlockKey } from '../src/host-adapter.js';
-import { executeReadTool } from '../src/read-tools.js';
+import { executeReadTool, formatReadToolCatalog, describeToolCall } from '../src/read-tools.js';
 import { selectSkills } from '../src/skills.js';
 import { buildConversationMessages, validateProposal, findUnknownProposalKeys } from '../src/llm.js';
 import { serializeProposalForStorage, deserializeProposalFromStorage, serializeMessageForStorage } from '../src/conversations.js';
@@ -863,4 +864,96 @@ test('Regression N5, N6, N7, S1: regex/postfix lexer, duplicate/byte-offset head
   assert.equal(byCode.get('fetch_logs'), 'medium');
   const appLogRisks = analyzePluginCapabilities('await api.risunestReadAppLog();');
   assert.equal(appLogRisks.some(r => r.code === 'fetch_logs' && r.severity === 'medium'), true);
+});
+
+test('Regression: active plugin overlap query routes to plugin_dev and list_items(kind:plugin) returns hooks without leaking secrets', async () => {
+  const freeTalkChat = { screen: 'chat', targetKind: 'general', freeTalk: true };
+  const overlapSkills = selectSkills({
+    context: freeTalkChat,
+    userInput: '현재 켜진 플러그인들 기능중에 겹치는거 없는지 확인 해봐',
+  });
+  assert.equal(overlapSkills.includes('plugin_dev'), true, `expected plugin_dev in ${JSON.stringify(overlapSkills)}`);
+  assert.equal(overlapSkills.includes('module_create'), false);
+  assert.equal(overlapSkills.includes('extensions'), false);
+
+  const channelSkills = selectSkills({
+    context: freeTalkChat,
+    userInput: '플러그인 채널(plugin_channel) 리스너 열어 줘',
+  });
+  assert.equal(channelSkills.includes('extensions'), true);
+  assert.equal(channelSkills.includes('plugin_dev'), false);
+
+  const catalog = formatReadToolCatalog();
+  assert.match(catalog, /list_items\([^)]*plugin/);
+  assert.match(catalog, /read_item\([^)]*pluginName/);
+  assert.equal(describeToolCall({ tool: 'list_items', args: { kind: 'plugin', enabledOnly: true } }), '활성 플러그인 목록 조회');
+  assert.equal(describeToolCall({ tool: 'list_items', args: { kind: 'plugin' } }), '설치된 플러그인 목록 조회');
+  assert.equal(describeToolCall({ tool: 'read_item', args: { kind: 'plugin', pluginName: 'demo_plugin', outlineOnly: true } }), '플러그인(demo_plugin) 목차 조회');
+
+  const plugins = [
+    {
+      name: 'risuhelper',
+      displayName: 'RisuHelper',
+      version: '3.0',
+      enabled: true,
+      script: sampleV3('risuhelper', 'risuai.registerButton({}); risuai.getRootDocument(); risuai.onUnload(() => {});'),
+      arguments: { key: 'string' },
+      realArg: { key: 'HIDDEN-SECRET-RH' },
+    },
+    {
+      name: 'helper_a',
+      displayName: 'Helper A',
+      version: '3.0',
+      enabled: true,
+      script: sampleV3('helper_a', '// SECRET_COMMENT_TOKEN\nrisuai.addRisuReplacer("beforeRequest", () => {}); risuai.registerButton({}); risuai.onUnload(() => {});'),
+      arguments: { api_key: 'string' },
+      realArg: { api_key: 'HIDDEN-SECRET-A' },
+    },
+    {
+      name: 'legacy_v2',
+      displayName: 'Legacy V2',
+      version: '2.0',
+      enabled: true,
+      script: '// v2 legacy plugin\naddRisuReplacer("afterRequest", () => {}); getRootDocument();',
+      arguments: {},
+      realArg: {},
+    },
+    {
+      name: 'disabled_b',
+      displayName: 'Disabled B',
+      version: '3.0',
+      enabled: false,
+      script: sampleV3('disabled_b', 'risuai.addRisuReplacer("beforeRequest", () => {});'),
+      arguments: {},
+      realArg: {},
+    },
+  ];
+
+  const { api, titleDoc } = makePluginHost({ title: 'RisuAI', supportsFieldFilter: true, plugins });
+  const adapter = new HostAdapter(api);
+  await adapter.probeHostFlavor(titleDoc);
+
+  const res = await executeReadTool(adapter, { tool: 'list_items', args: { kind: 'plugin', enabledOnly: true } });
+  assert.equal(res.ok, true);
+  assert.equal(res.result.totalInstalled, 4);
+  assert.equal(res.result.enabledCount, 3);
+  assert.equal(res.result.disabledCount, 1);
+  assert.equal(res.result.items.length, 3);
+  assert.equal(res.result.items.some(p => p.name === 'disabled_b'), false);
+
+  const serialized = JSON.stringify(res.result);
+  assert.equal(serialized.includes('HIDDEN-SECRET'), false);
+  assert.equal(serialized.includes('SECRET_COMMENT_TOKEN'), false);
+
+  const helperA = res.result.items.find(p => p.name === 'helper_a');
+  assert.deepEqual(helperA.hooks, ['registerButton', 'addRisuReplacer', 'onUnload']);
+  assert.ok(helperA.capabilities.includes('요청/응답 인터셉터'));
+
+  const legacyV2 = res.result.items.find(p => p.name === 'legacy_v2');
+  assert.deepEqual(legacyV2.hooks, ['addRisuReplacer', 'getRootDocument']);
+  assert.ok(legacyV2.capabilities.includes('호스트 DOM 접근'));
+
+  // Direct summarizePluginFeatures check for v2.0 & v3.0 scripts
+  const v3Feat = summarizePluginFeatures(sampleV3('x', 'api.registerSetting({}); api.registerMCP({}); api.pluginStorage.getItem("k");'));
+  assert.deepEqual(v3Feat.hooks, ['registerSetting', 'registerMCP', 'pluginStorage']);
 });

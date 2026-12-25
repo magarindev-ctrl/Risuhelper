@@ -62,15 +62,15 @@ const READ_TOOL_DEFS = [
   {
     id: 'read_item',
     label: '항목 조회(전문·구간·목차)',
-    summary: '필드·첫메시지·로어북·Lua·정규식·페르소나·모듈 조회(구간/aroundText/목차 지원)',
-    argsHint: 'kind,field|loreIndex,charIndex?,startLine?,aroundText?,outlineOnly?',
+    summary: '필드·첫메시지·로어북·Lua·정규식·페르소나·모듈·플러그인 조회(구간/aroundText/목차 지원)',
+    argsHint: 'kind,field|loreIndex|pluginName,charIndex?,startLine?,aroundText?,outlineOnly?',
     requiresCapabilities: [],
   },
   {
     id: 'list_items',
     label: '목록 분할 조회',
-    summary: '로어북·정규식·페르소나·모듈·채팅·캐릭터 페이지네이션/검색',
-    argsHint: 'kind:character|lorebook|regex|persona|module|chat,charIndex?,query?,offset?,limit?',
+    summary: '로어북·정규식·페르소나·모듈·플러그인·채팅·캐릭터 페이지네이션/검색',
+    argsHint: 'kind:character|lorebook|regex|persona|module|plugin|chat,charIndex?,query?,offset?,limit?',
     requiresCapabilities: [],
   },
   {
@@ -210,13 +210,22 @@ function describeToolCall(call) {
       if (args.kind === 'greeting') return `첫 메시지${suffix} 조회`;
       if (args.kind === 'lua') return `Lua${suffix} 조회`;
       if (args.kind === 'regex') return `정규식${suffix} 조회`;
+      if (args.kind === 'plugin') {
+        return args.pluginName
+          ? `플러그인(${String(args.pluginName).slice(0, 24)})${suffix} 조회`
+          : `플러그인${suffix || ' 소스'} 조회`;
+      }
       if (args.kind === 'attachment' || args.kind === 'file') {
         const fname = String(args.fileName ?? args.name ?? '').slice(0, 24);
         return fname ? `첨부 파일(${fname})${suffix} 조회` : `첨부 파일${suffix} 조회`;
       }
       return `${args.kind || '항목'}${suffix || ' 전문'} 조회`;
     }
-    case 'list_items': return `${args.kind || '목록'} 조회`;
+    case 'list_items':
+      if (args.kind === 'plugin') {
+        return args.enabledOnly ? '활성 플러그인 목록 조회' : '설치된 플러그인 목록 조회';
+      }
+      return `${args.kind || '목록'} 조회`;
     case 'read_chat': return '채팅 구간 조회';
     case 'read_vars': return '채팅 변수 조회';
     case 'test_regex_cbs': return '정규식·CBS 검증';
@@ -1772,10 +1781,27 @@ async function runListItems(adapter, args, toolContext = {}, pendingUnlocks = nu
   }
 
   if (kind === 'plugin') {
-    const cat = await adapter.readPluginsCatalog({ includeScripts: false });
+    const cat = await adapter.readPluginsCatalog({ includeScripts: false, includeFeatures: true });
     if (cat.permissionDenied) return { ok: false, error: 'DB 읽기 권한이 없습니다.' };
-    // `cat.plugins` is projected via projectPublicPluginMeta() so `realArg` is NEVER searchable or returned.
-    return { ok: true, kind, ...paginate(cat.plugins) };
+    const totalInstalled = cat.plugins.length;
+    const enabledCount = cat.plugins.filter(p => p.enabled !== false).length;
+    const disabledCount = totalInstalled - enabledCount;
+    let rows = cat.plugins;
+    if (args.enabledOnly === true) {
+      rows = rows.filter(p => p.enabled !== false);
+    } else if (args.disabledOnly === true) {
+      rows = rows.filter(p => p.enabled === false);
+    }
+    // `cat.plugins` is projected via projectPublicPluginMeta() + allowlisted hook/capability IDs so `realArg` and script comments are NEVER searchable or returned.
+    return {
+      ok: true,
+      kind,
+      totalInstalled,
+      enabledCount,
+      disabledCount,
+      note: '설치된 RisuAI 플러그인(db.plugins) 목록입니다. 모듈(db.modules)과 별개이며 realArg 비밀값은 제외됩니다. 각 항목의 hooks·capabilities는 정적 패턴 요약이며, 겹침/충돌이 의심되는 플러그인은 read_item({ kind: "plugin", pluginName, outlineOnly: true }) 또는 aroundText로 세부 코드를 확인하세요.',
+      ...paginate(rows),
+    };
   }
 
   if (kind === 'module') {
@@ -1875,7 +1901,7 @@ async function runListItems(adapter, args, toolContext = {}, pendingUnlocks = nu
 
   return {
     ok: false,
-    error: `알 수 없는 list_items kind입니다: ${rawKind || '(비어 있음)'} (허용: lorebook, regex, persona, module, chat, character, extensions)`,
+    error: `알 수 없는 list_items kind입니다: ${rawKind || '(비어 있음)'} (허용: lorebook, regex, persona, module, plugin, chat, character, extensions)`,
   };
 }
 

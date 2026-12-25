@@ -44,6 +44,7 @@ import {
   isOwnPluginName,
   buildPluginWriteRecord,
   projectPublicPluginMeta,
+  summarizePluginFeatures,
   OWN_PLUGIN_NAMES,
 } from './plugin-dev.js';
 
@@ -4381,7 +4382,7 @@ class HostAdapter {
    * Dedicated read-only plugin catalog loader. Keeps generic readDbSubset() strictly excluding
    * `plugins` and NEVER exposes `realArg` secret values.
    */
-  async readPluginsCatalog({ includeScripts = false } = {}) {
+  async readPluginsCatalog({ includeScripts = false, includeFeatures = false } = {}) {
     if (typeof this.api?.getDatabase !== 'function') {
       return { plugins: [], permissionDenied: true };
     }
@@ -4392,10 +4393,12 @@ class HostAdapter {
     const list = Array.isArray(db.plugins) ? db.plugins : [];
     const plugins = list.map((p, i) => {
       const meta = projectPublicPluginMeta(p, i, { ownNames: OWN_PLUGIN_NAMES });
+      const scriptStr = typeof p?.script === 'string' ? p.script : '';
+      const out = includeFeatures ? { ...meta, ...summarizePluginFeatures(scriptStr) } : meta;
       if (includeScripts) {
-        return { ...meta, script: typeof p?.script === 'string' ? p.script : '' };
+        return { ...out, script: scriptStr };
       }
-      return meta;
+      return out;
     });
     return { plugins, permissionDenied: false };
   }

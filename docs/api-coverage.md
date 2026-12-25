@@ -1,6 +1,6 @@
 # RisuAI 및 5대 포크 Plugin API v3 전수 커버리지 매트릭스
 
-> 기준 버전: `1.3.12` (2026년 12월 25일 공식 `v2026.12.240~242` 및 5대 포크 재감사 반영 · `plugin_v3`/`upsert_plugin` 개발 워크플로우 + deny-by-default 직접 설치 보호 · 정식 `char.onboarding` 스키마 동기화 · 미분류 API 0개) · 대조 대상:
+> 기준 버전: `1.3.13` (2026년 12월 25일 공식 `v2026.12.240~242` 및 5대 포크 재감사 반영 · `plugin_v3`/`upsert_plugin` 개발 워크플로우 + deny-by-default 직접 설치 보호 · 정식 `char.onboarding` 스키마 동기화 · 미분류 API 0개) · 대조 대상:
 > - **원본** [`kwaroran/Risuai`](https://github.com/kwaroran/Risuai) (`src/ts/plugins/apiV3/v3.svelte.ts`, `risuai.d.ts`, `plugins.svelte.ts`, `pluginmcp.ts`)
 > - **PocketRisu** [`PocketRisu/PocketRisu`](https://github.com/PocketRisu/PocketRisu) (`src/ts/plugins/apiV3/v3.svelte.ts`)
 > - **RisuBard** [`rpaddict/RisuBard`](https://github.com/rpaddict/RisuBard) (`src/ts/plugins/apiV3/v3.svelte.ts`, `risuai.d.ts`)
