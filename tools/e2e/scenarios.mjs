@@ -457,6 +457,72 @@ const E2E_SCENARIOS = [
       assert.equal(state.characters[0].chats[1].scriptstate.$hp, 60);
     },
   },
+  {
+    id: 'v1312-plugin-dev-upsert-and-guard',
+    title: 'v1.3.12 API v3 플러그인 업데이트(병합 호스트 승인·Undo / 해적리스 쓰기 0건·.js 내보내기)',
+    requiresLLM: true,
+    prompt: 'sample_v3 플러그인의 로그 메시지를 v2로 업데이트하는 upsert_plugin 제안을 만들어 줘',
+    scriptedReplies: [
+      proposalBlock({
+        action: 'upsert_plugin',
+        title: 'Sample V3 v2 업데이트',
+        pluginName: 'sample_v3',
+        edits: [{ before: 'Risuai.log("v1");', after: 'Risuai.log("v2");' }],
+      }),
+    ],
+    async verify({ ui, state, llmCalls, assert, hostId }) {
+      const promptText = JSON.stringify(llmCalls[0] || []);
+      assert.equal(promptText.includes('E2E-SECRET-TOKEN-999'), false, 'realArg secret must never reach LLM');
+      const saveBtn = ui.findAll(n => n.tagName === 'BUTTON' && n.textContent.includes('.js 저장'))[0];
+      assert.ok(saveBtn, '.js export button must exist on every host');
+
+      if (hostId === 'haejeok') {
+        assert.equal(ui.buttons().some(b => b.textContent.includes('플러그인 업데이트')), false, 'Haejeok must not show direct install button');
+        assert.equal(state.hostMeta.pluginWriteAttempts.length, 0, 'Haejeok must receive 0 plugin DB writes');
+        return;
+      }
+
+      const confirmBox = ui.findAll(n => n.tagName === 'INPUT' && (n.type === 'checkbox' || n.getAttribute?.('type') === 'checkbox')).pop();
+      assert.ok(confirmBox, 'install confirmation checkbox must be present');
+      confirmBox.checked = true;
+      for (const fn of confirmBox.listeners.get('change') || []) fn({ target: confirmBox });
+      await ui.clickConfirm(/^플러그인 업데이트$/);
+      const updated = state.db.plugins.find(p => p.name === 'sample_v3');
+      assert.match(updated.script, /v2/);
+      assert.equal(updated.realArg.api_key, 'E2E-SECRET-TOKEN-999', 'compatible realArg must be preserved');
+      assert.equal(state.db.plugins.length, 2, 'unrelated risuhelper plugin must remain untouched');
+      await ui.clickConfirm(/^되돌리기 \(1\)$/);
+      const reverted = state.db.plugins.find(p => p.name === 'sample_v3');
+      assert.match(reverted.script, /v1/);
+      assert.equal(reverted.realArg.api_key, 'E2E-SECRET-TOKEN-999');
+    },
+  },
+  {
+    id: 'v1312-canonical-onboarding',
+    title: 'v2026.12.240 정식 캐릭터 온보딩(questions[]) 설정 + 되돌리기',
+    requiresLLM: true,
+    prompt: '캐릭터 시작 온보딩 질문으로 직업 선택(기사/마법사)을 추가해 줘',
+    scriptedReplies: [
+      proposalBlock({
+        action: 'update_onboarding',
+        title: '모험 시작 온보딩',
+        enabled: true,
+        mode: 'form',
+        description: '시작 직업을 고르세요.',
+        questions: [
+          { id: 'q-job', title: '직업', type: 'single', varName: 'job', required: true, options: [{ label: '기사', value: 'knight' }, { label: '마법사', value: 'mage' }] },
+        ],
+      }),
+    ],
+    async verify({ ui, state, assert }) {
+      await ui.click(/^적용$/);
+      assert.equal(state.characters[0].onboarding.enabled, true);
+      assert.equal(state.characters[0].onboarding.mode, 'form');
+      assert.equal(state.characters[0].onboarding.questions[0].id, 'q-job');
+      await ui.clickConfirm(/^되돌리기 \(1\)$/);
+      assert.equal(state.characters[0].onboarding, undefined);
+    },
+  },
 ];
 
 export { E2E_SCENARIOS };

@@ -419,6 +419,24 @@ const ROUTING_CORPUS = [
   { expectedSkill: 'dusk_interop', context: CHAT_FREE_TALK, userInput: '기억 실패(memory.fails) 목록 보고 재시도해 줘' },
   { expectedSkill: 'dusk_interop', context: CHAT_FREE_TALK, userInput: 'Dusk Atelier의 ai.run은 바로 실행되는 거야 아니면 승인 카드가 떠?' },
   { expectedSkill: 'dusk_interop', context: CHAT_FREE_TALK, userInput: '연동된 외부 확장 브릿지의 공용 저장소 설정을 한 번 점검해 줘', expectL2Fallback: true },
+
+  // 23. plugin_dev (16) — API v3 Plugin authoring, inspection, validation & upsert_plugin
+  { expectedSkill: 'plugin_dev', context: CHAT_FREE_TALK, userInput: '새 RisuAI API v3 플러그인 하나 만들어 줘' },
+  { expectedSkill: 'plugin_dev', context: CHAT_FREE_TALK, userInput: 'API 3.0 플러그인 초안 작성하고 설치 가능하게 해 줘' },
+  { expectedSkill: 'plugin_dev', context: CHAT_FREE_TALK, userInput: '플러그인 개발할 때 onUnload 정리는 어떻게 해?' },
+  { expectedSkill: 'plugin_dev', context: CHAT_FREE_TALK, userInput: '현재 설치된 플러그인 목록 조회해 줘' },
+  { expectedSkill: 'plugin_dev', context: CHAT_FREE_TALK, userInput: 'sample_v3 플러그인 소스 코드 점검하고 버그 고쳐 줘' },
+  { expectedSkill: 'plugin_dev', context: CHAT_FREE_TALK, userInput: 'V3 플러그인 코드 수정해서 업데이트 제안해 줘' },
+  { expectedSkill: 'plugin_dev', context: CHAT_FREE_TALK, userInput: '이 플러그인을 .js 파일로 내보내기 할 수 있게 해 줘' },
+  { expectedSkill: 'plugin_dev', context: CHAT_FREE_TALK, userInput: 'upsert_plugin으로 플러그인 패키징해서 검증해 줘' },
+  { expectedSkill: 'plugin_dev', context: CHAT_FREE_TALK, userInput: 'plugin v3에서 getDatabase 필드 필터랑 patchDatabase 쓰는 법 알려 줘' },
+  { expectedSkill: 'plugin_dev', context: CHAT_FREE_TALK, userInput: 'plugin dev 모드에서 SafeElement x-* 속성 규칙 설명해 줘' },
+  { expectedSkill: 'plugin_dev', context: CHAT_FREE_TALK, userInput: '플러그인 제작할 때 헤더 작성 규칙이 뭐야?' },
+  { expectedSkill: 'plugin_dev', context: CHAT_FREE_TALK, userInput: '플러그인 편집해서 버튼 하나 추가해 줘' },
+  { expectedSkill: 'plugin_dev', context: CHAT_FREE_TALK, userInput: '플러그인 디버깅하고 오류 원인 찾아 줘' },
+  { expectedSkill: 'plugin_dev', context: CHAT_FREE_TALK, userInput: '플러그인 검증해서 위험 API 쓰는지 확인해 줘' },
+  { expectedSkill: 'plugin_dev', context: CHAT_FREE_TALK, userInput: 'RisuAI 플러그인에서 runLLMModel abortSignal 어떻게 넘겨?' },
+  { expectedSkill: 'plugin_dev', context: CHAT_FREE_TALK, userInput: '앱에 붙는 작은 자바스크립트 확장 파일을 처음부터 짜고 싶어', expectL2Fallback: true },
 ];
 
 export { ROUTING_CORPUS };

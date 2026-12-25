@@ -59,7 +59,7 @@ function inferPinnedTargetBindingScope(pinnedCtx) {
     return 'none';
   }
   const kind = String(pinnedCtx?.targetKind || '');
-  if (kind === 'config' || kind === 'persona' || kind === 'general' || !kind) return 'none';
+  if (kind === 'config' || kind === 'persona' || kind === 'plugin_v3' || kind === 'general' || !kind) return 'none';
   if (kind.startsWith('module_')) {
     const ctxModIdx = Number.isInteger(pinnedCtx?.moduleIndex) && pinnedCtx.moduleIndex >= 0
       ? pinnedCtx.moduleIndex

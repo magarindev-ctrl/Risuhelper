@@ -977,9 +977,9 @@ test('Part A/B/C regressions: A1 draft isolation, A2 extension alert refresh, B1
   assert.ok(findAllByClass(bigCard, 'rh-diff-toggle').length === 1);
   assert.match(bigCard.textContent, /변경 후 전체 보기/);
 
-  // C2: target picker optgroups (4 groups + direct auto/general:) & manual lock bar & moduleUncertain empty option & regex sub-picker
+  // C2: target picker optgroups (5 groups + direct auto/general:) & manual lock bar & moduleUncertain empty option & regex sub-picker
   const opts = app.buildTargetPickerOptions();
-  assert.equal(new Set(opts.map(o => o.group)).size, 5);
+  assert.equal(new Set(opts.map(o => o.group)).size, 6);
   app.manualTarget = { targetKind: 'char_field', fieldKey: 'desc' };
   app.settings.modelMode = 'submodel';
   app.render();
@@ -988,10 +988,10 @@ test('Part A/B/C regressions: A1 draft isolation, A2 extension alert refresh, B1
   assert.equal(targetSel.children[0].value, 'auto');
   assert.equal(targetSel.children[1].tagName, 'OPTION');
   assert.equal(targetSel.children[1].value, 'general:');
-  assert.equal(targetSel.children.filter(n => n.tagName === 'OPTGROUP').length, 4);
+  assert.equal(targetSel.children.filter(n => n.tagName === 'OPTGROUP').length, 5);
   assert.deepEqual(
     targetSel.children.filter(n => n.tagName === 'OPTGROUP').map(n => n.getAttribute('label')),
-    ['채팅', '캐릭터', '로어북 · 스크립트 · 페르소나', '모듈 · 설정']
+    ['채팅', '캐릭터', '로어북 · 스크립트 · 페르소나', '모듈 · 설정', '플러그인 개발']
   );
   assert.match(doc.body.textContent, /수동 고정 중/);
   assert.match(doc.body.textContent, /자동감지로 복귀/);

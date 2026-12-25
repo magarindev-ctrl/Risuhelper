@@ -287,7 +287,7 @@ function inferPlanBindingScope(plan, pinnedCtx = {}) {
       return 'none';
     }
     const pk = String(pinnedCtx?.targetKind || '');
-    if (pk === 'config' || pk === 'persona' || pk === 'general' || !pk) return 'none';
+    if (pk === 'config' || pk === 'persona' || pk === 'plugin_v3' || pk === 'general' || !pk) return 'none';
     if (pk.startsWith('module_')) {
       const ctxModIdx = Number.isInteger(pinnedCtx?.moduleIndex) && pinnedCtx.moduleIndex >= 0
         ? pinnedCtx.moduleIndex

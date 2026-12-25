@@ -40,6 +40,12 @@ import {
   revertHostApiRecord,
 } from './m3-actions.js';
 import { DuskInteropClient, ensureRisuNestDuskIpc, stopRisuNestDuskIpc } from './dusk-interop.js';
+import {
+  isOwnPluginName,
+  buildPluginWriteRecord,
+  projectPublicPluginMeta,
+  OWN_PLUGIN_NAMES,
+} from './plugin-dev.js';
 
 const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const DB_PERMISSION_ERROR =
@@ -143,8 +149,15 @@ function buildLoreEntryUnlockKey(scope, ownerBinding, entry, contentText = null)
   return `lorebook-entry:${sc}:${ownerTag}:${entryTag}:${hashTextExact(text)}`;
 }
 
+function buildPluginUnlockKey(pluginName, scriptHash) {
+  return `bound:plugin:${String(pluginName ?? '')}:${String(scriptHash ?? '')}`;
+}
+
 function buildContentBoundUnlockKey(kind, opts = {}, contentText = '') {
   const hash = hashTextExact(String(contentText ?? ''));
+  if (kind === 'plugin') {
+    return buildPluginUnlockKey(opts?.pluginName ?? '', hash);
+  }
   const charTag = opts?.charId || (opts?.charIndex ?? '0');
   if (kind === 'char_field') {
     return `bound:char_field:${charTag}:${String(opts?.field || 'desc')}:${hash}`;
@@ -1178,6 +1191,9 @@ function sameItemPinEntry(a, b) {
     }
     return a.moduleName === b.moduleName;
   }
+  if (a.kind === 'plugin') {
+    return Boolean(a.pluginName && b.pluginName && a.pluginName === b.pluginName && a.contentHash === b.contentHash);
+  }
   return false;
 }
 
@@ -1749,6 +1765,9 @@ function validateAllowedFieldKey(kind, fieldKey) {
   }
   if (kind === 'config' && !ALLOWED_CONFIG_KEYS.includes(fieldKey)) {
     return `허용되지 않는 설정 키입니다: ${fieldKey}`;
+  }
+  if (kind === 'plugin_v3' && fieldKey !== 'script') {
+    return `허용되지 않는 플러그인 필드입니다: ${fieldKey}`;
   }
   return null;
 }
@@ -2654,6 +2673,7 @@ function proposalRequiresDbWrite(proposal) {
     case 'manage_extensions':
     case 'manage_bard_wiki':
     case 'control_dusk':
+    case 'upsert_plugin':
       return false;
     case 'register_asset':
       return String(proposal.mode || 'character_asset').trim() !== 'inlay';
@@ -2670,7 +2690,7 @@ function recordRequiresDbWrite(record) {
   if (!record || !Array.isArray(record.changes)) return false;
   return record.changes.some(c => {
     const t = c?.entity?.type;
-    return t === 'char' || t === 'chat' || t === 'db' || (t === 'host_api' && c?.entity?.kind === 'risunest_patch');
+    return t === 'char' || t === 'chat' || t === 'db' || (t === 'host_api' && (c?.entity?.kind === 'risunest_patch' || c?.entity?.kind === 'plugin_v3'));
   });
 }
 
@@ -2694,6 +2714,8 @@ class HostAdapter {
     this._lastMatchedModuleId = null;
     this._chatPanelState = null;
     this._duskManifest = null;
+    this._pluginWriteInFlight = false;
+    this._verifiedOfficialRisuaiPluginMerge = false;
     this.onDuskManifest = null;
     this.dusk = new DuskInteropClient(api, {
       onUnresponsive: () => {
@@ -3584,6 +3606,7 @@ class HostAdapter {
       'manage_extensions',
       'manage_bard_wiki',
       'control_dusk',
+      'upsert_plugin',
     ]);
     if (globalActions.has(action)) return 'none';
 
@@ -4193,9 +4216,25 @@ class HostAdapter {
       if (!pt || typeof pt !== 'object' || Array.isArray(pt)) {
         throw new Error('제안의 target 형식이 올바르지 않습니다.');
       }
+      const TRUSTED_ONLY_TARGET_KEYS = new Set([
+        'contentTruncated', 'itemsShownFull', 'directFocus', 'requestBinding',
+        'hostBinding', 'verifiedRewriteKeys', 'readItemPins', 'readLorePins',
+        'fieldsShownFull', 'greetingsShownFull', '_activeUnlock', '_unlockEvidence',
+      ]);
       for (const k of Object.keys(pt)) {
         if (BAD_KEYS.has(k)) throw new Error(`허용되지 않는 target 키입니다: ${k}`);
+        if (TRUSTED_ONLY_TARGET_KEYS.has(k)) {
+          throw new Error(`보안상 제안 블록의 target에 내부 상태 키(${k})를 지정할 수 없습니다.`);
+        }
       }
+    }
+
+    if (proposal?.action === 'upsert_plugin') {
+      if (pt !== undefined) {
+        throw new Error('보안상 upsert_plugin에서는 제안 블록의 target으로 선택 대상이나 덮어쓰기 보호 상태를 변경할 수 없습니다.');
+      }
+      assertAllowedFieldKey(base.targetKind, base.fieldKey);
+      return base;
     }
 
     if (proposal?.action === 'patch_text' || proposal?.action === 'replace_text') {
@@ -4210,7 +4249,7 @@ class HostAdapter {
         const guardedKeys = [
           'targetKind', 'fieldKey', 'loreIndex', 'loreScope',
           'personaIndex', 'moduleIndex', 'regexIndex', 'greetingIndex', 'messageIndex',
-          'targetCharIndex', 'targetChatIndex',
+          'targetCharIndex', 'targetChatIndex', 'pluginName',
         ];
         for (const k of guardedKeys) {
           if (pt[k] !== undefined && pt[k] !== null && pt[k] !== base[k]) {
@@ -4272,6 +4311,266 @@ class HostAdapter {
       selectedPersona: Number.isInteger(db.selectedPersona) ? db.selectedPersona : 0,
       permissionDenied: false,
     };
+  }
+
+  /**
+   * Default-deny direct plugin installation eligibility check.
+   * Positively identified merge-capable forks (PocketRisu, RisuBard, RisuNest) are allowed.
+   * HaejeokRisuai & RisuAI-Hardened are blocked. Generic/fallback `RisuAI` stays denied unless
+   * a read-only field-filter probe proves upstream v2026.12.240+ (`__partialKeys` + omitted `script`).
+   */
+  async verifyDirectPluginInstallEligibility() {
+    const flavor = this.detectHostFlavor();
+    const name = flavor?.name || 'RisuAI';
+
+    if (name === 'HaejeokRisuai') {
+      return {
+        allowed: false,
+        verifiedBy: null,
+        reason: 'HaejeokRisuai(해적리스)는 setDatabase({ plugins }) 처리 시 기존 플러그인 목록이 손실되는 업스트림 버그가 있어 직접 설치가 차단되어 있습니다. 아래 ".js 파일 저장"으로 다운로드한 뒤 설정 → 플러그인에서 직접 추가하세요.',
+      };
+    }
+    if (name === 'RisuAI-Hardened') {
+      return {
+        allowed: false,
+        verifiedBy: null,
+        reason: 'RisuAI-Hardened에서는 안전한 플러그인 직접 설치를 지원하지 않습니다. 아래 ".js 파일 저장"으로 다운로드해 사용하세요.',
+      };
+    }
+    if (typeof this.api?.getDatabase !== 'function' || typeof this.api?.setDatabase !== 'function') {
+      return {
+        allowed: false,
+        verifiedBy: null,
+        reason: '이 호스트는 getDatabase/setDatabase API를 제공하지 않습니다. ".js 파일 저장"으로 다운로드해 직접 추가하세요.',
+      };
+    }
+    if (flavor?.capabilities?.pluginInstallDirect === true) {
+      return { allowed: true, verifiedBy: name, reason: '' };
+    }
+    if (name === 'RisuAI') {
+      if (this._verifiedOfficialRisuaiPluginMerge) {
+        return { allowed: true, verifiedBy: 'RisuAI(fieldFilter)', reason: '' };
+      }
+      try {
+        const probe = await this.api.getDatabase(['plugins'], { include: { plugins: ['name'] } });
+        const hasPartialTag = Boolean(probe && Array.isArray(probe.__partialKeys) && probe.__partialKeys.includes('plugins'));
+        const list = Array.isArray(probe?.plugins) ? probe.plugins : [];
+        const scriptStripped = list.length > 0 && list.every(p => p && typeof p.name === 'string' && !Object.hasOwn(p, 'script'));
+        if (hasPartialTag && scriptStripped) {
+          this._verifiedOfficialRisuaiPluginMerge = true;
+          if (this._capabilities) {
+            this._capabilities.pluginInstallDirect = true;
+            this._capabilities.dbFieldFilter = true;
+          }
+          if (this._probedFlavor?.capabilities) {
+            this._probedFlavor.capabilities.pluginInstallDirect = true;
+            this._probedFlavor.capabilities.dbFieldFilter = true;
+          }
+          return { allowed: true, verifiedBy: 'RisuAI(fieldFilter)', reason: '' };
+        }
+      } catch {}
+    }
+    return {
+      allowed: false,
+      verifiedBy: null,
+      reason: '이 호스트에서는 안전한 플러그인 직접 설치(병합 저장)를 검증할 수 없습니다(해적리스 위장/구버전 RisuAI/미확인 Proxy 등). 아래 ".js 파일 저장"으로 다운로드한 뒤 RisuAI 설정 → 플러그인에서 직접 추가하세요.',
+    };
+  }
+
+  /**
+   * Dedicated read-only plugin catalog loader. Keeps generic readDbSubset() strictly excluding
+   * `plugins` and NEVER exposes `realArg` secret values.
+   */
+  async readPluginsCatalog({ includeScripts = false } = {}) {
+    if (typeof this.api?.getDatabase !== 'function') {
+      return { plugins: [], permissionDenied: true };
+    }
+    const db = await this.api.getDatabase(['plugins']);
+    if (!db) {
+      return { plugins: [], permissionDenied: true };
+    }
+    const list = Array.isArray(db.plugins) ? db.plugins : [];
+    const plugins = list.map((p, i) => {
+      const meta = projectPublicPluginMeta(p, i, { ownNames: OWN_PLUGIN_NAMES });
+      if (includeScripts) {
+        return { ...meta, script: typeof p?.script === 'string' ? p.script : '' };
+      }
+      return meta;
+    });
+    return { plugins, permissionDenied: false };
+  }
+
+  /**
+   * Reads a single installed plugin by exact name (NEVER returns `realArg`).
+   */
+  async readPluginByName(pluginName) {
+    const targetName = String(pluginName ?? '').trim();
+    if (!targetName) {
+      return { ok: false, notFound: true, error: '조회할 플러그인 이름이 비어 있습니다.' };
+    }
+    if (typeof this.api?.getDatabase !== 'function') {
+      return { ok: false, permissionDenied: true, error: DB_PERMISSION_ERROR };
+    }
+    const db = await this.api.getDatabase(['plugins']);
+    if (!db) {
+      return { ok: false, permissionDenied: true, error: DB_PERMISSION_ERROR };
+    }
+    const list = Array.isArray(db.plugins) ? db.plugins : [];
+    const hits = [];
+    for (let i = 0; i < list.length; i++) {
+      if (list[i] && String(list[i].name ?? '') === targetName) {
+        hits.push({ index: i, raw: list[i] });
+      }
+    }
+    if (hits.length === 0) {
+      return { ok: false, notFound: true, error: `플러그인 "${targetName}"을(를) 찾을 수 없습니다.` };
+    }
+    if (hits.length > 1) {
+      return {
+        ok: false,
+        duplicate: true,
+        error: `동일한 이름("${targetName}")의 플러그인이 ${hits.length}개 중복 설치되어 있어 안전하게 선택할 수 없습니다.`,
+      };
+    }
+    const { index, raw } = hits[0];
+    const script = typeof raw.script === 'string' ? raw.script : '';
+    const meta = projectPublicPluginMeta(raw, index, { ownNames: OWN_PLUGIN_NAMES });
+    return {
+      ok: true,
+      pluginIndex: index,
+      meta,
+      script,
+      scriptHash: hashTextExact(script),
+    };
+  }
+
+  /**
+   * Centralized, serialized V3 plugin write transaction for BOTH Apply and Undo.
+   * Enforces default-deny eligibility, explicit confirmation, self-overwrite block,
+   * fresh unfiltered baseline read, duplicate/conflict checks, compatible realArg
+   * preservation, verbatim unrelated records, and post-write readback confirmation.
+   */
+  async _writeV3PluginTransaction({
+    mode = 'apply', // 'apply' | 'undo'
+    operation, // 'create' | 'update'
+    pluginName,
+    meta,
+    normalizedScript,
+    expectedBeforeScriptHash = null,
+    enabledOverride = undefined,
+    destructiveConfirmed = false,
+  }) {
+    if (this._pluginWriteInFlight) {
+      throw new Error('다른 플러그인 설치/되돌리기 작업이 진행 중입니다. RisuAI 확인 창을 먼저 완료한 뒤 다시 시도해 주세요.');
+    }
+    this._pluginWriteInFlight = true;
+    try {
+      const eligibility = await this.verifyDirectPluginInstallEligibility();
+      if (!eligibility.allowed) {
+        throw new Error(eligibility.reason);
+      }
+      if (mode === 'apply' && !destructiveConfirmed) {
+        throw new Error('플러그인 설치/업데이트 확인 체크박스를 먼저 선택해 주세요.');
+      }
+      const targetName = String(pluginName ?? meta?.name ?? '').trim();
+      if (!targetName) {
+        throw new Error('플러그인 이름이 비어 있습니다.');
+      }
+      if (isOwnPluginName(targetName, OWN_PLUGIN_NAMES)) {
+        throw new Error(`보안상 RisuHelper 자기 자신("${targetName}")을 덮어쓰는 작업은 차단됩니다.`);
+      }
+      const metaName = String(meta?.name ?? '').trim();
+      if (!metaName || metaName !== targetName) {
+        throw new Error(`플러그인 메타데이터 이름("${metaName}")이 대상 이름("${targetName}")과 일치하지 않아 저장을 중단했습니다.`);
+      }
+
+      await this.ensureDbWritePermission();
+
+      const freshDb = await this.api.getDatabase(['plugins']);
+      if (!freshDb) {
+        throw new Error(DB_PERMISSION_ERROR);
+      }
+      if (Array.isArray(freshDb.__partialKeys) && freshDb.__partialKeys.includes('plugins')) {
+        throw new Error('부분 필터링된 plugins DB 객체로는 저장할 수 없습니다. 다시 시도해 주세요.');
+      }
+      const liveList = Array.isArray(freshDb.plugins) ? freshDb.plugins : [];
+      const matchingIndices = [];
+      for (let i = 0; i < liveList.length; i++) {
+        if (liveList[i] && String(liveList[i].name ?? '') === targetName) {
+          matchingIndices.push(i);
+        }
+      }
+      if (matchingIndices.length > 1) {
+        throw targetChangedError(`동일한 이름("${targetName}")의 플러그인이 ${matchingIndices.length}개 중복되어 안전하게 저장할 수 없습니다.`);
+      }
+      const existingIdx = matchingIndices.length === 1 ? matchingIndices[0] : -1;
+      const existing = existingIdx !== -1 ? liveList[existingIdx] : null;
+
+      if (operation === 'create') {
+        if (existing) {
+          throw targetChangedError(`저장 직전 동일한 이름("${targetName}")의 플러그인이 이미 설치되어 신규 설치를 중단했습니다. 목록을 새로고침한 뒤 업데이트로 다시 요청해 주세요.`);
+        }
+      } else {
+        if (!existing) {
+          throw targetChangedError(`대상 플러그인("${targetName}")이 삭제되었거나 이름이 변경되어 중단했습니다.`);
+        }
+        if (String(existing.version ?? '') !== '3.0') {
+          throw new Error(`대상 플러그인("${targetName}")은 API v3.0이 아니어서 수정할 수 없습니다.`);
+        }
+        const liveHash = hashTextExact(typeof existing.script === 'string' ? existing.script : '');
+        if (expectedBeforeScriptHash && liveHash !== expectedBeforeScriptHash) {
+          throw targetChangedError(`"${targetName}" 플러그인 코드가 미리보기(또는 직전 저장) 이후 변경되어 덮어쓰기를 중단했습니다. 변경된 코드를 기준으로 다시 요청해 주세요.`);
+        }
+      }
+
+      const nextScript = String(normalizedScript ?? '');
+      const existingScript = existing && typeof existing.script === 'string' ? existing.script : '';
+      if (existing && existingScript === nextScript) {
+        return { ok: true, noop: true, message: '변경된 코드가 없어 저장을 건너뛰었습니다.' };
+      }
+
+      const prevPublicMeta = existing ? projectPublicPluginMeta(existing, existingIdx, { ownNames: OWN_PLUGIN_NAMES }) : null;
+      const prevScript = existingScript;
+      const candidate = buildPluginWriteRecord(meta, nextScript, existing, { enabledOverride });
+      if (candidate.name !== targetName || isOwnPluginName(candidate.name, OWN_PLUGIN_NAMES)) {
+        throw new Error(`보안상 대상 이름("${targetName}")과 다르거나 보호된 플러그인("${candidate.name}")에는 저장할 수 없습니다.`);
+      }
+      const nextPlugins = liveList.map(p => cloneDeep(p));
+      if (existingIdx !== -1) {
+        nextPlugins[existingIdx] = candidate;
+      } else {
+        nextPlugins.push(candidate);
+      }
+
+      await this.api.setDatabase({ plugins: nextPlugins });
+
+      const afterDb = await this.api.getDatabase(['plugins']);
+      if (!afterDb || !Array.isArray(afterDb.plugins)) {
+        throw new Error('플러그인 저장 결과를 다시 확인할 수 없습니다. RisuAI 설정 → 플러그인 목록을 직접 확인해 주세요.');
+      }
+      const savedMatches = afterDb.plugins.filter(p => p && String(p.name ?? '') === targetName);
+      if (savedMatches.length === 1 && String(savedMatches[0].script ?? '') === nextScript) {
+        return {
+          ok: true,
+          confirmed: true,
+          noop: false,
+          prevPublicMeta,
+          prevScript,
+          beforeScriptHash: existing ? hashTextExact(prevScript) : null,
+          afterScriptHash: hashTextExact(nextScript),
+          verifiedBy: eligibility.verifiedBy,
+        };
+      }
+      if (
+        (operation === 'create' && savedMatches.length === 0) ||
+        (operation === 'update' && savedMatches.length === 1 && hashTextExact(String(savedMatches[0].script ?? '')) === hashTextExact(prevScript))
+      ) {
+        throw new Error('설치 취소 또는 미반영: 사용자가 RisuAI 플러그인 설치 확인을 취소했거나 호스트가 변경을 적용하지 않았습니다.');
+      }
+      throw new Error(`저장 직후 "${targetName}" 플러그인에서 예상과 다른 코드가 감지되었습니다. RisuAI 설정 → 플러그인에서 상태를 직접 확인해 주세요.`);
+    } finally {
+      this._pluginWriteInFlight = false;
+    }
   }
 
   async readModules() {
@@ -5239,6 +5538,54 @@ class HostAdapter {
         label: fieldKey ? (CONFIG_FIELD_META[fieldKey]?.label || `설정 · ${fieldKey}`) : 'RisuAI 설정 (허용 키)',
         content: fieldKey ? String(cfg[fieldKey] ?? '') : JSON.stringify(cfg, null, 2),
         config: cfg,
+      };
+    }
+
+    if (t.targetKind === 'plugin_v3') {
+      const catalog = await this.readPluginsCatalog({ includeScripts: false });
+      const eligibility = catalog.permissionDenied
+        ? { allowed: false, verifiedBy: null, reason: DB_PERMISSION_ERROR }
+        : await this.verifyDirectPluginInstallEligibility();
+      const selName = typeof t.pluginName === 'string' && t.pluginName.trim() ? t.pluginName.trim() : null;
+      if (selName) {
+        const loaded = await this.readPluginByName(selName);
+        if (!loaded.ok) {
+          return {
+            ok: false,
+            ...(loaded.permissionDenied ? { permissionDenied: true } : {}),
+            reason: loaded.error,
+            content: '',
+            pluginsSummary: catalog.plugins,
+            canDirectInstall: eligibility.allowed,
+            directInstallReason: eligibility.reason || '',
+          };
+        }
+        return {
+          ok: true,
+          target: { ...t, targetKind: 'plugin_v3', fieldKey: 'script', pluginName: loaded.meta.name },
+          hostBinding: {
+            pluginName: loaded.meta.name,
+            pluginApiVersion: loaded.meta.version || null,
+            pluginScriptHash: loaded.scriptHash,
+          },
+          label: `플러그인 개발 · ${loaded.meta.displayName || loaded.meta.name}${loaded.meta.isSelf ? ' (🔒 보호됨)' : ''}`,
+          content: loaded.script,
+          pluginMeta: loaded.meta,
+          pluginsSummary: catalog.plugins,
+          canDirectInstall: eligibility.allowed,
+          directInstallReason: eligibility.reason || '',
+        };
+      }
+      return {
+        ok: true,
+        target: { ...t, targetKind: 'plugin_v3', fieldKey: 'script', pluginName: null },
+        hostBinding: null,
+        label: '플러그인 개발 · 새 API v3 플러그인 (또는 목록에서 선택)',
+        content: '',
+        pluginsSummary: catalog.plugins,
+        permissionDenied: catalog.permissionDenied,
+        canDirectInstall: eligibility.allowed,
+        directInstallReason: eligibility.reason || '',
       };
     }
 
@@ -7059,7 +7406,7 @@ class HostAdapter {
       const { fieldKey: _stale, ...rest } = res.target;
       res.target = rest;
     }
-    const skipAutoCbs = new Set(['upsert_regex', 'create_module', 'create_character', 'port_from_character', 'create_chat']);
+    const skipAutoCbs = new Set(['upsert_regex', 'create_module', 'create_character', 'port_from_character', 'create_chat', 'upsert_plugin', 'update_onboarding']);
     if (
       res?.ok &&
       typeof res.after === 'string' &&
@@ -9043,12 +9390,14 @@ class HostAdapter {
       if (!snap.ok) return { ok: false, ...(snap.code ? { code: snap.code } : {}), error: snap.reason };
       if (snap.moduleUncertain) return { ok: false, error: MODULE_UNCERTAIN_ERROR, label: snap.label, target: snap.target };
       const kind = snap.target?.targetKind || target.targetKind;
-      const nonEditableTextKinds = new Set(['general', 'char_regex', 'module_regex']);
+      const nonEditableTextKinds = new Set(['general', 'char_regex', 'module_regex', 'plugin_v3']);
       if (!kind || nonEditableTextKinds.has(kind)) {
         return {
           ok: false,
-          error: `현재 대상(${kind || '없음'})에는 직접 텍스트 적용을 지원하지 않습니다. 상단에서 편집할 대상을 선택해 주세요. ` +
-            '자유대화에서는 전용 동작을 쓰면 대상 선택 없이 됩니다: 캐릭터 필드·작가의 노트는 update_field, 첫 메시지는 update_greeting / create_greeting (자동 재요청).',
+          error: kind === 'plugin_v3'
+            ? '플러그인(plugin_v3)은 직접 텍스트 편집(patch_text/replace_text)을 지원하지 않습니다. 검증·이중 확인을 거치는 upsert_plugin 액션을 사용해 주세요.'
+            : `현재 대상(${kind || '없음'})에는 직접 텍스트 적용을 지원하지 않습니다. 상단에서 편집할 대상을 선택해 주세요. ` +
+              '자유대화에서는 전용 동작을 쓰면 대상 선택 없이 됩니다: 캐릭터 필드·작가의 노트는 update_field, 첫 메시지는 update_greeting / create_greeting (자동 재요청).',
           label: snap.label,
           target: snap.target,
         };
@@ -11059,6 +11408,9 @@ class HostAdapter {
 
   async _applyTextTarget(proposal, target, options = {}) {
     const kind = target.targetKind;
+    if (kind === 'plugin_v3') {
+      throw new Error('플러그인(plugin_v3)은 직접 텍스트 편집(patch_text/replace_text)을 지원하지 않습니다. upsert_plugin 액션을 사용해 주세요.');
+    }
     const editsOf = () => (proposal.action === 'patch_text' ? proposal.edits : undefined);
     const fullTextOf = () => (proposal.action === 'replace_text' ? proposal.content : undefined);
 
@@ -12314,6 +12666,9 @@ class HostAdapter {
     if (kind === 'persona' && Number.isInteger(target.personaIndex)) {
       return this._candidateItemKeys('persona', { personaIndex: target.personaIndex });
     }
+    if (kind === 'plugin_v3' && target.pluginName) {
+      return [buildPluginUnlockKey(target.pluginName, hostBinding?.pluginScriptHash || hostBinding?.beforeScriptHash || '')];
+    }
     return [];
   }
 
@@ -13414,6 +13769,7 @@ export {
   resolveModuleIndex,
   buildShownItemKey,
   buildLoreEntryUnlockKey,
+  buildPluginUnlockKey,
   buildContentBoundUnlockKey,
   buildPinnedLoreIdentity,
   buildPinnedPersonaIdentity,

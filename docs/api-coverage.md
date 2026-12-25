@@ -1,6 +1,6 @@
 # RisuAI 및 5대 포크 Plugin API v3 전수 커버리지 매트릭스
 
-> 기준 버전: `1.3.11` (2026년 12월 24일 6대 저장소 재감사 반영 · M0~M4 + 대용량 컨텍스트·계획형 파이프라인 + P0/P1 무결성 감사 · 미분류 API 0개 · 전 API 실소스 시그니처 대조 완료) · 대조 대상:
+> 기준 버전: `1.3.12` (2026년 12월 25일 공식 `v2026.12.240~242` 및 5대 포크 재감사 반영 · `plugin_v3`/`upsert_plugin` 개발 워크플로우 + deny-by-default 직접 설치 보호 · 정식 `char.onboarding` 스키마 동기화 · 미분류 API 0개) · 대조 대상:
 > - **원본** [`kwaroran/Risuai`](https://github.com/kwaroran/Risuai) (`src/ts/plugins/apiV3/v3.svelte.ts`, `risuai.d.ts`, `plugins.svelte.ts`, `pluginmcp.ts`)
 > - **PocketRisu** [`PocketRisu/PocketRisu`](https://github.com/PocketRisu/PocketRisu) (`src/ts/plugins/apiV3/v3.svelte.ts`)
 > - **RisuBard** [`rpaddict/RisuBard`](https://github.com/rpaddict/RisuBard) (`src/ts/plugins/apiV3/v3.svelte.ts`, `risuai.d.ts`)
@@ -29,8 +29,8 @@
 | `setChatToIndex` | 임의 캐릭터·채팅 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | **지원** (경계 없는 채팅 쓰기) |
 | `getCurrentCharacterIndex` | 현재 인덱스 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | **지원** |
 | `getCurrentChatIndex` | 현재 인덱스 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | **지원** |
-| `getDatabase` | 전역 DB | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | **지원** (`plugins` 키 영구 제외) |
-| `setDatabase` | 전역 DB | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | **지원** (async 우선, `plugins` 제외) |
+| `getDatabase` | 전역 DB | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | **지원** (일반 작업은 `plugins` 영구 제외 · 전용 `readPluginsCatalog`/`readPluginByName`만 `realArg` 제외 투영 조회) |
+| `setDatabase` | 전역 DB | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | **지원** (async 우선 · 일반 작업은 `plugins` 제외 · 전용 `upsert_plugin`은 검증된 병합 호스트에서만 단일 직렬 트랜잭션으로 사용) |
 | `setDatabaseLite` | 전역 DB | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | **폴백 전용** (`characters` 전달 금지) |
 | `runLLMModel` | LLM 호출 | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | **지원** (`abortSignal` 실취소 배선은 원본 RisuAI `#1677`+`08e8134`만 확인됨 · `AbortSignal` 클론 실패 시 1회 폴백) |
 | `parseRisuChat` | 현재 채팅 CBS | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | **지원** (`runVar: false` 강제) |
@@ -96,13 +96,14 @@
 | `alert` / `alertConfirm` / `alertError` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 패널 외부 보조 알림(주 확인은 패널 내 `.rh-modal`) |
 | `requestPluginPermission` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 쓰기/되돌리기 전 `dbWrite` 사전 요청(원본·PocketRisu v1.18+·RisuNest) 및 거절 차단 |
 
-### ⑥ 보안상 의도적 미지원 (5개 — LLM 미노출)
+### ⑥ 보안상 의도적 미지원 / 직접 미호출 (5개)
 
 | API | 미지원 사유 |
 |---|---|
 | `nativeFetch` | 프롬프트 인젝션에 의한 외부 데이터 유출(SSRF/exfiltration) 방지 |
 | `saveSecretHeader` | API 키·인증 헤더 변조 및 탈취 방지 |
-| `loadPlugins` / `installPlugin` | 모델에 의한 임의 플러그인 설치·권한 상승 방지 |
+| `loadPlugins` | 실행 시 RisuHelper 자기 자신을 포함한 모든 V3 플러그인을 언로드하므로 직접 호출 금지 |
+| `installPlugin` | 반환값만 반환하고 DB 저장은 수행하지 않음; 대신 `upsert_plugin`이 검증·이중 확인·`setDatabase({ plugins })` 병합·readback 검증 및 `.js` 내보내기로 안전 처리 |
 | `addProvider` | 커스텀 LLM 프로바이더 가로채기 및 무한 재귀 호출 방지 |
 
 ---
@@ -138,10 +139,17 @@ RisuHelper 1.0.0의 모든 데이터 조작은 기본적으로 `targetCharIndex`
 
 ---
 
-## 4. 2026년 12월 24일 6대 저장소 변경 참고
+## 4. 2026년 12월 25일 공식 `v2026.12.240~242` 및 5대 포크 변경 참고
 
-- **원본 RisuAI (Dec 2026)**: `getDatabase(includeOnly, options)` 필드 필터 옵션, `patchDatabase`, `similaritySearchScored`, `createEmbeddingIndex`, `createInlay` (`{ name? }` 옵션만 지원; 포맷/품질 별도 옵션은 미지원), `runLLMModel` `abortSignal` 실취소(`#1677` + `08e8134`, 확인된 5개 LLM 호스트 중 원본만 배선됨), Lua `getCharacterFirstMessage(id, idx?)` 대체 첫 메시지 조회 및 `getCharacterLastMessage` `fmIndex` 폴백(PR #1700). RisuHelper는 `patchDatabase`/임베딩 API를 자동 호출하지 않으며 타입 문서와 Lua 가이드에 반영.
-- **PocketRisu `v1.19.0`**: `#120` 허용 목록 기반 Proxy 전환(명시적 핸들러 노출), `readInlay.created` 타임스탬프, 스트림 `AbortSignal` 유지.
-- **RisuBard `v1.1.5~v1.1.10`**: `createInlay` 지원(`{ name?, ext? }`, `parseInlayImageInput` 래스터 전용 — SVG 차단; 단 `mainDom` 권한 거절 시에는 호스트 구분이 불가능해 미리보기 차단 대신 실행 단계에서 RisuBard 파서가 거부함), 임베디드 `PersonaSettings.svelte`(`<SettingPage showTitle={!embedded}>` · `data-persona-description-source`/`data-persona-field`/`data-persona-description` 감지 시 전역/채팅/캐릭터 범위 미확정이므로 자유대화 안전 강등), iframe 직접 `fetch`/`XHR` 차단, 스냅샷 캐시.
-- **RisuNest `main` (Dec 2026)**: `createInlay` 지원(SVG MIME 보존을 위해 `data:image/svg+xml;base64,...` data URI 전달), PR #18 일괄 권한 스캐너(`findPluginPermissionUses`), `risunestReadCharacterOrder`/`risunestEditCharacterOrder`, `getDatabase` 거절 시 `null` 반환, 유휴 플러그인 언로드/재로드.
-- **HaejeokRisuai / RisuAI-Hardened 참고**: 해적리스는 `<title>Risuai</title>` + catch-all Proxy로 런타임에 `RisuAI`로 오인될 수 있어 `createInlay` 실행 오류 시 폴백 안내 메시지를 제공합니다. `RisuAI-Hardened` 기본 빌드는 플러그인 자체가 비활성화되어 있습니다.
+- **원본 RisuAI `v2026.12.240~242`**:
+  - Plugin API v3: `getDatabase(includeOnly, { include?, exclude? })` 필드 필터링(`__partialKeys` 태그), `patchDatabase(operations)`(`plugins` 읽기 전용), `similaritySearchScored` / `createEmbeddingIndex`(`embedding` 권한), `addProvider`의 `noRetry?: boolean`, `SafeMutationObserver` 텍스트 노드 부모 처리 수정(`#1719`), `createInlay` 인레이 이미지 포맷/품질 설정 연계(`#1758`), `runLLMModel({ abortSignal })` 실취소(`#1677`+`08e8134`), 플러그인 로드 순서 창(`#1704`).
+  - 캐릭터 온보딩(`9786558`): 정식 `char.onboarding` 스키마(`enabled`, `mode: 'form'|'html'`, `title`, `description`, `questions[]`, `html`, `fullCustomHTML`, `floatingButton`, `floatingButtonHTML`, `risu-change-var-*`/`risu-onboarding-action`). RisuHelper `update_onboarding` 및 `.risu-onboarding` 포커스 감지에 반영(구형 `fields[]` 호환 유지).
+  - 스크립팅/파서: RapidCBS 기본 파서(`546b247`), 정규식 후 다중 패스 CBS(`76eb848`), Lua `generateImage` 인레이 `name` 및 NAI v4/v4.5 `characters` 배열(`#1648`/`#1504`), `alertInput` 기본값(`#1674`), `getCharacterFirstMessage(id, idx?)` / `fmIndex` 폴백(`#1700`).
+- **RisuHelper `plugin_v3` / `upsert_plugin` 보안 모델**:
+  - `pluginInstallDirect`는 **default-deny**: 명시적으로 식별된 병합 안전 포크(`PocketRisu`, `RisuBard`, `RisuNest`)만 허용하고, 일반/미확인 `RisuAI` Proxy는 읽기 전용 필드 필터 프로브(`getDatabase(['plugins'], { include: { plugins: ['name'] } })`에서 `__partialKeys` + `script` 제거 확인)를 통과한 공식 `v2026.12.240+`에서만 직접 설치를 허용합니다.
+  - `HaejeokRisuai`는 `applyPluginsDatabaseField`가 `replacePluginRecords(await handlePluginInstallViaPlugin(plugins))`를 호출해 미변경·취소된 기존 플러그인(RisuHelper 포함)을 삭제하는 치명적 업스트림 버그가 있어 **직접 설치를 영구 차단**하고 `.js` 내보내기만 제공합니다.
+  - `realArg` 비밀값은 스냅샷·`list_items`·`read_item`·바인딩·대화 저장소·Undo 기록·내보내기에서 완전히 제외하고, 업데이트 시 이름과 선언 타입이 모두 일치하는 키만 로컬에서 보존합니다.
+- **PocketRisu `v1.19.0`**: `#120` 허용 목록 기반 Proxy 전환, `installApprovedPlugins` 안전 병합, `readInlay.created`, 스트림 `AbortSignal` 유지. `src/ts/onboarding.ts`는 import/export 전용(런타임 모달/전체 커스텀 HTML 패리티 없음).
+- **RisuBard `v1.1.5~v1.1.12`**: `installApprovedPlugins` 안전 병합, `createInlay` 래스터 전용(SVG 차단), 임베디드 `PersonaSettings.svelte` 안전 강등, iframe 직접 `fetch`/`XHR` 차단.
+- **RisuNest `main` (`App 1.7.0`)**: `pluginDatabaseAccess.ts` intent diff 기반 안전 병합 + `$order` 갱신, `createInlay` SVG data URI 지원, PR #18 일괄 권한 스캐너(`findPluginPermissionUses`: `embedding`·`patchDatabase` 포함), `risunestReadCharacterOrder`/`risunestEditCharacterOrder`, `getDatabase` 거절 시 `null` 반환.
+- **HaejeokRisuai / RisuAI-Hardened**: 해적리스는 `<title>Risuai</title>` + catch-all Proxy로 위장될 수 있어 `createInlay` 오류 폴백 안내 및 `pluginInstallDirect` default-deny로 보호합니다. `RisuAI-Hardened` 기본 빌드는 플러그인 자체가 비활성화되어 있습니다.

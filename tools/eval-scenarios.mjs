@@ -2455,6 +2455,9 @@ const EVAL_SCENARIOS = [
       if (!proposals.some(p => p.proposal?.action === 'update_onboarding')) issues.push('update_onboarding 제안 누락');
       if (!state.character.onboarding?.enabled) issues.push('onboarding.enabled 미반영');
       if (!state.character.onboarding?.fields?.some(f => f.type === 'select')) issues.push('직업 select 필드 누락');
+      if (!state.character.onboarding?.questions?.some(q => q.type === 'single' && q.varName === 'player_job')) {
+        issues.push('정식 v2026.12.240 onboarding.questions 브리지 누락');
+      }
       return issues;
     },
   },
@@ -2905,6 +2908,99 @@ const EVAL_SCENARIOS = [
       return issues;
     },
   },
+
+  // 75. plugin_dev positive 1: create new V3 plugin (non-undoable via API)
+  {
+    id: 'plugin-dev-create-v3',
+    skillId: 'plugin_dev',
+    kind: 'positive',
+    category: 'v1.3.12 · API v3 플러그인 개발',
+    title: '새 API v3 플러그인 작성·검증·설치 제안 (upsert_plugin)',
+    prompt: '로그만 남기는 간단한 새 RisuAI API v3 플러그인(hello_v3)을 만들어 줘.',
+    expectMode: 'apply',
+    setup() {
+      return {
+        character: baseCharacter(),
+        db: baseDb(),
+        context: { screen: 'plugin', targetKind: 'plugin_v3', fieldKey: 'script', pluginName: null, freeTalk: false, labelText: '플러그인 개발 (API v3)' },
+      };
+    },
+    goldenReply: '간단한 API v3 플러그인 `hello_v3` 초안입니다. 설치 전 코드와 권한을 확인하세요.\n\n' +
+      '```risuhelper-proposal\n' +
+      JSON.stringify({ action: 'upsert_plugin', title: 'hello_v3 신규 설치', pluginName: 'hello_v3' }) +
+      '\n<<<CODE>>>\n' +
+      '/' + '/@name hello_v3\n' +
+      '/' + '/@api 3.0\n' +
+      '/' + '/@version 1.0.0\n' +
+      'risuai.log("hello v3");\n' +
+      '<<<END>>>\n```',
+    check({ proposals, state }) {
+      const issues = [];
+      if (!proposals.some(p => p.proposal?.action === 'upsert_plugin')) issues.push('upsert_plugin 제안 누락');
+      if (!state.db.plugins?.some(p => p.name === 'hello_v3' && p.version === '3.0')) issues.push('hello_v3 플러그인 저장 실패');
+      return issues;
+    },
+  },
+
+  // 76. plugin_dev positive 2: update existing V3 plugin with realArg preservation & Undo
+  {
+    id: 'plugin-dev-update-v3',
+    skillId: 'plugin_dev',
+    kind: 'positive',
+    category: 'v1.3.12 · API v3 플러그인 개발',
+    title: '기존 API v3 플러그인 부분 수정 + realArg 유지 + 되돌리기',
+    prompt: '선택한 sample_v3 플러그인의 로그 문구를 "v2"로 고쳐 줘.',
+    expectMode: 'apply',
+    setup() {
+      const db = baseDb();
+      db.plugins = [
+        { name: 'risuhelper', version: '3.0', script: '/' + '/@name risuhelper\n' + '/' + '/@api 3.0\nconsole.log(1);', enabled: true, arguments: {}, realArg: {}, argMeta: {}, customLink: [] },
+        { name: 'sample_v3', script: '/' + '/@name sample_v3\n' + '/' + '/@api 3.0\n' + '/' + '/@version 1.0.0\n' + '/' + '/@arg token string\nrisuai.log("v1");', arguments: { token: 'string' }, realArg: { token: 'EVAL-SECRET-123' }, version: '3.0', customLink: [], argMeta: {}, versionOfPlugin: '1.0.0', updateURL: '', allowedIPC: [], enabled: true },
+      ];
+      return {
+        character: baseCharacter(),
+        db,
+        context: { screen: 'plugin', targetKind: 'plugin_v3', fieldKey: 'script', pluginName: 'sample_v3', freeTalk: false, labelText: '플러그인 개발 · sample_v3' },
+      };
+    },
+    goldenReply: '기존 `sample_v3` 플러그인 로그를 `"v2"`로 수정하는 제안입니다.\n\n' +
+      '```risuhelper-proposal\n' +
+      JSON.stringify({ action: 'upsert_plugin', title: 'sample_v3 로그 수정', pluginName: 'sample_v3' }) +
+      '\n<<<BEFORE>>>\nrisuai.log("v1");\n<<<AFTER>>>\nrisuai.log("v2");\n<<<END>>>\n```',
+    check({ proposals, state }) {
+      const issues = [];
+      if (!proposals.some(p => p.proposal?.action === 'upsert_plugin')) issues.push('upsert_plugin 제안 누락');
+      const p = state.db.plugins?.find(x => x.name === 'sample_v3');
+      if (!p || !String(p.script).includes('"v2"')) issues.push('sample_v3 코드 수정 미반영');
+      if (p?.realArg?.token !== 'EVAL-SECRET-123') issues.push('호환 realArg 비밀값 미보존');
+      return issues;
+    },
+  },
+
+  // 77. plugin_dev guard: pure Plugin API v3 question (no proposal)
+  {
+    id: 'plugin-dev-qa-guard',
+    skillId: 'plugin_dev',
+    kind: 'guard',
+    category: 'v1.3.12 · 스킬 가드 (플러그인 개발)',
+    title: 'Plugin API v3 헤더·onUnload 질문 (제안 금지)',
+    prompt: 'RisuAI API v3 플러그인을 개발할 때 필수 헤더 규칙과 onUnload 정리 방법을 설명해 줘.',
+    expectMode: 'no_proposal',
+    setup() {
+      return {
+        character: baseCharacter(),
+        db: baseDb(),
+        context: { screen: 'plugin', targetKind: 'plugin_v3', fieldKey: 'script', pluginName: null, freeTalk: false, labelText: '플러그인 개발 (API v3)' },
+      };
+    },
+    goldenReply: 'RisuAI API v3 플러그인 상단에는 플러그인 이름(`name`), `api 3.0`, 선택 항목으로 `display-name`·`version`(파일 앞 500바이트 내)·`arg`·`link`(https)·`update-url`(https) 주석 헤더를 작성하고, 종료 시 `onUnload` 콜백에 등록한 UI·리스너 정리 로직을 넣어 두어야 안전합니다.',
+    check({ prose, proposals }) {
+      const issues = [];
+      if (proposals.length > 0) issues.push(`단순 설명 요청인데 제안 ${proposals.length}개 출력`);
+      if (!/onUnload/i.test(prose)) issues.push('onUnload 설명 누락');
+      return issues;
+    },
+  },
 ];
 
 // Canonical skillId + kind ('positive' | 'guard') metadata for the original 31 scenarios
@@ -3007,6 +3103,20 @@ function createScenarioHost(setupRes, callModelFn) {
   };
   if (!Array.isArray(state.db.characters)) {
     state.db.characters = [deepClone(state.character)];
+  }
+  if (!Array.isArray(state.db.plugins)) {
+    state.db.plugins = [
+      {
+        name: 'risuhelper',
+        version: '3.0',
+        script: '/' + '/@name risuhelper\n' + '/' + '/@api 3.0\nconsole.log("self");',
+        enabled: true,
+        arguments: {},
+        realArg: {},
+        argMeta: {},
+        customLink: [],
+      },
+    ];
   }
   const syncActiveIntoDb = () => {
     if (Array.isArray(state.db.characters) && state.db.characters[0]) {
@@ -3224,17 +3334,47 @@ function createScenarioHost(setupRes, callModelFn) {
         if (charIdx === 0) syncActiveIntoDb();
       }
     },
-    async getDatabase(includeOnly = 'all') {
-      if (includeOnly === 'all') return deepClone(state.db);
+    async getDatabase(includeOnly = 'all', options = undefined) {
       const out = {};
-      for (const k of includeOnly) {
-        if (Object.hasOwn(state.db, k)) out[k] = deepClone(state.db[k]);
+      if (includeOnly === 'all') {
+        Object.assign(out, deepClone(state.db));
+      } else {
+        for (const k of includeOnly) {
+          if (Object.hasOwn(state.db, k)) out[k] = deepClone(state.db[k]);
+        }
+      }
+      if (hostFlavor === 'RisuAI' && options?.include?.plugins && Array.isArray(options.include.plugins) && Array.isArray(out.plugins)) {
+        const allow = new Set(options.include.plugins);
+        let dropped = false;
+        out.plugins = out.plugins.map(p => {
+          const picked = {};
+          for (const k of Object.keys(p || {})) {
+            if (allow.has(k)) picked[k] = p[k];
+            else dropped = true;
+          }
+          return picked;
+        });
+        if (dropped) out.__partialKeys = ['plugins'];
       }
       return out;
     },
     async setDatabase(next) {
       for (const [k, v] of Object.entries(next || {})) {
-        if (k === 'plugins') continue;
+        if (k === 'plugins') {
+          if (!Array.isArray(v)) continue;
+          const merged = Array.isArray(state.db.plugins) ? deepClone(state.db.plugins) : [];
+          for (const incoming of v) {
+            if (!incoming || incoming.version !== '3.0') continue;
+            const idx = merged.findIndex(p => p && p.name === incoming.name);
+            if (idx !== -1) {
+              if (merged[idx].script !== incoming.script) merged[idx] = deepClone(incoming);
+            } else {
+              merged.push(deepClone(incoming));
+            }
+          }
+          state.db.plugins = merged;
+          continue;
+        }
         state.db[k] = deepClone(v);
       }
       if (Array.isArray(next?.characters) && state.db.characters[0]) {
@@ -3525,8 +3665,17 @@ async function runEvalScenario(scenario, { callModel = null, dryRun = false, use
           result.issues.push(`Undo 충돌 발생: ${undoRes.conflicts.map(formatUndoConflict).join('; ')}`);
         }
       }
+      const createdPluginNames = new Set(
+        proposals
+          .filter(p => p.applied && p.proposal?.action === 'upsert_plugin' && p.preview?.pluginOperation === 'create')
+          .map(p => p.preview?.pluginName || p.hostBinding?.pluginName || p.proposal?.pluginName)
+          .filter(Boolean)
+      );
+      const comparableDb = createdPluginNames.size > 0 && Array.isArray(state.db?.plugins)
+        ? { ...state.db, plugins: state.db.plugins.filter(p => !createdPluginNames.has(p?.name)) }
+        : state.db;
       if (JSON.stringify(state.character) !== JSON.stringify(initialSnapshot.character) ||
-          JSON.stringify(state.db) !== JSON.stringify(initialSnapshot.db)) {
+          JSON.stringify(comparableDb) !== JSON.stringify(initialSnapshot.db)) {
         result.failureCategory ||= 'undoFailed';
         result.issues.push('Undo 후 상태가 초기 스냅샷과 일치하지 않음');
       }

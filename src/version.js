@@ -1,4 +1,4 @@
-const VERSION = '1.3.11';
+const VERSION = '1.3.12';
 const PLUGIN_NAME = 'risuhelper';
 const STORAGE_KEY = 'risuhelper_state_v1';
 const PRESET_STORAGE_KEY = 'risuhelper_preset_v1';
@@ -125,6 +125,7 @@ const SCREEN_LABELS = {
   scripts: '스크립트 (정규식 · Lua)',
   persona: '페르소나',
   module: '모듈',
+  plugin: '플러그인 개발',
   settings: '설정 / 컨피그',
   chat: '채팅 화면',
   unknown: '일반 / 수동 선택',

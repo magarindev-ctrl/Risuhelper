@@ -25,6 +25,32 @@ import {
 import { describeDuskTab } from './dusk-ui-guide.js';
 import { cloneDeep } from './undo-journal.js';
 import { bytesToBase64 } from './attachments.js';
+import { applyTextEdits } from './text-edits.js';
+import {
+  isOwnPluginName,
+  OWN_PLUGIN_NAMES,
+  parsePluginHeaders,
+  validatePluginScript,
+} from './plugin-dev.js';
+
+function hashTextExactLocal(value) {
+  const s = String(value ?? '');
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+  }
+  return `${s.length}:${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+function makeStableId(prefix = 'q') {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 const M3_ACTIONS = new Set([
   'update_theme',
@@ -40,6 +66,7 @@ const M3_ACTIONS = new Set([
   'manage_bard_wiki',
   'patch_risunest_conversation',
   'control_dusk',
+  'upsert_plugin',
 ]);
 
 const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -83,6 +110,8 @@ const DEFAULT_CUSTOM_TEXT_THEME = {
 };
 
 const ALLOWED_ONBOARDING_FIELD_TYPES = new Set(['text', 'textarea', 'select', 'checkbox', 'radio', 'number']);
+const ALLOWED_ONBOARDING_MODES = new Set(['form', 'html']);
+const ALLOWED_ONBOARDING_QUESTION_TYPES = new Set(['single', 'multiple', 'text']);
 const BARD_WIKI_DOC_TYPES = new Set([
   'event', 'character', 'location', 'scene', 'faction', 'creature', 'item', 'concept', 'other',
 ]);
@@ -1187,24 +1216,176 @@ async function planUpdateMemory(adapter, proposal, binding = null) {
 }
 
 // ---------------------------------------------------------------------------
-// 7. update_onboarding
+// 7. update_onboarding (canonical v2026.12.240 CharacterOnboarding + legacy fields[])
 // ---------------------------------------------------------------------------
 
+function mapLegacyFieldToQuestion(field, id) {
+  const fType = String(field.type || 'text').trim();
+  const qType = (fType === 'select' || fType === 'radio')
+    ? 'single'
+    : fType === 'checkbox'
+      ? 'multiple'
+      : 'text';
+  const rawOpts = Array.isArray(field.options) ? field.options : [];
+  const options = rawOpts.map(o => (
+    o && typeof o === 'object'
+      ? { label: String(o.label ?? o.value ?? ''), value: String(o.value ?? o.label ?? '') }
+      : { label: String(o), value: String(o) }
+  ));
+  return {
+    id,
+    title: String(field.label || field.title || field.id || id).trim(),
+    description: typeof field.description === 'string' ? field.description : '',
+    type: qType,
+    varName: typeof field.varName === 'string' && field.varName.trim() ? field.varName.trim() : String(field.id || '').trim(),
+    required: Boolean(field.required),
+    placeholder: typeof field.placeholder === 'string' ? field.placeholder : (field.defaultValue !== undefined ? String(field.defaultValue) : ''),
+    options: qType === 'text' ? [] : options,
+  };
+}
+
+function normalizeOnboardingQuestionInput(raw, fallbackId) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: 'onboarding questions 항목은 JSON 객체여야 합니다.' };
+  }
+  const qType = String(raw.type || 'single').trim();
+  if (!ALLOWED_ONBOARDING_QUESTION_TYPES.has(qType)) {
+    return { ok: false, error: `지원하지 않는 온보딩 질문 type입니다: "${qType}" (허용: single, multiple, text)` };
+  }
+  const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : fallbackId;
+  const rawOpts = Array.isArray(raw.options) ? raw.options : [];
+  const options = rawOpts
+    .filter(o => o !== null && o !== undefined)
+    .map(o => (
+      o && typeof o === 'object'
+        ? { label: String(o.label ?? o.value ?? ''), value: String(o.value ?? '') }
+        : { label: String(o), value: String(o) }
+    ));
+  return {
+    ok: true,
+    question: {
+      id,
+      title: String(raw.title ?? raw.label ?? '').trim(),
+      description: typeof raw.description === 'string' ? raw.description : '',
+      type: qType,
+      varName: typeof raw.varName === 'string' ? raw.varName.trim() : '',
+      required: raw.required === true,
+      placeholder: typeof raw.placeholder === 'string' ? raw.placeholder : '',
+      options,
+    },
+  };
+}
+
+function canonicalOnboardingFingerprint(onb) {
+  return hashTextExactLocal(JSON.stringify(onb && typeof onb === 'object' ? onb : null));
+}
+
+function detectOnboardingHtmlWarning(htmlText, label) {
+  const s = String(htmlText || '');
+  if (!s.trim()) return null;
+  const flags = [];
+  if (/<script\b|\bon[a-z]+\s*=|javascript:/i.test(s)) flags.push('활성 스크립트/이벤트 속성');
+  if (/(?:src|href|url\s*\()\s*(?:=\s*["']?)?https?:\/\//i.test(s)) flags.push('외부 http(s) 리소스');
+  if (/risu-change-var-name/i.test(s)) flags.push('채팅 변수 직접 변경 속성(risu-change-var-name)');
+  if (flags.length === 0) return null;
+  return `${label}에 ${flags.join(', ')}이(가) 포함되어 있습니다. 적용 전 HTML 내용을 확인하세요.`;
+}
+
+/** @returns {Promise<any>} */
 async function planUpdateOnboarding(adapter, proposal, binding = null) {
   const resolved = await adapter._resolveTargetCharacter(proposal, binding, '적용');
   const { char, charIndex, crossCharacter } = resolved;
+  if (char?.type === 'group') {
+    return { ok: false, error: 'update_onboarding은 일반 단일 캐릭터에만 사용할 수 있습니다(그룹챗 미지원).' };
+  }
   const crossPrefix = adapter._formatCrossPrefix({ char, charIndex, crossCharacter });
 
-  const prev = char.onboarding && typeof char.onboarding === 'object'
+  const hasRawPrev = Boolean(char.onboarding && typeof char.onboarding === 'object');
+  const prevFingerprint = canonicalOnboardingFingerprint(char.onboarding ?? null);
+  if (binding?.beforeOnboardingHash && prevFingerprint !== binding.beforeOnboardingHash) {
+    return {
+      ok: false,
+      code: 'TARGET_CHANGED',
+      error: '미리보기 이후 캐릭터의 온보딩 설정이 변경되어 덮어쓰기를 중단했습니다. 다시 요청해 주세요.',
+    };
+  }
+
+  const prev = hasRawPrev
     ? clone(char.onboarding)
-    : { enabled: false, title: '', description: '', fields: [] };
+    : {
+        enabled: false,
+        mode: 'form',
+        title: '',
+        description: '',
+        questions: [],
+        html: '',
+        fullCustomHTML: false,
+        floatingButton: false,
+        floatingButtonHTML: '',
+      };
   const next = clone(prev);
 
+  if (proposal.mode !== undefined) {
+    const mode = String(proposal.mode).trim();
+    if (!ALLOWED_ONBOARDING_MODES.has(mode)) {
+      return { ok: false, error: `지원하지 않는 온보딩 mode입니다: "${mode}" (허용: form, html)` };
+    }
+    next.mode = mode;
+  }
   if (proposal.enabled !== undefined) next.enabled = Boolean(proposal.enabled);
   if (typeof proposal.title === 'string') next.title = proposal.title;
   if (typeof proposal.description === 'string') next.description = proposal.description;
-  if (Array.isArray(proposal.fields)) {
+  if (typeof proposal.html === 'string') next.html = proposal.html;
+  if (proposal.fullCustomHTML !== undefined) next.fullCustomHTML = Boolean(proposal.fullCustomHTML);
+  if (proposal.floatingButton !== undefined) next.floatingButton = Boolean(proposal.floatingButton);
+  if (typeof proposal.floatingButtonHTML === 'string') next.floatingButtonHTML = proposal.floatingButtonHTML;
+
+  const generatedQuestionIds = Array.isArray(binding?.generatedQuestionIds)
+    ? [...binding.generatedQuestionIds]
+    : [];
+  let genCursor = 0;
+  const allocQuestionId = (hintPrefix = 'q') => {
+    if (genCursor < generatedQuestionIds.length && generatedQuestionIds[genCursor]) {
+      return generatedQuestionIds[genCursor++];
+    }
+    const fresh = makeStableId(hintPrefix);
+    generatedQuestionIds.push(fresh);
+    genCursor++;
+    return fresh;
+  };
+
+  if (Array.isArray(proposal.questions)) {
     const normalized = [];
+    const seenIds = new Set();
+    for (const q of proposal.questions) {
+      const qRes = normalizeOnboardingQuestionInput(q, allocQuestionId('onb-q'));
+      if (!qRes.ok) return qRes;
+      if (seenIds.has(qRes.question.id)) {
+        return { ok: false, error: `온보딩 질문 ID가 중복되었습니다: "${qRes.question.id}"` };
+      }
+      seenIds.add(qRes.question.id);
+      normalized.push(qRes.question);
+    }
+    if (proposal.merge === true && Array.isArray(next.questions)) {
+      const merged = next.questions.map(item => clone(item));
+      const idxById = new Map(merged.map((item, idx) => [item?.id, idx]));
+      for (const nq of normalized) {
+        if (idxById.has(nq.id)) {
+          merged[idxById.get(nq.id)] = nq;
+        } else {
+          idxById.set(nq.id, merged.length);
+          merged.push(nq);
+        }
+      }
+      next.questions = merged;
+    } else {
+      next.questions = normalized;
+    }
+  }
+
+  if (Array.isArray(proposal.fields)) {
+    const normalizedFields = [];
+    const seenFieldIds = new Set();
     for (const f of proposal.fields) {
       if (!f || typeof f !== 'object' || Array.isArray(f)) {
         return { ok: false, error: 'onboarding fields 항목은 JSON 객체여야 합니다.' };
@@ -1213,9 +1394,13 @@ async function planUpdateOnboarding(adapter, proposal, binding = null) {
       if (!ALLOWED_ONBOARDING_FIELD_TYPES.has(fType)) {
         return { ok: false, error: `지원하지 않는 온보딩 필드 타입입니다: ${fType}` };
       }
-      const id = String(f.id || f.varName || `field_${normalized.length + 1}`).trim();
+      const id = String(f.id || f.varName || `field_${normalizedFields.length + 1}`).trim();
+      if (seenFieldIds.has(id)) {
+        return { ok: false, error: `온보딩 필드 ID가 중복되었습니다: "${id}"` };
+      }
+      seenFieldIds.add(id);
       const label = String(f.label || id).trim();
-      normalized.push({
+      normalizedFields.push({
         id,
         label,
         type: fType,
@@ -1227,12 +1412,73 @@ async function planUpdateOnboarding(adapter, proposal, binding = null) {
     }
     if (proposal.merge === true && Array.isArray(next.fields)) {
       const byId = new Map(next.fields.map(item => [item.id, item]));
-      for (const nf of normalized) byId.set(nf.id, nf);
+      for (const nf of normalizedFields) byId.set(nf.id, nf);
       next.fields = [...byId.values()];
     } else {
-      next.fields = normalized;
+      next.fields = normalizedFields;
+    }
+    // Reconcile legacy fields[] into canonical v2026.12.240 questions[] by stable ID
+    if (!Array.isArray(proposal.questions)) {
+      if (proposal.merge === true) {
+        const hadCanonicalQuestions = Array.isArray(prev.questions) && prev.questions.length > 0;
+        const sourceFields = hadCanonicalQuestions ? normalizedFields : next.fields;
+        const existingQuestions = Array.isArray(next.questions) ? next.questions.map(item => clone(item)) : [];
+        const updatedIds = new Set(normalizedFields.map(f => f.id));
+        const qIdxById = new Map(existingQuestions.map((q, idx) => [q?.id, idx]));
+        for (const f of sourceFields) {
+          const qId = f.id || allocQuestionId('onb-q');
+          const mapped = mapLegacyFieldToQuestion(f, qId);
+          if (qIdxById.has(mapped.id)) {
+            if (updatedIds.has(f.id)) {
+              existingQuestions[qIdxById.get(mapped.id)] = mapped;
+            }
+          } else {
+            qIdxById.set(mapped.id, existingQuestions.length);
+            existingQuestions.push(mapped);
+          }
+        }
+        next.questions = existingQuestions;
+      } else {
+        const prevLegacyIds = new Set((Array.isArray(prev.fields) ? prev.fields : []).map(f => f?.id).filter(Boolean));
+        const mappedFields = next.fields.map(f => mapLegacyFieldToQuestion(f, f.id || allocQuestionId('onb-q')));
+        const mappedIds = new Set(mappedFields.map(q => q.id));
+        const preservedCanonical = (Array.isArray(prev.questions) ? prev.questions : [])
+          .filter(q => q && !prevLegacyIds.has(q.id) && !mappedIds.has(q.id))
+          .map(clone);
+        next.questions = [...preservedCanonical, ...mappedFields];
+      }
     }
   }
+
+  // Unified ID & varName uniqueness check across both canonical questions[] and legacy fields[] paths
+  if ((Array.isArray(proposal.questions) || Array.isArray(proposal.fields)) && Array.isArray(next.questions)) {
+    const finalIds = new Set();
+    const varOwners = new Map();
+    for (const q of next.questions) {
+      if (!q || typeof q !== 'object') continue;
+      if (q.id) {
+        if (finalIds.has(q.id)) {
+          return { ok: false, error: `온보딩 질문 ID가 중복되었습니다: "${q.id}"` };
+        }
+        finalIds.add(q.id);
+      }
+      if (!q.varName) continue;
+      if (varOwners.has(q.varName) && varOwners.get(q.varName) !== q.id) {
+        return { ok: false, error: `서로 다른 온보딩 질문이 동일한 varName("${q.varName}")을 사용하고 있습니다.` };
+      }
+      varOwners.set(q.varName, q.id);
+    }
+  }
+
+  const warnings = [];
+  const htmlWarn = detectOnboardingHtmlWarning(next.html, '온보딩 HTML');
+  if (htmlWarn) warnings.push(htmlWarn);
+  const floatWarn = detectOnboardingHtmlWarning(next.floatingButtonHTML, '온보딩 플로팅 버튼 HTML');
+  if (floatWarn) warnings.push(floatWarn);
+  const count = Array.isArray(next.questions) && next.questions.length > 0
+    ? next.questions.length
+    : (Array.isArray(next.fields) ? next.fields.length : 0);
+  const modeLabel = next.mode === 'html' ? 'HTML' : `폼 · 질문 ${count}개`;
 
   const nextChar = clone(char);
   nextChar.onboarding = next;
@@ -1242,10 +1488,270 @@ async function planUpdateOnboarding(adapter, proposal, binding = null) {
     charIndex,
     crossCharacter,
     nextChar,
-    label: `${crossPrefix}캐릭터 온보딩 폼 설정 (${next.fields?.length || 0}개 항목)`,
+    beforeOnboardingHash: prevFingerprint,
+    label: `${crossPrefix}캐릭터 온보딩 설정 (${modeLabel})`,
     before: JSON.stringify(prev, null, 2),
     after: JSON.stringify(next, null, 2),
-    hostBinding: { charIndex, crossCharacter },
+    ...(warnings.length > 0 ? { warning: warnings.join('\n') } : {}),
+    hostBinding: {
+      charIndex,
+      crossCharacter,
+      ...(typeof adapter.getCharIdentity === 'function' ? adapter.getCharIdentity(char) : {}),
+      beforeOnboardingHash: prevFingerprint,
+      ...(generatedQuestionIds.length > 0 ? { generatedQuestionIds } : {}),
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 7b. upsert_plugin (API v3 Plugin authoring, validation, export & safe install)
+// ---------------------------------------------------------------------------
+
+/** @returns {Promise<any>} */
+async function planUpsertPlugin(adapter, proposal, target = null, binding = null, options = {}) {
+  if (
+    Object.hasOwn(proposal, 'hostBinding') ||
+    Object.hasOwn(proposal, 'beforeScriptHash') ||
+    Object.hasOwn(proposal, 'afterScriptHash') ||
+    Object.hasOwn(proposal, 'realArg')
+  ) {
+    return { ok: false, error: '보안상 제안에서 hostBinding·해시·realArg 값을 직접 지정할 수 없습니다.' };
+  }
+
+  const hasEdits = proposal.edits !== undefined;
+  const hasFull = proposal.code !== undefined || proposal.content !== undefined;
+  if (hasEdits && hasFull) {
+    return { ok: false, error: 'upsert_plugin에서 edits(부분 편집)와 code/content(전체 교체)를 동시에 지정할 수 없습니다.' };
+  }
+  if (!hasEdits && !hasFull) {
+    return { ok: false, error: 'upsert_plugin에는 code(또는 content) 문자열이나 edits 배열이 필요합니다.' };
+  }
+  const rawFull = hasFull
+    ? (typeof proposal.code === 'string' ? proposal.code : proposal.content)
+    : '';
+  if (hasFull && typeof rawFull !== 'string') {
+    return { ok: false, error: 'upsert_plugin의 code/content는 문자열이어야 합니다.' };
+  }
+
+  // Collect explicit target names and reject any disagreement
+  const explicitBindingName = typeof binding?.pluginName === 'string' && binding.pluginName.trim() ? binding.pluginName.trim() : null;
+  const explicitProposalName = typeof proposal.pluginName === 'string' && proposal.pluginName.trim() ? proposal.pluginName.trim() : null;
+  const explicitTargetName = typeof target?.pluginName === 'string' && target.pluginName.trim() ? target.pluginName.trim() : null;
+  const distinctNames = new Set([explicitBindingName, explicitProposalName, explicitTargetName].filter(Boolean));
+  if (distinctNames.size > 1) {
+    return {
+      ok: false,
+      error: `대상 플러그인 이름이 서로 일치하지 않습니다: ${[...distinctNames].join(' vs ')}`,
+    };
+  }
+  let targetName = explicitBindingName || explicitProposalName || explicitTargetName || null;
+  if (!targetName && hasFull) {
+    const preParsed = parsePluginHeaders(rawFull);
+    targetName = preParsed.meta?.name ? preParsed.meta.name.trim() : null;
+  }
+  if (!targetName) {
+    return { ok: false, error: '대상 플러그인 이름을 확인할 수 없습니다. 코드 상단에 이름 헤더(// + @name)를 포함하거나 pluginName을 지정하세요.' };
+  }
+  if (isOwnPluginName(targetName, OWN_PLUGIN_NAMES)) {
+    return {
+      ok: false,
+      error: `보안상 RisuHelper 자기 자신("${targetName}")을 덮어쓰는 플러그인 작업은 차단됩니다.`,
+    };
+  }
+
+  const loaded = await adapter.readPluginByName(targetName);
+  if (loaded.duplicate) {
+    return { ok: false, error: loaded.error };
+  }
+  const exists = Boolean(loaded.ok);
+  let operation = binding?.pluginOperation || (exists ? 'update' : 'create');
+
+  if (operation === 'create' && exists) {
+    return {
+      ok: false,
+      code: 'TARGET_CHANGED',
+      error: `신규 설치하려는 이름("${targetName}")의 플러그인이 이미 설치되어 있습니다. 덮어쓰려면 목록에서 선택해 업데이트로 다시 요청하세요.`,
+    };
+  }
+  if (operation === 'update' && !exists) {
+    if (loaded.permissionDenied) {
+      return { ok: false, error: loaded.error };
+    }
+    return {
+      ok: false,
+      code: 'TARGET_CHANGED',
+      error: `수정 대상 플러그인("${targetName}")이 삭제되었거나 찾을 수 없습니다. 다시 요청해 주세요.`,
+    };
+  }
+  if (operation === 'update' && loaded.meta && !loaded.meta.isV3) {
+    return {
+      ok: false,
+      error: `플러그인("${targetName}")은 API v${loaded.meta.version || '?'}이라 수정/설치할 수 없습니다. API v3.0 플러그인만 지원합니다.`,
+    };
+  }
+
+  const beforeScript = exists ? loaded.script : '';
+  const beforeScriptHash = exists ? loaded.scriptHash : null;
+  if (binding?.beforeScriptHash && beforeScriptHash !== binding.beforeScriptHash) {
+    return {
+      ok: false,
+      code: 'TARGET_CHANGED',
+      error: `미리보기 이후 "${targetName}" 플러그인 코드가 변경되어 작업을 중단했습니다. 변경된 원문을 기준으로 다시 요청해 주세요.`,
+    };
+  }
+  if (!binding) {
+    const reqBinding = options?.requestBinding || target?.requestBinding || null;
+    if (reqBinding?.pluginName === targetName && reqBinding?.pluginScriptHash) {
+      if (!exists || beforeScriptHash !== reqBinding.pluginScriptHash) {
+        return {
+          ok: false,
+          code: 'TARGET_CHANGED',
+          error: `요청 시점 이후 "${targetName}" 플러그인 코드가 변경되어 미리보기를 중단했습니다. 변경된 원문을 기준으로 다시 요청해 주세요.`,
+        };
+      }
+    }
+    const itemPins = Array.isArray(options?.readItemPins)
+      ? options.readItemPins
+      : (Array.isArray(reqBinding?.readItemPins) ? reqBinding.readItemPins : []);
+    const matchingPins = itemPins.filter(p => p && p.kind === 'plugin' && p.pluginName === targetName && p.contentHash);
+    if (matchingPins.length > 0) {
+      const latestPin = matchingPins[matchingPins.length - 1];
+      if (!exists || beforeScriptHash !== latestPin.contentHash) {
+        return {
+          ok: false,
+          code: 'TARGET_CHANGED',
+          error: `조회(read_item) 이후 "${targetName}" 플러그인 코드가 변경되어 미리보기를 중단했습니다. 변경된 원문을 기준으로 다시 요청해 주세요.`,
+        };
+      }
+    }
+  }
+
+  let candidateScript = '';
+  if (hasEdits) {
+    if (operation !== 'update') {
+      return { ok: false, error: '신규 플러그인 생성에는 edits가 아닌 전체 code/content가 필요합니다.' };
+    }
+    try {
+      candidateScript = applyTextEdits(beforeScript, proposal.edits, `플러그인 "${targetName}"`);
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  } else {
+    if (operation === 'update' && beforeScript.length > 0 && typeof adapter._itemOverwriteError === 'function') {
+      const unlockKey = `bound:plugin:${targetName}:${beforeScriptHash}`;
+      const hasExplicitShownList = Array.isArray(target?.itemsShownFull);
+      const isDirectFocus = !hasExplicitShownList && target?.targetKind === 'plugin_v3' && target?.pluginName === targetName;
+      const overwriteErr = adapter._itemOverwriteError(
+        [unlockKey],
+        beforeScript,
+        target,
+        `플러그인 "${targetName}" 전체 교체`,
+        { isDirectFocus }
+      );
+      if (overwriteErr) return { ok: false, error: overwriteErr };
+    }
+    candidateScript = rawFull;
+  }
+
+  const validation = validatePluginScript(candidateScript, {
+    existingPlugin: exists ? { arguments: loaded.meta.arguments } : null,
+    ownNames: OWN_PLUGIN_NAMES,
+  });
+  if (!validation.ok) {
+    return { ok: false, error: validation.error };
+  }
+  if (validation.meta.name !== targetName) {
+    return {
+      ok: false,
+      error: `대상 플러그인 이름("${targetName}")과 코드의 이름 헤더("${validation.meta.name}")가 일치하지 않습니다.`,
+    };
+  }
+
+  const afterScriptHash = hashTextExactLocal(validation.normalizedScript);
+  const eligibility = typeof adapter.verifyDirectPluginInstallEligibility === 'function'
+    ? await adapter.verifyDirectPluginInstallEligibility()
+    : { allowed: false, reason: '이 호스트에서는 안전한 플러그인 직접 설치를 검증할 수 없습니다.' };
+
+  const metaChanges = [];
+  if (operation === 'create') {
+    metaChanges.push({ key: 'op', label: '작업', before: '(없음)', after: `신규 설치 (${targetName})` });
+  } else {
+    metaChanges.push({ key: 'op', label: '작업', before: `v${loaded.meta.versionOfPlugin || '0.0.0'} (${beforeScript.length.toLocaleString()}자)`, after: `업데이트 v${validation.meta.versionOfPlugin || '0.0.0'} (${validation.normalizedScript.length.toLocaleString()}자)` });
+  }
+  if (validation.argChanges.addedArgs.length > 0) {
+    metaChanges.push({ key: 'args_add', label: '추가 인자', before: '-', after: validation.argChanges.addedArgs.join(', ') });
+  }
+  if (validation.argChanges.removedArgs.length > 0) {
+    metaChanges.push({ key: 'args_rm', label: '제거 인자(저장값 미유지)', before: validation.argChanges.removedArgs.join(', '), after: '(제거됨)' });
+  }
+  if (validation.argChanges.retypedArgs.length > 0) {
+    metaChanges.push({ key: 'args_retype', label: '타입 변경 인자(초기화됨)', before: validation.argChanges.retypedArgs.join(', '), after: '(초기화)' });
+  }
+  if (validation.argChanges.preservedArgKeys.length > 0) {
+    metaChanges.push({ key: 'args_keep', label: '유지 인자(realArg 보존)', before: validation.argChanges.preservedArgKeys.join(', '), after: '유지됨' });
+  }
+  if (validation.risks.length > 0) {
+    metaChanges.push({
+      key: 'risks',
+      label: '감지된 권한/위험',
+      before: '-',
+      after: validation.risks.map(r => `${r.severity === 'high' ? '고위험' : r.severity === 'medium' ? '주의' : '정보'}: ${r.label}`).join(' · '),
+    });
+  }
+
+  const warnParts = [];
+  if (!eligibility.allowed && eligibility.reason) {
+    warnParts.push(eligibility.reason);
+  }
+  if (validation.risks.some(r => r.severity === 'high')) {
+    warnParts.push('⚠️ 고위험 권한 패턴이 감지되었습니다(정적 검사는 완전한 안전을 보장하지 않습니다). 실행 전 코드를 반드시 직접 확인하세요.');
+  }
+  if (operation === 'create') {
+    warnParts.push('신규 설치는 RisuAI 정책상 자동 되돌리기로 삭제할 수 없습니다(제거는 설정 → 플러그인에서 직접).');
+  } else {
+    warnParts.push('업데이트 후 RisuAI 설정 → 플러그인에서 재로딩해야 반영됩니다(기존 설정값 realArg 및 활성/비활성 상태는 호환되는 범위 내에서 유지).');
+  }
+  if (validation.warnings.length > 0) {
+    warnParts.push(...validation.warnings);
+  }
+
+  const isNoop = exists && beforeScript === validation.normalizedScript;
+  if (isNoop) {
+    warnParts.unshift('기존 설치 코드와 동일하여 저장할 변경 사항이 없습니다.');
+  }
+
+  return {
+    ok: true,
+    pluginName: targetName,
+    pluginOperation: operation,
+    meta: validation.meta,
+    validatedScript: validation.normalizedScript,
+    beforeScript,
+    beforeScriptHash,
+    afterScriptHash,
+    canDirectInstall: Boolean(eligibility.allowed),
+    directInstallReason: eligibility.reason || '',
+    pluginRisks: validation.risks,
+    pluginArgChanges: validation.argChanges,
+    isNoop,
+    label: operation === 'create'
+      ? `API v3 플러그인 신규 생성: ${validation.meta.displayName || targetName}`
+      : `API v3 플러그인 업데이트: ${validation.meta.displayName || targetName}`,
+    before: beforeScript,
+    after: validation.normalizedScript,
+    metaChanges,
+    warning: warnParts.join('\n'),
+    requiresConfirm: Boolean(eligibility.allowed && !isNoop),
+    confirmLabel: operation === 'create'
+      ? '코드·권한을 검토했으며 이 V3 플러그인 설치를 확인합니다'
+      : '코드·권한 변경을 검토했으며 기존 V3 플러그인 덮어쓰기를 확인합니다',
+    hostBinding: {
+      pluginName: targetName,
+      pluginOperation: operation,
+      pluginApiVersion: '3.0',
+      beforeScriptHash,
+      afterScriptHash,
+    },
   };
 }
 
@@ -2187,14 +2693,39 @@ async function previewM3Proposal(adapter, proposal, target, options = {}) {
       };
     }
     case 'update_onboarding': {
-      const plan = await planUpdateOnboarding(adapter, proposal);
-      if (!plan.ok) return { ok: false, error: plan.error };
+      const plan = await planUpdateOnboarding(adapter, proposal, options?.hostBinding || null);
+      if (!plan.ok) return { ok: false, ...(plan.code ? { code: plan.code } : {}), error: plan.error };
       return {
         ok: true,
         before: plan.before,
         after: plan.after,
         label: plan.label,
+        ...(plan.warning ? { warning: plan.warning } : {}),
         target,
+        hostBinding: plan.hostBinding,
+      };
+    }
+    case 'upsert_plugin': {
+      const plan = await planUpsertPlugin(adapter, proposal, target, options?.hostBinding || null, options);
+      if (!plan.ok) return { ok: false, ...(plan.code ? { code: plan.code } : {}), error: plan.error };
+      return {
+        ok: true,
+        before: plan.before,
+        after: plan.after,
+        label: plan.label,
+        metaChanges: plan.metaChanges,
+        warning: plan.warning,
+        requiresConfirm: plan.requiresConfirm,
+        confirmLabel: plan.confirmLabel,
+        canDirectInstall: plan.canDirectInstall,
+        directInstallReason: plan.directInstallReason,
+        pluginName: plan.pluginName,
+        pluginOperation: plan.pluginOperation,
+        pluginRisks: plan.pluginRisks,
+        pluginArgChanges: plan.pluginArgChanges,
+        validatedScript: plan.validatedScript,
+        isNoop: Boolean(plan.isNoop),
+        target: { ...target, targetKind: 'plugin_v3', fieldKey: 'script', pluginName: plan.pluginName },
         hostBinding: plan.hostBinding,
       };
     }
@@ -3323,16 +3854,80 @@ async function applyM3Proposal(adapter, proposal, target, options = {}) {
     }
 
     case 'update_onboarding': {
+      if (binding && typeof binding === 'object' && (!binding.beforeOnboardingHash || (!binding.charId && !binding.charName))) {
+        throw adapter.targetChangedError('구버전에서 저장되어 캐릭터 식별자 또는 온보딩 지문 검증 정보가 없는 제안입니다. 대상 캐릭터를 확인한 뒤 다시 요청해 주세요.');
+      }
       const plan = await planUpdateOnboarding(adapter, proposal, binding);
-      if (!plan.ok) throw new Error(plan.error);
+      if (!plan.ok) {
+        /** @type {CodedError} */
+        const err = new Error(plan.error);
+        if (plan.code) err.code = plan.code;
+        throw err;
+      }
       const undoId = await adapter._commitCharacterAt(
         plan.char,
         plan.charIndex,
         plan.nextChar,
         plan.label,
-        { crossCharacter: plan.crossCharacter }
+        {
+          crossCharacter: plan.crossCharacter,
+          verifyLive: (liveChar) => {
+            if (binding?.beforeOnboardingHash && canonicalOnboardingFingerprint(liveChar?.onboarding ?? null) !== binding.beforeOnboardingHash) {
+              throw adapter.targetChangedError('저장 직전 캐릭터 온보딩 설정이 변경되어 덮어쓰기를 중단했습니다. 다시 요청해 주세요.');
+            }
+          },
+        }
       );
       return { ok: true, message: `${plan.label} 완료`, undoId };
+    }
+    case 'upsert_plugin': {
+      if (!binding || !binding.pluginName || !binding.pluginOperation || !binding.afterScriptHash) {
+        throw new Error('플러그인 설치/업데이트에는 유효한 미리보기 바인딩이 필요합니다. 다시 미리보기를 생성해 주세요.');
+      }
+      const plan = await planUpsertPlugin(adapter, proposal, target, binding);
+      if (!plan.ok) {
+        /** @type {CodedError} */
+        const err = new Error(plan.error);
+        if (plan.code) err.code = plan.code;
+        throw err;
+      }
+      if (plan.hostBinding.afterScriptHash !== binding.afterScriptHash) {
+        throw adapter.targetChangedError('미리보기 이후 플러그인 검증 결과가 변경되어 중단했습니다. 다시 요청해 주세요.');
+      }
+      const tx = await adapter._writeV3PluginTransaction({
+        mode: 'apply',
+        operation: plan.pluginOperation,
+        pluginName: plan.pluginName,
+        meta: plan.meta,
+        normalizedScript: plan.validatedScript,
+        expectedBeforeScriptHash: plan.beforeScriptHash,
+        destructiveConfirmed: Boolean(options?.destructiveConfirmed),
+      });
+      if (tx.noop) {
+        return { ok: true, noop: true, message: tx.message, undoId: null };
+      }
+      if (plan.pluginOperation === 'create') {
+        return {
+          ok: true,
+          message: '신규 설치 저장 완료 · 재시작(재로딩) 후 적용 · 자동 되돌리기 불가',
+          undoId: null,
+        };
+      }
+      const undoId = adapter._recordChange(
+        { type: 'host_api', kind: 'plugin_v3', pluginName: plan.pluginName },
+        [{
+          op: 'host_api',
+          beforeScript: tx.prevScript,
+          beforeMeta: tx.prevPublicMeta,
+          afterScriptHash: tx.afterScriptHash,
+        }],
+        `API v3 플러그인 업데이트 (${plan.pluginName})`
+      );
+      return {
+        ok: true,
+        message: '업데이트 저장 완료 · 재시작(재로딩) 후 적용 · 이전 코드로 되돌리기 가능',
+        undoId,
+      };
     }
 
     case 'update_group_chat': {
@@ -3700,6 +4295,38 @@ async function revertHostApiRecord(adapter, entity, ops) {
   const conflicts = [];
 
   for (const op of ops || []) {
+    if (entity.kind === 'plugin_v3') {
+      const parsedPrev = parsePluginHeaders(op.beforeScript || '');
+      const pm = parsedPrev.ok ? parsedPrev.meta : {};
+      const bm = op.beforeMeta && typeof op.beforeMeta === 'object' ? op.beforeMeta : null;
+      const undoMeta = {
+        name: String(entity.pluginName || ''),
+        displayName: bm && Object.hasOwn(bm, 'displayName') ? bm.displayName : pm.displayName,
+        version: '3.0',
+        versionOfPlugin: bm && Object.hasOwn(bm, 'versionOfPlugin') ? (bm.versionOfPlugin || '') : (pm.versionOfPlugin || ''),
+        updateURL: bm && Object.hasOwn(bm, 'updateURL') ? (bm.updateURL || '') : (pm.updateURL || ''),
+        arguments: bm && bm.arguments && typeof bm.arguments === 'object' ? bm.arguments : (pm.arguments || {}),
+        defaultRealArg: {},
+        argMeta: bm && bm.argMeta && typeof bm.argMeta === 'object' ? bm.argMeta : (pm.argMeta || {}),
+        customLink: bm && Array.isArray(bm.customLink) ? bm.customLink : (pm.customLink || []),
+        allowedIPC: bm && Array.isArray(bm.allowedIPC) ? bm.allowedIPC : (pm.allowedIPC || []),
+      };
+      const tx = await adapter._writeV3PluginTransaction({
+        mode: 'undo',
+        operation: 'update',
+        pluginName: entity.pluginName,
+        meta: undoMeta,
+        normalizedScript: String(op.beforeScript ?? ''),
+        expectedBeforeScriptHash: op.afterScriptHash || null,
+        destructiveConfirmed: true,
+      });
+      if (tx.confirmed || tx.noop) {
+        reverted++;
+      } else {
+        throw new Error('플러그인 되돌리기가 취소되었거나 반영되지 않았습니다.');
+      }
+      continue;
+    }
     if (entity.kind === 'theme') {
       const { before, after } = op;
       const effectiveAfterColorName = after.colorScheme ? 'custom' : after.colorSchemeName;

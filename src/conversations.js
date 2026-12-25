@@ -291,6 +291,13 @@ function serializeProposalForStorage(item) {
       requiresConfirm: Boolean(prev.requiresConfirm),
       confirmLabel: prev.confirmLabel || null,
       metaChanges: Array.isArray(prev.metaChanges) ? prev.metaChanges.slice(0, 20) : undefined,
+      ...(prev.pluginName ? { pluginName: String(prev.pluginName) } : {}),
+      ...(prev.pluginOperation ? { pluginOperation: String(prev.pluginOperation) } : {}),
+      ...(prev.isNoop ? { isNoop: true } : {}),
+      ...(prev.canDirectInstall !== undefined ? { canDirectInstall: Boolean(prev.canDirectInstall) } : {}),
+      ...(prev.directInstallReason ? { directInstallReason: String(prev.directInstallReason) } : {}),
+      ...(Array.isArray(prev.pluginRisks) ? { pluginRisks: prev.pluginRisks.slice(0, 20) } : {}),
+      ...(prev.pluginArgChanges && typeof prev.pluginArgChanges === 'object' ? { pluginArgChanges: JSON.parse(JSON.stringify(prev.pluginArgChanges)) } : {}),
       before: tooLarge ? beforeStr.slice(0, 600) : beforeStr,
       after: tooLarge ? afterStr.slice(0, 600) : afterStr,
       ...(isDeferred ? { previewDeferred: true, originalBeforeChars, originalAfterChars } : {}),
@@ -324,10 +331,27 @@ function serializeProposalForStorage(item) {
 
 function deserializeProposalFromStorage(raw, nextCardKey) {
   if (!raw || typeof raw !== 'object' || !raw.proposal) return null;
+  let preview = raw.preview ? JSON.parse(JSON.stringify(raw.preview)) : { ok: false, error: '저장된 미리보기 정보가 없습니다.' };
+  if (
+    raw.proposal.action === 'update_onboarding' &&
+    !raw.applied &&
+    !raw.partialApplied &&
+    !raw.sent
+  ) {
+    const hb = raw.hostBinding || raw.preview?.hostBinding || null;
+    if (!hb || !hb.beforeOnboardingHash || (!hb.charId && !hb.charName)) {
+      preview = {
+        ok: false,
+        code: 'TARGET_CHANGED',
+        error: '구버전에서 저장된 온보딩 제안이라 캐릭터 식별자·지문 검증 정보가 없습니다. 대상 캐릭터를 확인한 뒤 다시 요청해 주세요.',
+        label: raw.preview?.label || '캐릭터 온보딩 설정',
+      };
+    }
+  }
   return {
     cardKey: raw.cardKey || (typeof nextCardKey === 'function' ? nextCardKey() : `card-${Math.random().toString(36).slice(2, 8)}`),
     proposal: JSON.parse(JSON.stringify(raw.proposal)),
-    preview: raw.preview ? JSON.parse(JSON.stringify(raw.preview)) : { ok: false, error: '저장된 미리보기 정보가 없습니다.' },
+    preview,
     pinnedTarget: raw.pinnedTarget ? JSON.parse(JSON.stringify(raw.pinnedTarget)) : null,
     hostBinding: raw.hostBinding ? JSON.parse(JSON.stringify(raw.hostBinding)) : null,
     ...(raw.moduleSyncMeta ? { moduleSyncMeta: JSON.parse(JSON.stringify(raw.moduleSyncMeta)) } : {}),
@@ -428,6 +452,7 @@ function serializeMessageForStorage(msg) {
       messageIndex: Number.isInteger(reqCtx.messageIndex) ? reqCtx.messageIndex : undefined,
       targetCharIndex: Number.isInteger(reqCtx.targetCharIndex) ? reqCtx.targetCharIndex : undefined,
       targetChatIndex: Number.isInteger(reqCtx.targetChatIndex) ? reqCtx.targetChatIndex : undefined,
+      pluginName: typeof reqCtx.pluginName === 'string' && reqCtx.pluginName ? reqCtx.pluginName : undefined,
       freeTalk: reqCtx.freeTalk ? true : undefined,
     };
   }

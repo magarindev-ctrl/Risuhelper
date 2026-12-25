@@ -439,11 +439,11 @@ const SKILL_DEFS = [
   {
     id: 'group_onboarding',
     label: '그룹챗·온보딩',
-    summary: '그룹챗 멤버·발언비율·규칙 편집(update_group_chat) 및 캐릭터 온보딩 폼 설정(update_onboarding)',
+    summary: '그룹챗 멤버·발언비율·규칙 편집(update_group_chat) 및 캐릭터 온보딩(update_onboarding)',
     requiresCapabilities: [],
     actions: ['update_group_chat', 'update_onboarding'],
     tools: ['read_item', 'list_items'],
-    maxChars: 2200,
+    maxChars: 2400,
     triggers: {
       screens: [],
       targetKinds: [],
@@ -453,11 +453,11 @@ const SKILL_DEFS = [
     },
     knowledge: ['group_onboarding'],
     rules: [
-      '그룹챗(`type: "group"`) 멤버 활성·발언 비율·순차 발언 설정에는 `update_group_chat`을, 캐릭터 시작 온보딩 입력 폼 구성에는 `update_onboarding`을 사용하세요.',
+      '그룹챗(`type: "group"`) 설정에는 `update_group_chat`을, 캐릭터 온보딩(form 질문/커스텀 HTML)에는 `update_onboarding`을 사용하세요.',
     ],
     schemas: [
       '- 그룹챗 설정: {"action":"update_group_chat","title":"설명","orderByOrder":true,"useCharacterLore":true,"setMemberActive":{"0":true},"setMemberTalk":{"0":0.8},"addMembers":[],"removeMembers":[]}',
-      '- 캐릭터 온보딩 폼: {"action":"update_onboarding","title":"시작 설정","enabled":true,"description":"안내","fields":[{"id":"hero_name","label":"이름","type":"text","defaultValue":"유저","varName":"hero_name"}]}',
+      '- 캐릭터 온보딩(v2026.12.240): {"action":"update_onboarding","title":"시작 설정","enabled":true,"mode":"form","description":"안내","questions":[{"title":"직업","type":"single","varName":"job","required":true,"options":[{"label":"기사","value":"knight"}]}],"floatingButton":false}',
     ],
     rawDelimiters: false,
   },
@@ -561,6 +561,33 @@ const SKILL_DEFS = [
       '- Dusk 제어: {"action":"control_dusk","title":"설명","method":"memory.patch|storage.set|lore.saveSettings|memory.candidate|memory.mergeSplits|memory.retry|memory.ask|ai.run|ui.open|ui.toast","path":["wiki","note"],"value":"값","params":{}}',
     ],
     rawDelimiters: false,
+  },
+  {
+    id: 'plugin_dev',
+    label: '플러그인',
+    summary: 'API v3 플러그인 생성·편집·설치·.js 내보내기(upsert_plugin)',
+    requiresCapabilities: [],
+    actions: ['upsert_plugin'],
+    tools: ['list_items', 'read_item', 'host_info'],
+    maxChars: 2800,
+    triggers: {
+      screens: ['plugin'],
+      targetKinds: ['plugin_v3'],
+      keywords: /플러그인[^\n]{0,18}(?:개발|제작|만들|작성|수정|편집|설치|업데이트|코드|소스|목록|조회|디버깅|고쳐|내보내기|다운로드|패키징|검증)|api\s*3(?:\.0)?\s*플러그인|v3\s*플러그인|risuai\s*플러그인|plugin[\s_-]*(?:dev|v3|api)|upsert_plugin/i,
+      contextKeys: [],
+      freeTalkSchemaBaseline: false,
+    },
+    knowledge: ['plugin_dev'],
+    rules: [
+      'API v3 플러그인 생성·수정·설치·내보내기에는 반드시 `upsert_plugin`만 사용하세요(`patch_text`/`replace_text` 금지).',
+      '기존 플러그인 목록은 `list_items({kind:"plugin"})`, 소스는 `read_item({kind:"plugin",pluginName:"..."})`로 확인하며 `realArg` 비밀값은 노출·전달되지 않습니다.',
+      '긴 소스는 `<<<CODE>>>`...`<<<END>>>`, 기존 V3 플러그인 부분 수정은 `<<<BEFORE>>>`...`<<<AFTER>>>`...`<<<END>>>` 원문 구분자를 사용하세요.',
+    ],
+    schemas: [
+      '- 신규/전체 플러그인: {"action":"upsert_plugin","title":"설명","pluginName":"my_plugin"}\n<<<CODE>>>\n(전체 API 3.0 JavaScript 소스)\n<<<END>>>',
+      '- 기존 플러그인 부분 수정: {"action":"upsert_plugin","title":"설명","pluginName":"my_plugin"}\n<<<BEFORE>>>\n원문\n<<<AFTER>>>\n수정\n<<<END>>>',
+    ],
+    rawDelimiters: true,
   },
 ];
 
@@ -1033,7 +1060,7 @@ function selectSkills({
     const tr = def.triggers || {};
 
     if (def.id === 'core_text') {
-      if (!isFreeTalk && !isChatInput) active.add('core_text');
+      if (!isFreeTalk && !isChatInput && kind !== 'plugin_v3') active.add('core_text');
       continue;
     }
     if (def.id === 'chat_input') {

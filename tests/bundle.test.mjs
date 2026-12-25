@@ -20,6 +20,21 @@ test('dist/risuhelper.js header meets RisuAI Plugin v3 500-byte spec and has zer
   assert.match(first500, new RegExp(`//@version ${PKG.version.replace(/\./g, '\\.')}`));
   assert.match(first500, /\/\/@update-url https:\/\/raw\.githubusercontent\.com\/magarindev-ctrl\/Risuhelper\/main\/dist\/risuhelper\.js/);
   assert.equal(/^\s*import\s+.*from\s+/m.test(code), false);
+
+  // Upstream importPlugin() scans EVERY physical line for //@ headers. Both bundles must contain
+  // ONLY their own top-of-file header block and zero stray //@ lines elsewhere.
+  const mainHeaderLines = code.split(/\r?\n/).filter(l => /^\/\/@(?:name|api|arg|risu-arg|display-name|allowed-ipc|link|update-url|version)\b/.test(l));
+  assert.deepEqual(
+    mainHeaderLines.map(l => l.split(' ')[0]),
+    ['//@name', '//@display-name', '//@api', '//@version', '//@update-url', '//@link', '//@allowed-ipc'],
+    `unexpected stray //@ headers in dist/risuhelper.js: ${mainHeaderLines.join(' | ')}`
+  );
+  const evalCode = fs.readFileSync(path.resolve(__dirname, '..', 'dist', 'risuhelper-eval.js'), 'utf8');
+  const evalHeaderLines = evalCode.split(/\r?\n/).filter(l => /^\/\/@(?:name|api|arg|risu-arg|display-name|allowed-ipc|link|update-url|version)\b/.test(l));
+  assert.ok(evalHeaderLines.every(l => evalCode.indexOf(l) < 500), `eval bundle header line past 500 bytes: ${evalHeaderLines.join(' | ')}`);
+  assert.equal(evalHeaderLines.filter(l => l.startsWith('//@name')).length, 1);
+  assert.equal(evalHeaderLines.filter(l => l.startsWith('//@api')).length, 1);
+  assert.equal(evalHeaderLines.filter(l => l.startsWith('//@version')).length, 1);
 });
 
 test('dist/risuhelper.js boots cleanly in mock Plugin v3 sandbox, prevents preset/composer textarea collision, and unloads cleanly', async () => {

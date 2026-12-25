@@ -110,6 +110,50 @@ interface RisuChat {
   [key: string]: any;
 }
 
+interface OnboardingOption {
+  label: string;
+  value: string;
+}
+
+interface OnboardingQuestion {
+  id: string;
+  title: string;
+  description?: string;
+  type: 'single' | 'multiple' | 'text';
+  varName: string;
+  required?: boolean;
+  placeholder?: string;
+  options?: OnboardingOption[];
+}
+
+interface CharacterOnboarding {
+  enabled: boolean;
+  mode?: 'form' | 'html';
+  title?: string;
+  description?: string;
+  html?: string;
+  fullCustomHTML?: boolean;
+  floatingButton?: boolean;
+  floatingButtonHTML?: string;
+  questions?: OnboardingQuestion[];
+  fields?: Array<Record<string, any>>;
+}
+
+interface RisuPluginRecord {
+  name: string;
+  displayName?: string;
+  script: string;
+  arguments: Record<string, 'int' | 'string' | string[]>;
+  realArg: Record<string, number | string>;
+  version?: 1 | 2 | '2.1' | '3.0';
+  customLink: Array<{ link: string; hoverText?: string }>;
+  argMeta: Record<string, Record<string, string>>;
+  versionOfPlugin?: string;
+  updateURL?: string;
+  enabled?: boolean;
+  allowedIPC?: string[];
+}
+
 interface RisuCharacter {
   chaId?: string;
   type?: string;
@@ -133,6 +177,7 @@ interface RisuCharacter {
   chats?: RisuChat[];
   chatPage?: number;
   loreSettings?: Record<string, any>;
+  onboarding?: CharacterOnboarding;
   [key: string]: any;
 }
 
@@ -165,6 +210,8 @@ interface RisuDatabase {
   enabledModules?: string[];
   personas?: RisuPersona[];
   selectedPersona?: number;
+  plugins?: RisuPluginRecord[];
+  __partialKeys?: string[];
   botPresets?: Array<Record<string, any>>;
   botPresetsId?: number;
   [key: string]: any;
@@ -261,6 +308,14 @@ interface HostBinding {
   fromProposalPin?: boolean;
   pinnedLore?: Record<string, any> | null;
   pinnedLoreKind?: string | null;
+  pluginName?: string | null;
+  pluginOperation?: 'create' | 'update' | null;
+  pluginApiVersion?: string | null;
+  pluginScriptHash?: string | null;
+  beforeScriptHash?: string | null;
+  afterScriptHash?: string | null;
+  beforeOnboardingHash?: string | null;
+  generatedQuestionIds?: string[];
   [key: string]: any;
 }
 
@@ -298,6 +353,13 @@ interface HostActionResult {
   idx?: number;
   existing?: any;
   entry?: any;
+  canDirectInstall?: boolean;
+  directInstallReason?: string;
+  pluginName?: string;
+  pluginOperation?: 'create' | 'update';
+  pluginRisks?: Array<{ severity: string; code: string; label: string; detail: string }>;
+  pluginArgChanges?: { addedArgs: string[]; removedArgs: string[]; retypedArgs: string[]; preservedArgKeys: string[] };
+  validatedScript?: string;
   module?: RisuModule;
   fullRegexList?: RisuRegexScript[];
   mode?: string;

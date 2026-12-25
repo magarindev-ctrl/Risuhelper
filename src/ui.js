@@ -53,6 +53,7 @@ import {
   normalizeMaxCalls,
 } from './agent-loop.js';
 import { executeReadTool, createReadTrackingState, mergeReadItemPins } from './read-tools.js';
+import { sanitizePluginFilename } from './plugin-dev.js';
 import { dryRunExtensionRule } from './extensions-runtime.js';
 import { buildDiffPreview } from './text-edits.js';
 import { getQuickPromptsForContext } from './knowledge.js';
@@ -166,13 +167,14 @@ const ACTION_LABELS = {
   repair_workspace: '워크스페이스 수리',
   manage_chat_messages: '채팅 메시지 관리',
   update_memory: '메모리 요약 편집',
-  update_onboarding: '온보딩 폼 설정',
+  update_onboarding: '온보딩 설정',
   update_group_chat: '그룹챗 설정',
   organize_chat_folders: '채팅 폴더 정리',
   manage_extensions: '상주 확장 규칙',
   manage_bard_wiki: 'BardWiki 문서 관리',
   patch_risunest_conversation: 'RisuNest 대화 패치',
   control_dusk: 'Dusk Atelier 제어',
+  upsert_plugin: 'API v3 플러그인',
 };
 
 function h(doc, tag, props = {}, ...children) {
@@ -1197,10 +1199,16 @@ class RisuHelperApp {
           if (confirmedFull && confirmedFull.has(prevUndoId)) {
             item.applied = false;
             item.partialApplied = false;
+            if (item.proposal?.action === 'upsert_plugin') {
+              item.destructiveConfirmed = false;
+            }
             item.statusMessage = '되돌림 완료';
           } else if (partialSet && partialSet.has(prevUndoId)) {
             item.applied = false;
             item.partialApplied = true;
+            if (item.proposal?.action === 'upsert_plugin') {
+              item.destructiveConfirmed = false;
+            }
             item.statusMessage = '일부만 되돌림 (이후 직접 수정된 항목은 그대로 둠 — 현재 상태를 확인해 주세요)';
           } else if (conflict || (conflictSet && conflictSet.has(prevUndoId))) {
             item.statusMessage = item.partialApplied
@@ -1228,7 +1236,12 @@ class RisuHelperApp {
 
   applicableProposals(msg) {
     return (msg.proposals || []).filter(item =>
-      item.preview?.ok && !item.applied && !item.partialApplied && !item.sent && (!item.preview.requiresConfirm || item.destructiveConfirmed)
+      item.preview?.ok &&
+      item.proposal?.action !== 'upsert_plugin' &&
+      !item.applied &&
+      !item.partialApplied &&
+      !item.sent &&
+      (!item.preview.requiresConfirm || item.destructiveConfirmed)
     );
   }
 
@@ -3312,6 +3325,8 @@ class RisuHelperApp {
               messageId: snapHb.messageId || null,
             }, snapText)
           );
+        } else if (st?.targetKind === 'plugin_v3' && st.pluginName) {
+          addActiveItem(buildContentBoundUnlockKey('plugin', { pluginName: st.pluginName }, snapText));
         }
       }
     }
@@ -4736,7 +4751,7 @@ class RisuHelperApp {
           ? 'chat'
           : contKind.startsWith('module_')
             ? (this.adapter.selectEffectiveModuleBinding(savedBinding, contModIdx) ? 'module' : 'none')
-            : (contKind === 'config' || contKind === 'persona')
+            : (contKind === 'config' || contKind === 'persona' || contKind === 'plugin_v3')
               ? 'none'
               : 'character';
         if (contScope !== 'none') {
@@ -5527,25 +5542,56 @@ class RisuHelperApp {
 
   async applyProposalItem(item, { skipDeleteConfirm = false, advanceGroupBindings = false, fromGroup = false } = {}) {
     if (item._applying || item.applied || item.sent || (!fromGroup && this.applyingGroup)) return;
+    const isPluginInstall = item.proposal?.action === 'upsert_plugin';
     const isMergeSplits = item.proposal?.action === 'control_dusk' && item.proposal?.method === 'memory.mergeSplits';
+    if (isPluginInstall && fromGroup) return;
+    if (item.proposal?.action === 'update_onboarding' && item.preview?.ok === false && item.preview?.code === 'TARGET_CHANGED') {
+      item.statusMessage = `적용 실패: ${item.preview.error || '대상 캐릭터 검증 정보가 없습니다.'}`;
+      this.showToast(item.statusMessage);
+      this.render();
+      return;
+    }
+    if (isPluginInstall && item.preview?.isNoop) {
+      this.showToast('기존 설치 코드와 동일하여 저장할 변경 사항이 없습니다.');
+      return;
+    }
+    if (isPluginInstall && item.preview?.canDirectInstall === false) {
+      this.showToast(item.preview.directInstallReason || '이 호스트에서는 직접 설치를 지원하지 않습니다. ".js 저장"을 사용해 주세요.');
+      return;
+    }
     if (requiresConfirmation(item.proposal) && !skipDeleteConfirm) {
-      const confirmed = await this.askConfirm(
-        isMergeSplits
-          ? {
-              title: '기억 병합을 실행할까요?',
-              message: `${this._quoteLabel(item.proposal?.title || item.preview?.label)} 기억 병합을 실행합니다.`,
-              detail: '실행 후에는 자동 되돌리기로 복구할 수 없습니다.',
-              confirmLabel: '예, 병합합니다',
-              tone: 'danger',
-            }
-          : {
-              title: '항목을 삭제할까요?',
-              message: `${this._quoteLabel(item.proposal?.title || item.preview?.label)} 삭제 제안을 적용합니다.`,
-              detail: '실제 RisuAI 데이터에서 항목이 제거됩니다. 적용 직후에는 "되돌리기"로 복구할 수 있습니다.',
-              confirmLabel: '예, 삭제합니다',
-              tone: 'danger',
-            }
-      );
+      let confirmOpts;
+      if (isPluginInstall) {
+        const op = item.preview?.pluginOperation || item.hostBinding?.pluginOperation || 'create';
+        const pName = item.preview?.pluginName || item.hostBinding?.pluginName || item.proposal?.pluginName || '(미지정)';
+        const riskText = Array.isArray(item.preview?.pluginRisks) && item.preview.pluginRisks.length > 0
+          ? item.preview.pluginRisks.map(r => r.label).join(', ')
+          : '감지된 고위험 API 없음(정적 검사는 완전한 안전을 보장하지 않음)';
+        confirmOpts = {
+          title: op === 'update' ? '기존 API v3 플러그인을 덮어쓸까요?' : 'API v3 플러그인을 설치할까요?',
+          message: `${this._quoteLabel(pName)} 플러그인을 ${op === 'update' ? '업데이트' : '신규 설치'}합니다.`,
+          detail: `감지 권한: ${riskText}\n저장 후 RisuAI 설정 → 플러그인에서 재로딩해야 반영됩니다.${op === 'create' ? '\n신규 설치는 자동 되돌리기로 삭제할 수 없습니다.' : '\n기존 설정값(realArg) 및 활성 상태는 호환되는 범위에서 유지됩니다.'}`,
+          confirmLabel: op === 'update' ? '예, 덮어씁니다' : '예, 설치합니다',
+          tone: 'danger',
+        };
+      } else if (isMergeSplits) {
+        confirmOpts = {
+          title: '기억 병합을 실행할까요?',
+          message: `${this._quoteLabel(item.proposal?.title || item.preview?.label)} 기억 병합을 실행합니다.`,
+          detail: '실행 후에는 자동 되돌리기로 복구할 수 없습니다.',
+          confirmLabel: '예, 병합합니다',
+          tone: 'danger',
+        };
+      } else {
+        confirmOpts = {
+          title: '항목을 삭제할까요?',
+          message: `${this._quoteLabel(item.proposal?.title || item.preview?.label)} 삭제 제안을 적용합니다.`,
+          detail: '실제 RisuAI 데이터에서 항목이 제거됩니다. 적용 직후에는 "되돌리기"로 복구할 수 있습니다.',
+          confirmLabel: '예, 삭제합니다',
+          tone: 'danger',
+        };
+      }
+      const confirmed = await this.askConfirm(confirmOpts);
       if (!confirmed || item._applying || item.applied || item.sent || (!fromGroup && this.applyingGroup)) return;
     }
 
@@ -5564,6 +5610,9 @@ class RisuHelperApp {
         requireDestructiveConfirm: Boolean(item.preview?.requiresConfirm),
         destructiveConfirmed: Boolean(item.destructiveConfirmed),
       });
+      if (res && res.ok === false) {
+        throw new Error(res.error || res.message || '변경 사항이 적용되지 않았습니다.');
+      }
       const summaryText = String(res.summary || res.message || '적용 완료');
       const summaryLines = summaryText.split('\n');
       const toastSummary = summaryLines[0].slice(0, 140);
@@ -5599,6 +5648,25 @@ class RisuHelperApp {
       }
       if (item.proposal?.action === 'create_lorebook' || item.proposal?.action === 'organize_lorebook') {
         await this._repreviewSiblingProposals(item);
+      }
+      if (isPluginInstall) {
+        const appliedName = item.preview?.pluginName || item.hostBinding?.pluginName || item.proposal?.pluginName;
+        const ownerMsg = this.messages.find(m => Array.isArray(m.proposals) && m.proposals.includes(item));
+        if (ownerMsg && appliedName) {
+          for (const sib of ownerMsg.proposals) {
+            if (sib === item || sib.applied || sib.proposal?.action !== 'upsert_plugin') continue;
+            const sibName = sib.preview?.pluginName || sib.hostBinding?.pluginName || sib.proposal?.pluginName;
+            if (sibName === appliedName) {
+              sib.destructiveConfirmed = false;
+              sib.preview = {
+                ...sib.preview,
+                ok: false,
+                code: 'TARGET_CHANGED',
+                error: `같은 플러그인("${appliedName}")의 다른 제안이 먼저 저장되어 이 미리보기가 만료되었습니다. 최신 코드 기준으로 다시 요청해 주세요.`,
+              };
+            }
+          }
+        }
       }
       const isModuleEdit = this._isModuleTarget(pinnedTarget, item.proposal);
       if (isModuleEdit) {
@@ -5694,6 +5762,9 @@ class RisuHelperApp {
       this.syncAppliedCards(res);
       if (fullyReverted) {
         item.statusMessage = `되돌림 완료 (${res.label})`;
+        if (item.proposal?.action === 'upsert_plugin') {
+          item.destructiveConfirmed = false;
+        }
       }
       if (revertedModuleItems.length > 0) this._recordRevertedModuleMutations(revertedModuleItems);
       await this.refreshContextSnapshot();
@@ -5720,6 +5791,12 @@ class RisuHelperApp {
     if (expected.chatId && actual.chatId && expected.chatId !== actual.chatId) return false;
     if (expected.moduleId && actual.moduleId && expected.moduleId !== actual.moduleId) return false;
     if (expected.messageId && actual.messageId !== expected.messageId) return false;
+    if (expected.pluginName || actual.pluginName) {
+      if (expected.pluginName !== actual.pluginName) return false;
+    }
+    if (expected.pluginOperation && actual.pluginOperation && expected.pluginOperation !== actual.pluginOperation) return false;
+    if (expected.beforeScriptHash !== undefined && actual.beforeScriptHash !== undefined && expected.beforeScriptHash !== actual.beforeScriptHash) return false;
+    if (expected.afterScriptHash && actual.afterScriptHash && expected.afterScriptHash !== actual.afterScriptHash) return false;
     return true;
   }
 
@@ -5729,6 +5806,49 @@ class RisuHelperApp {
     const preview = item.preview && typeof item.preview === 'object' ? item.preview : null;
     const prop = item.proposal;
     const targetKind = item.pinnedTarget?.targetKind || preview?.target?.targetKind || '';
+
+    if (prop?.action === 'upsert_plugin') {
+      const expectedAfterHash = item.hostBinding?.afterScriptHash || preview?.hostBinding?.afterScriptHash || null;
+      const directCandidate = typeof preview?.validatedScript === 'string'
+        ? preview.validatedScript
+        : (!preview?.previewDeferred && typeof preview?.after === 'string'
+            ? preview.after
+            : (typeof prop.code === 'string' ? prop.code : (typeof prop.content === 'string' ? prop.content : null)));
+      if (typeof directCandidate === 'string' && (!expectedAfterHash || hashTextExact(directCandidate) === expectedAfterHash)) {
+        return { ok: true, text: directCandidate };
+      }
+      if (expectedAfterHash && typeof this.adapter?.readPluginByName === 'function') {
+        const pName = item.hostBinding?.pluginName || preview?.pluginName || prop.pluginName || item.pinnedTarget?.pluginName || '';
+        if (pName) {
+          try {
+            const live = await this.adapter.readPluginByName(pName);
+            if (live?.ok && typeof live.script === 'string' && hashTextExact(live.script) === expectedAfterHash) {
+              return { ok: true, text: live.script };
+            }
+          } catch {}
+        }
+      }
+      if (allowLivePreview) {
+        try {
+          const expectedBinding = item.hostBinding || preview?.hostBinding || null;
+          const fresh = await this.adapter.previewProposal(
+            prop,
+            item.pinnedTarget,
+            expectedBinding ? { hostBinding: expectedBinding } : {}
+          );
+          if (fresh?.ok && typeof fresh.validatedScript === 'string') {
+            if (!expectedAfterHash || hashTextExact(fresh.validatedScript) === expectedAfterHash) {
+              return { ok: true, text: fresh.validatedScript };
+            }
+            return { ok: false, text: '', error: '검증된 플러그인 코드 해시가 미리보기와 일치하지 않아 내보내기를 중단했습니다.' };
+          }
+          return { ok: false, text: '', error: fresh?.error || '플러그인 전체 소스를 다시 계산하지 못했습니다.' };
+        } catch (err) {
+          return { ok: false, text: '', error: err?.message || String(err) };
+        }
+      }
+      return { ok: false, text: '', error: '저장 시 축약된 플러그인 코드여서 원문을 확인할 수 없습니다.' };
+    }
 
     // Legacy compatibility + direct full-content actions: always prefer full proposal.content
     // for chat_input replace_text or when stored preview.after is shorter than proposal.content.
@@ -5754,7 +5874,7 @@ class RisuHelperApp {
         const fresh = await this.adapter.previewProposal(
           prop,
           item.pinnedTarget,
-          expectedBinding ? { requestBinding: expectedBinding } : {}
+          expectedBinding ? { requestBinding: expectedBinding, hostBinding: expectedBinding } : {}
         );
         if (fresh?.code === 'TARGET_CHANGED' || (expectedBinding && fresh?.hostBinding && !this._isSameHostBinding(expectedBinding, fresh.hostBinding))) {
           return {
@@ -5883,6 +6003,7 @@ class RisuHelperApp {
       { group: '모듈 · 설정', value: 'config:', label: 'RisuAI 설정 / 컨피그 진단' },
       { group: '모듈 · 설정', value: 'config:customCSS', label: '설정 · 커스텀 CSS (customCSS)' },
       { group: '모듈 · 설정', value: 'config:guiHTML', label: '설정 · 채팅 HTML (guiHTML)' },
+      { group: '플러그인 개발', value: 'plugin_v3:', label: '플러그인 · API v3 플러그인 개발 (생성 · 편집 · 설치)' },
     ];
     return opts;
   }
@@ -5917,6 +6038,7 @@ class RisuHelperApp {
         module_lorebook: 'module',
         module_lua: 'module',
         module_regex: 'module',
+        plugin_v3: 'plugin',
         config: 'settings',
         general: 'unknown',
       };
@@ -5931,8 +6053,10 @@ class RisuHelperApp {
           kind === 'module_field' ? 'backgroundEmbedding' :
           kind === 'char_lorebook' || kind === 'chat_lorebook' || kind === 'module_lorebook' ? 'content' :
           kind === 'persona' ? 'personaPrompt' :
+          kind === 'plugin_v3' ? 'script' :
           null
         ),
+        ...(kind === 'plugin_v3' ? { pluginName: null } : {}),
         loreIndex: null,
         loreScope: kind === 'chat_lorebook' ? 'chat' : kind === 'module_lorebook' ? 'module' : kind === 'char_lorebook' ? 'character' : null,
         ...(kind === 'general' ? { freeTalk: true, screenHint: '' } : {}),
@@ -5950,7 +6074,9 @@ class RisuHelperApp {
                     ? '채팅 · 메시지 수정'
                     : kind === 'module_field'
                       ? (MODULE_FIELD_META[field]?.label || `모듈 · ${field}`)
-                      : kind === 'config' && field
+                      : kind === 'plugin_v3'
+                        ? '플러그인 개발 (API v3)'
+                        : kind === 'config' && field
                         ? (CONFIG_FIELD_META[field]?.label || `설정 · ${field}`)
                         : (SCREEN_LABELS[screenMap[kind]] || kind),
         warnings: [],
@@ -5976,12 +6102,53 @@ class RisuHelperApp {
     return lines.join('\n\n');
   }
 
+  async downloadPluginScript(item) {
+    const resolved = await this._resolveProposalFullText(item);
+    if (!resolved.ok) {
+      this.showToast(`파일 저장 실패: ${resolved.error}`);
+      return { ok: false, error: resolved.error };
+    }
+    const rawName = item.preview?.pluginName || item.hostBinding?.pluginName || item.proposal?.pluginName || 'risu-plugin';
+    const fileName = sanitizePluginFilename(rawName);
+    const note = '수동 .js 가져오기 시 기존 설정값(realArg) 초기화 · 활성 전환 · 전체 플러그인 재로딩이 일어날 수 있습니다.';
+    try {
+      const bytes = new TextEncoder().encode(resolved.text);
+      const isProxyApi = Boolean(this.adapter?.detectHostFlavor?.()?.isProxy);
+      if (!isProxyApi && typeof this.api?.save === 'function') {
+        await this.api.save(fileName, bytes);
+        this.showToast(`저장 완료 (${fileName}) · ${note}`);
+        return { ok: true, fileName };
+      }
+      if (typeof Blob !== 'undefined' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' && this.doc?.body) {
+        const blob = new Blob([bytes], { type: 'text/javascript;charset=utf-8' });
+        const href = URL.createObjectURL(blob);
+        const a = this.doc.createElement('a');
+        a.href = href;
+        a.download = fileName;
+        a.style.display = 'none';
+        this.doc.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => { try { URL.revokeObjectURL(href); } catch {} }, 1000);
+        this.showToast(`저장 완료 (${fileName}) · ${note}`);
+        return { ok: true, fileName };
+      }
+      await this.copyText(resolved.text);
+      this.showToast(`클립보드에 복사했습니다 (${fileName}). ${note}`);
+      return { ok: true, fileName, copied: true };
+    } catch (err) {
+      this.showToast(`파일 저장 실패: ${err?.message || err}`);
+      return { ok: false, error: err?.message || String(err) };
+    }
+  }
+
   renderProposalCard(item) {
     const doc = this.doc;
     const { proposal, preview } = item;
     const isChatInputDraft = (item.pinnedTarget?.targetKind || preview.target?.targetKind) === 'chat_input' && proposal.action === 'replace_text';
+    const isPluginInstall = proposal.action === 'upsert_plugin';
     const isMergeSplits = proposal.action === 'control_dusk' && proposal.method === 'memory.mergeSplits';
-    const isDelete = !isMergeSplits && (requiresConfirmation(proposal) || Boolean(preview.isDelete));
+    const isDelete = !isMergeSplits && !isPluginInstall && (requiresConfirmation(proposal) || Boolean(preview.isDelete));
     const isDuskWriteOrAi = proposal.action === 'control_dusk';
     const actionLabel = isChatInputDraft
       ? '유저 대필'
@@ -6012,6 +6179,12 @@ class RisuHelperApp {
       if (preview.warning && preview.warning !== preview.destructiveWarning) {
         bodyChildren.push(h(doc, 'div', { class: 'rh-banner' }, preview.warning));
       }
+      if (isPluginInstall && preview.canDirectInstall === false) {
+        bodyChildren.push(
+          h(doc, 'div', { class: 'rh-banner' },
+            '설치 파일 생성 완료 · 직접 설치 미지원 — 아래 "💾 .js 저장"으로 내보낸 뒤 RisuAI 설정 → 플러그인에서 직접 추가하세요.')
+        );
+      }
 
       const metaChanges = Array.isArray(preview.metaChanges) ? preview.metaChanges : [];
       if (metaChanges.length > 0) {
@@ -6041,7 +6214,7 @@ class RisuHelperApp {
                   const fresh = await this.adapter.previewProposal(
                     item.proposal,
                     item.pinnedTarget,
-                    expectedBinding ? { requestBinding: expectedBinding } : {}
+                    expectedBinding ? { requestBinding: expectedBinding, hostBinding: expectedBinding } : {}
                   );
                   if (fresh?.code === 'TARGET_CHANGED' || (expectedBinding && fresh?.hostBinding && !this._isSameHostBinding(expectedBinding, fresh.hostBinding))) {
                     this.showToast('미리보기 새로고침 중단: 다른 대상으로 전환되었습니다. 원래 대상으로 돌아온 뒤 다시 시도해 주세요.');
@@ -6275,6 +6448,14 @@ class RisuHelperApp {
     }
 
     const rightControls = [];
+    if (preview.ok && isPluginInstall) {
+      rightControls.push(
+        h(doc, 'button', {
+          class: 'rh-btn',
+          onclick: () => this.downloadPluginScript(item),
+        }, '💾 .js 저장')
+      );
+    }
     if (preview.ok && (preview.after || typeof proposal?.content === 'string' || typeof proposal?.code === 'string')) {
       rightControls.push(
         h(doc, 'button', {
@@ -6363,20 +6544,26 @@ class RisuHelperApp {
         );
       }
     } else {
+      const canInstallPlugin = !isPluginInstall || (preview.canDirectInstall !== false && !preview.isNoop);
+      const pluginOp = preview.pluginOperation || item.hostBinding?.pluginOperation || 'create';
       const applyLabel = item._applying
-        ? (isDuskWriteOrAi ? 'Dusk 승인/실행 중…' : '적용 중…')
+        ? (isDuskWriteOrAi ? 'Dusk 승인/실행 중…' : isPluginInstall ? '설치 확인 중…' : '적용 중…')
         : isChatInputDraft
           ? '💬 채팅에 추가'
           : isMergeSplits
             ? '기억 병합 실행'
-            : (isDelete ? '삭제 적용' : '적용');
-      rightControls.push(
-        h(doc, 'button', {
-          class: (isDelete || isMergeSplits) ? 'rh-btn danger' : 'rh-btn primary',
-          disabled: Boolean((preview.requiresConfirm && !item.destructiveConfirmed) || item._applying || this.applyingGroup),
-          onclick: () => this.applyProposalItem(item),
-        }, applyLabel)
-      );
+            : isPluginInstall
+              ? (pluginOp === 'update' ? '플러그인 업데이트' : '플러그인 설치')
+              : (isDelete ? '삭제 적용' : '적용');
+      if (canInstallPlugin) {
+        rightControls.push(
+          h(doc, 'button', {
+            class: (isDelete || isMergeSplits) ? 'rh-btn danger' : 'rh-btn primary',
+            disabled: Boolean((preview.requiresConfirm && !item.destructiveConfirmed) || item._applying || this.applyingGroup),
+            onclick: () => this.applyProposalItem(item),
+          }, applyLabel)
+        );
+      }
       if (isChatInputDraft && typeof this.api.sendChat === 'function') {
         rightControls.push(
           h(doc, 'button', {
@@ -6638,6 +6825,38 @@ class RisuHelperApp {
       }
 
       return modSel;
+    }
+
+    if (ctx.targetKind === 'plugin_v3' && Array.isArray(this.activeSnapshot?.pluginsSummary)) {
+      const selectedName = typeof ctx.pluginName === 'string' ? ctx.pluginName : '';
+      const sel = h(doc, 'select', {
+        class: 'rh-select',
+        onchange: async (e) => {
+          const val = String(e.target.value || '');
+          const base = this.manualTarget || { ...ctx };
+          base.targetKind = 'plugin_v3';
+          base.fieldKey = 'script';
+          base.pluginName = val || null;
+          this.manualTarget = base;
+          await this.refreshContextSnapshot();
+          this.render();
+        },
+      },
+        h(doc, 'option', { value: '', selected: !selectedName }, '새 V3 플러그인 작성 (미선택 시 신규 생성)'),
+        ...this.activeSnapshot.pluginsSummary.map((p, i) =>
+          h(doc, 'option', {
+            value: p.name,
+            selected: selectedName === p.name,
+          }, `#${i + 1} ${p.displayName || p.name} (API ${p.version || '?'}, ${p.enabled ? '활성' : '비활성'}${p.isSelf ? ' · 🔒 보호됨' : ''})`)
+        )
+      );
+      if (selectedName) {
+        return [
+          sel,
+          h(doc, 'div', { class: 'rh-field-help' }, '선택한 플러그인 소스 코드(realArg 비밀값 제외)가 설정된 모델에 전달됩니다.'),
+        ];
+      }
+      return sel;
     }
     return null;
   }

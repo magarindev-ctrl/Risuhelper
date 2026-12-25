@@ -548,6 +548,7 @@ function classifyDomSignalsRaw(signals) {
     moduleDomHints = null,
     loreTabLabel = '',
     personaField = '',
+    isOnboardingEditor = false,
   } = signals || {};
 
   const headingText = headings.join(' | ');
@@ -650,6 +651,29 @@ function classifyDomSignalsRaw(signals) {
       placeholder,
       liveTextPreview,
       warnings,
+    };
+  }
+
+  // 0.95. Character Onboarding editor (v2026.12.240 OnboardingEditor.svelte `.risu-onboarding`).
+  // Must run BEFORE generic character field heuristics so "Description" inside the onboarding editor
+  // never resolves to `char_field:desc`.
+  if (isOnboardingEditor) {
+    return {
+      detectedAt: Date.now(),
+      screen: 'character',
+      targetKind: 'general',
+      fieldKey: null,
+      loreIndex: null,
+      loreScope: null,
+      freeTalk: true,
+      preserveFreeTalkLabel: true,
+      screenHint: '온보딩 편집기',
+      labelText: '자유대화 · 온보딩 편집기 (update_onboarding 사용)',
+      placeholder,
+      liveTextPreview: '',
+      warnings: [
+        '온보딩 편집기 내부 입력칸은 캐릭터 설명(desc)과 별개입니다. 온보딩 수정에는 update_onboarding 제안을 사용하세요.',
+      ],
     };
   }
 
@@ -1174,6 +1198,7 @@ async function inspectFocusedElement(rootDoc, options = {}) {
     let loreIdx = null;
     let settingId = attrs['data-setting-id'] || '';
     let personaField = readPersonaAttr(attrs, { allowDescSource: tag === 'textarea' || isContentEditable });
+    let isOnboardingEditor = String(attrs.class || '').split(/\s+/).some(c => c === 'risu-onboarding' || c === 'risu-onboarding-question');
     let chatIndex = null;
     let tableRowIndex = null;
     let luaButtonActive = false;
@@ -1224,6 +1249,9 @@ async function inspectFocusedElement(rootDoc, options = {}) {
 
       if (!personaField) {
         personaField = readPersonaAttr(pAttrs, { allowDescSource: false });
+      }
+      if (!isOnboardingEditor && String(pAttrs.class || '').split(/\s+/).some(c => c === 'risu-onboarding' || c === 'risu-onboarding-question')) {
+        isOnboardingEditor = true;
       }
 
       if (chatIndex === null && pAttrs['data-chat-index'] !== undefined) {
@@ -1479,6 +1507,7 @@ async function inspectFocusedElement(rootDoc, options = {}) {
       moduleDomHints,
       loreTabLabel,
       personaField,
+      isOnboardingEditor,
     };
     const classified = classifyDomSignals(signals);
     if (diag && classified) {

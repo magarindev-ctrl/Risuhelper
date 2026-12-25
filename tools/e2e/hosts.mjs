@@ -185,8 +185,34 @@ function createE2eState() {
       modules: [],
       enabledModules: [],
       characterOrder: [aria.chaId, otherChar.chaId],
+      plugins: [
+        {
+          name: 'risuhelper',
+          version: '3.0',
+          script: '/' + '/@name risuhelper\n' + '/' + '/@api 3.0\nconsole.log("self");',
+          enabled: true,
+          arguments: {},
+          realArg: {},
+          argMeta: {},
+          customLink: [],
+        },
+        {
+          name: 'sample_v3',
+          displayName: 'Sample V3',
+          version: '3.0',
+          versionOfPlugin: '1.0.0',
+          script: '/' + '/@name sample_v3\n' + '/' + '/@api 3.0\n' + '/' + '/@version 1.0.0\n' + '/' + '/@arg api_key string\nRisuai.log("v1");',
+          enabled: true,
+          arguments: { api_key: 'string' },
+          realArg: { api_key: 'E2E-SECRET-TOKEN-999' },
+          argMeta: {},
+          customLink: [],
+          allowedIPC: [],
+        },
+      ],
     },
     hostMeta: {
+      pluginWriteAttempts: [],
       colorScheme: {
         name: 'dark',
         scheme: {
@@ -331,18 +357,53 @@ function createSimulatedForkApi(hostId, state, { storage, runLLMModel, registere
       const chat = state.characters[ci]?.chats?.[chIdx];
       return chat ? deepClone(chat) : null;
     },
-    async getDatabase(keys) {
+    async getDatabase(keys, options) {
       const full = { ...state.db, characters: state.characters.map((_, i) => readCharForExport(i)) };
-      if (!Array.isArray(keys)) return deepClone(full);
       const out = {};
-      for (const k of keys) {
-        if (Object.hasOwn(full, k)) out[k] = deepClone(full[k]);
+      if (!Array.isArray(keys)) {
+        Object.assign(out, deepClone(full));
+      } else {
+        for (const k of keys) {
+          if (Object.hasOwn(full, k)) out[k] = deepClone(full[k]);
+        }
+      }
+      // Upstream RisuAI v2026.12.240+ field filtering discriminator (absent on HaejeokRisuai).
+      if (hostId === 'risuai' && options?.include?.plugins && Array.isArray(options.include.plugins) && Array.isArray(out.plugins)) {
+        const allow = new Set(options.include.plugins);
+        let dropped = false;
+        out.plugins = out.plugins.map(p => {
+          const picked = {};
+          for (const k of Object.keys(p || {})) {
+            if (allow.has(k)) picked[k] = p[k];
+            else dropped = true;
+          }
+          return picked;
+        });
+        if (dropped) out.__partialKeys = ['plugins'];
       }
       return out;
     },
     setDatabase: withDbWrite(async (patch) => {
       for (const [k, v] of Object.entries(patch || {})) {
-        if (k === 'plugins') continue;
+        if (k === 'plugins') {
+          state.hostMeta.pluginWriteAttempts.push(hostId);
+          if (hostId === 'haejeok' || hostId === 'hardened') {
+            throw new Error(`Unsafe direct plugin write attempted on ${hostId}`);
+          }
+          if (!Array.isArray(v)) continue;
+          const merged = Array.isArray(state.db.plugins) ? deepClone(state.db.plugins) : [];
+          for (const incoming of v) {
+            if (!incoming || incoming.version !== '3.0') continue;
+            const idx = merged.findIndex(p => p && p.name === incoming.name);
+            if (idx !== -1) {
+              if (merged[idx].script !== incoming.script) merged[idx] = deepClone(incoming);
+            } else {
+              merged.push(deepClone(incoming));
+            }
+          }
+          state.db.plugins = merged;
+          continue;
+        }
         if (k === 'characters' && Array.isArray(v)) {
           state.characters = deepClone(v);
         } else {

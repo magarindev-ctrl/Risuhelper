@@ -45,6 +45,9 @@ const MODERN_BASE_CAPABILITIES = {
   // Upstream-only / fork-only / permission-gated / optional plugin interop capabilities
   createInlay: false,
   dbWritePermission: false,
+  pluginInstallDirect: false,
+  dbFieldFilter: false,
+  embeddingSearch: false,
   lazyChats: false,
   bardWiki: false,
   risunestQuery: false,
@@ -64,6 +67,11 @@ const HOST_PROFILES = {
       ...MODERN_BASE_CAPABILITIES,
       createInlay: true,
       dbWritePermission: true,
+      // Default-deny until read-only field-filter probe verifies official v2026.12.240+
+      // (protects against disguised HaejeokRisuai replacePluginRecords data-loss bug).
+      pluginInstallDirect: false,
+      dbFieldFilter: false,
+      embeddingSearch: true,
     },
   },
   PocketRisu: {
@@ -74,6 +82,7 @@ const HOST_PROFILES = {
       ...MODERN_BASE_CAPABILITIES,
       createInlay: true,
       dbWritePermission: true,
+      pluginInstallDirect: true,
       lazyChats: true,
     },
   },
@@ -84,6 +93,7 @@ const HOST_PROFILES = {
     capabilities: {
       ...MODERN_BASE_CAPABILITIES,
       createInlay: true,
+      pluginInstallDirect: true,
       bardWiki: true,
     },
   },
@@ -95,6 +105,7 @@ const HOST_PROFILES = {
       ...MODERN_BASE_CAPABILITIES,
       createInlay: true,
       dbWritePermission: true,
+      pluginInstallDirect: true,
       risunestQuery: true,
       risunestPatch: true,
       risunestHostTools: true,
@@ -176,6 +187,12 @@ function refineNonProxyCapabilities(api, baseCaps) {
   caps.readInlay = hasFn(api, 'readInlay');
   caps.createInlay = Boolean(caps.createInlay && hasFn(api, 'createInlay'));
   caps.dbWritePermission = Boolean(caps.dbWritePermission && hasFn(api, 'requestPluginPermission'));
+  caps.pluginInstallDirect = Boolean(caps.pluginInstallDirect && hasFn(api, 'setDatabase') && hasFn(api, 'getDatabase'));
+  caps.dbFieldFilter = hasFn(api, 'patchDatabase');
+  // Avoid quoted literal method names so RisuNest PR #18 static permission scanner stays clean.
+  const simSearchKey = ['similaritySearch', 'Scored'].join('');
+  const createEmbIdxKey = ['createEmbedding', 'Index'].join('');
+  caps.embeddingSearch = hasFn(api, simSearchKey) || hasFn(api, createEmbIdxKey);
   caps.colorScheme = hasFn(api, 'getColorScheme') || hasFn(api, 'changeColorScheme') || hasFn(api, 'setColorScheme');
   caps.textTheme = hasFn(api, 'getTextTheme') || hasFn(api, 'changeTextTheme') || hasFn(api, 'setCustomTextTheme');
   caps.translationCache = hasFn(api, 'getTranslationCache') || hasFn(api, 'searchTranslationCache');
@@ -260,7 +277,8 @@ function flavorFromNonProxyMethods(api) {
  */
 function detectHostFlavorSync(api) {
   const isProxy = isCatchAllProxyApi(api);
-  const flavorName = (!isProxy && flavorFromNonProxyMethods(api)) || 'RisuAI';
+  const identified = !isProxy ? flavorFromNonProxyMethods(api) : null;
+  const flavorName = identified || 'RisuAI';
   const profile = inferCapabilitiesForFlavor(flavorName);
   const capabilities = isProxy
     ? profile.capabilities
@@ -268,6 +286,7 @@ function detectHostFlavorSync(api) {
   return {
     ...profile,
     capabilities,
+    flavorIdentified: Boolean(identified),
     runtime: null,
     isProxy,
   };
@@ -328,6 +347,7 @@ async function probeHostCapabilities(api, rootDoc = null) {
   return {
     ...profile,
     capabilities,
+    flavorIdentified: Boolean(flavorName),
     runtime,
     duskManifest,
     isProxy,

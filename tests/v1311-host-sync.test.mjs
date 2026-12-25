@@ -73,7 +73,7 @@ const PLUGIN_PERMISSION_METHODS = {
     'risunestReadGlobalVariables', 'risunestListLoadouts',
   ],
   dbWrite: [
-    'setDatabase', 'setDatabaseLite', 'setChar', 'setCharacter', 'setCharacterToIndex', 'setChatToIndex',
+    'setDatabase', 'setDatabaseLite', 'patchDatabase', 'setChar', 'setCharacter', 'setCharacterToIndex', 'setChatToIndex',
     'risunestPatchConversation', 'risunestWriteSettings', 'risunestUpdatePreset', 'risunestCreatePreset',
     'risunestDeletePreset', 'risunestSelectPreset', 'risunestCreateCharacter', 'risunestEditCharacterOrder',
     'risunestTrashCharacter', 'risunestRestoreCharacter', 'risunestWriteGlobalVariables',
@@ -83,6 +83,7 @@ const PLUGIN_PERMISSION_METHODS = {
   replacer: ['addRisuReplacer', 'addRisuChatListener', 'registerBodyIntercepter'],
   provider: ['addProvider'],
   sendChat: ['sendChat'],
+  embedding: ['similaritySearchScored', 'createEmbeddingIndex'],
   inlay: ['readInlay', 'createInlay'],
   hostTools: ['risunestListHostTools', 'risunestCallHostTool'],
   screenCapture: ['risunestCaptureScreen'],
@@ -467,7 +468,7 @@ test('ambiguous RisuBard persona screen blocks update_persona without personaInd
   assert.equal(db.personas[1].personaPrompt, '명시 수정됨');
 });
 
-test('RisuNest PR #18 findPluginPermissionUses reports 0 provider/screenCapture hits on both bundles and detects mid-body and trailing positive controls', () => {
+test('RisuNest PR #18 findPluginPermissionUses reports 0 provider/screenCapture/embedding hits on both bundles and detects mid-body and trailing positive controls', () => {
   for (const rel of ['dist/risuhelper.js', 'dist/risuhelper-eval.js']) {
     const bundlePath = path.join(ROOT, rel);
     assert.ok(fs.existsSync(bundlePath), `${rel} must exist before scanning`);
@@ -475,18 +476,21 @@ test('RisuNest PR #18 findPluginPermissionUses reports 0 provider/screenCapture 
     const uses = findPluginPermissionUses(code);
     assert.equal(uses.includes('provider'), false, `${rel}: unexpected provider hit (${uses.join(', ')})`);
     assert.equal(uses.includes('screenCapture'), false, `${rel}: unexpected screenCapture hit (${uses.join(', ')})`);
+    assert.equal(uses.includes('embedding'), false, `${rel}: unexpected embedding hit (${uses.join(', ')})`);
 
     // Positive control right before `api.createInlay` inside the real bundle body
     const inlayIdx = code.indexOf('api.createInlay');
     assert.ok(inlayIdx > 0, `${rel}: must contain api.createInlay`);
-    const bodyInjected = `${code.slice(0, inlayIdx)}api.risunestCaptureScreen();api.addProvider();${code.slice(inlayIdx)}`;
+    const bodyInjected = `${code.slice(0, inlayIdx)}api.risunestCaptureScreen();api.addProvider();api.similaritySearchScored();${code.slice(inlayIdx)}`;
     const bodyUses = findPluginPermissionUses(bodyInjected);
     assert.ok(bodyUses.includes('screenCapture'), `${rel}: mid-body control must detect screenCapture`);
     assert.ok(bodyUses.includes('provider'), `${rel}: mid-body control must detect provider`);
+    assert.ok(bodyUses.includes('embedding'), `${rel}: mid-body control must detect embedding`);
 
-    // Trailing positive control at end of bundle (member call + bare global addProvider)
-    const endUses = findPluginPermissionUses(`${code}\napi.risunestCaptureScreen();\naddProvider();`);
+    // Trailing positive control at end of bundle (member call + bare global addProvider + explicit request)
+    const endUses = findPluginPermissionUses(`${code}\napi.risunestCaptureScreen();\naddProvider();\nrequestPluginPermission('embedding');`);
     assert.ok(endUses.includes('screenCapture'), `${rel}: trailing control must detect screenCapture`);
     assert.ok(endUses.includes('provider'), `${rel}: trailing global control must detect provider`);
+    assert.ok(endUses.includes('embedding'), `${rel}: trailing explicit embedding control must detect embedding`);
   }
 });

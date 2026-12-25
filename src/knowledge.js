@@ -1,19 +1,17 @@
 // Built-in RisuAI & fork knowledge base grounded in kwaroran/Risuai source code.
 
 const KNOWLEDGE_SECTIONS = {
-  core: `[RisuAI 기본 구조]
-- RisuAI는 캐릭터 카드(CCv2/CCv3), 로어북, 모듈(.risum), 페르소나, 정규식, Lua 트리거 스크립트, 프롬프트 템플릿을 조합해 LLM에 요청하는 롤플레이 클라이언트입니다.
-- 주요 공개 포크: 원본(kwaroran/Risuai), PocketRisu(셀프호스팅), RisuBard(PocketRisu 기반 + BardWiki 서사 메모리), HaejeokRisuai(해적리스, 메모리/도메인 스토어 최적화), RisuNest(네이티브 앱).`,
+  core: `[RisuAI 기본]
+- 캐릭터(CCv2/v3)·로어북·모듈(.risum)·페르소나·정규식·Lua·프롬프트 조합 클라이언트.
+- 포크: 원본(Risuai), PocketRisu, RisuBard(+BardWiki), HaejeokRisuai(해적리스), RisuNest.`,
 
-  character: `[캐릭터 설정 필드 가이드]
-- desc (설명) / additionalText (추가 디스크립션): 캐릭터의 핵심 외형·성격·세계관·관계·말투를 담는 메인 프롬프트. personality/scenario 필드는 구버전 호환용으로 비워 두고 desc에 통합하는 것이 권장됩니다.
-- firstMessage (첫 메시지) / alternateGreetings (추가 첫 메시지): 대화 시작 시 AI가 보내는 첫 출력. 문체와 서술 시점(1인칭/3인칭)을 결정합니다.
-- systemPrompt (시스템 프롬프트): 비어 있지 않으면 전역 메인 프롬프트를 대체합니다.
-- replaceGlobalNote (글로벌 노트 덮어쓰기) / depth_prompt (깊이 프롬프트): 전역 노트 대체 또는 지정된 채팅 깊이(depth)에 프롬프트를 주입합니다.
-- defaultVariables (기본 변수) / customModuleToggle (커스텀 토글): 상태창·Lua·CBS에서 쓰는 기본 채팅 변수(key=value)와 캐릭터 전용 토글을 정의합니다.
-- backgroundHTML (백그라운드 임베딩): 채팅 배경에 삽입되는 HTML/CSS/마크다운. {{bg::에셋명}}, {{audio::에셋명}} 등을 사용할 수 있습니다.
-- chat.note (작가의 노트) / translatorNote (번역가의 노트): 현재 채팅 방향성 지시 및 번역기 참고 메모입니다.
-- creatorNotes (제작자 코멘트) / nickname (닉네임): 제작자 안내 메모 및 표시/치환용 닉네임입니다.`,
+  character: `[캐릭터 필드]
+- desc / additionalText: 외형·성격·세계관·관계·말투 메인(personality/scenario보다 desc 통합 권장).
+- firstMessage / alternateGreetings: 첫 출력(문체·시점 결정).
+- systemPrompt: 전역 메인 대체. replaceGlobalNote / depth_prompt: 노트 대체/깊이 주입.
+- defaultVariables / customModuleToggle: 기본 채팅 변수(key=value)·전용 토글.
+- backgroundHTML: 채팅 배경 HTML/CSS({{bg::명}}, {{audio::명}}).
+- chat.note(작가의 노트) / translatorNote / creatorNotes / nickname.`,
 
   lorebook: `[로어북 (Lorebook) 가이드]
 - 3가지 스코프: (1) 캐릭터 로어북(char.globalLore), (2) 현재 채팅 로컬 로어북(chat.localLore), (3) 모듈 로어북(db.modules[i].lorebook).
@@ -47,8 +45,9 @@ const KNOWLEDGE_SECTIONS = {
   - 채팅 조작: getChat(id, idx), setChat(id, idx, text), getChatRole(id, idx), setChatRole(id, idx, role), getChatLength(id), getFullChat(id), setFullChat(id, tbl), addChat(id, role, text), insertChat(id, idx, role, text), removeChat(id, idx), cutChat(id, start, end), getCharacterLastMessage(id), getUserLastMessage(id)
   - 캐릭터/페르소나: getName(id), setName(id, name), getDescription(id), setDescription(id, desc), getCharacterFirstMessage(id, idx?), setCharacterFirstMessage(id, text), getPersonaName(id), getPersonaDescription(id), getAuthorsNote(id), getBackgroundEmbedding(id), setBackgroundEmbedding(id, html) (원본 PR #1700: idx로 대체 첫 메시지 조회 가능, getCharacterLastMessage는 fmIndex 폴백 지원)
   - 로어북: getLoreBooks(id, search), upsertLocalLoreBook(id, name, content, options), loadLoreBooks(id, reserveTokens)
-  - LLM/유틸: LLM(id, messages, multimodal, opts), axLLM(id, messages, multimodal, opts), simpleLLM(id, prompt), cbs(text), getTokens(id, text), sleep(id, ms), reloadDisplay(id), reloadChat(id, idx), stopChat(id), log(msg)
-  - UI 알림: alertNormal(id, msg), alertError(id, msg), alertInput(id, msg, def), alertSelect(id, opts), alertConfirm(id, msg)
+  - LLM/유틸: LLM(id, messages, multimodal, opts), axLLM(id, messages, multimodal, opts), simpleLLM(id, prompt), cbs(text), getTokens(id, text), sleep(id, ms), reloadDisplay(id), reloadChat(id, idx), stopChat(id), log(msg), generateImage(id, prompt, neg, { name?, orientation?, characters? }) (인레이 이름·NAI v4/v4.5 캐릭터 프롬프트)
+  - UI 알림: alertNormal(id, msg), alertError(id, msg), alertInput(id, msg, defaultValue?), alertSelect(id, opts), alertConfirm(id, msg)
+- 참고: RisuAI v2026.12.240부터 RapidCBS 기본 파서 및 정규식 후 다중 패스 CBS가 적용됩니다.
 - 주의: Lua 인덱스는 1-based이지만 RisuAI 채팅 인덱스(getChat/setChat)는 0-based(또는 음수 -1이 마지막 메시지)인 API가 있으므로 경계 확인이 중요합니다.`,
 
   regex: `[RisuAI 정규식 스크립트 (customscript) 가이드]
@@ -122,9 +121,15 @@ const KNOWLEDGE_SECTIONS = {
 - \`update_memory\`: \`supa\`(\`supaMemoryData\`), \`hypaV3\`(\`hypaV3Data.summaries[]\` 추가·수정·중요도·삭제), \`hypaV2\`(\`hypaV2Data.chunks[]\`)를 수정합니다. Hypa 수정 시 임베딩 벡터는 재계산되지 않음을 안내하세요.
 - \`organize_chat_folders\`: \`chatFolders\` 생성·이름 변경·접기·삭제(고아 방지를 위해 내부 채팅은 루트로 이동) 및 채팅 폴더 이동을 처리합니다.`,
 
-  group_onboarding: `[그룹챗 · 캐릭터 온보딩 폼]
-- \`update_group_chat\`: 그룹챗(\`type: "group"\`) 전용 설정(멤버 추가/제거, \`characterActive\`, \`characterTalks\`, \`orderByOrder\`, \`useCharacterLore\`, \`autoMode\`)을 안전하게 편집합니다. 일반 단일 캐릭터에는 사용할 수 없습니다.
-- \`update_onboarding\`: 캐릭터 시작 시 사용자에게 보여 주는 온보딩 입력 폼(\`enabled\`, \`title\`, \`description\`, \`fields[]\`: text/textarea/select/checkbox/radio/number)을 생성·수정합니다.`,
+  group_onboarding: `[그룹챗 · 캐릭터 온보딩 (v2026.12.240)]
+- \`update_group_chat\`: 그룹챗(\`type: "group"\`) 전용 설정(멤버 추가/제거, \`characterActive\`, \`characterTalks\`, \`orderByOrder\`, \`useCharacterLore\`, \`autoMode\`) 편집.
+- \`update_onboarding\`: 단일 캐릭터 온보딩(\`enabled\`, \`mode: "form"|"html"\`, \`title\`, \`description\`, \`questions[]\`: \`{id,title,description,type:"single"|"multiple"|"text",varName,required,placeholder,options:[{label,value}]}\`, \`html\`, \`fullCustomHTML\`, \`floatingButton\`, \`floatingButtonHTML\`). HTML 모드에서는 \`risu-change-var-name/value/mode\`, \`risu-onboarding-action\` 속성으로 채팅 변수를 연동합니다. (구형 \`fields[]\` 호환 유지; PocketRisu v1.19.0은 import/export 전용)`,
+
+  plugin_dev: `[RisuAI Plugin API v3 개발 가이드 (v2026.12.242)]
+- 필수 헤더 (파일 맨 위 주석, 각 줄 시작에 슬래시 두 개 + @ 형식 사용): name(식별자, risuhelper 금지), api 3.0(필수), display-name, version(앞 500바이트 내·0.0.1 이상), arg/risu-arg <키> <int|string> [설명], link <https://...>, update-url <https://...>(version 필수), allowed-ipc <이름>.
+- 주요 RPC (window.risuai / Risuai, 대부분 async): getDatabase(keys, {include?, exclude?}) & patchDatabase(ops)(필드 필터 결과는 __partialKeys 포함·setDatabase 덮어쓰기 금지), setDatabase / setDatabaseLite, getCharacter / setCharacter, getCharacterFromIndex / setCharacterToIndex, getChatFromIndex / setChatToIndex, runLLMModel({mode, messages, abortSignal}), createInlay(data, {name?}), readInlay, pluginStorage(getItem/setItem/removeItem/keys), registerButton, registerSetting, showContainer / hideContainer, getRootDocument(SafeElement: x-* 속성만), createMutationObserver(텍스트 노드 부모 처리 수정됨), onUnload(리스너·UI 해제 필수).
+- v2026.12.240~242 신기능: 임베딩 유사도 비교 API(embedding 권한), 커스텀 프로바이더 실패 시 재시도 생략 noRetry 옵션(보안상 일반 플러그인은 지양), 플러그인 로드 순서 창.
+- 안전·설치 제약: 코드에 닫는 script 태그 문자열을 직접 쓰지 말고 분리하세요. upsert_plugin은 DB에 병합 저장만 수행(실행 중인 플러그인을 죽이지 않음)하며 반영은 RisuAI 설정 → 플러그인 재로딩 후 적용됩니다. 해적리스·미확인 호스트는 ".js 파일 저장"으로 내보내 수동 추가합니다.`,
 
   extensions: `[선언형 상주 확장 (임의 JS 실행 금지)]
 - \`manage_extensions\`: 사용자가 승인한 선언형 JSON 규칙만 상주 실행하며 패널 \`상주 확장\`에서 언제든 켜고 끄거나 일괄 중지할 수 있습니다(ReDoS 차단 · 실행 지연/오류 자동 중지 · 언로드 완전 해제).
@@ -171,6 +176,9 @@ function buildKnowledgeForContext(context) {
     keys.add('regex');
     keys.add('cbs');
   }
+  if (screen === 'plugin' || kind === 'plugin_v3') {
+    keys.add('plugin_dev');
+  }
   if (screen === 'settings' || kind === 'config') {
     keys.add('config');
     if (context?.fieldKey === 'guiHTML' || context?.fieldKey === 'customCSS') {
@@ -191,6 +199,13 @@ function getQuickPromptsForContext(context) {
   const kind = context?.targetKind || 'general';
   const screen = context?.screen || 'unknown';
 
+  if (kind === 'plugin_v3' || screen === 'plugin') {
+    return [
+      { label: '새 V3 플러그인', prompt: '간단하고 안전한 RisuAI API v3 플러그인 초안을 작성하고 upsert_plugin으로 제안해 줘.' },
+      { label: '플러그인 점검·수정', prompt: '현재 선택한 플러그인 소스의 버그·권한·onUnload 정리 여부를 점검하고 수정안을 제안해 줘.' },
+      { label: 'API v3 신기능', prompt: 'RisuAI v2026.12.242 기준 Plugin API v3에서 새로 추가된 기능과 안전한 작성법을 알려 줘.' },
+    ];
+  }
   if (kind === 'char_lua' || kind === 'module_lua') {
     return [
       { label: 'Lua 디버깅', prompt: '현재 Lua 트리거 스크립트에서 버그나 RisuAI API 오용이 있는지 점검하고 수정안을 제안해 줘.' },
