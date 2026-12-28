@@ -78,9 +78,29 @@ const TOKENS_REGEX_RULES = [
   [/[\^$]/y, 'fn'],
 ];
 
+function matchBalancedCbs(src, start) {
+  if (src[start] !== '{' || src[start + 1] !== '{') return null;
+  let depth = 1;
+  let pos = start + 2;
+  const maxEnd = Math.min(src.length, start + 4000);
+  while (pos < maxEnd - 1) {
+    if (src[pos] === '{' && src[pos + 1] === '{') {
+      depth++;
+      pos += 2;
+    } else if (src[pos] === '}' && src[pos + 1] === '}') {
+      depth--;
+      pos += 2;
+      if (depth === 0) return src.slice(start, pos);
+    } else {
+      pos++;
+    }
+  }
+  return null;
+}
+
 const TOKENS_HTML_RULES = [
   [/<!--[\s\S]*?-->/y, 'cmt'],
-  [/\{\{[\s\S]*?\}\}/y, 'op'],
+  [matchBalancedCbs, 'op'],
   [/<\/?[a-zA-Z][a-zA-Z0-9:-]*/y, 'fn'],
   [/\/?>/y, 'fn'],
   [/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/y, 'str'],
@@ -101,7 +121,7 @@ const TOKENS_LUA_RULES = [
   [/--[^\n]*/y, 'cmt'],
   [/\[\[[\s\S]*?(?:\]\]|$)/y, 'str'],
   [/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/y, 'str'],
-  [/\{\{[\s\S]*?\}\}/y, 'op'],
+  [matchBalancedCbs, 'op'],
   [/0x[0-9a-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y, 'num'],
   [/[a-zA-Z_][a-zA-Z0-9_]*/y, (m) => {
     if (LUA_KEYWORDS.has(m)) return 'kw';
@@ -127,7 +147,7 @@ const TOKENS_JS_RULES = [
 ];
 
 const TOKENS_DEFAULT_RULES = [
-  [/\{\{[\s\S]*?\}\}/y, 'op'],
+  [matchBalancedCbs, 'op'],
   [/@@[a-zA-Z0-9_]+/y, 'kw'],
   [/"(?:\\.|[^"\\])*"/y, 'str'],
 ];
@@ -197,10 +217,15 @@ function scanRegexTokens(src, rules) {
   while (pos < src.length) {
     let matched = false;
     for (const [re, kind] of rules) {
-      re.lastIndex = pos;
-      const m = re.exec(src);
-      if (m && m[0].length > 0) {
-        const text = m[0];
+      let text = '';
+      if (typeof re === 'function') {
+        text = re(src, pos) || '';
+      } else {
+        re.lastIndex = pos;
+        const m = re.exec(src);
+        text = m ? m[0] : '';
+      }
+      if (text.length > 0) {
         const type = typeof kind === 'function' ? kind(text) : kind;
         if (type === 'plain') {
           plainBuf += text;

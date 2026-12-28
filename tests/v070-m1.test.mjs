@@ -379,8 +379,12 @@ test('all Read-Only tools work safely, unlock full-text flags, respect opt-in lo
   assert.equal(r6.result.regex.matched, true);
   assert.equal(r6.result.cbs.ok, true);
   assert.equal(r6.result.cbs.output, 'HP=80 (80)');
-  assert.equal(parseCalls.length, 1);
+  assert.equal(parseCalls.length, 2, 'main CBS render followed by read-only diagnostic probe');
+  assert.equal(parseCalls[0].text, 'HP={{getvar::hp}} (80)');
   assert.equal(parseCalls[0].opts.runVar, false, 'CBS simulation must always pass runVar: false');
+  assert.equal(parseCalls[0].opts.processRegex, false, 'CBS simulation must always pass processRegex: false');
+  assert.equal(parseCalls[1].opts.runVar, false, 'CBS probe must always pass runVar: false');
+  assert.equal(parseCalls[1].opts.processRegex, false, 'CBS probe must always pass processRegex: false');
 
   // 7. active_lorebook
   const r7 = await executeReadTool(adapter, { tool: 'active_lorebook', args: {} });

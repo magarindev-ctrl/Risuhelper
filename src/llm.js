@@ -1,6 +1,6 @@
 import { FREE_EDIT_FIELDS } from './fields.js';
 import { CHAT_TRANSFER_ITEMS } from './chat-transfer.js';
-import { buildSkillPromptSections } from './skills.js';
+import { buildSkillPromptSections, CBS_COMPAT_QUERY_RE, CBS_BASIC_QUERY_RE } from './skills.js';
 import { formatReadToolCatalog, VALID_READ_TOOL_IDS } from './read-tools.js';
 import { PORT_ITEMS } from './runtime-tools.js';
 import { buildTextOutline } from './text-edits.js';
@@ -1591,22 +1591,101 @@ function formatAttachedFetchLog(log) {
 }
 
 const GHOSTWRITE_CUE_RE =
-  /대필|다음\s*(?:대사|턴|행동|응답|장면|말|메시지)|선택지|다듬|이어\s*(?:써|쓰|서|주)|묘사|대사|답장|행동|반응|초안|롤플|상황에\s*맞|안심|위로|화내|거절|고백|어떻게\s*(?:말|대답|반응|답장)|뭐라고\s*(?:할|말|대답)|유저\s*(?:대사|행동|응답|턴)|요약|정리해|흐름|대화\s*내용|지금까지|reply|ghostwrite|draft/i;
+  /대필|다음\s*(?:대사|턴|행동|응답|장면|말|메시지)|선택지|다듬|이어\s*(?:써|쓰|서|주)|묘사|대사|답장|행동|반응|초안|롤플|상황에\s*맞|안심|위로|화내|거절|고백|어떻게\s*(?:말|대답|반응|답장)|뭐라고\s*(?:할|말|대답)|유저\s*(?:대사|행동|응답|턴)|(?:대화|채팅)\s*(?:내용\s*)?(?:요약|정리)|지금까지[^\n]{0,20}(?:요약|정리)|(?:대화|채팅|스토리|전개|롤플)\s*흐름|대화\s*내용|reply|ghostwrite|draft/i;
+const SUMMARY_ONLY_CUE_RE = /요약|정리해|지금까지/i;
 
 const NON_GHOSTWRITE_TOPIC_RE =
-  /로어북|lorebook|정규식|regex|lua|루아|트리거|cbs|페르소나|persona|모듈|설정|컨피그|temperature|온도|변수|scriptstate|바이어스|스캔\s*깊이|토큰\s*예산|포팅|새\s*캐릭터|새\s*채팅|프리셋|플러그인|요청\s*로그|콜드\s*스토리지/i;
+  /로어북|lorebook|정규식|regex|lua|루아|트리거|cbs|rapidcbs|useLegacyCBS|useLegacyJsCbsParser|\{\{(?:#when|#if|#each|#pure|#func|date::|time::|comment::|\/\/|addvar::|getvar::|setvar::|tempvar::|settempvar::|setdefaultvar::)|<cbs>|페르소나|persona|모듈|설정|컨피그|temperature|온도|변수|scriptstate|바이어스|스캔\s*깊이|토큰\s*예산|포팅|새\s*캐릭터|새\s*채팅|프리셋|플러그인|요청\s*로그|콜드\s*스토리지/i;
 const NON_GHOSTWRITE_ACTION_RE =
-  /뭐|무엇|알려|설명|차이|사용법|어떻게|만들|생성|수정|바꿔|추가|삭제|옮겨|정리|편집|설정|확인|보여|추천|뜻|기능/i;
+  /뭐|무엇|알려|설명|차이|사용법|어떻게|만들|생성|수정|바꿔|추가|삭제|옮겨|정리|요약|편집|설정|확인|보여|추천|뜻|기능|어디|켜|끄|꺼|토글|버그|오류|왜|원인|문제|분석|진단|고쳐|해결|문법|how|what|why|explain|fix|debug|work/i;
 
-function isNonGhostwriteQuery(text) {
-  if (!NON_GHOSTWRITE_ACTION_RE.test(text) || !NON_GHOSTWRITE_TOPIC_RE.test(text)) return false;
-  for (const line of text.split('\n')) {
-    const topicMatch = NON_GHOSTWRITE_TOPIC_RE.exec(line);
-    if (topicMatch && NON_GHOSTWRITE_ACTION_RE.test(line.slice(topicMatch.index + topicMatch[0].length))) {
-      return true;
+function isNonGhostwriteQuery(text, hasCbsAttachment = false) {
+  const s = String(text ?? '');
+  if (hasCbsAttachment && (!s.trim() || NON_GHOSTWRITE_ACTION_RE.test(s))) return true;
+  if (!NON_GHOSTWRITE_ACTION_RE.test(s)) return false;
+  return NON_GHOSTWRITE_TOPIC_RE.test(s) || CBS_COMPAT_QUERY_RE.test(s) || CBS_BASIC_QUERY_RE.test(s);
+}
+
+/**
+ * Strips fenced code blocks, inline backtick spans, and CBS macro/block spans in linear O(N) time
+ * so pasted code keywords (e.g. `{{getvar::reply}}`, `{{#when::1}}대사{{/when}}`) never trigger
+ * ghostwriting cues while technical classification still inspects the full original message.
+ */
+function stripCodeForGhostwriteCue(text) {
+  const lines = String(text ?? '').replace(/\r\n/g, '\n').split('\n');
+  const proseLines = [];
+  let fenceChar = '';
+  let fenceLen = 0;
+
+  for (const line of lines) {
+    if (fenceChar) {
+      const m = line.match(/^[ \t]*(`{3,}|~{3,})[ \t]*$/);
+      if (m && m[1][0] === fenceChar && m[1].length >= fenceLen) {
+        fenceChar = '';
+        fenceLen = 0;
+      }
+      continue;
+    }
+    const open = line.match(/^[ \t]*(`{3,}|~{3,})/);
+    if (open) {
+      fenceChar = open[1][0];
+      fenceLen = open[1].length;
+      continue;
+    }
+    proseLines.push(line);
+  }
+
+  const s = proseLines.join('\n');
+  let out = '';
+  let braceDepth = 0;
+  let blockDepth = 0;
+  let macroStart = -1;
+  let macroHeads = [];
+
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    const next = s[i + 1];
+
+    // Inline backtick code spans (same line) when outside CBS macros
+    if (braceDepth === 0 && ch === '`') {
+      const closeIdx = s.indexOf('`', i + 1);
+      const nlIdx = s.indexOf('\n', i + 1);
+      if (closeIdx !== -1 && (nlIdx === -1 || closeIdx < nlIdx)) {
+        out += ' ';
+        i = closeIdx;
+        continue;
+      }
+    }
+
+    if (ch === '{' && next === '{') {
+      if (braceDepth === 0) macroStart = i;
+      braceDepth++;
+      macroHeads.push(i + 2);
+      i++;
+      continue;
+    }
+    if (ch === '}' && next === '}' && braceDepth > 0) {
+      braceDepth--;
+      const headStart = macroHeads.pop() ?? (macroStart + 2);
+      const head = s.slice(headStart, i).trim();
+      if (braceDepth === 0) {
+        if (head === '/' || (head.startsWith('/') && !head.startsWith('//'))) {
+          if (blockDepth > 0) blockDepth--;
+        } else if (head.startsWith('#')) {
+          blockDepth++;
+        }
+        out += ' ';
+        macroStart = -1;
+      }
+      i++;
+      continue;
+    }
+
+    if (braceDepth === 0 && blockDepth === 0) {
+      out += ch;
     }
   }
-  return false;
+  return out;
 }
 
 /**
@@ -1615,11 +1694,16 @@ function isNonGhostwriteQuery(text) {
  * skip the transcript so prompts stay lean (~8-10K chars), while ghostwriting / continuation /
  * summary prompts always receive the compact sliding-window transcript.
  */
-function shouldIncludeGhostwriteContext(userInput = '', history = []) {
+function shouldIncludeGhostwriteContext(userInput = '', history = [], attachments = []) {
   const cur = String(userInput ?? '').trim();
-  if (!cur) return true;
-  if (GHOSTWRITE_CUE_RE.test(cur)) return true;
-  if (isNonGhostwriteQuery(cur)) return false;
+  const hasCbsAttachment = Array.isArray(attachments) && attachments.some(a =>
+    String(a?.ext || '').toLowerCase() === 'cbs' || /\.cbs$/i.test(String(a?.name || ''))
+  );
+  if (!cur) return !hasCbsAttachment;
+  const cueText = stripCodeForGhostwriteCue(cur);
+  if (GHOSTWRITE_CUE_RE.test(cueText)) return true;
+  if (isNonGhostwriteQuery(cur, hasCbsAttachment)) return false;
+  if (SUMMARY_ONLY_CUE_RE.test(cueText)) return true;
 
   // Short follow-ups keep ghostwrite context if the previous turn was ghostwriting
   if (Array.isArray(history) && history.length > 0) {
@@ -2187,7 +2271,7 @@ function buildConversationMessages({
   const includeGhostwriteContext = Boolean(
     snapshot?.target?.targetKind === 'chat_input' &&
     snapshot?.chatContext &&
-    shouldIncludeGhostwriteContext(userInput, history)
+    shouldIncludeGhostwriteContext(userInput, history, activeAttachments)
   );
   if (includeGhostwriteContext) {
     extraBlocks.push(formatActiveChatForGhostwrite(snapshot.chatContext));

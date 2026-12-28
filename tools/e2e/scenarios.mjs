@@ -523,6 +523,26 @@ const E2E_SCENARIOS = [
       assert.equal(state.characters[0].onboarding, undefined);
     },
   },
+  {
+    id: 'cbs-parser-probe',
+    title: 'RapidCBS/구버전 CBS 파서 라이브 프로브(host_info)',
+    requiresLLM: true,
+    prompt: '현재 호스트의 CBS 파서가 RapidCBS panpka 모드인지 구버전/compat인지 확인해 줘',
+    scriptedReplies: [
+      toolBlock([{ tool: 'host_info', args: {} }]),
+      '현재 호스트의 CBS 파서 동작을 확인했습니다.',
+    ],
+    async verify({ hostId, llmCalls, assert }) {
+      assert.ok(llmCalls.length >= 2, 'host_info tool result must be fed back to LLM');
+      const rawMsgs = Array.isArray(llmCalls[1]) ? llmCalls[1] : (llmCalls[1]?.messages || []);
+      const toolPayload = rawMsgs.map(m => String(m?.content || '')).join('\n');
+      const expectedMode = (hostId === 'risuai' || hostId === 'pocketrisu') ? 'rapidcbs-panpka' : 'legacy-or-compat';
+      assert.ok(
+        toolPayload.includes(`"mode": "${expectedMode}"`) || toolPayload.includes(`"mode":"${expectedMode}"`),
+        `${hostId}: expected probed cbsParser.mode=${expectedMode}`
+      );
+    },
+  },
 ];
 
 export { E2E_SCENARIOS };

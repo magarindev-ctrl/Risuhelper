@@ -19,11 +19,13 @@ import { listChats, buildReferenceChat, planChatImport, chatName, isColdStoredCh
 import {
   probeHostCapabilities,
   detectHostFlavorSync,
+  resolveEffectiveCbsInfo,
 } from './host-capabilities.js';
 import {
   summarizeChatVariables,
   planChatVarsUpdate,
   hasCbsSyntax,
+  parseRisuRegexFlags,
   previewRegexApplication,
   sanitizeFetchLog,
   buildBlankCharacterSkeleton,
@@ -3128,23 +3130,126 @@ class HostAdapter {
    * Simulates RisuAI CBS (and optional regex) evaluation via `risuai.parseRisuChat` with
    * `runVar: false` so previewing never mutates live chat variables.
    */
-  async simulateRisuChat(text, { processRegex = false, role = 'char' } = {}) {
-    if (typeof this.api?.parseRisuChat !== 'function') {
-      return { ok: false, unsupported: true, reason: '이 호스트는 parseRisuChat API를 지원하지 않습니다.' };
+  async probeCbsParserBehavior() {
+    const unknown = {
+      probed: false,
+      mode: 'unknown',
+      lazyWhen: null,
+      msTimestamp: null,
+      stripsLineComment: null,
+      hostVersion: null,
+    };
+    if (!this.hasCapability('parseRisuChat') || typeof this.api?.parseRisuChat !== 'function') {
+      return unknown;
     }
-    const sample = String(text ?? '').slice(0, 2000);
+    const probeTemplate = '{{#when::1}}{{settempvar::_rh_p::L}}{{:else}}{{settempvar::_rh_p::E}}{{/when}}{{tempvar::_rh_p}}|{{date::YYYY::1700000000000}}|{{// _rh_c}}|{{metadata::version}}';
     try {
-      const output = await this.api.parseRisuChat(sample, {
+      const raw = await this.api.parseRisuChat(probeTemplate, {
         messageIndex: -1,
-        role,
-        processRegex: Boolean(processRegex),
+        role: 'char',
+        processRegex: false,
         runVar: false,
       });
+      if (typeof raw !== 'string') return unknown;
+      const m = /^([LE])\|(2023|1970)\|(\{\{\/\/ _rh_c\}\}|)(?:\|(.*))?$/.exec(raw.trim());
+      if (!m) return unknown;
+      const lazyWhen = m[1] === 'L';
+      const msTimestamp = m[2] === '2023';
+      const stripsLineComment = m[3] === '';
+      const rawVer = typeof m[4] === 'string' ? m[4].trim() : '';
+      const hostVersion = rawVer && !rawVer.includes('{{') && /^v?\d+\.\d+\.\d+/i.test(rawVer)
+        ? rawVer.replace(/^v/i, '')
+        : null;
+      const mode = lazyWhen && msTimestamp
+        ? 'rapidcbs-panpka'
+        : (!lazyWhen && !msTimestamp ? 'legacy-or-compat' : 'mixed');
+      return {
+        probed: true,
+        mode,
+        lazyWhen,
+        msTimestamp,
+        stripsLineComment,
+        hostVersion,
+      };
+    } catch {
+      return unknown;
+    }
+  }
+
+  /**
+   * Simulates RisuAI CBS (and optional regex) evaluation via `risuai.parseRisuChat` with
+   * `runVar: false` so previewing never mutates live chat variables.
+   */
+  async simulateRisuChat(text, { processRegex = false, role = 'char', multiPass = false, maxPasses = 5 } = {}) {
+    if (!this.hasCapability('parseRisuChat') || typeof this.api?.parseRisuChat !== 'function') {
+      return { ok: false, unsupported: true, reason: '이 호스트는 parseRisuChat API를 지원하지 않습니다.' };
+    }
+    const MAX_SIM_CHARS = 2000;
+    const rawInput = String(text ?? '');
+    let truncated = rawInput.length > MAX_SIM_CHARS;
+    let current = rawInput.slice(0, MAX_SIM_CHARS);
+    if (!multiPass) {
+      try {
+        const output = await this.api.parseRisuChat(current, {
+          messageIndex: -1,
+          role,
+          processRegex: Boolean(processRegex),
+          runVar: false,
+        });
+        let outStr = String(output ?? '');
+        if (outStr.length > MAX_SIM_CHARS) {
+          outStr = outStr.slice(0, MAX_SIM_CHARS);
+          truncated = true;
+        }
+        return {
+          ok: true,
+          input: current,
+          output: outStr,
+          truncated,
+          passes: 1,
+          stopReason: truncated ? 'limit' : 'single',
+        };
+      } catch (err) {
+        return { ok: false, unsupported: false, reason: err?.message || String(err) };
+      }
+    }
+
+    const passLimit = Math.max(1, Math.min(5, Number(maxPasses) || 5));
+    let passes = 0;
+    let stopReason = 'max_passes';
+    try {
+      while (passes < passLimit) {
+        passes++;
+        const nextRaw = await this.api.parseRisuChat(current, {
+          messageIndex: -1,
+          role,
+          processRegex: false,
+          runVar: false,
+        });
+        const next = String(nextRaw ?? '');
+        if (next.length > MAX_SIM_CHARS) {
+          current = next.slice(0, MAX_SIM_CHARS);
+          truncated = true;
+          stopReason = 'limit';
+          break;
+        }
+        if (next === current) {
+          stopReason = 'converged';
+          break;
+        }
+        current = next;
+        if (!hasCbsSyntax(current)) {
+          stopReason = 'no_cbs';
+          break;
+        }
+      }
       return {
         ok: true,
-        input: sample,
-        output: String(output ?? ''),
-        truncated: String(text ?? '').length > 2000,
+        input: rawInput.slice(0, MAX_SIM_CHARS),
+        output: current,
+        truncated,
+        passes,
+        stopReason: truncated ? 'limit' : stopReason,
       };
     } catch (err) {
       return { ok: false, unsupported: false, reason: err?.message || String(err) };
@@ -10266,11 +10371,12 @@ class HostAdapter {
       }
 
       // Pick the newest matching (or newest non-empty) active chat message as default test sample
+      const effectiveCbsBinding = options?.cbsChatBinding || requestBinding || await this.captureActiveRequestBinding();
       let sampleText = '';
       let sampleSource = '';
       try {
-        const { chat } = requestBinding
-          ? await this._requireSameActiveChat(requestBinding, '정규식 미리보기')
+        const { chat } = effectiveCbsBinding
+          ? await this._requireSameActiveChat(effectiveCbsBinding, '정규식 미리보기')
           : await this.readActiveChat();
         if (chat && !isColdStoredChat(chat) && Array.isArray(chat.message)) {
           const msgs = chat.message.filter(m => typeof m?.data === 'string' && m.data.trim());
@@ -10292,22 +10398,22 @@ class HostAdapter {
         }
       } catch {}
 
-      const regexPreview = previewRegexApplication(nextEntry, sampleText);
+      // Evaluate regex + CBS using shared host-aware, binding-safe pipeline (supports <cbs> & multi-pass)
+      const simRes = await this._simulateRegexWithCbsBound(nextEntry, sampleText, effectiveCbsBinding, { abortOnChange: false });
+      const regexPreview = simRes.regexPreview;
       if (!regexPreview.ok) {
         return { ok: false, error: regexPreview.error, label: snap.label, target: snap.target };
       }
       regexPreview.sampleSource = sampleSource;
       regexPreview.entry = { in: nextEntry.in, out: nextEntry.out, flag: nextEntry.flag, ableFlag: nextEntry.ableFlag, type: nextEntry.type };
-
-      // If regex output matched (or contains CBS) and host exposes parseRisuChat, evaluate CBS safely with runVar: false
-      if (typeof this.api?.parseRisuChat === 'function') {
-        const cbsInput = regexPreview.matched ? regexPreview.after : (hasCbsSyntax(nextEntry.out) ? nextEntry.out : '');
-        if (cbsInput) {
-          const sim = await this._simulateRisuChatBound(cbsInput, { processRegex: false }, requestBinding);
-          if (sim.ok) {
-            regexPreview.cbsOutput = sim.output;
-          }
-        }
+      if (simRes.targetChanged) {
+        regexPreview.cbsNotice = '다른 캐릭터/채팅으로 전환되어 CBS 미리보기를 생략했습니다.';
+      } else if (simRes.cbs?.ok) {
+        regexPreview.cbsOutput = simRes.cbs.output;
+        if (simRes.cbsSource) regexPreview.cbsSource = simRes.cbsSource;
+        if (simRes.cbs.truncated) regexPreview.cbsTruncated = true;
+        if (simRes.cbs.passes > 1) regexPreview.cbsPasses = simRes.cbs.passes;
+        if (simRes.cbs.stopReason) regexPreview.cbsStopReason = simRes.cbs.stopReason;
       }
 
       const metaChanges = existing
@@ -10331,6 +10437,7 @@ class HostAdapter {
           ableFlag: snapshotFieldToken(Boolean(existing.ableFlag)),
         };
       }
+      const cbsChatBinding = this._extractCbsChatBinding(effectiveCbsBinding);
       return {
         ok: true,
         before: existing ? String(existing.out ?? '') : '',
@@ -10340,6 +10447,7 @@ class HostAdapter {
         label: existing ? `${baseLabel} 수정` : `${baseLabel} · 새 정규식 (${nextEntry.comment})`,
         target: this._propagateTargetGuards({ ...(snap.target || {}), regexIndex: idx }, target),
         hostBinding: Object.keys(regexBinding).length > 0 ? regexBinding : null,
+        ...(cbsChatBinding ? { cbsChatBinding } : {}),
       };
     }
 
@@ -11093,13 +11201,14 @@ class HostAdapter {
       const built = this._buildNewModuleFromProposal(proposal);
       if (!built.ok) return { ok: false, error: built.error };
 
+      const effectiveCbsBinding = options?.cbsChatBinding || requestBinding || await this.captureActiveRequestBinding();
       let regexPreview = null;
       if (built.firstRegex) {
         let sampleText = '';
         let sampleSource = '샘플 없음';
         try {
-          const { chat, char } = requestBinding
-            ? await this._requireSameActiveChat(requestBinding, '모듈 미리보기')
+          const { chat, char } = effectiveCbsBinding
+            ? await this._requireSameActiveChat(effectiveCbsBinding, '모듈 미리보기')
             : await this.readActiveChat();
           if (chat && !isColdStoredChat(chat)) {
             const msgs = Array.isArray(chat.message) ? chat.message : [];
@@ -11123,24 +11232,39 @@ class HostAdapter {
             }
           }
         } catch {}
-        const rp = previewRegexApplication(built.firstRegex, sampleText);
-        if (rp.ok) {
-          rp.sampleSource = sampleSource;
-          rp.entry = {
-            in: built.firstRegex.in,
-            out: built.firstRegex.out,
-            flag: built.firstRegex.flag,
-            ableFlag: built.firstRegex.ableFlag,
-            type: built.firstRegex.type,
-          };
-          if (typeof this.api?.parseRisuChat === 'function') {
-            const cbsInput = rp.matched ? rp.after : (hasCbsSyntax(built.firstRegex.out) ? built.firstRegex.out : '');
-            if (cbsInput) {
-              const sim = await this._simulateRisuChatBound(cbsInput, { processRegex: false }, requestBinding);
-              if (sim.ok) rp.cbsOutput = sim.output;
-            }
-          }
-          regexPreview = rp;
+        const simRes = await this._simulateRegexWithCbsBound(built.firstRegex, sampleText, effectiveCbsBinding, { abortOnChange: false });
+        const rp = simRes.regexPreview;
+        if (!rp.ok) {
+          return { ok: false, error: `모듈 정규식 #1 (${built.firstRegex.comment}): ${rp.error}` };
+        }
+        rp.sampleSource = sampleSource;
+        rp.entry = {
+          in: built.firstRegex.in,
+          out: built.firstRegex.out,
+          flag: built.firstRegex.flag,
+          ableFlag: built.firstRegex.ableFlag,
+          type: built.firstRegex.type,
+        };
+        if (simRes.targetChanged) {
+          rp.cbsNotice = '다른 캐릭터/채팅으로 전환되어 CBS 미리보기를 생략했습니다.';
+        } else if (simRes.cbs?.ok) {
+          rp.cbsOutput = simRes.cbs.output;
+          if (simRes.cbsSource) rp.cbsSource = simRes.cbsSource;
+          if (simRes.cbs.truncated) rp.cbsTruncated = true;
+          if (simRes.cbs.passes > 1) rp.cbsPasses = simRes.cbs.passes;
+          if (simRes.cbs.stopReason) rp.cbsStopReason = simRes.cbs.stopReason;
+        }
+        regexPreview = rp;
+      }
+
+      // Also validate resolved dynamic <cbs> patterns on any additional regex entries in the module.
+      for (let i = 1; i < built.module.regex.length; i++) {
+        const extraRx = built.module.regex[i];
+        const parsedExtra = parseRisuRegexFlags(extraRx?.flag, { ableFlag: Boolean(extraRx?.ableFlag) });
+        if (!parsedExtra.hasCbsPattern || !hasCbsSyntax(extraRx?.in)) continue;
+        const extraSim = await this._simulateRegexWithCbsBound(extraRx, '', effectiveCbsBinding, { abortOnChange: false });
+        if (!extraSim.regexPreview.ok) {
+          return { ok: false, error: `모듈 정규식 #${i + 1} (${extraRx.comment}): ${extraSim.regexPreview.error}` };
         }
       }
 
@@ -11150,7 +11274,8 @@ class HostAdapter {
       }
       warnings.push('새 모듈이 DB에 생성됩니다. 아래 체크박스로 현재 채팅 또는 전역에 바로 활성화할 수 있습니다.');
 
-      const chatBind = requestBinding || await this.captureActiveRequestBinding();
+      const chatBind = effectiveCbsBinding;
+      const cbsChatBinding = this._extractCbsChatBinding(chatBind);
       return {
         ok: true,
         createsModule: true,
@@ -11161,6 +11286,7 @@ class HostAdapter {
         label: proposal.title || `새 모듈 생성 (${built.module.name})`,
         target: { targetKind: 'general' },
         hostBinding: chatBind ? { chatBinding: JSON.parse(JSON.stringify(chatBind)) } : null,
+        ...(cbsChatBinding ? { cbsChatBinding } : {}),
         warning: warnings.join(' '),
       };
     }
@@ -12465,20 +12591,235 @@ class HostAdapter {
     return itemKeys.some(k => verified.includes(k));
   }
 
-  async _simulateRisuChatBound(text, simOpts, requestBinding) {
+  _extractCbsChatBinding(rb) {
+    if (!rb || typeof rb !== 'object') return null;
+    const src = rb.chatBinding && typeof rb.chatBinding === 'object' ? rb.chatBinding : rb;
+    const hasChar = Boolean(src.charId || Number.isInteger(src.charIndex) || src.charFingerprint);
+    const hasChat = Boolean(src.chatId || Number.isInteger(src.chatIndex) || src.chatFingerprint);
+    if (!hasChar && !hasChat) return null;
+    const out = { isCbsChatBinding: true };
+    if (Number.isInteger(src.charIndex)) out.charIndex = src.charIndex;
+    if (src.charId) out.charId = String(src.charId);
+    if (src.charName) out.charName = String(src.charName);
+    if (src.charFingerprint) out.charFingerprint = clone(src.charFingerprint);
+    if (Number.isInteger(src.chatIndex)) out.chatIndex = src.chatIndex;
+    if (Object.hasOwn(src, 'chatId')) out.chatId = src.chatId === null ? null : String(src.chatId);
+    if (src.chatName) out.chatName = String(src.chatName);
+    if (src.chatFingerprint) out.chatFingerprint = clone(src.chatFingerprint);
+    if (typeof src.chatExactUniqueAtCapture === 'boolean') out.chatExactUniqueAtCapture = src.chatExactUniqueAtCapture;
+    if (typeof src.chatHeaderUniqueAtCapture === 'boolean') out.chatHeaderUniqueAtCapture = src.chatHeaderUniqueAtCapture;
+    return out;
+  }
+
+  async _simulateRisuChatBound(text, simOpts = {}, requestBinding = null, { abortOnChange = false } = {}) {
     const cbsScope = requestBinding
       ? ((requestBinding.chatId || Number.isInteger(requestBinding.chatIndex)) ? 'chat' : 'character')
       : 'none';
-    if (requestBinding) {
-      const pre = await this.validateRequestBinding(requestBinding, cbsScope, 'CBS 미리보기');
-      if (!pre.ok) return { ok: false, targetChanged: true };
+    const checkBinding = async () => {
+      if (!requestBinding) return true;
+      const check = await this.validateRequestBinding(requestBinding, cbsScope, 'CBS 미리보기');
+      if (!check.ok) {
+        if (abortOnChange) {
+          throw targetChangedError(check.error || '요청 처리 중 대상이 변경되어 CBS 미리보기를 중단했습니다.');
+        }
+        return false;
+      }
+      return true;
+    };
+    if (!(await checkBinding())) return { ok: false, targetChanged: true };
+
+    const multiPass = Boolean(simOpts?.multiPass);
+    const ambiguousProxy = Boolean(simOpts?.ambiguousProxy);
+    if (!multiPass && !ambiguousProxy) {
+      const sim = await this.simulateRisuChat(text, simOpts);
+      if (!(await checkBinding())) return { ok: false, targetChanged: true };
+      return sim;
     }
-    const sim = await this.simulateRisuChat(text, simOpts);
-    if (requestBinding) {
-      const post = await this.validateRequestBinding(requestBinding, cbsScope, 'CBS 미리보기');
-      if (!post.ok) return { ok: false, targetChanged: true };
+
+    const MAX_SIM_CHARS = 2000;
+    const role = simOpts?.role || 'char';
+    let passLimit = Math.max(1, Math.min(5, Number(simOpts?.maxPasses) || 5));
+    let probedPassInfo = null;
+    const rawInput = String(text ?? '');
+    let truncated = rawInput.length > MAX_SIM_CHARS;
+    let current = rawInput.slice(0, MAX_SIM_CHARS);
+    let passes = 0;
+    let stopReason = 'max_passes';
+    while (passes < passLimit) {
+      const step = await this.simulateRisuChat(current, { processRegex: false, role, multiPass: false });
+      if (!(await checkBinding())) return { ok: false, targetChanged: true };
+      if (!step.ok) return step;
+      passes++;
+      const next = String(step.output ?? '');
+      if (step.truncated || next.length > MAX_SIM_CHARS) {
+        current = next.slice(0, MAX_SIM_CHARS);
+        truncated = true;
+        stopReason = 'limit';
+        break;
+      }
+      if (next === current) {
+        stopReason = 'converged';
+        break;
+      }
+      current = next;
+      if (!hasCbsSyntax(current)) {
+        stopReason = 'no_cbs';
+        break;
+      }
+      // On ambiguous generic RisuAI Proxy hosts (e.g. HaejeokRisuai with <title>Risuai</title>),
+      // confirm `.241+` live AFTER pass 1 before running passes 2..5.
+      if (passes === 1 && ambiguousProxy && !probedPassInfo && typeof this.probeCbsParserBehavior === 'function') {
+        probedPassInfo = await this.probeCbsParserBehavior();
+        if (!(await checkBinding())) return { ok: false, targetChanged: true };
+        const resolved = resolveEffectiveCbsInfo(this.detectHostFlavor(), probedPassInfo);
+        passLimit = Math.max(1, Math.min(5, Number(resolved.scriptCbsMaxPasses) || 1));
+      }
     }
-    return sim;
+    return {
+      ok: true,
+      input: rawInput.slice(0, MAX_SIM_CHARS),
+      output: current,
+      truncated,
+      passes,
+      stopReason: truncated ? 'limit' : stopReason,
+      ...(probedPassInfo ? { cbsProbe: probedPassInfo } : {}),
+    };
+  }
+
+  /**
+   * Shared binding-safe regex + CBS simulation matching upstream RisuAI ordering:
+   *  1. Resolve `<cbs>` pattern (if directive present).
+   *  2. Resolve initial sample CBS before regex matching.
+   *  3. Apply proposed regex once.
+   *  4. Re-parse raw result only when changed & containing CBS (up to host `scriptCbsMaxPasses`).
+   */
+  async _simulateRegexWithCbsBound(regexEntry, sampleText, requestBinding = null, { role = 'char', abortOnChange = false } = {}) {
+    const flavor = this.detectHostFlavor();
+    const effInfo = resolveEffectiveCbsInfo(flavor, null);
+    const maxPasses = Math.max(1, Math.min(5, Number(effInfo.scriptCbsMaxPasses) || 1));
+    const ambiguousProxy = Boolean(flavor?.ambiguousGenericRisuaiProxy);
+    const parsedFlags = parseRisuRegexFlags(regexEntry?.flag, { ableFlag: Boolean(regexEntry?.ableFlag) });
+    const canParse = this.hasCapability('parseRisuChat') && typeof this.api?.parseRisuChat === 'function';
+
+    let resolvedPattern;
+    let patternUnavailable = false;
+    let patternUnavailableReason = '';
+    let anyTruncated = false;
+    let targetChanged = false;
+    let cbsProbe = null;
+
+    if (parsedFlags.hasCbsPattern && hasCbsSyntax(regexEntry?.in)) {
+      if (!canParse) {
+        patternUnavailable = true;
+        patternUnavailableReason = '이 호스트는 parseRisuChat을 지원하지 않아 동적 <cbs> 패턴을 전개할 수 없습니다.';
+      } else {
+        const patSim = await this._simulateRisuChatBound(
+          String(regexEntry.in),
+          { processRegex: false, role, multiPass: false },
+          requestBinding,
+          { abortOnChange }
+        );
+        if (patSim.targetChanged) {
+          return {
+            regexPreview: previewRegexApplication(regexEntry, sampleText, { patternUnavailable: true, patternUnavailableReason: '대상 전환으로 동적 <cbs> 패턴을 전개하지 못했습니다.' }),
+            cbs: null,
+            cbsSource: null,
+            rawCbsInput: '',
+            cbsProbe: null,
+            targetChanged: true,
+          };
+        }
+        if (!patSim.ok) {
+          patternUnavailable = true;
+          patternUnavailableReason = `동적 <cbs> 패턴 전개 실패: ${patSim.reason || '오류'}`;
+        } else if (patSim.truncated) {
+          anyTruncated = true;
+          patternUnavailable = true;
+          patternUnavailableReason = '동적 <cbs> 패턴이 2,000자 제한으로 잘려 완전한 정규식으로 검증할 수 없습니다.';
+        } else {
+          resolvedPattern = patSim.output;
+        }
+      }
+    }
+
+    const rawSample = String(sampleText ?? '');
+    let effectiveSample = rawSample;
+    let sampleSim = null;
+    if (canParse && hasCbsSyntax(rawSample)) {
+      const preSim = await this._simulateRisuChatBound(
+        rawSample,
+        { processRegex: false, role, multiPass: maxPasses > 1, maxPasses, ambiguousProxy },
+        requestBinding,
+        { abortOnChange }
+      );
+      if (preSim.targetChanged) {
+        return {
+          regexPreview: previewRegexApplication(regexEntry, sampleText, { resolvedPattern, patternUnavailable, patternUnavailableReason }),
+          cbs: null,
+          cbsSource: null,
+          rawCbsInput: '',
+          cbsProbe: preSim.cbsProbe || null,
+          targetChanged: true,
+        };
+      }
+      if (preSim.cbsProbe) cbsProbe = preSim.cbsProbe;
+      if (preSim.ok) {
+        if (preSim.truncated) anyTruncated = true;
+        sampleSim = preSim;
+        effectiveSample = preSim.output;
+      }
+    }
+
+    const regexPreview = previewRegexApplication(regexEntry, effectiveSample, {
+      resolvedPattern,
+      patternUnavailable,
+      patternUnavailableReason,
+    });
+    if (!regexPreview.ok || !canParse) {
+      return { regexPreview, cbs: null, cbsSource: null, rawCbsInput: '', cbsProbe, targetChanged };
+    }
+
+    const withAccumulatedTrunc = (sim) => {
+      if (!sim || !sim.ok) return sim;
+      if (anyTruncated && !sim.truncated) {
+        return { ...sim, truncated: true, stopReason: 'limit' };
+      }
+      return sim;
+    };
+
+    if (regexPreview.matched && regexPreview.after !== regexPreview.before && hasCbsSyntax(regexPreview.after)) {
+      const postSim = await this._simulateRisuChatBound(
+        regexPreview.after,
+        { processRegex: false, role, multiPass: maxPasses > 1, maxPasses, ambiguousProxy },
+        requestBinding,
+        { abortOnChange }
+      );
+      if (postSim.targetChanged) {
+        return { regexPreview, cbs: null, cbsSource: null, rawCbsInput: regexPreview.after, cbsProbe: postSim.cbsProbe || cbsProbe, targetChanged: true };
+      }
+      if (postSim.cbsProbe) cbsProbe = postSim.cbsProbe;
+      return { regexPreview, cbs: withAccumulatedTrunc(postSim), cbsSource: 'regex_output', rawCbsInput: regexPreview.after, cbsProbe, targetChanged: false };
+    }
+
+    if (regexPreview.matched === false && hasCbsSyntax(regexEntry?.out)) {
+      const rawOut = String(regexEntry.out);
+      const outSim = await this._simulateRisuChatBound(
+        rawOut,
+        { processRegex: false, role, multiPass: false },
+        requestBinding,
+        { abortOnChange }
+      );
+      if (outSim.targetChanged) {
+        return { regexPreview, cbs: null, cbsSource: null, rawCbsInput: rawOut, cbsProbe, targetChanged: true };
+      }
+      return { regexPreview, cbs: withAccumulatedTrunc(outSim), cbsSource: 'replacement_template', rawCbsInput: rawOut, cbsProbe, targetChanged: false };
+    }
+
+    if (sampleSim) {
+      return { regexPreview, cbs: withAccumulatedTrunc(sampleSim), cbsSource: 'sample', rawCbsInput: rawSample, cbsProbe, targetChanged: false };
+    }
+
+    return { regexPreview, cbs: null, cbsSource: null, rawCbsInput: '', cbsProbe, targetChanged: false };
   }
 
   _checkExpectedChunkSource(exp, snap, target, label = '원문') {
@@ -13094,6 +13435,8 @@ class HostAdapter {
       }
       const beforeOut = String(existing.out ?? '');
       const nextEntry = normalizeRegexEntry(proposal, existing);
+      const flagCheck = previewRegexApplication(nextEntry, '');
+      if (!flagCheck.ok) throw new Error(flagCheck.error);
       if (beforeOut.length > 0 && proposal.out !== undefined && String(nextEntry.out ?? '') !== beforeOut) {
         const targetKind = opened.scope === 'module' ? 'module_regex' : 'char_regex';
         const rawRegexKeys = this._candidateItemKeys('regex', {
@@ -13138,7 +13481,10 @@ class HostAdapter {
       }
       list[idx] = nextEntry;
     } else {
-      list.push(normalizeRegexEntry(proposal));
+      const nextEntry = normalizeRegexEntry(proposal);
+      const flagCheck = previewRegexApplication(nextEntry, '');
+      if (!flagCheck.ok) throw new Error(flagCheck.error);
+      list.push(nextEntry);
     }
 
     const regexListKey = opened.listKeys.regex;

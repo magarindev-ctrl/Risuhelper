@@ -4493,6 +4493,7 @@ class RisuHelperApp {
         preview,
         pinnedTarget: resolvedPinnedTarget,
         hostBinding: preview.hostBinding ? JSON.parse(JSON.stringify(preview.hostBinding)) : null,
+        ...(preview.cbsChatBinding ? { cbsChatBinding: JSON.parse(JSON.stringify(preview.cbsChatBinding)) } : {}),
         applied: false,
         undoId: null,
         bindToCurrentChat: Boolean(prop.bindToCurrentChat),
@@ -6089,7 +6090,17 @@ class RisuHelperApp {
   _formatRegexPreviewLines(rp) {
     if (!rp) return '';
     if (!rp.ok) return `오류: ${rp.error || '실행 실패'}`;
-    const lines = [`플래그: /${rp.flags || 'g'} · 매칭: ${rp.matchCount || 0}건${rp.sampleSource ? ` (${rp.sampleSource})` : ''}`];
+    const dirText = Array.isArray(rp.directives) && rp.directives.length > 0 ? ` (${rp.directives.join(' ')})` : '';
+    const matchText = rp.unresolvedPattern ? '미판정' : `${rp.matchCount || 0}건`;
+    const lines = [`플래그: /${rp.flags || 'g'}${dirText} · 매칭: ${matchText}${rp.sampleSource ? ` (${rp.sampleSource})` : ''}`];
+    if (rp.unresolvedPattern) {
+      lines.push(`(${rp.unresolvedReason || '동적 <cbs> 패턴을 전개하지 못해 매칭 여부를 확정할 수 없습니다.'})`);
+    } else if (rp.dynamicCbsPattern) {
+      lines.push('(동적 <cbs> 패턴은 현재 호스트 평가 결과 기준으로 매칭됩니다.)');
+    }
+    if (rp.approximatePreview) {
+      lines.push(`(${rp.approximateNote || '일부 확장 디렉티브는 근사 미리보기입니다.'})`);
+    }
     if (rp.before) {
       lines.push(`[입력 샘플]\n${rp.before}`);
       lines.push(`[치환 결과]\n${rp.after}`);
@@ -6097,7 +6108,19 @@ class RisuHelperApp {
       lines.push('위 입력칸에 테스트 문장을 넣고 "실행 테스트"를 눌러 보세요.');
     }
     if (rp.cbsOutput !== undefined) {
-      lines.push(`[CBS 실행 미리보기 · 변수 미변경]\n${rp.cbsOutput}`);
+      const sourceLabel = rp.cbsSource === 'sample'
+        ? '입력 CBS 전개(정규식 적용 전)'
+        : rp.cbsSource === 'replacement_template'
+          ? '치환 템플릿 CBS 테스트(미매칭)'
+          : 'CBS 실행 결과';
+      const meta = [
+        '변수 미변경',
+        rp.cbsPasses > 1 ? `${rp.cbsPasses}패스` : null,
+        rp.cbsTruncated ? '앞 2,000자 제한' : null,
+      ].filter(Boolean).join(' · ');
+      lines.push(`[${sourceLabel} · ${meta}]\n${rp.cbsOutput}`);
+    } else if (rp.cbsNotice) {
+      lines.push(`[CBS 실행 미리보기]\n${rp.cbsNotice}`);
     }
     return lines.join('\n\n');
   }
@@ -6211,10 +6234,15 @@ class RisuHelperApp {
               onclick: async () => {
                 try {
                   const expectedBinding = item.hostBinding || item.preview?.hostBinding || null;
+                  const expectedCbsBinding = item.cbsChatBinding || item.preview?.cbsChatBinding || null;
+                  const refreshOpts = {
+                    ...(expectedBinding ? { requestBinding: expectedBinding, hostBinding: expectedBinding } : {}),
+                    ...(expectedCbsBinding ? { cbsChatBinding: expectedCbsBinding } : {}),
+                  };
                   const fresh = await this.adapter.previewProposal(
                     item.proposal,
                     item.pinnedTarget,
-                    expectedBinding ? { requestBinding: expectedBinding, hostBinding: expectedBinding } : {}
+                    refreshOpts
                   );
                   if (fresh?.code === 'TARGET_CHANGED' || (expectedBinding && fresh?.hostBinding && !this._isSameHostBinding(expectedBinding, fresh.hostBinding))) {
                     this.showToast('미리보기 새로고침 중단: 다른 대상으로 전환되었습니다. 원래 대상으로 돌아온 뒤 다시 시도해 주세요.');
@@ -6223,6 +6251,7 @@ class RisuHelperApp {
                   item.preview = fresh;
                   if (fresh.target) item.pinnedTarget = JSON.parse(JSON.stringify(fresh.target));
                   if (fresh.hostBinding && !expectedBinding) item.hostBinding = JSON.parse(JSON.stringify(fresh.hostBinding));
+                  if (fresh.cbsChatBinding && !expectedCbsBinding) item.cbsChatBinding = JSON.parse(JSON.stringify(fresh.cbsChatBinding));
                   this.render();
                 } catch (err) {
                   this.showToast(`미리보기 새로고침 실패: ${err.message}`);
@@ -6286,7 +6315,7 @@ class RisuHelperApp {
       if (preview.regexPreview && preview.regexPreview.entry) {
         const liveRp = item._regexLive || preview.regexPreview;
         const summaryText = liveRp.before
-          ? `🧪 정규식 실행 결과 미리보기 (${liveRp.matched ? `매칭 ${liveRp.matchCount}건` : '현재 샘플 미매칭'} · ${liveRp.sampleSource || '샘플'})`
+          ? `🧪 정규식 실행 결과 미리보기 (${liveRp.unresolvedPattern ? '동적 패턴 미판정' : liveRp.matched ? `매칭 ${liveRp.matchCount}건` : '현재 샘플 미매칭'} · ${liveRp.sampleSource || '샘플'})`
           : '🧪 정규식 실행 결과 미리보기 (샘플 문장을 넣어 직접 테스트)';
         const summaryEl = h(doc, 'summary', {}, summaryText);
         const preEl = h(doc, 'pre', { class: 'rh-preview-pre' }, this._formatRegexPreviewLines(liveRp));
@@ -6298,22 +6327,39 @@ class RisuHelperApp {
           value: liveRp.before || '',
         });
         const runRegexTest = async () => {
+          const seq = (item._regexTestSeq = (item._regexTestSeq || 0) + 1);
           const sample = String(sampleInput.value ?? '');
-          const nextRp = previewRegexApplication(preview.regexPreview.entry, sample);
+          const binding = item.cbsChatBinding || item.preview?.cbsChatBinding || item.hostBinding?.chatBinding || item.pinnedTarget?.requestBinding || null;
+          let nextRp;
+          if (!binding) {
+            nextRp = previewRegexApplication(preview.regexPreview.entry, sample);
+            nextRp.cbsNotice = '원래 채팅 바인딩 정보가 없어 CBS 미리보기를 생략했습니다.';
+          } else if (typeof this.adapter?._simulateRegexWithCbsBound === 'function') {
+            const simRes = await this.adapter._simulateRegexWithCbsBound(
+              preview.regexPreview.entry,
+              sample,
+              binding,
+              { abortOnChange: false }
+            );
+            if (item._regexTestSeq !== seq) return;
+            nextRp = simRes.regexPreview;
+            if (simRes.targetChanged) {
+              nextRp.cbsNotice = '다른 캐릭터/채팅으로 전환되어 CBS 미리보기를 생략했습니다.';
+            } else if (simRes.cbs?.ok) {
+              nextRp.cbsOutput = simRes.cbs.output;
+              if (simRes.cbsSource) nextRp.cbsSource = simRes.cbsSource;
+              if (simRes.cbs.truncated) nextRp.cbsTruncated = true;
+              if (simRes.cbs.passes > 1) nextRp.cbsPasses = simRes.cbs.passes;
+              if (simRes.cbs.stopReason) nextRp.cbsStopReason = simRes.cbs.stopReason;
+            }
+          } else {
+            nextRp = previewRegexApplication(preview.regexPreview.entry, sample);
+          }
           nextRp.sampleSource = '직접 입력';
           nextRp.entry = preview.regexPreview.entry;
-          if (nextRp.ok && typeof this.api?.parseRisuChat === 'function') {
-            const cbsInput = nextRp.matched
-              ? nextRp.after
-              : (hasCbsSyntax(preview.regexPreview.entry.out) ? preview.regexPreview.entry.out : '');
-            if (cbsInput) {
-              const sim = await this.adapter.simulateRisuChat(cbsInput, { processRegex: false });
-              if (sim.ok) nextRp.cbsOutput = sim.output;
-            }
-          }
           item._regexLive = nextRp;
           summaryEl.textContent = nextRp.before
-            ? `🧪 정규식 실행 결과 미리보기 (${nextRp.matched ? `매칭 ${nextRp.matchCount}건` : '현재 샘플 미매칭'} · 직접 입력)`
+            ? `🧪 정규식 실행 결과 미리보기 (${nextRp.unresolvedPattern ? '동적 패턴 미판정' : nextRp.matched ? `매칭 ${nextRp.matchCount}건` : '현재 샘플 미매칭'} · 직접 입력)`
             : '🧪 정규식 실행 결과 미리보기 (샘플 문장을 넣어 직접 테스트)';
           preEl.textContent = this._formatRegexPreviewLines(nextRp);
         };

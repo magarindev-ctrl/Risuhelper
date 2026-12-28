@@ -524,7 +524,21 @@ function createSimulatedForkApi(hostId, state, { storage, runLLMModel, registere
       state.hostMeta.bodyIntercepters.delete(id);
     };
     handlers.addTTSPreprocessor = async (fn) => { state.hostMeta.ttsPre.push(fn); };
-    handlers.parseRisuChat = async (text) => String(text ?? '');
+    handlers.parseRisuChat = async (text) => {
+      const s = String(text ?? '');
+      if (s === '{{#when::1}}{{settempvar::_rh_p::L}}{{:else}}{{settempvar::_rh_p::E}}{{/when}}{{tempvar::_rh_p}}|{{date::YYYY::1700000000000}}|{{// _rh_c}}|{{metadata::version}}') {
+        if (hostId === 'risuai' || hostId === 'pocketrisu') return 'L|2023|{{// _rh_c}}|2026.12.242';
+        if (hostId === 'risubard') return 'E|1970|{{// _rh_c}}|2026.12.200';
+        if (hostId === 'risunest') return 'E|1970|{{// _rh_c}}|2026.12.100';
+        return 'E|1970|{{// _rh_c}}|2026.10.1';
+      }
+      if (s === '{{#when::1}}{{settempvar::_rh_p::L}}{{:else}}{{settempvar::_rh_p::E}}{{/when}}{{tempvar::_rh_p}}|{{date::YYYY::1700000000000}}|{{// _rh_c}}') {
+        return (hostId === 'risuai' || hostId === 'pocketrisu')
+          ? 'L|2023|{{// _rh_c}}'
+          : 'E|1970|{{// _rh_c}}';
+      }
+      return s;
+    };
     handlers.getLocalPluginStorage = async () => storage;
     handlers.readInlay = async (id) => ({
       id,

@@ -1,6 +1,6 @@
 # RisuAI 및 5대 포크 Plugin API v3 전수 커버리지 매트릭스
 
-> 기준 버전: `1.3.13` (2026년 12월 25일 공식 `v2026.12.240~242` 및 5대 포크 재감사 반영 · `plugin_v3`/`upsert_plugin` 개발 워크플로우 + deny-by-default 직접 설치 보호 · 정식 `char.onboarding` 스키마 동기화 · 미분류 API 0개) · 대조 대상:
+> 기준 버전: `1.3.14` (2026년 12월 28일 RapidCBS 6대 호스트 CBS 파서 호환성·라이브 프로브·확장 정규식 디렉티브 무손실 보존 반영 · 공식 `v2026.12.240~242` 및 5대 포크 재감사 · `plugin_v3`/`upsert_plugin` 개발 워크플로우 + deny-by-default 직접 설치 보호 · 정식 `char.onboarding` 스키마 동기화 · 미분류 API 0개) · 대조 대상:
 > - **원본** [`kwaroran/Risuai`](https://github.com/kwaroran/Risuai) (`src/ts/plugins/apiV3/v3.svelte.ts`, `risuai.d.ts`, `plugins.svelte.ts`, `pluginmcp.ts`)
 > - **PocketRisu** [`PocketRisu/PocketRisu`](https://github.com/PocketRisu/PocketRisu) (`src/ts/plugins/apiV3/v3.svelte.ts`)
 > - **RisuBard** [`rpaddict/RisuBard`](https://github.com/rpaddict/RisuBard) (`src/ts/plugins/apiV3/v3.svelte.ts`, `risuai.d.ts`)
@@ -141,15 +141,22 @@ RisuHelper 1.0.0의 모든 데이터 조작은 기본적으로 `targetCharIndex`
 
 ## 4. 2026년 12월 25일 공식 `v2026.12.240~242` 및 5대 포크 변경 참고
 
+- **스크립팅/파서 (6대 호스트 CBS 엔진 매트릭스, 2026-12-28 재감사)**:
+  - **RisuAI `v2026.12.240~242`**: 기본 `@panpka/rapidcbs ^0.3.2` (`compat: 'panpka'`), 정규식 후 다중 패스 CBS 최대 5회는 `v2026.12.241+`(`240`은 1패스, `76eb848`), 대체 설정 `db.useLegacyCBS`(고급 설정 → 구버전 CBS 파서 사용).
+  - **PocketRisu `v1.20.1`**: 기본 `@panpka/rapidcbs ^0.3.3` (`compat: 'panpka'`), 최대 5패스, `db.useLegacyCBS`, 라이브 전체 커스텀 HTML 온보딩 지원(`3b2cc91`).
+  - **RisuBard `v1.1.7~v1.2.3`**: 기본 `@panpka/rapidcbs ^0.3.0` (`compat: 'compat'`, 레거시 JS quirks 유지), 1패스, 대체 설정 `db.useLegacyJsCbsParser`.
+  - **RisuNest `main` (`App 1.7.0`)**: 레거시 JS `risuChatParser`, 1패스.
+  - **HaejeokRisuai / RisuAI-Hardened**: 레거시 JS `risuChatParser`, 1패스(`Hardened`는 기본 빌드에서 Plugin v3 비활성).
+  - RisuHelper는 `host_info` 및 `test_regex_cbs`에서 읽기 전용 라이브 프로브(`probeCbsParserBehavior`)로 실제 동작(`lazyWhen`, `msTimestamp`, `stripsLineComment`)을 측정하고 `<cbs>`/`<move_*>` 확장 정규식 플래그를 무손실 보존합니다.
 - **원본 RisuAI `v2026.12.240~242`**:
   - Plugin API v3: `getDatabase(includeOnly, { include?, exclude? })` 필드 필터링(`__partialKeys` 태그), `patchDatabase(operations)`(`plugins` 읽기 전용), `similaritySearchScored` / `createEmbeddingIndex`(`embedding` 권한), `addProvider`의 `noRetry?: boolean`, `SafeMutationObserver` 텍스트 노드 부모 처리 수정(`#1719`), `createInlay` 인레이 이미지 포맷/품질 설정 연계(`#1758`), `runLLMModel({ abortSignal })` 실취소(`#1677`+`08e8134`), 플러그인 로드 순서 창(`#1704`).
   - 캐릭터 온보딩(`9786558`): 정식 `char.onboarding` 스키마(`enabled`, `mode: 'form'|'html'`, `title`, `description`, `questions[]`, `html`, `fullCustomHTML`, `floatingButton`, `floatingButtonHTML`, `risu-change-var-*`/`risu-onboarding-action`). RisuHelper `update_onboarding` 및 `.risu-onboarding` 포커스 감지에 반영(구형 `fields[]` 호환 유지).
-  - 스크립팅/파서: RapidCBS 기본 파서(`546b247`), 정규식 후 다중 패스 CBS(`76eb848`), Lua `generateImage` 인레이 `name` 및 NAI v4/v4.5 `characters` 배열(`#1648`/`#1504`), `alertInput` 기본값(`#1674`), `getCharacterFirstMessage(id, idx?)` / `fmIndex` 폴백(`#1700`).
+  - 스크립팅: Lua `generateImage` 인레이 `name` 및 NAI v4/v4.5 `characters` 배열(`#1648`/`#1504`), `alertInput` 기본값(`#1674`), `getCharacterFirstMessage(id, idx?)` / `fmIndex` 폴백(`#1700`).
 - **RisuHelper `plugin_v3` / `upsert_plugin` 보안 모델**:
   - `pluginInstallDirect`는 **default-deny**: 명시적으로 식별된 병합 안전 포크(`PocketRisu`, `RisuBard`, `RisuNest`)만 허용하고, 일반/미확인 `RisuAI` Proxy는 읽기 전용 필드 필터 프로브(`getDatabase(['plugins'], { include: { plugins: ['name'] } })`에서 `__partialKeys` + `script` 제거 확인)를 통과한 공식 `v2026.12.240+`에서만 직접 설치를 허용합니다.
   - `HaejeokRisuai`는 `applyPluginsDatabaseField`가 `replacePluginRecords(await handlePluginInstallViaPlugin(plugins))`를 호출해 미변경·취소된 기존 플러그인(RisuHelper 포함)을 삭제하는 치명적 업스트림 버그가 있어 **직접 설치를 영구 차단**하고 `.js` 내보내기만 제공합니다.
   - `realArg` 비밀값은 스냅샷·`list_items`·`read_item`·바인딩·대화 저장소·Undo 기록·내보내기에서 완전히 제외하고, 업데이트 시 이름과 선언 타입이 모두 일치하는 키만 로컬에서 보존합니다.
-- **PocketRisu `v1.19.0`**: `#120` 허용 목록 기반 Proxy 전환, `installApprovedPlugins` 안전 병합, `readInlay.created`, 스트림 `AbortSignal` 유지. `src/ts/onboarding.ts`는 import/export 전용(런타임 모달/전체 커스텀 HTML 패리티 없음).
-- **RisuBard `v1.1.5~v1.1.12`**: `installApprovedPlugins` 안전 병합, `createInlay` 래스터 전용(SVG 차단), 임베디드 `PersonaSettings.svelte` 안전 강등, iframe 직접 `fetch`/`XHR` 차단.
+- **PocketRisu `v1.20.1`**: `#120` 허용 목록 기반 Proxy 전환, `installApprovedPlugins` 안전 병합, `readInlay.created`, 스트림 `AbortSignal`, RapidCBS `panpka` + 5패스 정규식 CBS, 라이브 커스텀 HTML 온보딩 및 플로팅 버튼 지원(구 `v1.19.0`은 import/export 전용).
+- **RisuBard `v1.1.5~v1.2.3`**: `installApprovedPlugins` 안전 병합, `createInlay` 래스터 전용(SVG 차단), 임베디드 `PersonaSettings.svelte` 안전 강등, iframe 직접 `fetch`/`XHR` 차단, RapidCBS `compat` 모드(`useLegacyJsCbsParser`).
 - **RisuNest `main` (`App 1.7.0`)**: `pluginDatabaseAccess.ts` intent diff 기반 안전 병합 + `$order` 갱신, `createInlay` SVG data URI 지원, PR #18 일괄 권한 스캐너(`findPluginPermissionUses`: `embedding`·`patchDatabase` 포함), `risunestReadCharacterOrder`/`risunestEditCharacterOrder`, `getDatabase` 거절 시 `null` 반환.
 - **HaejeokRisuai / RisuAI-Hardened**: 해적리스는 `<title>Risuai</title>` + catch-all Proxy로 위장될 수 있어 `createInlay` 오류 폴백 안내 및 `pluginInstallDirect` default-deny로 보호합니다. `RisuAI-Hardened` 기본 빌드는 플러그인 자체가 비활성화되어 있습니다.

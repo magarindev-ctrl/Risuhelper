@@ -47,7 +47,7 @@ const KNOWLEDGE_SECTIONS = {
   - 로어북: getLoreBooks(id, search), upsertLocalLoreBook(id, name, content, options), loadLoreBooks(id, reserveTokens)
   - LLM/유틸: LLM(id, messages, multimodal, opts), axLLM(id, messages, multimodal, opts), simpleLLM(id, prompt), cbs(text), getTokens(id, text), sleep(id, ms), reloadDisplay(id), reloadChat(id, idx), stopChat(id), log(msg), generateImage(id, prompt, neg, { name?, orientation?, characters? }) (인레이 이름·NAI v4/v4.5 캐릭터 프롬프트)
   - UI 알림: alertNormal(id, msg), alertError(id, msg), alertInput(id, msg, defaultValue?), alertSelect(id, opts), alertConfirm(id, msg)
-- 참고: RisuAI v2026.12.240부터 RapidCBS 기본 파서 및 정규식 후 다중 패스 CBS가 적용됩니다.
+- 참고: RisuAI v2026.12.240부터 RapidCBS 기본 파서가 도입되었으며, 정규식 후 다중 패스(최대 5회) CBS는 v2026.12.241+부터 적용됩니다.
 - 주의: Lua 인덱스는 1-based이지만 RisuAI 채팅 인덱스(getChat/setChat)는 0-based(또는 음수 -1이 마지막 메시지)인 API가 있으므로 경계 확인이 중요합니다.`,
 
   regex: `[RisuAI 정규식 스크립트 (customscript) 가이드]
@@ -59,12 +59,34 @@ const KNOWLEDGE_SECTIONS = {
   - editdisplay: 저장 데이터는 유지하고 화면 표시만 수정 (HTML/CSS 상태창 렌더링에 가장 많이 사용)
 - out 특수 치환자: $&(전체 매치), $1/$2(캡처 그룹), $$(리터럴 $), @@emo <감정명>(감정 이미지 고정).`,
 
-  cbs: `[CBS (Curly Braced Syntax) 핵심 문법]
-- 기본 치환: {{char}}, {{user}}, {{persona}}, {{description}}, {{lastmessage}}, {{chat_index}}
-- 변수: {{getvar::key}}, {{setvar::key::val}}, {{addvar::key::1}}, {{getglobalvar::key}}
-- 조건/분기: {{#if {{? {{getvar::hp}}<=0}}}}...{{/if}}, {{#when::...}}...{{/when}}
-- 랜덤/버튼/에셋: {{random::A::B::C}}, {{button::표시텍스트::트리거이름}}, {{img::에셋명}}, {{bg::에셋명}}, {{audio::에셋명}}
-- 주석: {{// 프롬프트에 포함되지 않는 주석 }}`,
+  cbs: `[CBS 핵심]
+- 기본: {{char}}, {{user}}, {{persona}}, {{description}}, {{lastmessage}}, {{chat_index}} / {{random::A::B}}, {{button::라벨::코드}}, {{img::명}}
+- 변수: {{getvar::x}}, {{setvar::x::값}}, {{getglobalvar::key}}. 미설정 x는 "null"(단, defaultVariables 폴백 적용). addvar 전 {{setdefaultvar::x::0}} 권장(NaN 방지), {{? $x+1}}은 미설정을 0으로 계산, #each는 미설정 시 "null" 1회 순회.
+- 조건: {{#if 조건}}...{{/if}}, {{#when::조건}}...{{:else}}...{{/when}}. 프롬프트 숨김 주석은 {{comment::메모}}(내부 CBS 실행 가능). {{// 메모}}는 기존 JS·RapidCBS 0.3.x에서 남고 내부 CBS도 실행됨.
+- RapidCBS panpka(원본·PocketRisu 기본): #when 선택 분기만 실행, date/time 밀리초 그대로. 기존 JS·compat는 양쪽 실행·타임스탬프 /1000. 실제 동작은 host_info로 확인.`,
+
+  cbs_compat: `[RapidCBS vs 구버전 JS CBS 상세 호환성 기준]
+- 호스트별 기본 파서 / 정규식 후 CBS 재파싱 패스:
+  - RisuAI v2026.12.240+: RapidCBS(@panpka/rapidcbs ^0.3.2, compat:'panpka') / 정규식 후 5패스는 v2026.12.241+(240은 1패스) (고급 설정 → 구버전 CBS 파서 사용 \`useLegacyCBS\`)
+  - PocketRisu v1.20.1+: RapidCBS(compat:'panpka') / 최대 5패스 (\`useLegacyCBS\`)
+  - RisuBard v1.1.7+(현 v1.2.3): RapidCBS(compat:'compat') / 1패스 (\`useLegacyJsCbsParser\`)
+  - RisuNest v1.7.0 · HaejeokRisuai · RisuAI-Hardened: 레거시 JS \`risuChatParser\` / 1패스
+- RapidCBS \`panpka\` vs 구버전 JS/\`compat\` 9개 CompatFlags 차이:
+  1. \`eager_when\`: panpka는 \`#when\` 선택 분기만 실행(미선택 분기 setvar/settempvar 생략). 구버전/compat는 양쪽 모두 실행.
+  2. \`div_timestamp\`: panpka는 \`date/time\` 밀리초를 그대로 사용(\`1700000000000\` → 2023). 구버전/compat는 /1000 처리(\`×1000\` 보정 봇은 panpka에서 연도 깨짐).
+  3. \`eager_call\`: panpka는 \`#pure\`·거짓 \`#if\` 안 \`call::\` 미확장.
+  4. \`stack_limit\`: panpka는 \`#func\` 20단계 상한 제거(WASM depth budget 기준).
+  5. \`scope_limit\`: panpka는 중첩 511개 상한 제거.
+  6. \`leak_funcs\`: panpka는 중첩 프롬프트 내부 \`#func\`의 외부 누출 차단.
+  7. \`leak_proto\`: panpka는 \`tempvar\`/\`settempvar\`/\`getglobalvar\`의 \`__proto__\`/\`toString\` 프로토타입 누출 수정.
+  8. \`render_throw\`: panpka는 비문자열 \`element\`/\`getglobalvar\`를 문자열로 포맷(오류로 상위 태그 복원 안 함).
+  9. \`drop_visualize\`: panpka는 \`visualize:true\`를 중첩 프롬프트 렌더에도 전파.
+- 양쪽(기존 JS·RapidCBS 0.3.x) 모두 남은 버그(RapidCBS 0.4.0 수정 예정, #1808):
+  - \`{{// 메모}}\`가 그대로 남고 내부 CBS가 실행됨(\`keep_comments\`).
+  - \`{{date::MMMM}}\`/\`MMM\`이 4월/8월에 \`AMpril\`/\`AMug\`(\`PMpril\`/\`PMug\`) 출력.
+  - 미설정 변수 \`{{addvar::x::1}}\` → \`NaN\`(\`setdefaultvar::x::0\` 권장).
+  - 미설정 변수 \`{{#each {{getvar::x}} as v}}\` → \`"null"\` 1회 순회.
+- 참고: \`useLegacyCBS\`/\`useLegacyJsCbsParser\`는 플러그인 수정 불가 설정이므로 문제 시 사용자가 직접 전환하도록 안내하세요.`,
 
   persona: `[페르소나 (Persona) 가이드]
 - db.personas 배열에 { name, personaPrompt, icon, note, id, largePortrait, embeddedModule } 형태로 저장되며, db.selectedPersona가 현재 선택된 전역 페르소나 인덱스입니다.
@@ -88,7 +110,7 @@ const KNOWLEDGE_SECTIONS = {
   chat_vars: `[채팅 변수 (chat.scriptstate) 가이드]
 - RisuAI 채팅 변수는 현재 열려 있는 채팅의 chat.scriptstate에 저장되며, CBS {{getvar::이름}} / {{setvar::이름::값}} 및 Lua getChatVar/setChatVar는 내부적으로 '$' 접두사 키($이름)를 사용합니다.
 - update_chat_vars 제안의 set/remove에는 '$' 없이 변수 이름만(예: "hp", "affection") 적으면 플러그인이 기존 키 형식을 유지하거나 '$' 접두사로 안전하게 저장합니다.
-- 기본값(char.defaultVariables)은 새 채팅 시작 시 초기값이고, 이미 진행 중인 채팅의 현재 값을 고치려면 update_chat_vars를 사용합니다.`,
+- 기본값(char.defaultVariables·templateDefaultVariables)은 새 채팅 초기값일 뿐 아니라, 런타임 getChatVar 조회 시 현재 chat.scriptstate에 해당 키가 없을 때 폴백으로도 읽힙니다(read_vars에 없어도 getvar가 "null"이 아닐 수 있음). 이미 진행 중인 채팅의 현재 값을 고치려면 update_chat_vars를 사용합니다.`,
 
   fetch_logs: `[첨부된 최근 LLM 요청 로그 진단 가이드]
 - 사용자가 직접 첨부한 1회성 요청 로그(URL, HTTP 상태 코드, 요청 body 발췌, 응답 발췌)를 근거로 오류 원인(400/401/403/429/500, 컨텍스트 초과, 파라미터 충돌, 로어북/프롬프트 누락 등)을 구체적으로 진단하세요.
@@ -123,7 +145,7 @@ const KNOWLEDGE_SECTIONS = {
 
   group_onboarding: `[그룹챗 · 캐릭터 온보딩 (v2026.12.240)]
 - \`update_group_chat\`: 그룹챗(\`type: "group"\`) 전용 설정(멤버 추가/제거, \`characterActive\`, \`characterTalks\`, \`orderByOrder\`, \`useCharacterLore\`, \`autoMode\`) 편집.
-- \`update_onboarding\`: 단일 캐릭터 온보딩(\`enabled\`, \`mode: "form"|"html"\`, \`title\`, \`description\`, \`questions[]\`: \`{id,title,description,type:"single"|"multiple"|"text",varName,required,placeholder,options:[{label,value}]}\`, \`html\`, \`fullCustomHTML\`, \`floatingButton\`, \`floatingButtonHTML\`). HTML 모드에서는 \`risu-change-var-name/value/mode\`, \`risu-onboarding-action\` 속성으로 채팅 변수를 연동합니다. (구형 \`fields[]\` 호환 유지; PocketRisu v1.19.0은 import/export 전용)`,
+- \`update_onboarding\`: 단일 캐릭터 온보딩(\`enabled\`, \`mode: "form"|"html"\`, \`title\`, \`description\`, \`questions[]\`: \`{id,title,description,type:"single"|"multiple"|"text",varName,required,placeholder,options:[{label,value}]}\`, \`html\`, \`fullCustomHTML\`, \`floatingButton\`, \`floatingButtonHTML\`). HTML 모드에서는 \`risu-change-var-name/value/mode\`, \`risu-onboarding-action\` 속성으로 채팅 변수를 연동합니다. (구형 \`fields[]\` 호환 유지; PocketRisu v1.20.1+ 지원, 구 v1.19.0은 import/export 전용)`,
 
   plugin_dev: `[RisuAI Plugin API v3 개발 가이드 (v2026.12.242)]
 - 필수 헤더 (파일 맨 위 주석, 각 줄 시작에 슬래시 두 개 + @ 형식 사용): name(식별자, risuhelper 금지), api 3.0(필수), display-name, version(앞 500바이트 내·0.0.1 이상), arg/risu-arg <키> <int|string> [설명], link <https://...>, update-url <https://...>(version 필수), allowed-ipc <이름>.

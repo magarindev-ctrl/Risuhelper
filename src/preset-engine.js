@@ -346,6 +346,17 @@ function evaluate(nodes, context) {
   }
 
   function macro(node) {
+    // Discard annotation/comment macros BEFORE evaluating any nested arguments (no side effects).
+    const firstPart = node.parts[0] || [];
+    const firstText = firstPart[0]?.kind === 'text' ? firstPart[0].text : '';
+    const trimmedFirst = firstText.trim();
+    if (
+      (firstPart.length > 0 && (trimmedFirst.startsWith('//') || trimmedFirst.startsWith('!'))) ||
+      (node.parts.length > 1 && firstPart.length === 1 && trimmedFirst.toLowerCase() === 'comment')
+    ) {
+      return '';
+    }
+
     const rawHead = part(node.parts[0]);
     const head = rawHead.trim();
     const name = head.toLowerCase();
@@ -358,6 +369,16 @@ function evaluate(nodes, context) {
     if (head.startsWith('? ')) return calculatePreset(head.slice(2), context);
     if (name === 'calc') { assert(args.length === 1, 'calc 인자 오류'); return calculatePreset(args[0], context); }
     if (head.startsWith('//') || head.startsWith('!')) return '';
+    if (name === 'bot' && !Object.hasOwn(context.fields, 'bot') && Object.hasOwn(context.fields, 'char')) {
+      assert(!args.length, '인자 없는 CBS 표기입니다: ' + head);
+      return context.fields.char;
+    }
+    if (name === 'chat_index' && !Object.hasOwn(context.fields, 'chat_index')) {
+      assert(!args.length, '인자 없는 CBS 표기입니다: ' + head);
+      return Object.hasOwn(context.fields, 'chatindex')
+        ? String(context.fields.chatindex)
+        : String(context.chatIndex ?? 0);
+    }
     if (Object.hasOwn(context.fields, name)) {
       assert(!args.length, '인자 없는 CBS 표기입니다: ' + head);
       if (name === 'lorebook' && context.loreUsage) context.loreUsage.used = true;
@@ -405,7 +426,8 @@ function evaluate(nodes, context) {
 }
 
 function renderPresetText(source, context) {
-  const value = evaluate(tokenize(String(source ?? '')), { ...context, trim: false });
+  const normalized = String(source ?? '').replace(/<(user|char|bot)>/gi, '{{$1}}');
+  const value = evaluate(tokenize(normalized), { ...context, trim: false });
   assert(byteLength(value) <= CBS_BYTES_LIMIT, 'CBS 출력이 32MiB를 초과했습니다.');
   return value;
 }

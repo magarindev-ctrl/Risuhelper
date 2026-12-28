@@ -7,6 +7,10 @@
 import { KNOWLEDGE_SECTIONS } from './knowledge.js';
 import { DUSK_UI_QUERY_RE } from './dusk-ui-guide.js';
 
+const CBS_COMPAT_QUERY_RE =
+  /rapidcbs|useLegacyCBS|useLegacyJsCbsParser|구버전\s*cbs|cbs\s*(?:파서|엔진|호환|차이|버그|변경|오류|플래그|모드)|panpka|compat[^\n]{0,16}cbs|cbs[^\n]{0,16}compat|\{\{(?:#when|#if|#each|#pure|#func|date::|time::|datetimeformat::|\/\/|comment::|addvar::|tempvar::|settempvar::|element::|call::)|<cbs>/i;
+const CBS_BASIC_QUERY_RE = /\bcbs\b|\{\{[#/]?[a-z_]/i;
+
 const SKILL_DEFS = [
   {
     id: 'core_text',
@@ -926,6 +930,12 @@ function loadSkillPack(skillIds = [], capabilities = null, options = {}) {
     wantsCatalog = true;
   }
 
+  const hasCbsCompatReq = requested.some(v => /cbs[_-]?compat|rapidcbs|cbs\s*파서/i.test(String(v ?? ''))) ||
+    /cbs[_-]?compat|rapidcbs|cbs\s*파서/i.test(query);
+  if (hasCbsCompatReq) {
+    knowledgeKeys.add('cbs');
+    knowledgeKeys.add('cbs_compat');
+  }
   const sections = [];
   const knowledgeText = [...knowledgeKeys].map(k => KNOWLEDGE_SECTIONS[k]).filter(Boolean).join('\n\n');
   if (knowledgeText) sections.push(`[불러온 내장 스킬 지식]\n${knowledgeText}`);
@@ -1177,6 +1187,14 @@ function buildSkillPromptSections({
     knowledgeKeys.add('cbs');
   }
 
+  const curInput = String(userInput ?? '');
+  if (CBS_COMPAT_QUERY_RE.test(curInput)) {
+    knowledgeKeys.add('cbs');
+    knowledgeKeys.add('cbs_compat');
+  } else if (CBS_BASIC_QUERY_RE.test(curInput)) {
+    knowledgeKeys.add('cbs');
+  }
+
   for (const def of SKILL_DEFS) {
     if (!isSkillSupported(def, capabilities)) continue;
     const isActive = activeSet.has(def.id);
@@ -1223,6 +1241,8 @@ function buildSkillPromptSections({
 }
 
 export {
+  CBS_COMPAT_QUERY_RE,
+  CBS_BASIC_QUERY_RE,
   SKILL_DEFS,
   FREE_TALK_SCHEMA_BASELINE_SKILLS,
   getSkillById,

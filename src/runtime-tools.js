@@ -8,7 +8,17 @@
 const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const SENSITIVE_KEY_RE = /(?:api[-_]?key|authorization|x-api-key|secret|password|private[-_]?key|access[-_]?token|refresh[-_]?token|bearer)/i;
 const BEARER_STR_RE = /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi;
-const CBS_SYNTAX_RE = /\{\{[^{}]+\}\}/;
+const CBS_SYNTAX_RE = /\{[{#]|<(?:user|char|bot)>/i;
+const KNOWN_CBS_BLOCKS = new Set([
+  'if', 'if_pure', 'when', 'each', 'func', 'pure',
+  'puredisplay', 'pure_display', 'escape', 'code', 'ignore',
+]);
+const OPAQUE_LITERAL_BLOCKS = new Set(['pure', 'puredisplay', 'pure_display', 'escape']);
+const REGEX_DIRECTIVE_RE = /<([^<>]+)>/g;
+const TIMESTAMP_15_RE = /^\d{15,}$/;
+const VAR_WRITE_PERSISTENT_HEADS = new Set(['setvar', 'addvar', 'setdefaultvar']);
+const VAR_WRITE_ALL_HEADS = new Set(['setvar', 'addvar', 'setdefaultvar', 'settempvar']);
+const DATE_TIME_HEADS = new Set(['date', 'datetimeformat', 'time']);
 
 function cloneJson(v) {
   return v === undefined ? undefined : JSON.parse(JSON.stringify(v));
@@ -138,27 +148,448 @@ function hasCbsSyntax(text) {
 }
 
 /**
- * Validates and runs a proposed RisuAI regex script against a sample string.
+ * Pure parser for RisuAI extended regex flags (e.g. `g<cbs><move_top><order 2>`).
+ * Separates host directives from JS RegExp flags without dropping or corrupting directives.
  */
-function previewRegexApplication(regexEntry, sampleText = '') {
-  const pattern = String(regexEntry?.in ?? '');
-  const replacement = String(regexEntry?.out ?? '');
-  const rawFlags = regexEntry?.ableFlag ? String(regexEntry?.flag ?? 'g') : 'g';
-  const flags = rawFlags.replace(/[^dgimsuvy]/g, '') || 'g';
+function parseRisuRegexFlags(rawFlag, { ableFlag = true } = {}) {
+  const raw = String(rawFlag ?? '');
+  if (!ableFlag) {
+    return {
+      jsFlags: 'g',
+      rawJsFlags: 'g',
+      directives: [],
+      actions: [],
+      order: null,
+      hasCbsPattern: false,
+      rawFlag: raw,
+      normalizedFlag: 'g',
+      hasInvalidFlags: false,
+    };
+  }
+  const directives = [];
+  const actions = [];
+  let order = null;
+  const remainder = raw.replace(REGEX_DIRECTIVE_RE, (dir, inner) => {
+    directives.push(dir);
+    for (const part of String(inner ?? '').split(',')) {
+      const token = part.trim();
+      if (!token) continue;
+      if (token.startsWith('order ')) {
+        const parsedOrder = parseInt(token.slice(6), 10);
+        if (Number.isFinite(parsedOrder)) order = parsedOrder;
+      } else if (!actions.includes(token)) {
+        actions.push(token);
+      }
+    }
+    return '';
+  });
+  const hasCbsPattern = actions.includes('cbs');
+  const trimmedRem = remainder.trim();
+  const cleanJs = [...new Set(trimmedRem.replace(/[^dgimsuvy]/g, '').split(''))].join('');
+  let hasInvalidFlags = false;
+  if (/[^dgimsuvy]/.test(trimmedRem) || new Set(trimmedRem.split('')).size !== trimmedRem.length) {
+    hasInvalidFlags = true;
+  } else if (trimmedRem) {
+    try {
+      new RegExp('a', trimmedRem);
+    } catch {
+      hasInvalidFlags = true;
+    }
+  }
+  // If cleanJs alone still throws (e.g. mutually exclusive `u` and `v`), drop `v` safely for repair normalization.
+  let safeJs = cleanJs;
+  if (safeJs) {
+    try {
+      new RegExp('a', safeJs);
+    } catch {
+      hasInvalidFlags = true;
+      safeJs = safeJs.replace(/v/g, '');
+      try {
+        new RegExp('a', safeJs);
+      } catch {
+        safeJs = 'g';
+      }
+    }
+  }
+  const normalizedFlag = `${safeJs || (directives.length > 0 ? '' : 'g')}${directives.join('')}`;
+  const jsFlags = !hasInvalidFlags
+    ? (trimmedRem || 'g')
+    : (safeJs || 'g');
+  return {
+    jsFlags,
+    rawJsFlags: trimmedRem,
+    directives,
+    actions,
+    order,
+    hasCbsPattern,
+    rawFlag: raw,
+    normalizedFlag,
+    hasInvalidFlags,
+  };
+}
+
+/**
+ * Single-pass linear O(N) structural CBS scanner shared by balance checks, literal-range asset
+ * skipping, and RapidCBS/legacy compatibility diagnostics.
+ */
+function scanCbsStructure(text, { collectRisks = false, cbsProfile = null, includeInfo = false } = {}) {
+  const s = String(text ?? '');
+  const literalRanges = [];
+  const risks = [];
+  const seenRisk = new Set();
+  let unclosedOpeners = 0;
+  const unclosedBlocks = [];
+  const unmatchedClosers = [];
+
+  if (!s.includes('{{') && !s.includes('}}')) {
+    return { literalRanges, unclosedOpeners, unclosedBlocks, unmatchedClosers, risks };
+  }
+
+  const pushRisk = (code, severity, message) => {
+    if (!collectRisks) return;
+    const key = `${code}:${severity}:${message}`;
+    if (seenRisk.has(key)) return;
+    seenRisk.add(key);
+    risks.push({ code, severity, message });
+  };
+
+  /** @type {Array<{ start: number, partStart: number, parts: string[], hasChildMacro: boolean, literalAtOpen: boolean, whenDepthAtOpen: number, inLegacyWhen: boolean }>} */
+  const braceStack = [];
+  /** @type {Array<{ name: string, start: number, isLiteral: boolean, isLegacyWhen: boolean, isDummyInLiteral?: boolean }>} */
+  const blockStack = [];
+  let literalDepth = 0;
+  let literalOpenStart = -1;
+  let whenDepth = 0;
+  let legacyWhenDepth = 0;
+
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    const next = s[i + 1];
+    if (ch === '{' && next === '{') {
+      if (braceStack.length > 0) braceStack[braceStack.length - 1].hasChildMacro = true;
+      braceStack.push({
+        start: i,
+        partStart: i + 2,
+        parts: [],
+        hasChildMacro: false,
+        literalAtOpen: literalDepth > 0,
+        whenDepthAtOpen: whenDepth,
+        inLegacyWhen: legacyWhenDepth > 0,
+      });
+      i++;
+      continue;
+    }
+    if (ch === ':' && next === ':' && braceStack.length > 0) {
+      const top = braceStack[braceStack.length - 1];
+      top.parts.push(s.slice(top.partStart, i));
+      top.partStart = i + 2;
+      i++;
+      continue;
+    }
+    if (ch === '}' && next === '}' && braceStack.length > 0) {
+      const frame = braceStack.pop();
+      frame.parts.push(s.slice(frame.partStart, i));
+      const rawHead = frame.parts[0] ?? '';
+      const trimmedHead = rawHead.trim();
+
+      if (trimmedHead === '/' || (trimmedHead.startsWith('/') && !trimmedHead.startsWith('//'))) {
+        const closeName = trimmedHead.slice(1).trim().toLowerCase();
+        if (blockStack.length === 0) {
+          if (!frame.literalAtOpen) {
+            unmatchedClosers.push(trimmedHead);
+          }
+        } else {
+          const blk = blockStack[blockStack.length - 1];
+          // Inside literal blocks only a dummy nested block or the real outer closer pops.
+          if (!closeName || blk.name === closeName || !frame.literalAtOpen) {
+            blockStack.pop();
+            if (blk.isLiteral) {
+              literalDepth--;
+              if (literalDepth === 0 && literalOpenStart !== -1) {
+                literalRanges.push([literalOpenStart, i + 2]);
+                literalOpenStart = -1;
+              }
+            } else if (!blk.isDummyInLiteral && blk.name === 'when') {
+              whenDepth = Math.max(0, whenDepth - 1);
+              if (blk.isLegacyWhen) legacyWhenDepth = Math.max(0, legacyWhenDepth - 1);
+            }
+          }
+        }
+        i++;
+        continue;
+      }
+
+      if (trimmedHead.startsWith('#')) {
+        const blkName = trimmedHead.split(/\s/)[0].slice(1).toLowerCase();
+        if (KNOWN_CBS_BLOCKS.has(blkName)) {
+          if (frame.literalAtOpen) {
+            blockStack.push({ name: blkName, start: frame.start, isLiteral: false, isLegacyWhen: false, isDummyInLiteral: true });
+          } else {
+            const isLiteral = OPAQUE_LITERAL_BLOCKS.has(blkName);
+            const isLegacyWhen = blkName === 'when' && frame.parts.slice(1).some(p => p.trim().toLowerCase() === 'legacy');
+            if (isLiteral) {
+              if (literalDepth === 0) literalOpenStart = frame.start;
+              literalDepth++;
+            } else if (blkName === 'when') {
+              whenDepth++;
+              if (isLegacyWhen) legacyWhenDepth++;
+            }
+            blockStack.push({ name: blkName, start: frame.start, isLiteral, isLegacyWhen });
+          }
+        }
+        i++;
+        continue;
+      }
+
+      if (collectRisks && !frame.literalAtOpen) {
+        if (trimmedHead.startsWith('//')) {
+          if (cbsProfile?.stripsLineComment !== true) {
+            pushRisk(
+              'line_comment_active',
+              'warn',
+              frame.hasChildMacro
+                ? '{{// ...}} 주석은 기존 JS·RapidCBS 0.3.x에서 제거되지 않고 그대로 남으며, 내부 CBS 태그도 실행됩니다. 프롬프트에서 숨기려면 {{comment::...}}을 사용하세요.'
+                : '{{// ...}} 주석은 기존 JS·RapidCBS 0.3.x에서 출력에서 제거되지 않고 그대로 남습니다. 프롬프트에서 숨기려면 {{comment::...}}을 사용하세요.'
+            );
+          }
+        } else {
+          // Match RisuAI matcher() single-colon fallback when '::' is absent
+          let parts = frame.parts;
+          if (parts.length === 1 && rawHead.includes(':') && !rawHead.includes('::')) {
+            parts = rawHead.split(':');
+          }
+          const normName = String(parts[0] ?? '').toLowerCase().replace(/[\s_-]/g, '');
+          if (DATE_TIME_HEADS.has(normName)) {
+            const fmtArg = String(parts[1] ?? '');
+            const tsArg = String(parts[2] ?? '').trim();
+            if (parts.length >= 3 && TIMESTAMP_15_RE.test(tsArg)) {
+              if (cbsProfile?.msTimestamp === true) {
+                pushRisk(
+                  'legacy_timestamp_mul1000',
+                  'warn',
+                  `{{${parts[0].trim()}::...::${tsArg}}} — RapidCBS(panpka)는 밀리초 타임스탬프를 그대로 사용하므로 구버전용 ×1000 보정값이 비정상 연도로 표시됩니다.`
+                );
+              } else if (includeInfo) {
+                pushRisk(
+                  'legacy_timestamp_mul1000',
+                  'info',
+                  `{{${parts[0].trim()}::...::${tsArg}}} — 15자리 이상 타임스탬프는 구버전(/1000) 보정값으로 보입니다. RapidCBS(panpka) 환경으로 옮기면 연도가 깨질 수 있습니다.`
+                );
+              }
+            }
+            if (includeInfo && /MMM/.test(fmtArg)) {
+              pushRisk(
+                'month_a_collision',
+                'info',
+                `{{${parts[0].trim()}::${fmtArg}}} — 기존 JS·RapidCBS 0.3.x에서 4월/8월의 대문자 A가 오전/오후 토큰으로 치환되어 AMpril/AMug(PMpril/PMug)로 출력되는 알려진 버그가 있습니다.`
+              );
+            }
+          }
+          if (frame.whenDepthAtOpen > 0 && !frame.inLegacyWhen && VAR_WRITE_ALL_HEADS.has(normName)) {
+            const isPersistent = VAR_WRITE_PERSISTENT_HEADS.has(normName);
+            const scopeNote = isPersistent
+              ? '채팅 변수 쓰기(runVar:false 미리보기에서는 미실행)'
+              : '임시 변수 쓰기';
+            if (cbsProfile?.lazyWhen === false) {
+              pushRisk(
+                'eager_when_var_write',
+                'warn',
+                `{{#when}} 내부의 {{${normName}::...}}(${scopeNote}): 구버전 JS·RapidCBS compat 모드는 양쪽 분기를 모두 실행하므로 미선택 분기의 값으로 덮어써질 수 있습니다.`
+              );
+            } else if (includeInfo && cbsProfile?.lazyWhen !== true) {
+              pushRisk(
+                'eager_when_var_write',
+                'info',
+                `{{#when}} 내부의 {{${normName}::...}}(${scopeNote}): RapidCBS panpka는 선택 분기만 실행하지만, 구버전 JS·RisuBard compat에서는 양쪽 분기가 모두 실행됩니다.`
+              );
+            }
+          }
+        }
+      }
+      i++;
+      continue;
+    }
+  }
+
+  unclosedOpeners = braceStack.length;
+  for (const blk of blockStack) {
+    if (!blk.isDummyInLiteral) unclosedBlocks.push(blk.name);
+  }
+  if (literalDepth > 0 && literalOpenStart !== -1) {
+    literalRanges.push([literalOpenStart, s.length]);
+  }
+  return { literalRanges, unclosedOpeners, unclosedBlocks, unmatchedClosers, risks };
+}
+
+/**
+ * Checks CBS macro brace balance and known block closure without flagging ordinary JSON/CSS `}}`.
+ */
+function checkCbsStructure(text) {
+  const s = String(text ?? '');
+  if (!s.includes('{{') && !s.includes('}}')) return null;
+  const res = scanCbsStructure(s);
+  const issues = [];
+  if (res.unclosedOpeners > 0) {
+    issues.push(`닫히지 않은 CBS 태그({{)가 ${res.unclosedOpeners}개 있습니다`);
+  }
+  if (res.unclosedBlocks.length > 0) {
+    issues.push(`닫히지 않은 CBS 블록: ${res.unclosedBlocks.slice(0, 5).map(b => `#${b}`).join(', ')}`);
+  }
+  if (res.unmatchedClosers.length > 0) {
+    issues.push(`열린 블록 없는 닫는 태그: ${res.unmatchedClosers.slice(0, 5).map(c => `{{${c}}}`).join(', ')}`);
+  }
+  return issues.length > 0 ? issues.join(' · ') : null;
+}
+
+/**
+ * Returns deduplicated RapidCBS/legacy compatibility diagnostics for a CBS template.
+ */
+function inspectCbsCompatRisks(text, cbsProfile = null, { includeInfo = false } = {}) {
+  return scanCbsStructure(text, { collectRisks: true, cbsProfile, includeInfo }).risks;
+}
+
+/**
+ * Validates and runs a proposed RisuAI regex script against a sample string.
+ * @returns {any}
+ */
+function previewRegexApplication(regexEntry, sampleText = '', {
+  resolvedPattern = undefined,
+  patternUnavailable = false,
+  patternUnavailableReason = '',
+  allowInvalidFlags = false,
+} = {}) {
+  const rawPattern = String(regexEntry?.in ?? '');
+  const pattern = resolvedPattern !== undefined ? String(resolvedPattern) : rawPattern;
+  const ableFlag = Boolean(regexEntry?.ableFlag);
+  const parsedFlags = parseRisuRegexFlags(regexEntry?.flag, { ableFlag });
+  const actions = parsedFlags.actions || [];
+
+  if (ableFlag && parsedFlags.hasInvalidFlags && !allowInvalidFlags) {
+    return {
+      ok: false,
+      error: `유효하지 않은 정규식 플래그입니다: "${parsedFlags.rawJsFlags}" (허용: d,g,i,m,s,u,v,y · 중복 및 u/v 동시 사용 불가)`,
+      flags: parsedFlags.rawJsFlags,
+      directives: parsedFlags.directives,
+      actions,
+      hasCbsPattern: parsedFlags.hasCbsPattern,
+    };
+  }
+
+  let outScript = String(regexEntry?.out ?? '').replaceAll('$n', '\n').replace(/\{\{data\}\}/g, '$&');
+  const isMoveTop = outScript.startsWith('@@move_top') || actions.includes('move_top');
+  const isMoveBottom = !isMoveTop && (outScript.startsWith('@@move_bottom') || actions.includes('move_bottom'));
+  const isNoEndNl = actions.includes('no_end_nl');
+  if (outScript.endsWith('>') && !isNoEndNl) {
+    outScript += '\n';
+  }
+  let execFlags = parsedFlags.jsFlags;
+  if (isMoveTop || isMoveBottom) {
+    execFlags = execFlags.replace(/g/g, '') || 'u';
+  }
+  const isEmo = outScript.startsWith('@@emo ');
+  const isInject = outScript.startsWith('@@inject') || actions.includes('inject');
+  const isRepeatBack = outScript.startsWith('@@repeat_back') || actions.includes('repeat_back');
+  const hasOrder = parsedFlags.order !== null;
+  const isInlay = actions.includes('inlay');
+  const sample = String(sampleText ?? '').slice(0, 4000);
+  const isDynamicCbs = Boolean(parsedFlags.hasCbsPattern && hasCbsSyntax(rawPattern));
+
+  if (isDynamicCbs && (resolvedPattern === undefined || patternUnavailable)) {
+    return {
+      ok: true,
+      dynamicCbsPattern: true,
+      unresolvedPattern: true,
+      unresolvedReason: patternUnavailableReason || '동적 <cbs> 패턴을 현재 호스트에서 전개하지 못해 매칭 여부를 확정할 수 없습니다.',
+      matched: null,
+      matchCount: 0,
+      before: sample,
+      after: sample,
+      flags: execFlags,
+      directives: parsedFlags.directives,
+      actions,
+      hasCbsPattern: true,
+    };
+  }
 
   let re;
   try {
-    re = new RegExp(pattern, flags);
+    re = new RegExp(pattern, execFlags);
   } catch (err) {
-    return { ok: false, error: `정규식 문법 오류: ${err.message}`, flags };
+    return {
+      ok: false,
+      error: `정규식 문법 오류: ${err.message}`,
+      flags: execFlags,
+      directives: parsedFlags.directives,
+      actions,
+      hasCbsPattern: parsedFlags.hasCbsPattern,
+    };
   }
 
-  const sample = String(sampleText ?? '').slice(0, 4000);
+  let approxNote = '';
+  if (isEmo) approxNote = '@@emo 디렉티브는 캐릭터 감정 이미지 상태만 변경합니다.';
+  else if (isInject) approxNote = 'inject 디렉티브는 현재 메시지만 치환한 근사 미리보기입니다.';
+  else if (isRepeatBack) approxNote = 'repeat_back 디렉티브는 이전 채팅 기록에 의존하는 근사 미리보기입니다.';
+  else if (hasOrder || isInlay) approxNote = 'order/inlay 디렉티브는 다중 스크립트 순서·호스트 렌더링에 의존하는 근사 미리보기입니다.';
+
+  const baseMeta = {
+    ok: true,
+    ...(isDynamicCbs ? { dynamicCbsPattern: true, unresolvedPattern: false } : {}),
+    flags: execFlags,
+    directives: parsedFlags.directives,
+    actions,
+    hasCbsPattern: parsedFlags.hasCbsPattern,
+    ...(approxNote ? { approximatePreview: true, approximateNote: approxNote } : {}),
+  };
+
   if (!sample) {
-    return { ok: true, matched: false, matchCount: 0, before: '', after: '', flags };
+    return {
+      ...baseMeta,
+      matched: false,
+      matchCount: 0,
+      before: '',
+      after: '',
+    };
   }
 
-  const countFlags = flags.includes('g') ? flags : `${flags}g`;
+  if (isMoveTop || isMoveBottom) {
+    const matched = sample.match(re);
+    if (!matched) {
+      return {
+        ...baseMeta,
+        matched: false,
+        matchCount: 0,
+        before: sample,
+        after: sample,
+      };
+    }
+    const inData = matched[0];
+    const rest = sample.replace(re, '');
+    const moved = outScript
+      .replace('@@move_top ', '')
+      .replace('@@move_bottom ', '')
+      .replace(/(?<!\$)\$[0-9]+/g, (v) => {
+        const index = parseInt(v.slice(1), 10);
+        return index < matched.length ? (matched[index] ?? '') : v;
+      })
+      .replace(/\$\&/g, inData)
+      .replace(/(?<!\$)\$<([^>]+)>/g, (v) => {
+        const groupName = v.slice(2, -1);
+        if (matched.groups && Object.hasOwn(matched.groups, groupName)) {
+          return matched.groups[groupName];
+        }
+        return v;
+      });
+    const after = isMoveTop ? `${moved}\n${rest}` : `${rest}\n${moved}`;
+    return {
+      ...baseMeta,
+      matched: true,
+      matchCount: 1,
+      before: sample,
+      after,
+    };
+  }
+
+  const countFlags = execFlags.includes('g') ? execFlags : `${execFlags}g`;
   let matchCount = 0;
   try {
     const countRe = new RegExp(pattern, countFlags);
@@ -172,14 +603,17 @@ function previewRegexApplication(regexEntry, sampleText = '') {
     matchCount = re.test(sample) ? 1 : 0;
   }
 
-  const after = sample.replace(re, replacement);
+  const after = isInject
+    ? sample.replace(re, '')
+    : (isEmo || isRepeatBack)
+      ? sample
+      : sample.replace(re, outScript);
   return {
-    ok: true,
+    ...baseMeta,
     matched: matchCount > 0,
     matchCount,
     before: sample,
     after,
-    flags,
   };
 }
 
@@ -699,6 +1133,10 @@ export {
   summarizeChatVariables,
   planChatVarsUpdate,
   hasCbsSyntax,
+  parseRisuRegexFlags,
+  scanCbsStructure,
+  checkCbsStructure,
+  inspectCbsCompatRisks,
   previewRegexApplication,
   sanitizeFetchLog,
   PORT_ITEMS,

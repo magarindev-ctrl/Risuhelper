@@ -1,22 +1,22 @@
 //@name risuhelper
 //@display-name RisuHelper
 //@api 3.0
-//@version 1.3.13
+//@version 1.3.14
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Risuhelper/main/dist/risuhelper.js
 //@link https://github.com/magarindev-ctrl/Risuhelper RisuHelper GitHub
 //@allowed-ipc dusk_atelier
 
 /*
- * RisuHelper v1.3.13 — RisuAI Plugin API v3
+ * RisuHelper v1.3.14 — RisuAI Plugin API v3
  * License: GPL-3.0-only
  * https://github.com/magarindev-ctrl/Risuhelper
  */
 (() => {
   'use strict';
-  const __RISUHELPER_VERSION__ = "1.3.13";
+  const __RISUHELPER_VERSION__ = "1.3.14";
   const __modules = {
   "src/version.js"(__require, __exports) {
-const VERSION = '1.3.13';
+const VERSION = '1.3.14';
 const PLUGIN_NAME = 'risuhelper';
 const STORAGE_KEY = 'risuhelper_state_v1';
 const PRESET_STORAGE_KEY = 'risuhelper_preset_v1';
@@ -9617,6 +9617,8 @@ const MODERN_BASE_CAPABILITIES = {
 const HOST_PROFILES = {
   RisuAI: {
     name: 'RisuAI',
+    defaultCbsParser: 'rapidcbs-panpka',
+    scriptCbsMaxPasses: 5,
     activePersonaAutoSyncs: false,
     syncLiteCharError: false,
     capabilities: {
@@ -9632,6 +9634,8 @@ const HOST_PROFILES = {
   },
   PocketRisu: {
     name: 'PocketRisu',
+    defaultCbsParser: 'rapidcbs-panpka',
+    scriptCbsMaxPasses: 5,
     activePersonaAutoSyncs: false,
     syncLiteCharError: false,
     capabilities: {
@@ -9644,6 +9648,8 @@ const HOST_PROFILES = {
   },
   RisuBard: {
     name: 'RisuBard',
+    defaultCbsParser: 'rapidcbs-compat',
+    scriptCbsMaxPasses: 1,
     activePersonaAutoSyncs: false,
     syncLiteCharError: false,
     capabilities: {
@@ -9655,6 +9661,8 @@ const HOST_PROFILES = {
   },
   RisuNest: {
     name: 'RisuNest',
+    defaultCbsParser: 'legacy-js',
+    scriptCbsMaxPasses: 1,
     activePersonaAutoSyncs: true,
     syncLiteCharError: true,
     capabilities: {
@@ -9671,6 +9679,8 @@ const HOST_PROFILES = {
   },
   HaejeokRisuai: {
     name: 'HaejeokRisuai',
+    defaultCbsParser: 'legacy-js',
+    scriptCbsMaxPasses: 1,
     activePersonaAutoSyncs: true,
     syncLiteCharError: false,
     capabilities: {
@@ -9679,6 +9689,8 @@ const HOST_PROFILES = {
   },
   'RisuAI-Hardened': {
     name: 'RisuAI-Hardened',
+    defaultCbsParser: 'legacy-js',
+    scriptCbsMaxPasses: 1,
     activePersonaAutoSyncs: false,
     syncLiteCharError: false,
     capabilities: {
@@ -9707,6 +9719,8 @@ function inferCapabilitiesForFlavor(flavorName) {
   const base = HOST_PROFILES[flavorName] || HOST_PROFILES.RisuAI;
   return {
     name: base.name,
+    defaultCbsParser: base.defaultCbsParser,
+    scriptCbsMaxPasses: base.scriptCbsMaxPasses,
     activePersonaAutoSyncs: base.activePersonaAutoSyncs,
     syncLiteCharError: base.syncLiteCharError,
     capabilities: { ...base.capabilities },
@@ -9821,11 +9835,117 @@ function flavorFromNonProxyMethods(api) {
     !hasFn(api, 'runLLMModel') &&
     !hasFn(api, 'parseRisuChat') &&
     !hasFn(api, 'sendChat') &&
+    !hasFn(api, 'getRuntimeInfo') &&
+    !hasFn(api, 'setChatToIndex') &&
     hasFn(api, 'getDatabase')
   ) {
     return 'RisuAI-Hardened';
   }
   return null;
+}
+
+function parseHostVersionTuple(verStr) {
+  const m = /^v?(\d+)\.(\d+)\.(\d+)/i.exec(String(verStr ?? '').trim());
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+function isHostVersionAtLeast(verStr, [maj, min, pat]) {
+  const parsed = parseHostVersionTuple(verStr);
+  if (!parsed) return false;
+  if (parsed[0] !== maj) return parsed[0] > maj;
+  if (parsed[1] !== min) return parsed[1] > min;
+  return parsed[2] >= pat;
+}
+
+/**
+ * Resolves conservative effective CBS parser metadata combining host profile,
+ * ambiguity of generic catch-all Proxy RisuAI hosts (e.g. HaejeokRisuai reporting `<title>Risuai</title>`),
+ * and any live `probeCbsParserBehavior()` observation.
+ */
+function resolveEffectiveCbsInfo(flavor, cbsProbe = null) {
+  const name = flavor?.name || 'RisuAI';
+  const ambiguous = Boolean(flavor?.ambiguousGenericRisuaiProxy);
+  if (name === 'PocketRisu') {
+    return {
+      hostDefaultCbsParser: 'rapidcbs-panpka',
+      scriptCbsMaxPasses: 5,
+      legacyToggleSetting: '고급 설정 → 구버전 CBS 파서 사용 (useLegacyCBS)',
+      hostIdentityAmbiguous: false,
+    };
+  }
+  if (name === 'RisuBard') {
+    return {
+      hostDefaultCbsParser: 'rapidcbs-compat',
+      scriptCbsMaxPasses: 1,
+      legacyToggleSetting: '설정 → useLegacyJsCbsParser',
+      hostIdentityAmbiguous: false,
+    };
+  }
+  if (name === 'RisuNest' || name === 'HaejeokRisuai' || name === 'RisuAI-Hardened') {
+    return {
+      hostDefaultCbsParser: 'legacy-js',
+      scriptCbsMaxPasses: 1,
+      legacyToggleSetting: null,
+      hostIdentityAmbiguous: false,
+    };
+  }
+  // RisuAI (may be an ambiguous catch-all Proxy such as HaejeokRisuai)
+  const ver = cbsProbe?.hostVersion || null;
+  if (ver && parseHostVersionTuple(ver)) {
+    if (isHostVersionAtLeast(ver, [2026, 12, 241])) {
+      return {
+        hostDefaultCbsParser: 'rapidcbs-panpka',
+        scriptCbsMaxPasses: 5,
+        legacyToggleSetting: '고급 설정 → 구버전 CBS 파서 사용 (useLegacyCBS)',
+        hostIdentityAmbiguous: false,
+      };
+    }
+    if (isHostVersionAtLeast(ver, [2026, 12, 240])) {
+      return {
+        hostDefaultCbsParser: 'rapidcbs-panpka',
+        scriptCbsMaxPasses: 1,
+        legacyToggleSetting: '고급 설정 → 구버전 CBS 파서 사용 (useLegacyCBS)',
+        hostIdentityAmbiguous: false,
+      };
+    }
+    return {
+      hostDefaultCbsParser: 'legacy-js',
+      scriptCbsMaxPasses: 1,
+      legacyToggleSetting: null,
+      hostIdentityAmbiguous: ambiguous,
+    };
+  }
+  if (ambiguous) {
+    if (cbsProbe?.mode === 'rapidcbs-panpka') {
+      return {
+        hostDefaultCbsParser: 'rapidcbs-panpka',
+        scriptCbsMaxPasses: 1,
+        legacyToggleSetting: '고급 설정 → 구버전 CBS 파서 사용 (useLegacyCBS)',
+        hostIdentityAmbiguous: true,
+      };
+    }
+    return {
+      hostDefaultCbsParser: 'unknown',
+      scriptCbsMaxPasses: 1,
+      legacyToggleSetting: null,
+      hostIdentityAmbiguous: true,
+    };
+  }
+  if (!flavor?.flavorIdentified) {
+    return {
+      hostDefaultCbsParser: 'unknown',
+      scriptCbsMaxPasses: 1,
+      legacyToggleSetting: null,
+      hostIdentityAmbiguous: true,
+    };
+  }
+  return {
+    hostDefaultCbsParser: 'rapidcbs-panpka',
+    scriptCbsMaxPasses: 5,
+    legacyToggleSetting: '고급 설정 → 구버전 CBS 파서 사용 (useLegacyCBS)',
+    hostIdentityAmbiguous: false,
+  };
 }
 
 /**
@@ -9836,11 +9956,14 @@ function detectHostFlavorSync(api) {
   const identified = !isProxy ? flavorFromNonProxyMethods(api) : null;
   const flavorName = identified || 'RisuAI';
   const profile = inferCapabilitiesForFlavor(flavorName);
+  const ambiguousGenericRisuaiProxy = Boolean(flavorName === 'RisuAI' && isProxy);
   const capabilities = isProxy
     ? profile.capabilities
     : refineNonProxyCapabilities(api, profile.capabilities);
   return {
     ...profile,
+    scriptCbsMaxPasses: ambiguousGenericRisuaiProxy ? 1 : profile.scriptCbsMaxPasses,
+    ambiguousGenericRisuaiProxy,
     capabilities,
     flavorIdentified: Boolean(identified),
     runtime: null,
@@ -9872,21 +9995,28 @@ async function probeHostCapabilities(api, rootDoc = null) {
   }
 
   // 2. Host document <title> when mainDom is available
+  let flavorFromDocTitle = false;
   if (!flavorName && rootDoc && typeof rootDoc.querySelector === 'function') {
     try {
       const titleEl = await rootDoc.querySelector('title');
       const title = titleEl ? String((await titleEl.textContent()) || '') : '';
       flavorName = flavorFromTitle(title);
+      flavorFromDocTitle = Boolean(flavorName);
     } catch {}
   }
 
-  // 3. Direct own-method inspection (strictly skipped on catch-all Proxy)
-  if (!flavorName && !isProxy) {
-    flavorName = flavorFromNonProxyMethods(api);
+  // 3. Direct own-method inspection (strictly skipped on catch-all Proxy).
+  // Also refine generic `<title>RisuAI</title>` to `RisuAI-Hardened` when Plugin v3 APIs are absent.
+  if (!isProxy && (!flavorName || (flavorFromDocTitle && flavorName === 'RisuAI'))) {
+    const inferred = flavorFromNonProxyMethods(api);
+    if (inferred === 'RisuAI-Hardened' || (!flavorName && inferred)) {
+      flavorName = inferred;
+    }
   }
 
   const resolvedFlavor = flavorName || 'RisuAI';
   const profile = inferCapabilitiesForFlavor(resolvedFlavor);
+  const ambiguousGenericRisuaiProxy = Boolean(resolvedFlavor === 'RisuAI' && isProxy && !runtime?.app?.id);
   const capabilities = isProxy
     ? profile.capabilities
     : refineNonProxyCapabilities(api, profile.capabilities);
@@ -9902,6 +10032,8 @@ async function probeHostCapabilities(api, rootDoc = null) {
 
   return {
     ...profile,
+    scriptCbsMaxPasses: ambiguousGenericRisuaiProxy ? 1 : profile.scriptCbsMaxPasses,
+    ambiguousGenericRisuaiProxy,
     capabilities,
     flavorIdentified: Boolean(flavorName),
     runtime,
@@ -9912,6 +10044,8 @@ async function probeHostCapabilities(api, rootDoc = null) {
 
   __exports.HOST_PROFILES = HOST_PROFILES;
   __exports.isCatchAllProxyApi = isCatchAllProxyApi;
+  __exports.isHostVersionAtLeast = isHostVersionAtLeast;
+  __exports.resolveEffectiveCbsInfo = resolveEffectiveCbsInfo;
   __exports.inferCapabilitiesForFlavor = inferCapabilitiesForFlavor;
   __exports.detectHostFlavorSync = detectHostFlavorSync;
   __exports.probeHostCapabilities = probeHostCapabilities;
@@ -9928,7 +10062,17 @@ async function probeHostCapabilities(api, rootDoc = null) {
 const BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const SENSITIVE_KEY_RE = /(?:api[-_]?key|authorization|x-api-key|secret|password|private[-_]?key|access[-_]?token|refresh[-_]?token|bearer)/i;
 const BEARER_STR_RE = /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi;
-const CBS_SYNTAX_RE = /\{\{[^{}]+\}\}/;
+const CBS_SYNTAX_RE = /\{[{#]|<(?:user|char|bot)>/i;
+const KNOWN_CBS_BLOCKS = new Set([
+  'if', 'if_pure', 'when', 'each', 'func', 'pure',
+  'puredisplay', 'pure_display', 'escape', 'code', 'ignore',
+]);
+const OPAQUE_LITERAL_BLOCKS = new Set(['pure', 'puredisplay', 'pure_display', 'escape']);
+const REGEX_DIRECTIVE_RE = /<([^<>]+)>/g;
+const TIMESTAMP_15_RE = /^\d{15,}$/;
+const VAR_WRITE_PERSISTENT_HEADS = new Set(['setvar', 'addvar', 'setdefaultvar']);
+const VAR_WRITE_ALL_HEADS = new Set(['setvar', 'addvar', 'setdefaultvar', 'settempvar']);
+const DATE_TIME_HEADS = new Set(['date', 'datetimeformat', 'time']);
 
 function cloneJson(v) {
   return v === undefined ? undefined : JSON.parse(JSON.stringify(v));
@@ -10058,27 +10202,448 @@ function hasCbsSyntax(text) {
 }
 
 /**
- * Validates and runs a proposed RisuAI regex script against a sample string.
+ * Pure parser for RisuAI extended regex flags (e.g. `g<cbs><move_top><order 2>`).
+ * Separates host directives from JS RegExp flags without dropping or corrupting directives.
  */
-function previewRegexApplication(regexEntry, sampleText = '') {
-  const pattern = String(regexEntry?.in ?? '');
-  const replacement = String(regexEntry?.out ?? '');
-  const rawFlags = regexEntry?.ableFlag ? String(regexEntry?.flag ?? 'g') : 'g';
-  const flags = rawFlags.replace(/[^dgimsuvy]/g, '') || 'g';
+function parseRisuRegexFlags(rawFlag, { ableFlag = true } = {}) {
+  const raw = String(rawFlag ?? '');
+  if (!ableFlag) {
+    return {
+      jsFlags: 'g',
+      rawJsFlags: 'g',
+      directives: [],
+      actions: [],
+      order: null,
+      hasCbsPattern: false,
+      rawFlag: raw,
+      normalizedFlag: 'g',
+      hasInvalidFlags: false,
+    };
+  }
+  const directives = [];
+  const actions = [];
+  let order = null;
+  const remainder = raw.replace(REGEX_DIRECTIVE_RE, (dir, inner) => {
+    directives.push(dir);
+    for (const part of String(inner ?? '').split(',')) {
+      const token = part.trim();
+      if (!token) continue;
+      if (token.startsWith('order ')) {
+        const parsedOrder = parseInt(token.slice(6), 10);
+        if (Number.isFinite(parsedOrder)) order = parsedOrder;
+      } else if (!actions.includes(token)) {
+        actions.push(token);
+      }
+    }
+    return '';
+  });
+  const hasCbsPattern = actions.includes('cbs');
+  const trimmedRem = remainder.trim();
+  const cleanJs = [...new Set(trimmedRem.replace(/[^dgimsuvy]/g, '').split(''))].join('');
+  let hasInvalidFlags = false;
+  if (/[^dgimsuvy]/.test(trimmedRem) || new Set(trimmedRem.split('')).size !== trimmedRem.length) {
+    hasInvalidFlags = true;
+  } else if (trimmedRem) {
+    try {
+      new RegExp('a', trimmedRem);
+    } catch {
+      hasInvalidFlags = true;
+    }
+  }
+  // If cleanJs alone still throws (e.g. mutually exclusive `u` and `v`), drop `v` safely for repair normalization.
+  let safeJs = cleanJs;
+  if (safeJs) {
+    try {
+      new RegExp('a', safeJs);
+    } catch {
+      hasInvalidFlags = true;
+      safeJs = safeJs.replace(/v/g, '');
+      try {
+        new RegExp('a', safeJs);
+      } catch {
+        safeJs = 'g';
+      }
+    }
+  }
+  const normalizedFlag = `${safeJs || (directives.length > 0 ? '' : 'g')}${directives.join('')}`;
+  const jsFlags = !hasInvalidFlags
+    ? (trimmedRem || 'g')
+    : (safeJs || 'g');
+  return {
+    jsFlags,
+    rawJsFlags: trimmedRem,
+    directives,
+    actions,
+    order,
+    hasCbsPattern,
+    rawFlag: raw,
+    normalizedFlag,
+    hasInvalidFlags,
+  };
+}
+
+/**
+ * Single-pass linear O(N) structural CBS scanner shared by balance checks, literal-range asset
+ * skipping, and RapidCBS/legacy compatibility diagnostics.
+ */
+function scanCbsStructure(text, { collectRisks = false, cbsProfile = null, includeInfo = false } = {}) {
+  const s = String(text ?? '');
+  const literalRanges = [];
+  const risks = [];
+  const seenRisk = new Set();
+  let unclosedOpeners = 0;
+  const unclosedBlocks = [];
+  const unmatchedClosers = [];
+
+  if (!s.includes('{{') && !s.includes('}}')) {
+    return { literalRanges, unclosedOpeners, unclosedBlocks, unmatchedClosers, risks };
+  }
+
+  const pushRisk = (code, severity, message) => {
+    if (!collectRisks) return;
+    const key = `${code}:${severity}:${message}`;
+    if (seenRisk.has(key)) return;
+    seenRisk.add(key);
+    risks.push({ code, severity, message });
+  };
+
+  /** @type {Array<{ start: number, partStart: number, parts: string[], hasChildMacro: boolean, literalAtOpen: boolean, whenDepthAtOpen: number, inLegacyWhen: boolean }>} */
+  const braceStack = [];
+  /** @type {Array<{ name: string, start: number, isLiteral: boolean, isLegacyWhen: boolean, isDummyInLiteral?: boolean }>} */
+  const blockStack = [];
+  let literalDepth = 0;
+  let literalOpenStart = -1;
+  let whenDepth = 0;
+  let legacyWhenDepth = 0;
+
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    const next = s[i + 1];
+    if (ch === '{' && next === '{') {
+      if (braceStack.length > 0) braceStack[braceStack.length - 1].hasChildMacro = true;
+      braceStack.push({
+        start: i,
+        partStart: i + 2,
+        parts: [],
+        hasChildMacro: false,
+        literalAtOpen: literalDepth > 0,
+        whenDepthAtOpen: whenDepth,
+        inLegacyWhen: legacyWhenDepth > 0,
+      });
+      i++;
+      continue;
+    }
+    if (ch === ':' && next === ':' && braceStack.length > 0) {
+      const top = braceStack[braceStack.length - 1];
+      top.parts.push(s.slice(top.partStart, i));
+      top.partStart = i + 2;
+      i++;
+      continue;
+    }
+    if (ch === '}' && next === '}' && braceStack.length > 0) {
+      const frame = braceStack.pop();
+      frame.parts.push(s.slice(frame.partStart, i));
+      const rawHead = frame.parts[0] ?? '';
+      const trimmedHead = rawHead.trim();
+
+      if (trimmedHead === '/' || (trimmedHead.startsWith('/') && !trimmedHead.startsWith('//'))) {
+        const closeName = trimmedHead.slice(1).trim().toLowerCase();
+        if (blockStack.length === 0) {
+          if (!frame.literalAtOpen) {
+            unmatchedClosers.push(trimmedHead);
+          }
+        } else {
+          const blk = blockStack[blockStack.length - 1];
+          // Inside literal blocks only a dummy nested block or the real outer closer pops.
+          if (!closeName || blk.name === closeName || !frame.literalAtOpen) {
+            blockStack.pop();
+            if (blk.isLiteral) {
+              literalDepth--;
+              if (literalDepth === 0 && literalOpenStart !== -1) {
+                literalRanges.push([literalOpenStart, i + 2]);
+                literalOpenStart = -1;
+              }
+            } else if (!blk.isDummyInLiteral && blk.name === 'when') {
+              whenDepth = Math.max(0, whenDepth - 1);
+              if (blk.isLegacyWhen) legacyWhenDepth = Math.max(0, legacyWhenDepth - 1);
+            }
+          }
+        }
+        i++;
+        continue;
+      }
+
+      if (trimmedHead.startsWith('#')) {
+        const blkName = trimmedHead.split(/\s/)[0].slice(1).toLowerCase();
+        if (KNOWN_CBS_BLOCKS.has(blkName)) {
+          if (frame.literalAtOpen) {
+            blockStack.push({ name: blkName, start: frame.start, isLiteral: false, isLegacyWhen: false, isDummyInLiteral: true });
+          } else {
+            const isLiteral = OPAQUE_LITERAL_BLOCKS.has(blkName);
+            const isLegacyWhen = blkName === 'when' && frame.parts.slice(1).some(p => p.trim().toLowerCase() === 'legacy');
+            if (isLiteral) {
+              if (literalDepth === 0) literalOpenStart = frame.start;
+              literalDepth++;
+            } else if (blkName === 'when') {
+              whenDepth++;
+              if (isLegacyWhen) legacyWhenDepth++;
+            }
+            blockStack.push({ name: blkName, start: frame.start, isLiteral, isLegacyWhen });
+          }
+        }
+        i++;
+        continue;
+      }
+
+      if (collectRisks && !frame.literalAtOpen) {
+        if (trimmedHead.startsWith('//')) {
+          if (cbsProfile?.stripsLineComment !== true) {
+            pushRisk(
+              'line_comment_active',
+              'warn',
+              frame.hasChildMacro
+                ? '{{// ...}} 주석은 기존 JS·RapidCBS 0.3.x에서 제거되지 않고 그대로 남으며, 내부 CBS 태그도 실행됩니다. 프롬프트에서 숨기려면 {{comment::...}}을 사용하세요.'
+                : '{{// ...}} 주석은 기존 JS·RapidCBS 0.3.x에서 출력에서 제거되지 않고 그대로 남습니다. 프롬프트에서 숨기려면 {{comment::...}}을 사용하세요.'
+            );
+          }
+        } else {
+          // Match RisuAI matcher() single-colon fallback when '::' is absent
+          let parts = frame.parts;
+          if (parts.length === 1 && rawHead.includes(':') && !rawHead.includes('::')) {
+            parts = rawHead.split(':');
+          }
+          const normName = String(parts[0] ?? '').toLowerCase().replace(/[\s_-]/g, '');
+          if (DATE_TIME_HEADS.has(normName)) {
+            const fmtArg = String(parts[1] ?? '');
+            const tsArg = String(parts[2] ?? '').trim();
+            if (parts.length >= 3 && TIMESTAMP_15_RE.test(tsArg)) {
+              if (cbsProfile?.msTimestamp === true) {
+                pushRisk(
+                  'legacy_timestamp_mul1000',
+                  'warn',
+                  `{{${parts[0].trim()}::...::${tsArg}}} — RapidCBS(panpka)는 밀리초 타임스탬프를 그대로 사용하므로 구버전용 ×1000 보정값이 비정상 연도로 표시됩니다.`
+                );
+              } else if (includeInfo) {
+                pushRisk(
+                  'legacy_timestamp_mul1000',
+                  'info',
+                  `{{${parts[0].trim()}::...::${tsArg}}} — 15자리 이상 타임스탬프는 구버전(/1000) 보정값으로 보입니다. RapidCBS(panpka) 환경으로 옮기면 연도가 깨질 수 있습니다.`
+                );
+              }
+            }
+            if (includeInfo && /MMM/.test(fmtArg)) {
+              pushRisk(
+                'month_a_collision',
+                'info',
+                `{{${parts[0].trim()}::${fmtArg}}} — 기존 JS·RapidCBS 0.3.x에서 4월/8월의 대문자 A가 오전/오후 토큰으로 치환되어 AMpril/AMug(PMpril/PMug)로 출력되는 알려진 버그가 있습니다.`
+              );
+            }
+          }
+          if (frame.whenDepthAtOpen > 0 && !frame.inLegacyWhen && VAR_WRITE_ALL_HEADS.has(normName)) {
+            const isPersistent = VAR_WRITE_PERSISTENT_HEADS.has(normName);
+            const scopeNote = isPersistent
+              ? '채팅 변수 쓰기(runVar:false 미리보기에서는 미실행)'
+              : '임시 변수 쓰기';
+            if (cbsProfile?.lazyWhen === false) {
+              pushRisk(
+                'eager_when_var_write',
+                'warn',
+                `{{#when}} 내부의 {{${normName}::...}}(${scopeNote}): 구버전 JS·RapidCBS compat 모드는 양쪽 분기를 모두 실행하므로 미선택 분기의 값으로 덮어써질 수 있습니다.`
+              );
+            } else if (includeInfo && cbsProfile?.lazyWhen !== true) {
+              pushRisk(
+                'eager_when_var_write',
+                'info',
+                `{{#when}} 내부의 {{${normName}::...}}(${scopeNote}): RapidCBS panpka는 선택 분기만 실행하지만, 구버전 JS·RisuBard compat에서는 양쪽 분기가 모두 실행됩니다.`
+              );
+            }
+          }
+        }
+      }
+      i++;
+      continue;
+    }
+  }
+
+  unclosedOpeners = braceStack.length;
+  for (const blk of blockStack) {
+    if (!blk.isDummyInLiteral) unclosedBlocks.push(blk.name);
+  }
+  if (literalDepth > 0 && literalOpenStart !== -1) {
+    literalRanges.push([literalOpenStart, s.length]);
+  }
+  return { literalRanges, unclosedOpeners, unclosedBlocks, unmatchedClosers, risks };
+}
+
+/**
+ * Checks CBS macro brace balance and known block closure without flagging ordinary JSON/CSS `}}`.
+ */
+function checkCbsStructure(text) {
+  const s = String(text ?? '');
+  if (!s.includes('{{') && !s.includes('}}')) return null;
+  const res = scanCbsStructure(s);
+  const issues = [];
+  if (res.unclosedOpeners > 0) {
+    issues.push(`닫히지 않은 CBS 태그({{)가 ${res.unclosedOpeners}개 있습니다`);
+  }
+  if (res.unclosedBlocks.length > 0) {
+    issues.push(`닫히지 않은 CBS 블록: ${res.unclosedBlocks.slice(0, 5).map(b => `#${b}`).join(', ')}`);
+  }
+  if (res.unmatchedClosers.length > 0) {
+    issues.push(`열린 블록 없는 닫는 태그: ${res.unmatchedClosers.slice(0, 5).map(c => `{{${c}}}`).join(', ')}`);
+  }
+  return issues.length > 0 ? issues.join(' · ') : null;
+}
+
+/**
+ * Returns deduplicated RapidCBS/legacy compatibility diagnostics for a CBS template.
+ */
+function inspectCbsCompatRisks(text, cbsProfile = null, { includeInfo = false } = {}) {
+  return scanCbsStructure(text, { collectRisks: true, cbsProfile, includeInfo }).risks;
+}
+
+/**
+ * Validates and runs a proposed RisuAI regex script against a sample string.
+ * @returns {any}
+ */
+function previewRegexApplication(regexEntry, sampleText = '', {
+  resolvedPattern = undefined,
+  patternUnavailable = false,
+  patternUnavailableReason = '',
+  allowInvalidFlags = false,
+} = {}) {
+  const rawPattern = String(regexEntry?.in ?? '');
+  const pattern = resolvedPattern !== undefined ? String(resolvedPattern) : rawPattern;
+  const ableFlag = Boolean(regexEntry?.ableFlag);
+  const parsedFlags = parseRisuRegexFlags(regexEntry?.flag, { ableFlag });
+  const actions = parsedFlags.actions || [];
+
+  if (ableFlag && parsedFlags.hasInvalidFlags && !allowInvalidFlags) {
+    return {
+      ok: false,
+      error: `유효하지 않은 정규식 플래그입니다: "${parsedFlags.rawJsFlags}" (허용: d,g,i,m,s,u,v,y · 중복 및 u/v 동시 사용 불가)`,
+      flags: parsedFlags.rawJsFlags,
+      directives: parsedFlags.directives,
+      actions,
+      hasCbsPattern: parsedFlags.hasCbsPattern,
+    };
+  }
+
+  let outScript = String(regexEntry?.out ?? '').replaceAll('$n', '\n').replace(/\{\{data\}\}/g, '$&');
+  const isMoveTop = outScript.startsWith('@@move_top') || actions.includes('move_top');
+  const isMoveBottom = !isMoveTop && (outScript.startsWith('@@move_bottom') || actions.includes('move_bottom'));
+  const isNoEndNl = actions.includes('no_end_nl');
+  if (outScript.endsWith('>') && !isNoEndNl) {
+    outScript += '\n';
+  }
+  let execFlags = parsedFlags.jsFlags;
+  if (isMoveTop || isMoveBottom) {
+    execFlags = execFlags.replace(/g/g, '') || 'u';
+  }
+  const isEmo = outScript.startsWith('@@emo ');
+  const isInject = outScript.startsWith('@@inject') || actions.includes('inject');
+  const isRepeatBack = outScript.startsWith('@@repeat_back') || actions.includes('repeat_back');
+  const hasOrder = parsedFlags.order !== null;
+  const isInlay = actions.includes('inlay');
+  const sample = String(sampleText ?? '').slice(0, 4000);
+  const isDynamicCbs = Boolean(parsedFlags.hasCbsPattern && hasCbsSyntax(rawPattern));
+
+  if (isDynamicCbs && (resolvedPattern === undefined || patternUnavailable)) {
+    return {
+      ok: true,
+      dynamicCbsPattern: true,
+      unresolvedPattern: true,
+      unresolvedReason: patternUnavailableReason || '동적 <cbs> 패턴을 현재 호스트에서 전개하지 못해 매칭 여부를 확정할 수 없습니다.',
+      matched: null,
+      matchCount: 0,
+      before: sample,
+      after: sample,
+      flags: execFlags,
+      directives: parsedFlags.directives,
+      actions,
+      hasCbsPattern: true,
+    };
+  }
 
   let re;
   try {
-    re = new RegExp(pattern, flags);
+    re = new RegExp(pattern, execFlags);
   } catch (err) {
-    return { ok: false, error: `정규식 문법 오류: ${err.message}`, flags };
+    return {
+      ok: false,
+      error: `정규식 문법 오류: ${err.message}`,
+      flags: execFlags,
+      directives: parsedFlags.directives,
+      actions,
+      hasCbsPattern: parsedFlags.hasCbsPattern,
+    };
   }
 
-  const sample = String(sampleText ?? '').slice(0, 4000);
+  let approxNote = '';
+  if (isEmo) approxNote = '@@emo 디렉티브는 캐릭터 감정 이미지 상태만 변경합니다.';
+  else if (isInject) approxNote = 'inject 디렉티브는 현재 메시지만 치환한 근사 미리보기입니다.';
+  else if (isRepeatBack) approxNote = 'repeat_back 디렉티브는 이전 채팅 기록에 의존하는 근사 미리보기입니다.';
+  else if (hasOrder || isInlay) approxNote = 'order/inlay 디렉티브는 다중 스크립트 순서·호스트 렌더링에 의존하는 근사 미리보기입니다.';
+
+  const baseMeta = {
+    ok: true,
+    ...(isDynamicCbs ? { dynamicCbsPattern: true, unresolvedPattern: false } : {}),
+    flags: execFlags,
+    directives: parsedFlags.directives,
+    actions,
+    hasCbsPattern: parsedFlags.hasCbsPattern,
+    ...(approxNote ? { approximatePreview: true, approximateNote: approxNote } : {}),
+  };
+
   if (!sample) {
-    return { ok: true, matched: false, matchCount: 0, before: '', after: '', flags };
+    return {
+      ...baseMeta,
+      matched: false,
+      matchCount: 0,
+      before: '',
+      after: '',
+    };
   }
 
-  const countFlags = flags.includes('g') ? flags : `${flags}g`;
+  if (isMoveTop || isMoveBottom) {
+    const matched = sample.match(re);
+    if (!matched) {
+      return {
+        ...baseMeta,
+        matched: false,
+        matchCount: 0,
+        before: sample,
+        after: sample,
+      };
+    }
+    const inData = matched[0];
+    const rest = sample.replace(re, '');
+    const moved = outScript
+      .replace('@@move_top ', '')
+      .replace('@@move_bottom ', '')
+      .replace(/(?<!\$)\$[0-9]+/g, (v) => {
+        const index = parseInt(v.slice(1), 10);
+        return index < matched.length ? (matched[index] ?? '') : v;
+      })
+      .replace(/\$\&/g, inData)
+      .replace(/(?<!\$)\$<([^>]+)>/g, (v) => {
+        const groupName = v.slice(2, -1);
+        if (matched.groups && Object.hasOwn(matched.groups, groupName)) {
+          return matched.groups[groupName];
+        }
+        return v;
+      });
+    const after = isMoveTop ? `${moved}\n${rest}` : `${rest}\n${moved}`;
+    return {
+      ...baseMeta,
+      matched: true,
+      matchCount: 1,
+      before: sample,
+      after,
+    };
+  }
+
+  const countFlags = execFlags.includes('g') ? execFlags : `${execFlags}g`;
   let matchCount = 0;
   try {
     const countRe = new RegExp(pattern, countFlags);
@@ -10092,14 +10657,17 @@ function previewRegexApplication(regexEntry, sampleText = '') {
     matchCount = re.test(sample) ? 1 : 0;
   }
 
-  const after = sample.replace(re, replacement);
+  const after = isInject
+    ? sample.replace(re, '')
+    : (isEmo || isRepeatBack)
+      ? sample
+      : sample.replace(re, outScript);
   return {
-    ok: true,
+    ...baseMeta,
     matched: matchCount > 0,
     matchCount,
     before: sample,
     after,
-    flags,
   };
 }
 
@@ -10618,6 +11186,10 @@ function planCharacterPort(sourceChar, targetChar, { items = [], loreIndices = n
   __exports.summarizeChatVariables = summarizeChatVariables;
   __exports.planChatVarsUpdate = planChatVarsUpdate;
   __exports.hasCbsSyntax = hasCbsSyntax;
+  __exports.parseRisuRegexFlags = parseRisuRegexFlags;
+  __exports.scanCbsStructure = scanCbsStructure;
+  __exports.checkCbsStructure = checkCbsStructure;
+  __exports.inspectCbsCompatRisks = inspectCbsCompatRisks;
   __exports.previewRegexApplication = previewRegexApplication;
   __exports.sanitizeFetchLog = sanitizeFetchLog;
   __exports.PORT_ITEMS = PORT_ITEMS;
@@ -13789,6 +14361,7 @@ function extractAttachmentRoutingHints(attachments = []) {
     else if (ext === 'svg') hints.push('svg 에셋 등록');
     else if (ext === 'lorebook' || ext === 'risulorebook') hints.push('로어북');
     else if (ext === 'regex') hints.push('정규식');
+    else if (ext === 'cbs') hints.push('cbs rapidcbs');
     else if (ext === 'js' || ext === 'mjs' || ext === 'cjs') hints.push('스크립트 virtualscript');
   }
   return [...new Set(hints)].join(' ');
@@ -14789,6 +15362,7 @@ const { describeDuskTab } = __require("src/dusk-ui-guide.js");
 const { cloneDeep } = __require("src/undo-journal.js");
 const { bytesToBase64 } = __require("src/attachments.js");
 const { applyTextEdits } = __require("src/text-edits.js");
+const { parseRisuRegexFlags } = __require("src/runtime-tools.js");
 const { isOwnPluginName, OWN_PLUGIN_NAMES, parsePluginHeaders, validatePluginScript } = __require("src/plugin-dev.js");
 
 function hashTextExactLocal(value) {
@@ -14965,20 +15539,11 @@ function sanitizeChatPanelHtml(rawHtml) {
 
 function hasInvalidRegexFlags(flagStr) {
   if (flagStr === undefined || flagStr === null || flagStr === '') return false;
-  const s = String(flagStr);
-  if (/[^gimsuydv]/.test(s)) return true;
-  if (new Set(s.split('')).size !== s.length) return true;
-  try {
-    new RegExp('a', s);
-    return false;
-  } catch {
-    return true;
-  }
+  return parseRisuRegexFlags(flagStr, { ableFlag: true }).hasInvalidFlags;
 }
 
 function cleanRegexFlags(flagStr) {
-  const s = String(flagStr ?? '').replace(/[^gimsuy]/g, '');
-  return [...new Set(s.split(''))].join('');
+  return parseRisuRegexFlags(flagStr, { ableFlag: true }).normalizedFlag;
 }
 
 function findOrphanLoreIndices(loreList) {
@@ -19592,8 +20157,8 @@ const { applyTextEdits } = __require("src/text-edits.js");
 const { diffValues, revertOps, applyOps, canonicalSerializeValue, cloneDeep, locate } = __require("src/undo-journal.js");
 const { FREE_EDIT_FIELDS, AUTHOR_NOTE_FIELD, fieldLabel } = __require("src/fields.js");
 const { listChats, buildReferenceChat, planChatImport, chatName, isColdStoredChat } = __require("src/chat-transfer.js");
-const { probeHostCapabilities, detectHostFlavorSync } = __require("src/host-capabilities.js");
-const { summarizeChatVariables, planChatVarsUpdate, hasCbsSyntax, previewRegexApplication, sanitizeFetchLog, buildBlankCharacterSkeleton, normalizeBiasPair, normalizeLoreSettingsInput, planCharSettingsUpdate, planCharacterPort } = __require("src/runtime-tools.js");
+const { probeHostCapabilities, detectHostFlavorSync, resolveEffectiveCbsInfo } = __require("src/host-capabilities.js");
+const { summarizeChatVariables, planChatVarsUpdate, hasCbsSyntax, parseRisuRegexFlags, previewRegexApplication, sanitizeFetchLog, buildBlankCharacterSkeleton, normalizeBiasPair, normalizeLoreSettingsInput, planCharSettingsUpdate, planCharacterPort } = __require("src/runtime-tools.js");
 const { ExtensionRuntime } = __require("src/extensions-runtime.js");
 const { M3_ACTIONS, previewM3Proposal, applyM3Proposal, revertHostApiRecord } = __require("src/m3-actions.js");
 const { DuskInteropClient, ensureRisuNestDuskIpc, stopRisuNestDuskIpc } = __require("src/dusk-interop.js");
@@ -22679,23 +23244,126 @@ class HostAdapter {
    * Simulates RisuAI CBS (and optional regex) evaluation via `risuai.parseRisuChat` with
    * `runVar: false` so previewing never mutates live chat variables.
    */
-  async simulateRisuChat(text, { processRegex = false, role = 'char' } = {}) {
-    if (typeof this.api?.parseRisuChat !== 'function') {
-      return { ok: false, unsupported: true, reason: '이 호스트는 parseRisuChat API를 지원하지 않습니다.' };
+  async probeCbsParserBehavior() {
+    const unknown = {
+      probed: false,
+      mode: 'unknown',
+      lazyWhen: null,
+      msTimestamp: null,
+      stripsLineComment: null,
+      hostVersion: null,
+    };
+    if (!this.hasCapability('parseRisuChat') || typeof this.api?.parseRisuChat !== 'function') {
+      return unknown;
     }
-    const sample = String(text ?? '').slice(0, 2000);
+    const probeTemplate = '{{#when::1}}{{settempvar::_rh_p::L}}{{:else}}{{settempvar::_rh_p::E}}{{/when}}{{tempvar::_rh_p}}|{{date::YYYY::1700000000000}}|{{// _rh_c}}|{{metadata::version}}';
     try {
-      const output = await this.api.parseRisuChat(sample, {
+      const raw = await this.api.parseRisuChat(probeTemplate, {
         messageIndex: -1,
-        role,
-        processRegex: Boolean(processRegex),
+        role: 'char',
+        processRegex: false,
         runVar: false,
       });
+      if (typeof raw !== 'string') return unknown;
+      const m = /^([LE])\|(2023|1970)\|(\{\{\/\/ _rh_c\}\}|)(?:\|(.*))?$/.exec(raw.trim());
+      if (!m) return unknown;
+      const lazyWhen = m[1] === 'L';
+      const msTimestamp = m[2] === '2023';
+      const stripsLineComment = m[3] === '';
+      const rawVer = typeof m[4] === 'string' ? m[4].trim() : '';
+      const hostVersion = rawVer && !rawVer.includes('{{') && /^v?\d+\.\d+\.\d+/i.test(rawVer)
+        ? rawVer.replace(/^v/i, '')
+        : null;
+      const mode = lazyWhen && msTimestamp
+        ? 'rapidcbs-panpka'
+        : (!lazyWhen && !msTimestamp ? 'legacy-or-compat' : 'mixed');
+      return {
+        probed: true,
+        mode,
+        lazyWhen,
+        msTimestamp,
+        stripsLineComment,
+        hostVersion,
+      };
+    } catch {
+      return unknown;
+    }
+  }
+
+  /**
+   * Simulates RisuAI CBS (and optional regex) evaluation via `risuai.parseRisuChat` with
+   * `runVar: false` so previewing never mutates live chat variables.
+   */
+  async simulateRisuChat(text, { processRegex = false, role = 'char', multiPass = false, maxPasses = 5 } = {}) {
+    if (!this.hasCapability('parseRisuChat') || typeof this.api?.parseRisuChat !== 'function') {
+      return { ok: false, unsupported: true, reason: '이 호스트는 parseRisuChat API를 지원하지 않습니다.' };
+    }
+    const MAX_SIM_CHARS = 2000;
+    const rawInput = String(text ?? '');
+    let truncated = rawInput.length > MAX_SIM_CHARS;
+    let current = rawInput.slice(0, MAX_SIM_CHARS);
+    if (!multiPass) {
+      try {
+        const output = await this.api.parseRisuChat(current, {
+          messageIndex: -1,
+          role,
+          processRegex: Boolean(processRegex),
+          runVar: false,
+        });
+        let outStr = String(output ?? '');
+        if (outStr.length > MAX_SIM_CHARS) {
+          outStr = outStr.slice(0, MAX_SIM_CHARS);
+          truncated = true;
+        }
+        return {
+          ok: true,
+          input: current,
+          output: outStr,
+          truncated,
+          passes: 1,
+          stopReason: truncated ? 'limit' : 'single',
+        };
+      } catch (err) {
+        return { ok: false, unsupported: false, reason: err?.message || String(err) };
+      }
+    }
+
+    const passLimit = Math.max(1, Math.min(5, Number(maxPasses) || 5));
+    let passes = 0;
+    let stopReason = 'max_passes';
+    try {
+      while (passes < passLimit) {
+        passes++;
+        const nextRaw = await this.api.parseRisuChat(current, {
+          messageIndex: -1,
+          role,
+          processRegex: false,
+          runVar: false,
+        });
+        const next = String(nextRaw ?? '');
+        if (next.length > MAX_SIM_CHARS) {
+          current = next.slice(0, MAX_SIM_CHARS);
+          truncated = true;
+          stopReason = 'limit';
+          break;
+        }
+        if (next === current) {
+          stopReason = 'converged';
+          break;
+        }
+        current = next;
+        if (!hasCbsSyntax(current)) {
+          stopReason = 'no_cbs';
+          break;
+        }
+      }
       return {
         ok: true,
-        input: sample,
-        output: String(output ?? ''),
-        truncated: String(text ?? '').length > 2000,
+        input: rawInput.slice(0, MAX_SIM_CHARS),
+        output: current,
+        truncated,
+        passes,
+        stopReason: truncated ? 'limit' : stopReason,
       };
     } catch (err) {
       return { ok: false, unsupported: false, reason: err?.message || String(err) };
@@ -29817,11 +30485,12 @@ class HostAdapter {
       }
 
       // Pick the newest matching (or newest non-empty) active chat message as default test sample
+      const effectiveCbsBinding = options?.cbsChatBinding || requestBinding || await this.captureActiveRequestBinding();
       let sampleText = '';
       let sampleSource = '';
       try {
-        const { chat } = requestBinding
-          ? await this._requireSameActiveChat(requestBinding, '정규식 미리보기')
+        const { chat } = effectiveCbsBinding
+          ? await this._requireSameActiveChat(effectiveCbsBinding, '정규식 미리보기')
           : await this.readActiveChat();
         if (chat && !isColdStoredChat(chat) && Array.isArray(chat.message)) {
           const msgs = chat.message.filter(m => typeof m?.data === 'string' && m.data.trim());
@@ -29843,22 +30512,22 @@ class HostAdapter {
         }
       } catch {}
 
-      const regexPreview = previewRegexApplication(nextEntry, sampleText);
+      // Evaluate regex + CBS using shared host-aware, binding-safe pipeline (supports <cbs> & multi-pass)
+      const simRes = await this._simulateRegexWithCbsBound(nextEntry, sampleText, effectiveCbsBinding, { abortOnChange: false });
+      const regexPreview = simRes.regexPreview;
       if (!regexPreview.ok) {
         return { ok: false, error: regexPreview.error, label: snap.label, target: snap.target };
       }
       regexPreview.sampleSource = sampleSource;
       regexPreview.entry = { in: nextEntry.in, out: nextEntry.out, flag: nextEntry.flag, ableFlag: nextEntry.ableFlag, type: nextEntry.type };
-
-      // If regex output matched (or contains CBS) and host exposes parseRisuChat, evaluate CBS safely with runVar: false
-      if (typeof this.api?.parseRisuChat === 'function') {
-        const cbsInput = regexPreview.matched ? regexPreview.after : (hasCbsSyntax(nextEntry.out) ? nextEntry.out : '');
-        if (cbsInput) {
-          const sim = await this._simulateRisuChatBound(cbsInput, { processRegex: false }, requestBinding);
-          if (sim.ok) {
-            regexPreview.cbsOutput = sim.output;
-          }
-        }
+      if (simRes.targetChanged) {
+        regexPreview.cbsNotice = '다른 캐릭터/채팅으로 전환되어 CBS 미리보기를 생략했습니다.';
+      } else if (simRes.cbs?.ok) {
+        regexPreview.cbsOutput = simRes.cbs.output;
+        if (simRes.cbsSource) regexPreview.cbsSource = simRes.cbsSource;
+        if (simRes.cbs.truncated) regexPreview.cbsTruncated = true;
+        if (simRes.cbs.passes > 1) regexPreview.cbsPasses = simRes.cbs.passes;
+        if (simRes.cbs.stopReason) regexPreview.cbsStopReason = simRes.cbs.stopReason;
       }
 
       const metaChanges = existing
@@ -29882,6 +30551,7 @@ class HostAdapter {
           ableFlag: snapshotFieldToken(Boolean(existing.ableFlag)),
         };
       }
+      const cbsChatBinding = this._extractCbsChatBinding(effectiveCbsBinding);
       return {
         ok: true,
         before: existing ? String(existing.out ?? '') : '',
@@ -29891,6 +30561,7 @@ class HostAdapter {
         label: existing ? `${baseLabel} 수정` : `${baseLabel} · 새 정규식 (${nextEntry.comment})`,
         target: this._propagateTargetGuards({ ...(snap.target || {}), regexIndex: idx }, target),
         hostBinding: Object.keys(regexBinding).length > 0 ? regexBinding : null,
+        ...(cbsChatBinding ? { cbsChatBinding } : {}),
       };
     }
 
@@ -30644,13 +31315,14 @@ class HostAdapter {
       const built = this._buildNewModuleFromProposal(proposal);
       if (!built.ok) return { ok: false, error: built.error };
 
+      const effectiveCbsBinding = options?.cbsChatBinding || requestBinding || await this.captureActiveRequestBinding();
       let regexPreview = null;
       if (built.firstRegex) {
         let sampleText = '';
         let sampleSource = '샘플 없음';
         try {
-          const { chat, char } = requestBinding
-            ? await this._requireSameActiveChat(requestBinding, '모듈 미리보기')
+          const { chat, char } = effectiveCbsBinding
+            ? await this._requireSameActiveChat(effectiveCbsBinding, '모듈 미리보기')
             : await this.readActiveChat();
           if (chat && !isColdStoredChat(chat)) {
             const msgs = Array.isArray(chat.message) ? chat.message : [];
@@ -30674,24 +31346,39 @@ class HostAdapter {
             }
           }
         } catch {}
-        const rp = previewRegexApplication(built.firstRegex, sampleText);
-        if (rp.ok) {
-          rp.sampleSource = sampleSource;
-          rp.entry = {
-            in: built.firstRegex.in,
-            out: built.firstRegex.out,
-            flag: built.firstRegex.flag,
-            ableFlag: built.firstRegex.ableFlag,
-            type: built.firstRegex.type,
-          };
-          if (typeof this.api?.parseRisuChat === 'function') {
-            const cbsInput = rp.matched ? rp.after : (hasCbsSyntax(built.firstRegex.out) ? built.firstRegex.out : '');
-            if (cbsInput) {
-              const sim = await this._simulateRisuChatBound(cbsInput, { processRegex: false }, requestBinding);
-              if (sim.ok) rp.cbsOutput = sim.output;
-            }
-          }
-          regexPreview = rp;
+        const simRes = await this._simulateRegexWithCbsBound(built.firstRegex, sampleText, effectiveCbsBinding, { abortOnChange: false });
+        const rp = simRes.regexPreview;
+        if (!rp.ok) {
+          return { ok: false, error: `모듈 정규식 #1 (${built.firstRegex.comment}): ${rp.error}` };
+        }
+        rp.sampleSource = sampleSource;
+        rp.entry = {
+          in: built.firstRegex.in,
+          out: built.firstRegex.out,
+          flag: built.firstRegex.flag,
+          ableFlag: built.firstRegex.ableFlag,
+          type: built.firstRegex.type,
+        };
+        if (simRes.targetChanged) {
+          rp.cbsNotice = '다른 캐릭터/채팅으로 전환되어 CBS 미리보기를 생략했습니다.';
+        } else if (simRes.cbs?.ok) {
+          rp.cbsOutput = simRes.cbs.output;
+          if (simRes.cbsSource) rp.cbsSource = simRes.cbsSource;
+          if (simRes.cbs.truncated) rp.cbsTruncated = true;
+          if (simRes.cbs.passes > 1) rp.cbsPasses = simRes.cbs.passes;
+          if (simRes.cbs.stopReason) rp.cbsStopReason = simRes.cbs.stopReason;
+        }
+        regexPreview = rp;
+      }
+
+      // Also validate resolved dynamic <cbs> patterns on any additional regex entries in the module.
+      for (let i = 1; i < built.module.regex.length; i++) {
+        const extraRx = built.module.regex[i];
+        const parsedExtra = parseRisuRegexFlags(extraRx?.flag, { ableFlag: Boolean(extraRx?.ableFlag) });
+        if (!parsedExtra.hasCbsPattern || !hasCbsSyntax(extraRx?.in)) continue;
+        const extraSim = await this._simulateRegexWithCbsBound(extraRx, '', effectiveCbsBinding, { abortOnChange: false });
+        if (!extraSim.regexPreview.ok) {
+          return { ok: false, error: `모듈 정규식 #${i + 1} (${extraRx.comment}): ${extraSim.regexPreview.error}` };
         }
       }
 
@@ -30701,7 +31388,8 @@ class HostAdapter {
       }
       warnings.push('새 모듈이 DB에 생성됩니다. 아래 체크박스로 현재 채팅 또는 전역에 바로 활성화할 수 있습니다.');
 
-      const chatBind = requestBinding || await this.captureActiveRequestBinding();
+      const chatBind = effectiveCbsBinding;
+      const cbsChatBinding = this._extractCbsChatBinding(chatBind);
       return {
         ok: true,
         createsModule: true,
@@ -30712,6 +31400,7 @@ class HostAdapter {
         label: proposal.title || `새 모듈 생성 (${built.module.name})`,
         target: { targetKind: 'general' },
         hostBinding: chatBind ? { chatBinding: JSON.parse(JSON.stringify(chatBind)) } : null,
+        ...(cbsChatBinding ? { cbsChatBinding } : {}),
         warning: warnings.join(' '),
       };
     }
@@ -32016,20 +32705,235 @@ class HostAdapter {
     return itemKeys.some(k => verified.includes(k));
   }
 
-  async _simulateRisuChatBound(text, simOpts, requestBinding) {
+  _extractCbsChatBinding(rb) {
+    if (!rb || typeof rb !== 'object') return null;
+    const src = rb.chatBinding && typeof rb.chatBinding === 'object' ? rb.chatBinding : rb;
+    const hasChar = Boolean(src.charId || Number.isInteger(src.charIndex) || src.charFingerprint);
+    const hasChat = Boolean(src.chatId || Number.isInteger(src.chatIndex) || src.chatFingerprint);
+    if (!hasChar && !hasChat) return null;
+    const out = { isCbsChatBinding: true };
+    if (Number.isInteger(src.charIndex)) out.charIndex = src.charIndex;
+    if (src.charId) out.charId = String(src.charId);
+    if (src.charName) out.charName = String(src.charName);
+    if (src.charFingerprint) out.charFingerprint = clone(src.charFingerprint);
+    if (Number.isInteger(src.chatIndex)) out.chatIndex = src.chatIndex;
+    if (Object.hasOwn(src, 'chatId')) out.chatId = src.chatId === null ? null : String(src.chatId);
+    if (src.chatName) out.chatName = String(src.chatName);
+    if (src.chatFingerprint) out.chatFingerprint = clone(src.chatFingerprint);
+    if (typeof src.chatExactUniqueAtCapture === 'boolean') out.chatExactUniqueAtCapture = src.chatExactUniqueAtCapture;
+    if (typeof src.chatHeaderUniqueAtCapture === 'boolean') out.chatHeaderUniqueAtCapture = src.chatHeaderUniqueAtCapture;
+    return out;
+  }
+
+  async _simulateRisuChatBound(text, simOpts = {}, requestBinding = null, { abortOnChange = false } = {}) {
     const cbsScope = requestBinding
       ? ((requestBinding.chatId || Number.isInteger(requestBinding.chatIndex)) ? 'chat' : 'character')
       : 'none';
-    if (requestBinding) {
-      const pre = await this.validateRequestBinding(requestBinding, cbsScope, 'CBS 미리보기');
-      if (!pre.ok) return { ok: false, targetChanged: true };
+    const checkBinding = async () => {
+      if (!requestBinding) return true;
+      const check = await this.validateRequestBinding(requestBinding, cbsScope, 'CBS 미리보기');
+      if (!check.ok) {
+        if (abortOnChange) {
+          throw targetChangedError(check.error || '요청 처리 중 대상이 변경되어 CBS 미리보기를 중단했습니다.');
+        }
+        return false;
+      }
+      return true;
+    };
+    if (!(await checkBinding())) return { ok: false, targetChanged: true };
+
+    const multiPass = Boolean(simOpts?.multiPass);
+    const ambiguousProxy = Boolean(simOpts?.ambiguousProxy);
+    if (!multiPass && !ambiguousProxy) {
+      const sim = await this.simulateRisuChat(text, simOpts);
+      if (!(await checkBinding())) return { ok: false, targetChanged: true };
+      return sim;
     }
-    const sim = await this.simulateRisuChat(text, simOpts);
-    if (requestBinding) {
-      const post = await this.validateRequestBinding(requestBinding, cbsScope, 'CBS 미리보기');
-      if (!post.ok) return { ok: false, targetChanged: true };
+
+    const MAX_SIM_CHARS = 2000;
+    const role = simOpts?.role || 'char';
+    let passLimit = Math.max(1, Math.min(5, Number(simOpts?.maxPasses) || 5));
+    let probedPassInfo = null;
+    const rawInput = String(text ?? '');
+    let truncated = rawInput.length > MAX_SIM_CHARS;
+    let current = rawInput.slice(0, MAX_SIM_CHARS);
+    let passes = 0;
+    let stopReason = 'max_passes';
+    while (passes < passLimit) {
+      const step = await this.simulateRisuChat(current, { processRegex: false, role, multiPass: false });
+      if (!(await checkBinding())) return { ok: false, targetChanged: true };
+      if (!step.ok) return step;
+      passes++;
+      const next = String(step.output ?? '');
+      if (step.truncated || next.length > MAX_SIM_CHARS) {
+        current = next.slice(0, MAX_SIM_CHARS);
+        truncated = true;
+        stopReason = 'limit';
+        break;
+      }
+      if (next === current) {
+        stopReason = 'converged';
+        break;
+      }
+      current = next;
+      if (!hasCbsSyntax(current)) {
+        stopReason = 'no_cbs';
+        break;
+      }
+      // On ambiguous generic RisuAI Proxy hosts (e.g. HaejeokRisuai with <title>Risuai</title>),
+      // confirm `.241+` live AFTER pass 1 before running passes 2..5.
+      if (passes === 1 && ambiguousProxy && !probedPassInfo && typeof this.probeCbsParserBehavior === 'function') {
+        probedPassInfo = await this.probeCbsParserBehavior();
+        if (!(await checkBinding())) return { ok: false, targetChanged: true };
+        const resolved = resolveEffectiveCbsInfo(this.detectHostFlavor(), probedPassInfo);
+        passLimit = Math.max(1, Math.min(5, Number(resolved.scriptCbsMaxPasses) || 1));
+      }
     }
-    return sim;
+    return {
+      ok: true,
+      input: rawInput.slice(0, MAX_SIM_CHARS),
+      output: current,
+      truncated,
+      passes,
+      stopReason: truncated ? 'limit' : stopReason,
+      ...(probedPassInfo ? { cbsProbe: probedPassInfo } : {}),
+    };
+  }
+
+  /**
+   * Shared binding-safe regex + CBS simulation matching upstream RisuAI ordering:
+   *  1. Resolve `<cbs>` pattern (if directive present).
+   *  2. Resolve initial sample CBS before regex matching.
+   *  3. Apply proposed regex once.
+   *  4. Re-parse raw result only when changed & containing CBS (up to host `scriptCbsMaxPasses`).
+   */
+  async _simulateRegexWithCbsBound(regexEntry, sampleText, requestBinding = null, { role = 'char', abortOnChange = false } = {}) {
+    const flavor = this.detectHostFlavor();
+    const effInfo = resolveEffectiveCbsInfo(flavor, null);
+    const maxPasses = Math.max(1, Math.min(5, Number(effInfo.scriptCbsMaxPasses) || 1));
+    const ambiguousProxy = Boolean(flavor?.ambiguousGenericRisuaiProxy);
+    const parsedFlags = parseRisuRegexFlags(regexEntry?.flag, { ableFlag: Boolean(regexEntry?.ableFlag) });
+    const canParse = this.hasCapability('parseRisuChat') && typeof this.api?.parseRisuChat === 'function';
+
+    let resolvedPattern;
+    let patternUnavailable = false;
+    let patternUnavailableReason = '';
+    let anyTruncated = false;
+    let targetChanged = false;
+    let cbsProbe = null;
+
+    if (parsedFlags.hasCbsPattern && hasCbsSyntax(regexEntry?.in)) {
+      if (!canParse) {
+        patternUnavailable = true;
+        patternUnavailableReason = '이 호스트는 parseRisuChat을 지원하지 않아 동적 <cbs> 패턴을 전개할 수 없습니다.';
+      } else {
+        const patSim = await this._simulateRisuChatBound(
+          String(regexEntry.in),
+          { processRegex: false, role, multiPass: false },
+          requestBinding,
+          { abortOnChange }
+        );
+        if (patSim.targetChanged) {
+          return {
+            regexPreview: previewRegexApplication(regexEntry, sampleText, { patternUnavailable: true, patternUnavailableReason: '대상 전환으로 동적 <cbs> 패턴을 전개하지 못했습니다.' }),
+            cbs: null,
+            cbsSource: null,
+            rawCbsInput: '',
+            cbsProbe: null,
+            targetChanged: true,
+          };
+        }
+        if (!patSim.ok) {
+          patternUnavailable = true;
+          patternUnavailableReason = `동적 <cbs> 패턴 전개 실패: ${patSim.reason || '오류'}`;
+        } else if (patSim.truncated) {
+          anyTruncated = true;
+          patternUnavailable = true;
+          patternUnavailableReason = '동적 <cbs> 패턴이 2,000자 제한으로 잘려 완전한 정규식으로 검증할 수 없습니다.';
+        } else {
+          resolvedPattern = patSim.output;
+        }
+      }
+    }
+
+    const rawSample = String(sampleText ?? '');
+    let effectiveSample = rawSample;
+    let sampleSim = null;
+    if (canParse && hasCbsSyntax(rawSample)) {
+      const preSim = await this._simulateRisuChatBound(
+        rawSample,
+        { processRegex: false, role, multiPass: maxPasses > 1, maxPasses, ambiguousProxy },
+        requestBinding,
+        { abortOnChange }
+      );
+      if (preSim.targetChanged) {
+        return {
+          regexPreview: previewRegexApplication(regexEntry, sampleText, { resolvedPattern, patternUnavailable, patternUnavailableReason }),
+          cbs: null,
+          cbsSource: null,
+          rawCbsInput: '',
+          cbsProbe: preSim.cbsProbe || null,
+          targetChanged: true,
+        };
+      }
+      if (preSim.cbsProbe) cbsProbe = preSim.cbsProbe;
+      if (preSim.ok) {
+        if (preSim.truncated) anyTruncated = true;
+        sampleSim = preSim;
+        effectiveSample = preSim.output;
+      }
+    }
+
+    const regexPreview = previewRegexApplication(regexEntry, effectiveSample, {
+      resolvedPattern,
+      patternUnavailable,
+      patternUnavailableReason,
+    });
+    if (!regexPreview.ok || !canParse) {
+      return { regexPreview, cbs: null, cbsSource: null, rawCbsInput: '', cbsProbe, targetChanged };
+    }
+
+    const withAccumulatedTrunc = (sim) => {
+      if (!sim || !sim.ok) return sim;
+      if (anyTruncated && !sim.truncated) {
+        return { ...sim, truncated: true, stopReason: 'limit' };
+      }
+      return sim;
+    };
+
+    if (regexPreview.matched && regexPreview.after !== regexPreview.before && hasCbsSyntax(regexPreview.after)) {
+      const postSim = await this._simulateRisuChatBound(
+        regexPreview.after,
+        { processRegex: false, role, multiPass: maxPasses > 1, maxPasses, ambiguousProxy },
+        requestBinding,
+        { abortOnChange }
+      );
+      if (postSim.targetChanged) {
+        return { regexPreview, cbs: null, cbsSource: null, rawCbsInput: regexPreview.after, cbsProbe: postSim.cbsProbe || cbsProbe, targetChanged: true };
+      }
+      if (postSim.cbsProbe) cbsProbe = postSim.cbsProbe;
+      return { regexPreview, cbs: withAccumulatedTrunc(postSim), cbsSource: 'regex_output', rawCbsInput: regexPreview.after, cbsProbe, targetChanged: false };
+    }
+
+    if (regexPreview.matched === false && hasCbsSyntax(regexEntry?.out)) {
+      const rawOut = String(regexEntry.out);
+      const outSim = await this._simulateRisuChatBound(
+        rawOut,
+        { processRegex: false, role, multiPass: false },
+        requestBinding,
+        { abortOnChange }
+      );
+      if (outSim.targetChanged) {
+        return { regexPreview, cbs: null, cbsSource: null, rawCbsInput: rawOut, cbsProbe, targetChanged: true };
+      }
+      return { regexPreview, cbs: withAccumulatedTrunc(outSim), cbsSource: 'replacement_template', rawCbsInput: rawOut, cbsProbe, targetChanged: false };
+    }
+
+    if (sampleSim) {
+      return { regexPreview, cbs: withAccumulatedTrunc(sampleSim), cbsSource: 'sample', rawCbsInput: rawSample, cbsProbe, targetChanged: false };
+    }
+
+    return { regexPreview, cbs: null, cbsSource: null, rawCbsInput: '', cbsProbe, targetChanged: false };
   }
 
   _checkExpectedChunkSource(exp, snap, target, label = '원문') {
@@ -32645,6 +33549,8 @@ class HostAdapter {
       }
       const beforeOut = String(existing.out ?? '');
       const nextEntry = normalizeRegexEntry(proposal, existing);
+      const flagCheck = previewRegexApplication(nextEntry, '');
+      if (!flagCheck.ok) throw new Error(flagCheck.error);
       if (beforeOut.length > 0 && proposal.out !== undefined && String(nextEntry.out ?? '') !== beforeOut) {
         const targetKind = opened.scope === 'module' ? 'module_regex' : 'char_regex';
         const rawRegexKeys = this._candidateItemKeys('regex', {
@@ -32689,7 +33595,10 @@ class HostAdapter {
       }
       list[idx] = nextEntry;
     } else {
-      list.push(normalizeRegexEntry(proposal));
+      const nextEntry = normalizeRegexEntry(proposal);
+      const flagCheck = previewRegexApplication(nextEntry, '');
+      if (!flagCheck.ok) throw new Error(flagCheck.error);
+      list.push(nextEntry);
     }
 
     const regexListKey = opened.listKeys.regex;
@@ -33386,7 +34295,7 @@ const KNOWLEDGE_SECTIONS = {
   - 로어북: getLoreBooks(id, search), upsertLocalLoreBook(id, name, content, options), loadLoreBooks(id, reserveTokens)
   - LLM/유틸: LLM(id, messages, multimodal, opts), axLLM(id, messages, multimodal, opts), simpleLLM(id, prompt), cbs(text), getTokens(id, text), sleep(id, ms), reloadDisplay(id), reloadChat(id, idx), stopChat(id), log(msg), generateImage(id, prompt, neg, { name?, orientation?, characters? }) (인레이 이름·NAI v4/v4.5 캐릭터 프롬프트)
   - UI 알림: alertNormal(id, msg), alertError(id, msg), alertInput(id, msg, defaultValue?), alertSelect(id, opts), alertConfirm(id, msg)
-- 참고: RisuAI v2026.12.240부터 RapidCBS 기본 파서 및 정규식 후 다중 패스 CBS가 적용됩니다.
+- 참고: RisuAI v2026.12.240부터 RapidCBS 기본 파서가 도입되었으며, 정규식 후 다중 패스(최대 5회) CBS는 v2026.12.241+부터 적용됩니다.
 - 주의: Lua 인덱스는 1-based이지만 RisuAI 채팅 인덱스(getChat/setChat)는 0-based(또는 음수 -1이 마지막 메시지)인 API가 있으므로 경계 확인이 중요합니다.`,
 
   regex: `[RisuAI 정규식 스크립트 (customscript) 가이드]
@@ -33398,12 +34307,34 @@ const KNOWLEDGE_SECTIONS = {
   - editdisplay: 저장 데이터는 유지하고 화면 표시만 수정 (HTML/CSS 상태창 렌더링에 가장 많이 사용)
 - out 특수 치환자: $&(전체 매치), $1/$2(캡처 그룹), $$(리터럴 $), @@emo <감정명>(감정 이미지 고정).`,
 
-  cbs: `[CBS (Curly Braced Syntax) 핵심 문법]
-- 기본 치환: {{char}}, {{user}}, {{persona}}, {{description}}, {{lastmessage}}, {{chat_index}}
-- 변수: {{getvar::key}}, {{setvar::key::val}}, {{addvar::key::1}}, {{getglobalvar::key}}
-- 조건/분기: {{#if {{? {{getvar::hp}}<=0}}}}...{{/if}}, {{#when::...}}...{{/when}}
-- 랜덤/버튼/에셋: {{random::A::B::C}}, {{button::표시텍스트::트리거이름}}, {{img::에셋명}}, {{bg::에셋명}}, {{audio::에셋명}}
-- 주석: {{// 프롬프트에 포함되지 않는 주석 }}`,
+  cbs: `[CBS 핵심]
+- 기본: {{char}}, {{user}}, {{persona}}, {{description}}, {{lastmessage}}, {{chat_index}} / {{random::A::B}}, {{button::라벨::코드}}, {{img::명}}
+- 변수: {{getvar::x}}, {{setvar::x::값}}, {{getglobalvar::key}}. 미설정 x는 "null"(단, defaultVariables 폴백 적용). addvar 전 {{setdefaultvar::x::0}} 권장(NaN 방지), {{? $x+1}}은 미설정을 0으로 계산, #each는 미설정 시 "null" 1회 순회.
+- 조건: {{#if 조건}}...{{/if}}, {{#when::조건}}...{{:else}}...{{/when}}. 프롬프트 숨김 주석은 {{comment::메모}}(내부 CBS 실행 가능). {{// 메모}}는 기존 JS·RapidCBS 0.3.x에서 남고 내부 CBS도 실행됨.
+- RapidCBS panpka(원본·PocketRisu 기본): #when 선택 분기만 실행, date/time 밀리초 그대로. 기존 JS·compat는 양쪽 실행·타임스탬프 /1000. 실제 동작은 host_info로 확인.`,
+
+  cbs_compat: `[RapidCBS vs 구버전 JS CBS 상세 호환성 기준]
+- 호스트별 기본 파서 / 정규식 후 CBS 재파싱 패스:
+  - RisuAI v2026.12.240+: RapidCBS(@panpka/rapidcbs ^0.3.2, compat:'panpka') / 정규식 후 5패스는 v2026.12.241+(240은 1패스) (고급 설정 → 구버전 CBS 파서 사용 \`useLegacyCBS\`)
+  - PocketRisu v1.20.1+: RapidCBS(compat:'panpka') / 최대 5패스 (\`useLegacyCBS\`)
+  - RisuBard v1.1.7+(현 v1.2.3): RapidCBS(compat:'compat') / 1패스 (\`useLegacyJsCbsParser\`)
+  - RisuNest v1.7.0 · HaejeokRisuai · RisuAI-Hardened: 레거시 JS \`risuChatParser\` / 1패스
+- RapidCBS \`panpka\` vs 구버전 JS/\`compat\` 9개 CompatFlags 차이:
+  1. \`eager_when\`: panpka는 \`#when\` 선택 분기만 실행(미선택 분기 setvar/settempvar 생략). 구버전/compat는 양쪽 모두 실행.
+  2. \`div_timestamp\`: panpka는 \`date/time\` 밀리초를 그대로 사용(\`1700000000000\` → 2023). 구버전/compat는 /1000 처리(\`×1000\` 보정 봇은 panpka에서 연도 깨짐).
+  3. \`eager_call\`: panpka는 \`#pure\`·거짓 \`#if\` 안 \`call::\` 미확장.
+  4. \`stack_limit\`: panpka는 \`#func\` 20단계 상한 제거(WASM depth budget 기준).
+  5. \`scope_limit\`: panpka는 중첩 511개 상한 제거.
+  6. \`leak_funcs\`: panpka는 중첩 프롬프트 내부 \`#func\`의 외부 누출 차단.
+  7. \`leak_proto\`: panpka는 \`tempvar\`/\`settempvar\`/\`getglobalvar\`의 \`__proto__\`/\`toString\` 프로토타입 누출 수정.
+  8. \`render_throw\`: panpka는 비문자열 \`element\`/\`getglobalvar\`를 문자열로 포맷(오류로 상위 태그 복원 안 함).
+  9. \`drop_visualize\`: panpka는 \`visualize:true\`를 중첩 프롬프트 렌더에도 전파.
+- 양쪽(기존 JS·RapidCBS 0.3.x) 모두 남은 버그(RapidCBS 0.4.0 수정 예정, #1808):
+  - \`{{// 메모}}\`가 그대로 남고 내부 CBS가 실행됨(\`keep_comments\`).
+  - \`{{date::MMMM}}\`/\`MMM\`이 4월/8월에 \`AMpril\`/\`AMug\`(\`PMpril\`/\`PMug\`) 출력.
+  - 미설정 변수 \`{{addvar::x::1}}\` → \`NaN\`(\`setdefaultvar::x::0\` 권장).
+  - 미설정 변수 \`{{#each {{getvar::x}} as v}}\` → \`"null"\` 1회 순회.
+- 참고: \`useLegacyCBS\`/\`useLegacyJsCbsParser\`는 플러그인 수정 불가 설정이므로 문제 시 사용자가 직접 전환하도록 안내하세요.`,
 
   persona: `[페르소나 (Persona) 가이드]
 - db.personas 배열에 { name, personaPrompt, icon, note, id, largePortrait, embeddedModule } 형태로 저장되며, db.selectedPersona가 현재 선택된 전역 페르소나 인덱스입니다.
@@ -33427,7 +34358,7 @@ const KNOWLEDGE_SECTIONS = {
   chat_vars: `[채팅 변수 (chat.scriptstate) 가이드]
 - RisuAI 채팅 변수는 현재 열려 있는 채팅의 chat.scriptstate에 저장되며, CBS {{getvar::이름}} / {{setvar::이름::값}} 및 Lua getChatVar/setChatVar는 내부적으로 '$' 접두사 키($이름)를 사용합니다.
 - update_chat_vars 제안의 set/remove에는 '$' 없이 변수 이름만(예: "hp", "affection") 적으면 플러그인이 기존 키 형식을 유지하거나 '$' 접두사로 안전하게 저장합니다.
-- 기본값(char.defaultVariables)은 새 채팅 시작 시 초기값이고, 이미 진행 중인 채팅의 현재 값을 고치려면 update_chat_vars를 사용합니다.`,
+- 기본값(char.defaultVariables·templateDefaultVariables)은 새 채팅 초기값일 뿐 아니라, 런타임 getChatVar 조회 시 현재 chat.scriptstate에 해당 키가 없을 때 폴백으로도 읽힙니다(read_vars에 없어도 getvar가 "null"이 아닐 수 있음). 이미 진행 중인 채팅의 현재 값을 고치려면 update_chat_vars를 사용합니다.`,
 
   fetch_logs: `[첨부된 최근 LLM 요청 로그 진단 가이드]
 - 사용자가 직접 첨부한 1회성 요청 로그(URL, HTTP 상태 코드, 요청 body 발췌, 응답 발췌)를 근거로 오류 원인(400/401/403/429/500, 컨텍스트 초과, 파라미터 충돌, 로어북/프롬프트 누락 등)을 구체적으로 진단하세요.
@@ -33462,7 +34393,7 @@ const KNOWLEDGE_SECTIONS = {
 
   group_onboarding: `[그룹챗 · 캐릭터 온보딩 (v2026.12.240)]
 - \`update_group_chat\`: 그룹챗(\`type: "group"\`) 전용 설정(멤버 추가/제거, \`characterActive\`, \`characterTalks\`, \`orderByOrder\`, \`useCharacterLore\`, \`autoMode\`) 편집.
-- \`update_onboarding\`: 단일 캐릭터 온보딩(\`enabled\`, \`mode: "form"|"html"\`, \`title\`, \`description\`, \`questions[]\`: \`{id,title,description,type:"single"|"multiple"|"text",varName,required,placeholder,options:[{label,value}]}\`, \`html\`, \`fullCustomHTML\`, \`floatingButton\`, \`floatingButtonHTML\`). HTML 모드에서는 \`risu-change-var-name/value/mode\`, \`risu-onboarding-action\` 속성으로 채팅 변수를 연동합니다. (구형 \`fields[]\` 호환 유지; PocketRisu v1.19.0은 import/export 전용)`,
+- \`update_onboarding\`: 단일 캐릭터 온보딩(\`enabled\`, \`mode: "form"|"html"\`, \`title\`, \`description\`, \`questions[]\`: \`{id,title,description,type:"single"|"multiple"|"text",varName,required,placeholder,options:[{label,value}]}\`, \`html\`, \`fullCustomHTML\`, \`floatingButton\`, \`floatingButtonHTML\`). HTML 모드에서는 \`risu-change-var-name/value/mode\`, \`risu-onboarding-action\` 속성으로 채팅 변수를 연동합니다. (구형 \`fields[]\` 호환 유지; PocketRisu v1.20.1+ 지원, 구 v1.19.0은 import/export 전용)`,
 
   plugin_dev: `[RisuAI Plugin API v3 개발 가이드 (v2026.12.242)]
 - 필수 헤더 (파일 맨 위 주석, 각 줄 시작에 슬래시 두 개 + @ 형식 사용): name(식별자, risuhelper 금지), api 3.0(필수), display-name, version(앞 500바이트 내·0.0.1 이상), arg/risu-arg <키> <int|string> [설명], link <https://...>, update-url <https://...>(version 필수), allowed-ipc <이름>.
@@ -33644,6 +34575,10 @@ function getQuickPromptsForContext(context) {
 
 const { KNOWLEDGE_SECTIONS } = __require("src/knowledge.js");
 const { DUSK_UI_QUERY_RE } = __require("src/dusk-ui-guide.js");
+
+const CBS_COMPAT_QUERY_RE =
+  /rapidcbs|useLegacyCBS|useLegacyJsCbsParser|구버전\s*cbs|cbs\s*(?:파서|엔진|호환|차이|버그|변경|오류|플래그|모드)|panpka|compat[^\n]{0,16}cbs|cbs[^\n]{0,16}compat|\{\{(?:#when|#if|#each|#pure|#func|date::|time::|datetimeformat::|\/\/|comment::|addvar::|tempvar::|settempvar::|element::|call::)|<cbs>/i;
+const CBS_BASIC_QUERY_RE = /\bcbs\b|\{\{[#/]?[a-z_]/i;
 
 const SKILL_DEFS = [
   {
@@ -34564,6 +35499,12 @@ function loadSkillPack(skillIds = [], capabilities = null, options = {}) {
     wantsCatalog = true;
   }
 
+  const hasCbsCompatReq = requested.some(v => /cbs[_-]?compat|rapidcbs|cbs\s*파서/i.test(String(v ?? ''))) ||
+    /cbs[_-]?compat|rapidcbs|cbs\s*파서/i.test(query);
+  if (hasCbsCompatReq) {
+    knowledgeKeys.add('cbs');
+    knowledgeKeys.add('cbs_compat');
+  }
   const sections = [];
   const knowledgeText = [...knowledgeKeys].map(k => KNOWLEDGE_SECTIONS[k]).filter(Boolean).join('\n\n');
   if (knowledgeText) sections.push(`[불러온 내장 스킬 지식]\n${knowledgeText}`);
@@ -34815,6 +35756,14 @@ function buildSkillPromptSections({
     knowledgeKeys.add('cbs');
   }
 
+  const curInput = String(userInput ?? '');
+  if (CBS_COMPAT_QUERY_RE.test(curInput)) {
+    knowledgeKeys.add('cbs');
+    knowledgeKeys.add('cbs_compat');
+  } else if (CBS_BASIC_QUERY_RE.test(curInput)) {
+    knowledgeKeys.add('cbs');
+  }
+
   for (const def of SKILL_DEFS) {
     if (!isSkillSupported(def, capabilities)) continue;
     const isActive = activeSet.has(def.id);
@@ -34860,6 +35809,8 @@ function buildSkillPromptSections({
   };
 }
 
+  __exports.CBS_COMPAT_QUERY_RE = CBS_COMPAT_QUERY_RE;
+  __exports.CBS_BASIC_QUERY_RE = CBS_BASIC_QUERY_RE;
   __exports.SKILL_DEFS = SKILL_DEFS;
   __exports.FREE_TALK_SCHEMA_BASELINE_SKILLS = FREE_TALK_SCHEMA_BASELINE_SKILLS;
   __exports.getSkillById = getSkillById;
@@ -34893,7 +35844,8 @@ const { DUSK_UI_QUERY_RE, searchDuskUiGuide } = __require("src/dusk-ui-guide.js"
 const { validateDuskStorageKey, inspectRawStorageKey, readDuskCurrentChat } = __require("src/dusk-interop.js");
 const { extractLuaFromTriggers, findOrphanedLorebooks, summarizeLoreList, buildShownItemKey, buildLoreEntryUnlockKey, buildPluginUnlockKey, buildContentBoundUnlockKey, buildPinnedLoreIdentity, buildPinnedPersonaIdentity, buildPinnedRegexIdentity, getChatBindingIdentity, sameItemPinEntry, hashTextExact } = __require("src/host-adapter.js");
 const { computeLineStarts, offsetToLineNumber, buildTextOutline, sliceTextByLines, sliceTextByChars, sliceTextAroundAnchor } = __require("src/text-edits.js");
-const { summarizeChatVariables, previewRegexApplication, hasCbsSyntax } = __require("src/runtime-tools.js");
+const { summarizeChatVariables, previewRegexApplication, hasCbsSyntax, scanCbsStructure, checkCbsStructure, inspectCbsCompatRisks } = __require("src/runtime-tools.js");
+const { resolveEffectiveCbsInfo } = __require("src/host-capabilities.js");
 const { getBardWikiApi } = __require("src/m3-actions.js");
 
 const MAX_TOOLS_PER_CALL = 6;
@@ -34947,8 +35899,8 @@ const READ_TOOL_DEFS = [
   {
     id: 'test_regex_cbs',
     label: '정규식·CBS 사전 검증',
-    summary: '정규식 및 CBS(runVar:false) 사전 실행 테스트',
-    argsHint: 'regex?,text?,cbs?',
+    summary: '정규식 및 CBS(runVar:false·호환성 진단) 사전 실행 테스트',
+    argsHint: 'regex?,text?,cbs?,runCbs?',
     requiresCapabilities: [],
   },
   {
@@ -34983,7 +35935,7 @@ const READ_TOOL_DEFS = [
   {
     id: 'host_info',
     label: '호스트 환경 조회',
-    summary: '실행 포크·지원 API·현재 테마 확인',
+    summary: '실행 포크·지원 API·현재 CBS 파서(RapidCBS/구버전)·테마 확인',
     argsHint: '',
     requiresCapabilities: [],
   },
@@ -35258,37 +36210,33 @@ function checkLuaBalance(code) {
 }
 
 function checkCbsBalance(text) {
-  const s = String(text ?? '');
-  if (!s.includes('{{') && !s.includes('}}')) return null;
-  let depth = 0;
-  let unclosed = false;
-  for (let i = 0; i < s.length - 1; i++) {
-    if (s[i] === '{' && s[i + 1] === '{') {
-      depth++;
-      i++;
-    } else if (s[i] === '}' && s[i + 1] === '}') {
-      depth--;
-      if (depth < 0) {
-        unclosed = true;
-        depth = 0;
-      }
-      i++;
-    }
-  }
-  if (depth !== 0 || unclosed) {
-    return `CBS 중괄호({{ / }}) 짝이 맞지 않습니다 (잔여 깊이 ${depth})`;
-  }
-  return null;
+  return checkCbsStructure(text);
 }
 
 const ASSET_REF_RE = /\{\{(?:img|image|bg|audio|video|raw|asset)::([^}|]+)(?:\|[^}]*)?\}\}/gi;
+
+function isOffsetInRanges(offset, ranges) {
+  for (const [start, end] of ranges) {
+    if (offset >= start && offset < end) return true;
+  }
+  return false;
+}
 
 function findMissingAssetRefs(texts, knownNames) {
   const missing = new Set();
   for (const text of texts) {
     const s = String(text ?? '');
     if (!s.includes('{{')) continue;
+    const { literalRanges } = scanCbsStructure(s);
+    let rangeIdx = 0;
     for (const m of s.matchAll(ASSET_REF_RE)) {
+      const offset = m.index ?? 0;
+      while (rangeIdx < literalRanges.length && literalRanges[rangeIdx][1] <= offset) {
+        rangeIdx++;
+      }
+      if (rangeIdx < literalRanges.length && offset >= literalRanges[rangeIdx][0] && offset < literalRanges[rangeIdx][1]) {
+        continue;
+      }
       const refName = String(m[1] || '').trim();
       if (!refName || refName.includes('{{')) continue;
       if (!knownNames.has(refName.toLowerCase())) {
@@ -36940,50 +37888,100 @@ async function runTestRegexCbs(adapter, args, toolContext = {}) {
   }
 
   const out = { ok: true, sampleSource, samplePreview: sampleText.slice(0, 500) };
+  const reqBinding = toolContext?.requestBinding || null;
+  const cbsScope = reqBinding
+    ? ((reqBinding.chatId || Number.isInteger(reqBinding.chatIndex)) ? 'chat' : 'character')
+    : 'none';
+  const role = args.role || 'char';
+  let rawCbsSource = '';
 
-  if (args.regex && typeof args.regex === 'object') {
+  const hasExplicitCbs = typeof args.cbs === 'string' && args.cbs.length > 0;
+  const hasRegex = Boolean(args.regex && typeof args.regex === 'object');
+  const formatRegexOut = (rp) => ({
+    matched: rp.matched,
+    matchCount: rp.matchCount,
+    flags: rp.flags,
+    ...(rp.directives?.length ? { directives: rp.directives } : {}),
+    ...(rp.dynamicCbsPattern ? { dynamicCbsPattern: true } : {}),
+    ...(rp.unresolvedPattern ? { unresolvedPattern: true, unresolvedReason: rp.unresolvedReason } : {}),
+    ...(rp.approximatePreview ? { approximatePreview: true, approximateNote: rp.approximateNote } : {}),
+    after: clipText(rp.after, 3000).text,
+  });
+  const formatCbsOut = (sim, source) => {
+    if (!sim?.ok) return { ok: false, unsupported: Boolean(sim?.unsupported), reason: sim?.reason };
+    const clipped = clipText(sim.output, 3000);
+    const truncated = Boolean(sim.truncated || clipped.truncated);
+    return {
+      ok: true,
+      source,
+      output: clipped.text,
+      truncated,
+      passes: sim.passes || 1,
+      stopReason: truncated ? 'limit' : (sim.stopReason || 'single'),
+    };
+  };
+
+  let simRes = null;
+  if (hasRegex && args.runCbs === false) {
     const rp = previewRegexApplication(args.regex, sampleText);
     if (!rp.ok) return { ok: false, error: rp.error };
-    out.regex = {
-      matched: rp.matched,
-      matchCount: rp.matchCount,
-      flags: rp.flags,
-      after: clipText(rp.after, 3000).text,
-    };
+    out.regex = formatRegexOut(rp);
+  } else if (hasRegex && args.runCbs !== false) {
+    simRes = await adapter._simulateRegexWithCbsBound(
+      args.regex,
+      sampleText,
+      reqBinding,
+      { role, abortOnChange: true }
+    );
+    const rp = simRes.regexPreview;
+    if (!rp.ok) return { ok: false, error: rp.error };
+    out.regex = formatRegexOut(rp);
+    if (!hasExplicitCbs) {
+      rawCbsSource = simRes.rawCbsInput || '';
+      if (simRes.cbs) {
+        out.cbs = formatCbsOut(simRes.cbs, simRes.cbsSource || 'regex_output');
+      }
+    }
   }
 
-  const wantCbs = args.runCbs !== false && (args.cbs || hasCbsSyntax(out.regex?.after || args.regex?.out || sampleText));
-  if (wantCbs) {
-    const cbsInput = typeof args.cbs === 'string'
-      ? args.cbs
-      : (out.regex?.matched ? out.regex.after : (args.regex?.out || sampleText));
-    if (cbsInput) {
-      const reqBinding = toolContext?.requestBinding || null;
-      const cbsScope = reqBinding
-        ? ((reqBinding.chatId || Number.isInteger(reqBinding.chatIndex)) ? 'chat' : 'character')
-        : 'none';
-      if (reqBinding && typeof adapter?.validateRequestBinding === 'function') {
-        const check = await adapter.validateRequestBinding(reqBinding, cbsScope, 'CBS 미리보기');
-        if (!check.ok) {
-          /** @type {CodedError} */
-          const err = new Error(check.error || '요청 처리 중 대상이 변경되어 CBS 미리보기를 중단했습니다.');
-          err.code = check.code || 'TARGET_CHANGED';
-          throw err;
-        }
+  if (hasExplicitCbs && args.runCbs !== false) {
+    rawCbsSource = args.cbs;
+    const sim = await adapter._simulateRisuChatBound(
+      args.cbs,
+      { processRegex: false, role, multiPass: false },
+      reqBinding,
+      { abortOnChange: true }
+    );
+    out.cbs = formatCbsOut(sim, 'explicit');
+  } else if (!hasRegex && args.runCbs !== false && hasCbsSyntax(sampleText)) {
+    rawCbsSource = sampleText;
+    const sim = await adapter._simulateRisuChatBound(
+      sampleText,
+      { processRegex: false, role, multiPass: false },
+      reqBinding,
+      { abortOnChange: true }
+    );
+    out.cbs = formatCbsOut(sim, 'sample');
+  }
+
+  // Only probe parser behavior AFTER main CBS simulation & binding check succeed.
+  if (out.cbs?.ok && typeof adapter.probeCbsParserBehavior === 'function') {
+    const cbsParser = simRes?.cbsProbe?.probed
+      ? simRes.cbsProbe
+      : await adapter.probeCbsParserBehavior();
+    if (reqBinding && typeof adapter.validateRequestBinding === 'function') {
+      const postProbeCheck = await adapter.validateRequestBinding(reqBinding, cbsScope, 'CBS 미리보기');
+      if (!postProbeCheck.ok) {
+        /** @type {CodedError} */
+        const err = new Error(postProbeCheck.error || '요청 처리 중 대상이 변경되어 CBS 미리보기를 중단했습니다.');
+        err.code = postProbeCheck.code || 'TARGET_CHANGED';
+        throw err;
       }
-      const sim = await adapter.simulateRisuChat(cbsInput, { processRegex: false, role: args.role || 'char' });
-      if (reqBinding && typeof adapter?.validateRequestBinding === 'function') {
-        const postCheck = await adapter.validateRequestBinding(reqBinding, cbsScope, 'CBS 미리보기');
-        if (!postCheck.ok) {
-          /** @type {CodedError} */
-          const err = new Error(postCheck.error || '요청 처리 중 대상이 변경되어 CBS 미리보기를 중단했습니다.');
-          err.code = postCheck.code || 'TARGET_CHANGED';
-          throw err;
-        }
-      }
-      out.cbs = sim.ok
-        ? { ok: true, output: clipText(sim.output, 3000).text }
-        : { ok: false, unsupported: Boolean(sim.unsupported), reason: sim.reason };
+    }
+    out.cbsParser = cbsParser;
+    const compatWarnings = inspectCbsCompatRisks(rawCbsSource, cbsParser, { includeInfo: true });
+    if (compatWarnings.length > 0) {
+      out.cbsCompatWarnings = compatWarnings;
     }
   }
   return out;
@@ -37052,6 +38050,60 @@ async function runAuditWorkspace(adapter, args, toolContext = {}) {
   let char = null;
   let mod = null;
 
+  const flavor = adapter.detectHostFlavor();
+  let probedCbs = null;
+  if (adapter.hasCapability?.('parseRisuChat') && typeof adapter.probeCbsParserBehavior === 'function') {
+    try {
+      const res = await adapter.probeCbsParserBehavior();
+      if (res?.probed) probedCbs = res;
+    } catch {}
+  }
+  const effAuditCbs = resolveEffectiveCbsInfo(flavor, probedCbs);
+  const auditCbsProfile = probedCbs
+    ? {
+        lazyWhen: probedCbs.lazyWhen,
+        msTimestamp: probedCbs.msTimestamp,
+        stripsLineComment: probedCbs.stripsLineComment,
+      }
+    : (effAuditCbs.hostDefaultCbsParser === 'legacy-js' || effAuditCbs.hostDefaultCbsParser === 'rapidcbs-compat'
+        ? { lazyWhen: false, msTimestamp: false, stripsLineComment: false }
+        : { lazyWhen: null, msTimestamp: null, stripsLineComment: false });
+  const cbsParserProfile = probedCbs
+    ? {
+        source: 'live_probe',
+        mode: probedCbs.mode,
+        lazyWhen: probedCbs.lazyWhen,
+        msTimestamp: probedCbs.msTimestamp,
+        stripsLineComment: probedCbs.stripsLineComment,
+        ...(probedCbs.hostVersion ? { hostVersion: probedCbs.hostVersion } : {}),
+      }
+    : {
+        source: 'static_assumption',
+        mode: effAuditCbs.hostDefaultCbsParser,
+        note: '라이브 프로브를 수행할 수 없어 추정 프로필 기준으로 조건부 호환성 위험을 함께 점검했습니다.',
+      };
+  const includeConditional = !probedCbs && effAuditCbs.hostDefaultCbsParser !== 'legacy-js' && effAuditCbs.hostDefaultCbsParser !== 'rapidcbs-compat';
+  const aggCompat = new Map();
+  const recordCompatRisks = (scopeLabel, text) => {
+    for (const r of inspectCbsCompatRisks(text, auditCbsProfile, { includeInfo: includeConditional })) {
+      const isConditionalCompat = includeConditional && (r.code === 'legacy_timestamp_mul1000' || r.code === 'eager_when_var_write');
+      if (r.severity !== 'warn' && !isConditionalCompat) continue;
+      const key = `${scopeLabel}::${r.code}`;
+      const existing = aggCompat.get(key);
+      if (existing) {
+        existing.count++;
+      } else {
+        aggCompat.set(key, {
+          scopeLabel,
+          code: r.code,
+          severity: r.severity === 'warn' ? 'warn' : 'info',
+          message: r.message,
+          count: 1,
+        });
+      }
+    }
+  };
+
   if (scope === 'all' || scope === 'character') {
     try {
       const res = await resolveCharBound(adapter, charHint, toolContext, '진단');
@@ -37064,6 +38116,7 @@ async function runAuditWorkspace(adapter, args, toolContext = {}) {
       gLore.forEach((e, i) => {
         const cbsErr = checkCbsBalance(e?.content);
         if (cbsErr) pushFinding('warn', 'cbs', `캐릭터 로어북 #${i + 1} (${e?.comment || '무제'})`, cbsErr);
+        recordCompatRisks('캐릭터 로어북', e?.content);
       });
 
       const regexes = Array.isArray(char.customscript) ? char.customscript : [];
@@ -37072,6 +38125,7 @@ async function runAuditWorkspace(adapter, args, toolContext = {}) {
         if (!check.ok) pushFinding('error', 'regex', `캐릭터 정규식 #${i + 1} (${r?.comment || '무제'})`, check.error);
         const cbsErr = checkCbsBalance(r?.out);
         if (cbsErr) pushFinding('warn', 'cbs', `캐릭터 정규식 #${i + 1} (${r?.comment || '무제'})`, cbsErr);
+        recordCompatRisks('캐릭터 정규식', r?.out);
       });
 
       const lua = extractLuaFromTriggers(char.triggerscript);
@@ -37081,10 +38135,17 @@ async function runAuditWorkspace(adapter, args, toolContext = {}) {
         }
       }
 
-      for (const f of ['desc', 'firstMessage', 'systemPrompt', 'replaceGlobalNote']) {
+      for (const f of ['desc', 'firstMessage', 'additionalText', 'personality', 'scenario', 'systemPrompt', 'replaceGlobalNote', 'backgroundHTML']) {
         const cbsErr = checkCbsBalance(char[f]);
         if (cbsErr) pushFinding('warn', 'cbs', `캐릭터 필드 ${f}`, cbsErr);
+        recordCompatRisks('캐릭터 필드', char[f]);
       }
+      const altGreetings = Array.isArray(char.alternateGreetings) ? char.alternateGreetings : [];
+      altGreetings.forEach((g, i) => {
+        const cbsErr = checkCbsBalance(g);
+        if (cbsErr) pushFinding('warn', 'cbs', `추가 첫 메시지 #${i + 1}`, cbsErr);
+        recordCompatRisks('추가 첫 메시지', g);
+      });
 
       const chats = Array.isArray(char.chats) ? char.chats : [];
       const missingIds = chats.filter(c => c && !c.id).length;
@@ -37119,9 +38180,11 @@ async function runAuditWorkspace(adapter, args, toolContext = {}) {
       lLore.forEach((e, i) => {
         const cbsErr = checkCbsBalance(e?.content);
         if (cbsErr) pushFinding('warn', 'cbs', `채팅 로어북 #${i + 1} (${e?.comment || '무제'})`, cbsErr);
+        recordCompatRisks('채팅 로어북', e?.content);
       });
       const noteErr = checkCbsBalance(chat.note);
       if (noteErr) pushFinding('warn', 'cbs', '작가의 노트', noteErr);
+      recordCompatRisks('작가의 노트', chat.note);
     } catch (err) {
       if (err?.code === 'TARGET_CHANGED') throw err;
     }
@@ -37171,10 +38234,18 @@ async function runAuditWorkspace(adapter, args, toolContext = {}) {
           if (orphans.length > 0) {
             pushFinding('error', 'lorebook', `모듈 "${mod.name}" 로어북`, `숨겨진 모듈 로어북 ${orphans.length}개`);
           }
+          mLore.forEach((e, i) => {
+            const cbsErr = checkCbsBalance(e?.content);
+            if (cbsErr) pushFinding('warn', 'cbs', `모듈 "${mod.name}" 로어북 #${i + 1} (${e?.comment || '무제'})`, cbsErr);
+            recordCompatRisks(`모듈 "${mod.name}" 로어북`, e?.content);
+          });
           const mRegex = Array.isArray(mod.regex) ? mod.regex : [];
           mRegex.forEach((r, i) => {
             const check = previewRegexApplication(r || {}, '');
             if (!check.ok) pushFinding('error', 'regex', `모듈 "${mod.name}" 정규식 #${i + 1}`, check.error);
+            const cbsErr = checkCbsBalance(r?.out);
+            if (cbsErr) pushFinding('warn', 'cbs', `모듈 "${mod.name}" 정규식 #${i + 1} (${r?.comment || '무제'})`, cbsErr);
+            recordCompatRisks(`모듈 "${mod.name}" 정규식`, r?.out);
           });
           const mLua = extractLuaFromTriggers(mod.trigger);
           if (mLua.isLua && mLua.code.trim()) {
@@ -37197,6 +38268,11 @@ async function runAuditWorkspace(adapter, args, toolContext = {}) {
     }
   }
 
+  for (const item of aggCompat.values()) {
+    const suffix = item.count > 1 ? ` (${item.count}곳)` : '';
+    pushFinding(item.severity || 'warn', 'cbs', `${item.scopeLabel}${suffix}`, item.message);
+  }
+
   const errorCount = findings.filter(f => f.severity === 'error').length;
   const warnCount = findings.filter(f => f.severity === 'warn').length;
   return {
@@ -37205,6 +38281,7 @@ async function runAuditWorkspace(adapter, args, toolContext = {}) {
     healthy: findings.length === 0,
     errorCount,
     warnCount,
+    cbsParserProfile,
     findings,
   };
 }
@@ -37335,6 +38412,11 @@ async function runHostInfo(adapter) {
     } catch {}
   }
 
+  const cbsParser = typeof adapter.probeCbsParserBehavior === 'function'
+    ? await adapter.probeCbsParserBehavior()
+    : { probed: false, mode: 'unknown', lazyWhen: null, msTimestamp: null, stripsLineComment: null, hostVersion: null };
+  const effCbs = resolveEffectiveCbsInfo(flavor, cbsParser);
+
   return {
     ok: true,
     host: flavor.name,
@@ -37342,6 +38424,11 @@ async function runHostInfo(adapter) {
     runtime: adapter.getRuntimeInfo() || null,
     colorScheme,
     textTheme,
+    hostDefaultCbsParser: effCbs.hostDefaultCbsParser,
+    scriptCbsMaxPasses: effCbs.scriptCbsMaxPasses,
+    cbsParser,
+    ...(effCbs.hostIdentityAmbiguous ? { hostIdentityAmbiguous: true } : {}),
+    ...(effCbs.legacyToggleSetting ? { legacyToggleSetting: effCbs.legacyToggleSetting } : {}),
     pluginInstallDirect: Boolean(capabilities?.pluginInstallDirect),
     dbFieldFilter: Boolean(capabilities?.dbFieldFilter),
     embeddingSearch: Boolean(capabilities?.embeddingSearch),
@@ -38290,8 +39377,12 @@ function inferSkillsFromToolBatch(batch, capabilities = null) {
       continue;
     }
     if (tool === 'audit_workspace') {
-      if ((res.errorCount || 0) > 0 || (res.warnCount || 0) > 0 || (Array.isArray(res.findings) && res.findings.length > 0)) {
-        add('workspace_repair');
+      const fList = Array.isArray(res.findings) ? res.findings : [];
+      if ((res.errorCount || 0) > 0 || (res.warnCount || 0) > 0 || fList.length > 0) {
+        add('assets_repair');
+        if (fList.some(f => f && (f.category === 'cbs' || f.category === 'regex' || f.category === 'lua'))) {
+          add('scripts');
+        }
       }
       continue;
     }
@@ -39484,7 +40575,7 @@ function inferReadToolBindingScope(toolCalls, requestBinding = null) {
   "src/llm.js"(__require, __exports) {
 const { FREE_EDIT_FIELDS } = __require("src/fields.js");
 const { CHAT_TRANSFER_ITEMS } = __require("src/chat-transfer.js");
-const { buildSkillPromptSections } = __require("src/skills.js");
+const { buildSkillPromptSections, CBS_COMPAT_QUERY_RE, CBS_BASIC_QUERY_RE } = __require("src/skills.js");
 const { formatReadToolCatalog, VALID_READ_TOOL_IDS } = __require("src/read-tools.js");
 const { PORT_ITEMS } = __require("src/runtime-tools.js");
 const { buildTextOutline } = __require("src/text-edits.js");
@@ -41062,22 +42153,101 @@ function formatAttachedFetchLog(log) {
 }
 
 const GHOSTWRITE_CUE_RE =
-  /대필|다음\s*(?:대사|턴|행동|응답|장면|말|메시지)|선택지|다듬|이어\s*(?:써|쓰|서|주)|묘사|대사|답장|행동|반응|초안|롤플|상황에\s*맞|안심|위로|화내|거절|고백|어떻게\s*(?:말|대답|반응|답장)|뭐라고\s*(?:할|말|대답)|유저\s*(?:대사|행동|응답|턴)|요약|정리해|흐름|대화\s*내용|지금까지|reply|ghostwrite|draft/i;
+  /대필|다음\s*(?:대사|턴|행동|응답|장면|말|메시지)|선택지|다듬|이어\s*(?:써|쓰|서|주)|묘사|대사|답장|행동|반응|초안|롤플|상황에\s*맞|안심|위로|화내|거절|고백|어떻게\s*(?:말|대답|반응|답장)|뭐라고\s*(?:할|말|대답)|유저\s*(?:대사|행동|응답|턴)|(?:대화|채팅)\s*(?:내용\s*)?(?:요약|정리)|지금까지[^\n]{0,20}(?:요약|정리)|(?:대화|채팅|스토리|전개|롤플)\s*흐름|대화\s*내용|reply|ghostwrite|draft/i;
+const SUMMARY_ONLY_CUE_RE = /요약|정리해|지금까지/i;
 
 const NON_GHOSTWRITE_TOPIC_RE =
-  /로어북|lorebook|정규식|regex|lua|루아|트리거|cbs|페르소나|persona|모듈|설정|컨피그|temperature|온도|변수|scriptstate|바이어스|스캔\s*깊이|토큰\s*예산|포팅|새\s*캐릭터|새\s*채팅|프리셋|플러그인|요청\s*로그|콜드\s*스토리지/i;
+  /로어북|lorebook|정규식|regex|lua|루아|트리거|cbs|rapidcbs|useLegacyCBS|useLegacyJsCbsParser|\{\{(?:#when|#if|#each|#pure|#func|date::|time::|comment::|\/\/|addvar::|getvar::|setvar::|tempvar::|settempvar::|setdefaultvar::)|<cbs>|페르소나|persona|모듈|설정|컨피그|temperature|온도|변수|scriptstate|바이어스|스캔\s*깊이|토큰\s*예산|포팅|새\s*캐릭터|새\s*채팅|프리셋|플러그인|요청\s*로그|콜드\s*스토리지/i;
 const NON_GHOSTWRITE_ACTION_RE =
-  /뭐|무엇|알려|설명|차이|사용법|어떻게|만들|생성|수정|바꿔|추가|삭제|옮겨|정리|편집|설정|확인|보여|추천|뜻|기능/i;
+  /뭐|무엇|알려|설명|차이|사용법|어떻게|만들|생성|수정|바꿔|추가|삭제|옮겨|정리|요약|편집|설정|확인|보여|추천|뜻|기능|어디|켜|끄|꺼|토글|버그|오류|왜|원인|문제|분석|진단|고쳐|해결|문법|how|what|why|explain|fix|debug|work/i;
 
-function isNonGhostwriteQuery(text) {
-  if (!NON_GHOSTWRITE_ACTION_RE.test(text) || !NON_GHOSTWRITE_TOPIC_RE.test(text)) return false;
-  for (const line of text.split('\n')) {
-    const topicMatch = NON_GHOSTWRITE_TOPIC_RE.exec(line);
-    if (topicMatch && NON_GHOSTWRITE_ACTION_RE.test(line.slice(topicMatch.index + topicMatch[0].length))) {
-      return true;
+function isNonGhostwriteQuery(text, hasCbsAttachment = false) {
+  const s = String(text ?? '');
+  if (hasCbsAttachment && (!s.trim() || NON_GHOSTWRITE_ACTION_RE.test(s))) return true;
+  if (!NON_GHOSTWRITE_ACTION_RE.test(s)) return false;
+  return NON_GHOSTWRITE_TOPIC_RE.test(s) || CBS_COMPAT_QUERY_RE.test(s) || CBS_BASIC_QUERY_RE.test(s);
+}
+
+/**
+ * Strips fenced code blocks, inline backtick spans, and CBS macro/block spans in linear O(N) time
+ * so pasted code keywords (e.g. `{{getvar::reply}}`, `{{#when::1}}대사{{/when}}`) never trigger
+ * ghostwriting cues while technical classification still inspects the full original message.
+ */
+function stripCodeForGhostwriteCue(text) {
+  const lines = String(text ?? '').replace(/\r\n/g, '\n').split('\n');
+  const proseLines = [];
+  let fenceChar = '';
+  let fenceLen = 0;
+
+  for (const line of lines) {
+    if (fenceChar) {
+      const m = line.match(/^[ \t]*(`{3,}|~{3,})[ \t]*$/);
+      if (m && m[1][0] === fenceChar && m[1].length >= fenceLen) {
+        fenceChar = '';
+        fenceLen = 0;
+      }
+      continue;
+    }
+    const open = line.match(/^[ \t]*(`{3,}|~{3,})/);
+    if (open) {
+      fenceChar = open[1][0];
+      fenceLen = open[1].length;
+      continue;
+    }
+    proseLines.push(line);
+  }
+
+  const s = proseLines.join('\n');
+  let out = '';
+  let braceDepth = 0;
+  let blockDepth = 0;
+  let macroStart = -1;
+  let macroHeads = [];
+
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    const next = s[i + 1];
+
+    // Inline backtick code spans (same line) when outside CBS macros
+    if (braceDepth === 0 && ch === '`') {
+      const closeIdx = s.indexOf('`', i + 1);
+      const nlIdx = s.indexOf('\n', i + 1);
+      if (closeIdx !== -1 && (nlIdx === -1 || closeIdx < nlIdx)) {
+        out += ' ';
+        i = closeIdx;
+        continue;
+      }
+    }
+
+    if (ch === '{' && next === '{') {
+      if (braceDepth === 0) macroStart = i;
+      braceDepth++;
+      macroHeads.push(i + 2);
+      i++;
+      continue;
+    }
+    if (ch === '}' && next === '}' && braceDepth > 0) {
+      braceDepth--;
+      const headStart = macroHeads.pop() ?? (macroStart + 2);
+      const head = s.slice(headStart, i).trim();
+      if (braceDepth === 0) {
+        if (head === '/' || (head.startsWith('/') && !head.startsWith('//'))) {
+          if (blockDepth > 0) blockDepth--;
+        } else if (head.startsWith('#')) {
+          blockDepth++;
+        }
+        out += ' ';
+        macroStart = -1;
+      }
+      i++;
+      continue;
+    }
+
+    if (braceDepth === 0 && blockDepth === 0) {
+      out += ch;
     }
   }
-  return false;
+  return out;
 }
 
 /**
@@ -41086,11 +42256,16 @@ function isNonGhostwriteQuery(text) {
  * skip the transcript so prompts stay lean (~8-10K chars), while ghostwriting / continuation /
  * summary prompts always receive the compact sliding-window transcript.
  */
-function shouldIncludeGhostwriteContext(userInput = '', history = []) {
+function shouldIncludeGhostwriteContext(userInput = '', history = [], attachments = []) {
   const cur = String(userInput ?? '').trim();
-  if (!cur) return true;
-  if (GHOSTWRITE_CUE_RE.test(cur)) return true;
-  if (isNonGhostwriteQuery(cur)) return false;
+  const hasCbsAttachment = Array.isArray(attachments) && attachments.some(a =>
+    String(a?.ext || '').toLowerCase() === 'cbs' || /\.cbs$/i.test(String(a?.name || ''))
+  );
+  if (!cur) return !hasCbsAttachment;
+  const cueText = stripCodeForGhostwriteCue(cur);
+  if (GHOSTWRITE_CUE_RE.test(cueText)) return true;
+  if (isNonGhostwriteQuery(cur, hasCbsAttachment)) return false;
+  if (SUMMARY_ONLY_CUE_RE.test(cueText)) return true;
 
   // Short follow-ups keep ghostwrite context if the previous turn was ghostwriting
   if (Array.isArray(history) && history.length > 0) {
@@ -41658,7 +42833,7 @@ function buildConversationMessages({
   const includeGhostwriteContext = Boolean(
     snapshot?.target?.targetKind === 'chat_input' &&
     snapshot?.chatContext &&
-    shouldIncludeGhostwriteContext(userInput, history)
+    shouldIncludeGhostwriteContext(userInput, history, activeAttachments)
   );
   if (includeGhostwriteContext) {
     extraBlocks.push(formatActiveChatForGhostwrite(snapshot.chatContext));
@@ -41993,7 +43168,8 @@ const { DEFAULT_PIPELINE_LIMITS, DEFAULT_MAX_REQUEST_CHARS } = __require("src/ve
 const { splitTextIntoChunks } = __require("src/text-edits.js");
 const { hashTextExact, buildPinnedLoreIdentity, buildPinnedPersonaIdentity, buildLoreEntryUnlockKey, buildContentBoundUnlockKey, matchesPersonaEditIdentity } = __require("src/host-adapter.js");
 const { executeReadToolBatch, inferReadToolBindingChecks, inferReadToolBindingScope, createReadTrackingState, applyReadBatchToTrackingState } = __require("src/read-tools.js");
-const { loadSkillPack } = __require("src/skills.js");
+const { CBS_COMPAT_QUERY_RE, loadSkillPack } = __require("src/skills.js");
+const { KNOWLEDGE_SECTIONS } = __require("src/knowledge.js");
 const { callRisuModel, parseAssistantReply, parseJsonTolerant, normalizePlanTarget, enforceRequestCharBudget, reconcileTrackingStateForMessages } = __require("src/llm.js");
 
 const MAX_ROLLING_SUMMARY_CHARS = 3000;
@@ -43743,12 +44919,16 @@ async function runStagedPipeline({
         ? task.skillIds
         : ['lorebook', 'scripts', 'char_fields'];
       const skillPack = loadSkillPack(skillIds, capabilities);
+      const wantsCbsCompat = CBS_COMPAT_QUERY_RE.test(String(plan.goal || '')) ||
+        CBS_COMPAT_QUERY_RE.test(String(task.instruction || '')) ||
+        /\bcbs\b|rapidcbs/i.test(String(plan.goal || '') + ' ' + String(task.instruction || ''));
       const batchSystem = [
         '당신은 RisuHelper 계획형 파이프라인의 [Step 3 · 일괄 수정 제안 생성] 단계입니다.',
         '이전 배치 원문은 컨텍스트 절감을 위해 제거되었습니다. 아래 [누적 요약]과 [이번 배치 데이터]만 보고 유효한 ```risuhelper-proposal 블록(들)을 생성하세요.',
         '가능하면 전체 덮어쓰기 대신 정확한 부분 편집(edits + 선택 lineRange)을 사용하세요.',
         '필요 시 <<<SUMMARY>>> ... <<<END_SUMMARY>>>에 누적 요약(3,000자 이내)을 갱신해 주세요.',
         skillPack?.text ? `\n[참조 스키마]\n${skillPack.text}` : '',
+        wantsCbsCompat ? `\n${KNOWLEDGE_SECTIONS.cbs_compat}` : '',
       ].filter(Boolean).join('\n');
 
       const userPayload = [
@@ -46053,6 +47233,17 @@ function evaluate(nodes, context) {
   }
 
   function macro(node) {
+    // Discard annotation/comment macros BEFORE evaluating any nested arguments (no side effects).
+    const firstPart = node.parts[0] || [];
+    const firstText = firstPart[0]?.kind === 'text' ? firstPart[0].text : '';
+    const trimmedFirst = firstText.trim();
+    if (
+      (firstPart.length > 0 && (trimmedFirst.startsWith('//') || trimmedFirst.startsWith('!'))) ||
+      (node.parts.length > 1 && firstPart.length === 1 && trimmedFirst.toLowerCase() === 'comment')
+    ) {
+      return '';
+    }
+
     const rawHead = part(node.parts[0]);
     const head = rawHead.trim();
     const name = head.toLowerCase();
@@ -46065,6 +47256,16 @@ function evaluate(nodes, context) {
     if (head.startsWith('? ')) return calculatePreset(head.slice(2), context);
     if (name === 'calc') { assert(args.length === 1, 'calc 인자 오류'); return calculatePreset(args[0], context); }
     if (head.startsWith('//') || head.startsWith('!')) return '';
+    if (name === 'bot' && !Object.hasOwn(context.fields, 'bot') && Object.hasOwn(context.fields, 'char')) {
+      assert(!args.length, '인자 없는 CBS 표기입니다: ' + head);
+      return context.fields.char;
+    }
+    if (name === 'chat_index' && !Object.hasOwn(context.fields, 'chat_index')) {
+      assert(!args.length, '인자 없는 CBS 표기입니다: ' + head);
+      return Object.hasOwn(context.fields, 'chatindex')
+        ? String(context.fields.chatindex)
+        : String(context.chatIndex ?? 0);
+    }
     if (Object.hasOwn(context.fields, name)) {
       assert(!args.length, '인자 없는 CBS 표기입니다: ' + head);
       if (name === 'lorebook' && context.loreUsage) context.loreUsage.used = true;
@@ -46112,7 +47313,8 @@ function evaluate(nodes, context) {
 }
 
 function renderPresetText(source, context) {
-  const value = evaluate(tokenize(String(source ?? '')), { ...context, trim: false });
+  const normalized = String(source ?? '').replace(/<(user|char|bot)>/gi, '{{$1}}');
+  const value = evaluate(tokenize(normalized), { ...context, trim: false });
   assert(byteLength(value) <= CBS_BYTES_LIMIT, 'CBS 출력이 32MiB를 초과했습니다.');
   return value;
 }
@@ -47073,9 +48275,29 @@ const TOKENS_REGEX_RULES = [
   [/[\^$]/y, 'fn'],
 ];
 
+function matchBalancedCbs(src, start) {
+  if (src[start] !== '{' || src[start + 1] !== '{') return null;
+  let depth = 1;
+  let pos = start + 2;
+  const maxEnd = Math.min(src.length, start + 4000);
+  while (pos < maxEnd - 1) {
+    if (src[pos] === '{' && src[pos + 1] === '{') {
+      depth++;
+      pos += 2;
+    } else if (src[pos] === '}' && src[pos + 1] === '}') {
+      depth--;
+      pos += 2;
+      if (depth === 0) return src.slice(start, pos);
+    } else {
+      pos++;
+    }
+  }
+  return null;
+}
+
 const TOKENS_HTML_RULES = [
   [/<!--[\s\S]*?-->/y, 'cmt'],
-  [/\{\{[\s\S]*?\}\}/y, 'op'],
+  [matchBalancedCbs, 'op'],
   [/<\/?[a-zA-Z][a-zA-Z0-9:-]*/y, 'fn'],
   [/\/?>/y, 'fn'],
   [/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/y, 'str'],
@@ -47096,7 +48318,7 @@ const TOKENS_LUA_RULES = [
   [/--[^\n]*/y, 'cmt'],
   [/\[\[[\s\S]*?(?:\]\]|$)/y, 'str'],
   [/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/y, 'str'],
-  [/\{\{[\s\S]*?\}\}/y, 'op'],
+  [matchBalancedCbs, 'op'],
   [/0x[0-9a-fA-F]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/y, 'num'],
   [/[a-zA-Z_][a-zA-Z0-9_]*/y, (m) => {
     if (LUA_KEYWORDS.has(m)) return 'kw';
@@ -47122,7 +48344,7 @@ const TOKENS_JS_RULES = [
 ];
 
 const TOKENS_DEFAULT_RULES = [
-  [/\{\{[\s\S]*?\}\}/y, 'op'],
+  [matchBalancedCbs, 'op'],
   [/@@[a-zA-Z0-9_]+/y, 'kw'],
   [/"(?:\\.|[^"\\])*"/y, 'str'],
 ];
@@ -47192,10 +48414,15 @@ function scanRegexTokens(src, rules) {
   while (pos < src.length) {
     let matched = false;
     for (const [re, kind] of rules) {
-      re.lastIndex = pos;
-      const m = re.exec(src);
-      if (m && m[0].length > 0) {
-        const text = m[0];
+      let text = '';
+      if (typeof re === 'function') {
+        text = re(src, pos) || '';
+      } else {
+        re.lastIndex = pos;
+        const m = re.exec(src);
+        text = m ? m[0] : '';
+      }
+      if (text.length > 0) {
         const type = typeof kind === 'function' ? kind(text) : kind;
         if (type === 'plain') {
           plainBuf += text;
@@ -49138,6 +50365,7 @@ function serializeProposalForStorage(item) {
     preview: storedPreview,
     pinnedTarget: item.pinnedTarget ? JSON.parse(JSON.stringify(item.pinnedTarget)) : null,
     hostBinding: item.hostBinding ? JSON.parse(JSON.stringify(item.hostBinding)) : null,
+    ...(item.cbsChatBinding ? { cbsChatBinding: JSON.parse(JSON.stringify(item.cbsChatBinding)) } : {}),
     ...(item.moduleSyncMeta ? { moduleSyncMeta: JSON.parse(JSON.stringify(item.moduleSyncMeta)) } : {}),
     applied: Boolean(item.applied),
     ...(item.partialApplied ? { partialApplied: true } : {}),
@@ -49183,6 +50411,7 @@ function deserializeProposalFromStorage(raw, nextCardKey) {
     preview,
     pinnedTarget: raw.pinnedTarget ? JSON.parse(JSON.stringify(raw.pinnedTarget)) : null,
     hostBinding: raw.hostBinding ? JSON.parse(JSON.stringify(raw.hostBinding)) : null,
+    ...(raw.cbsChatBinding ? { cbsChatBinding: JSON.parse(JSON.stringify(raw.cbsChatBinding)) } : {}),
     ...(raw.moduleSyncMeta ? { moduleSyncMeta: JSON.parse(JSON.stringify(raw.moduleSyncMeta)) } : {}),
     ...(Array.isArray(raw.readLorePins) && raw.readLorePins.length > 0
       ? { readLorePins: clampLorePinsForStorage(raw.readLorePins, 256) }
@@ -54720,6 +55949,7 @@ class RisuHelperApp {
         preview,
         pinnedTarget: resolvedPinnedTarget,
         hostBinding: preview.hostBinding ? JSON.parse(JSON.stringify(preview.hostBinding)) : null,
+        ...(preview.cbsChatBinding ? { cbsChatBinding: JSON.parse(JSON.stringify(preview.cbsChatBinding)) } : {}),
         applied: false,
         undoId: null,
         bindToCurrentChat: Boolean(prop.bindToCurrentChat),
@@ -56316,7 +57546,17 @@ class RisuHelperApp {
   _formatRegexPreviewLines(rp) {
     if (!rp) return '';
     if (!rp.ok) return `오류: ${rp.error || '실행 실패'}`;
-    const lines = [`플래그: /${rp.flags || 'g'} · 매칭: ${rp.matchCount || 0}건${rp.sampleSource ? ` (${rp.sampleSource})` : ''}`];
+    const dirText = Array.isArray(rp.directives) && rp.directives.length > 0 ? ` (${rp.directives.join(' ')})` : '';
+    const matchText = rp.unresolvedPattern ? '미판정' : `${rp.matchCount || 0}건`;
+    const lines = [`플래그: /${rp.flags || 'g'}${dirText} · 매칭: ${matchText}${rp.sampleSource ? ` (${rp.sampleSource})` : ''}`];
+    if (rp.unresolvedPattern) {
+      lines.push(`(${rp.unresolvedReason || '동적 <cbs> 패턴을 전개하지 못해 매칭 여부를 확정할 수 없습니다.'})`);
+    } else if (rp.dynamicCbsPattern) {
+      lines.push('(동적 <cbs> 패턴은 현재 호스트 평가 결과 기준으로 매칭됩니다.)');
+    }
+    if (rp.approximatePreview) {
+      lines.push(`(${rp.approximateNote || '일부 확장 디렉티브는 근사 미리보기입니다.'})`);
+    }
     if (rp.before) {
       lines.push(`[입력 샘플]\n${rp.before}`);
       lines.push(`[치환 결과]\n${rp.after}`);
@@ -56324,7 +57564,19 @@ class RisuHelperApp {
       lines.push('위 입력칸에 테스트 문장을 넣고 "실행 테스트"를 눌러 보세요.');
     }
     if (rp.cbsOutput !== undefined) {
-      lines.push(`[CBS 실행 미리보기 · 변수 미변경]\n${rp.cbsOutput}`);
+      const sourceLabel = rp.cbsSource === 'sample'
+        ? '입력 CBS 전개(정규식 적용 전)'
+        : rp.cbsSource === 'replacement_template'
+          ? '치환 템플릿 CBS 테스트(미매칭)'
+          : 'CBS 실행 결과';
+      const meta = [
+        '변수 미변경',
+        rp.cbsPasses > 1 ? `${rp.cbsPasses}패스` : null,
+        rp.cbsTruncated ? '앞 2,000자 제한' : null,
+      ].filter(Boolean).join(' · ');
+      lines.push(`[${sourceLabel} · ${meta}]\n${rp.cbsOutput}`);
+    } else if (rp.cbsNotice) {
+      lines.push(`[CBS 실행 미리보기]\n${rp.cbsNotice}`);
     }
     return lines.join('\n\n');
   }
@@ -56438,10 +57690,15 @@ class RisuHelperApp {
               onclick: async () => {
                 try {
                   const expectedBinding = item.hostBinding || item.preview?.hostBinding || null;
+                  const expectedCbsBinding = item.cbsChatBinding || item.preview?.cbsChatBinding || null;
+                  const refreshOpts = {
+                    ...(expectedBinding ? { requestBinding: expectedBinding, hostBinding: expectedBinding } : {}),
+                    ...(expectedCbsBinding ? { cbsChatBinding: expectedCbsBinding } : {}),
+                  };
                   const fresh = await this.adapter.previewProposal(
                     item.proposal,
                     item.pinnedTarget,
-                    expectedBinding ? { requestBinding: expectedBinding, hostBinding: expectedBinding } : {}
+                    refreshOpts
                   );
                   if (fresh?.code === 'TARGET_CHANGED' || (expectedBinding && fresh?.hostBinding && !this._isSameHostBinding(expectedBinding, fresh.hostBinding))) {
                     this.showToast('미리보기 새로고침 중단: 다른 대상으로 전환되었습니다. 원래 대상으로 돌아온 뒤 다시 시도해 주세요.');
@@ -56450,6 +57707,7 @@ class RisuHelperApp {
                   item.preview = fresh;
                   if (fresh.target) item.pinnedTarget = JSON.parse(JSON.stringify(fresh.target));
                   if (fresh.hostBinding && !expectedBinding) item.hostBinding = JSON.parse(JSON.stringify(fresh.hostBinding));
+                  if (fresh.cbsChatBinding && !expectedCbsBinding) item.cbsChatBinding = JSON.parse(JSON.stringify(fresh.cbsChatBinding));
                   this.render();
                 } catch (err) {
                   this.showToast(`미리보기 새로고침 실패: ${err.message}`);
@@ -56513,7 +57771,7 @@ class RisuHelperApp {
       if (preview.regexPreview && preview.regexPreview.entry) {
         const liveRp = item._regexLive || preview.regexPreview;
         const summaryText = liveRp.before
-          ? `🧪 정규식 실행 결과 미리보기 (${liveRp.matched ? `매칭 ${liveRp.matchCount}건` : '현재 샘플 미매칭'} · ${liveRp.sampleSource || '샘플'})`
+          ? `🧪 정규식 실행 결과 미리보기 (${liveRp.unresolvedPattern ? '동적 패턴 미판정' : liveRp.matched ? `매칭 ${liveRp.matchCount}건` : '현재 샘플 미매칭'} · ${liveRp.sampleSource || '샘플'})`
           : '🧪 정규식 실행 결과 미리보기 (샘플 문장을 넣어 직접 테스트)';
         const summaryEl = h(doc, 'summary', {}, summaryText);
         const preEl = h(doc, 'pre', { class: 'rh-preview-pre' }, this._formatRegexPreviewLines(liveRp));
@@ -56525,22 +57783,39 @@ class RisuHelperApp {
           value: liveRp.before || '',
         });
         const runRegexTest = async () => {
+          const seq = (item._regexTestSeq = (item._regexTestSeq || 0) + 1);
           const sample = String(sampleInput.value ?? '');
-          const nextRp = previewRegexApplication(preview.regexPreview.entry, sample);
+          const binding = item.cbsChatBinding || item.preview?.cbsChatBinding || item.hostBinding?.chatBinding || item.pinnedTarget?.requestBinding || null;
+          let nextRp;
+          if (!binding) {
+            nextRp = previewRegexApplication(preview.regexPreview.entry, sample);
+            nextRp.cbsNotice = '원래 채팅 바인딩 정보가 없어 CBS 미리보기를 생략했습니다.';
+          } else if (typeof this.adapter?._simulateRegexWithCbsBound === 'function') {
+            const simRes = await this.adapter._simulateRegexWithCbsBound(
+              preview.regexPreview.entry,
+              sample,
+              binding,
+              { abortOnChange: false }
+            );
+            if (item._regexTestSeq !== seq) return;
+            nextRp = simRes.regexPreview;
+            if (simRes.targetChanged) {
+              nextRp.cbsNotice = '다른 캐릭터/채팅으로 전환되어 CBS 미리보기를 생략했습니다.';
+            } else if (simRes.cbs?.ok) {
+              nextRp.cbsOutput = simRes.cbs.output;
+              if (simRes.cbsSource) nextRp.cbsSource = simRes.cbsSource;
+              if (simRes.cbs.truncated) nextRp.cbsTruncated = true;
+              if (simRes.cbs.passes > 1) nextRp.cbsPasses = simRes.cbs.passes;
+              if (simRes.cbs.stopReason) nextRp.cbsStopReason = simRes.cbs.stopReason;
+            }
+          } else {
+            nextRp = previewRegexApplication(preview.regexPreview.entry, sample);
+          }
           nextRp.sampleSource = '직접 입력';
           nextRp.entry = preview.regexPreview.entry;
-          if (nextRp.ok && typeof this.api?.parseRisuChat === 'function') {
-            const cbsInput = nextRp.matched
-              ? nextRp.after
-              : (hasCbsSyntax(preview.regexPreview.entry.out) ? preview.regexPreview.entry.out : '');
-            if (cbsInput) {
-              const sim = await this.adapter.simulateRisuChat(cbsInput, { processRegex: false });
-              if (sim.ok) nextRp.cbsOutput = sim.output;
-            }
-          }
           item._regexLive = nextRp;
           summaryEl.textContent = nextRp.before
-            ? `🧪 정규식 실행 결과 미리보기 (${nextRp.matched ? `매칭 ${nextRp.matchCount}건` : '현재 샘플 미매칭'} · 직접 입력)`
+            ? `🧪 정규식 실행 결과 미리보기 (${nextRp.unresolvedPattern ? '동적 패턴 미판정' : nextRp.matched ? `매칭 ${nextRp.matchCount}건` : '현재 샘플 미매칭'} · 직접 입력)`
             : '🧪 정규식 실행 결과 미리보기 (샘플 문장을 넣어 직접 테스트)';
           preEl.textContent = this._formatRegexPreviewLines(nextRp);
         };

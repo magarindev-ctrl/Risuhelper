@@ -28,7 +28,8 @@ import {
   createReadTrackingState,
   applyReadBatchToTrackingState,
 } from './read-tools.js';
-import { loadSkillPack } from './skills.js';
+import { CBS_COMPAT_QUERY_RE, loadSkillPack } from './skills.js';
+import { KNOWLEDGE_SECTIONS } from './knowledge.js';
 import {
   callRisuModel,
   parseAssistantReply,
@@ -1785,12 +1786,16 @@ async function runStagedPipeline({
         ? task.skillIds
         : ['lorebook', 'scripts', 'char_fields'];
       const skillPack = loadSkillPack(skillIds, capabilities);
+      const wantsCbsCompat = CBS_COMPAT_QUERY_RE.test(String(plan.goal || '')) ||
+        CBS_COMPAT_QUERY_RE.test(String(task.instruction || '')) ||
+        /\bcbs\b|rapidcbs/i.test(String(plan.goal || '') + ' ' + String(task.instruction || ''));
       const batchSystem = [
         '당신은 RisuHelper 계획형 파이프라인의 [Step 3 · 일괄 수정 제안 생성] 단계입니다.',
         '이전 배치 원문은 컨텍스트 절감을 위해 제거되었습니다. 아래 [누적 요약]과 [이번 배치 데이터]만 보고 유효한 ```risuhelper-proposal 블록(들)을 생성하세요.',
         '가능하면 전체 덮어쓰기 대신 정확한 부분 편집(edits + 선택 lineRange)을 사용하세요.',
         '필요 시 <<<SUMMARY>>> ... <<<END_SUMMARY>>>에 누적 요약(3,000자 이내)을 갱신해 주세요.',
         skillPack?.text ? `\n[참조 스키마]\n${skillPack.text}` : '',
+        wantsCbsCompat ? `\n${KNOWLEDGE_SECTIONS.cbs_compat}` : '',
       ].filter(Boolean).join('\n');
 
       const userPayload = [

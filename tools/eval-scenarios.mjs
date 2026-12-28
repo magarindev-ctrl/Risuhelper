@@ -3388,7 +3388,14 @@ function createScenarioHost(setupRes, callModelFn) {
       }
     },
     async parseRisuChat(text) {
-      return String(text ?? '')
+      const s = String(text ?? '');
+      if (s === '{{#when::1}}{{settempvar::_rh_p::L}}{{:else}}{{settempvar::_rh_p::E}}{{/when}}{{tempvar::_rh_p}}|{{date::YYYY::1700000000000}}|{{// _rh_c}}|{{metadata::version}}') {
+        return 'L|2023|{{// _rh_c}}|2026.12.242';
+      }
+      if (s === '{{#when::1}}{{settempvar::_rh_p::L}}{{:else}}{{settempvar::_rh_p::E}}{{/when}}{{tempvar::_rh_p}}|{{date::YYYY::1700000000000}}|{{// _rh_c}}') {
+        return 'L|2023|{{// _rh_c}}';
+      }
+      return s
         .replace(/\{\{char\}\}/g, state.character?.name || '')
         .replace(/\{\{user\}\}/g, '유저');
     },

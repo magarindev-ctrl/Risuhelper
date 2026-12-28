@@ -309,6 +309,7 @@ function serializeProposalForStorage(item) {
     preview: storedPreview,
     pinnedTarget: item.pinnedTarget ? JSON.parse(JSON.stringify(item.pinnedTarget)) : null,
     hostBinding: item.hostBinding ? JSON.parse(JSON.stringify(item.hostBinding)) : null,
+    ...(item.cbsChatBinding ? { cbsChatBinding: JSON.parse(JSON.stringify(item.cbsChatBinding)) } : {}),
     ...(item.moduleSyncMeta ? { moduleSyncMeta: JSON.parse(JSON.stringify(item.moduleSyncMeta)) } : {}),
     applied: Boolean(item.applied),
     ...(item.partialApplied ? { partialApplied: true } : {}),
@@ -354,6 +355,7 @@ function deserializeProposalFromStorage(raw, nextCardKey) {
     preview,
     pinnedTarget: raw.pinnedTarget ? JSON.parse(JSON.stringify(raw.pinnedTarget)) : null,
     hostBinding: raw.hostBinding ? JSON.parse(JSON.stringify(raw.hostBinding)) : null,
+    ...(raw.cbsChatBinding ? { cbsChatBinding: JSON.parse(JSON.stringify(raw.cbsChatBinding)) } : {}),
     ...(raw.moduleSyncMeta ? { moduleSyncMeta: JSON.parse(JSON.stringify(raw.moduleSyncMeta)) } : {}),
     ...(Array.isArray(raw.readLorePins) && raw.readLorePins.length > 0
       ? { readLorePins: clampLorePinsForStorage(raw.readLorePins, 256) }

@@ -915,6 +915,7 @@ function extractAttachmentRoutingHints(attachments = []) {
     else if (ext === 'svg') hints.push('svg 에셋 등록');
     else if (ext === 'lorebook' || ext === 'risulorebook') hints.push('로어북');
     else if (ext === 'regex') hints.push('정규식');
+    else if (ext === 'cbs') hints.push('cbs rapidcbs');
     else if (ext === 'js' || ext === 'mjs' || ext === 'cjs') hints.push('스크립트 virtualscript');
   }
   return [...new Set(hints)].join(' ');

@@ -61,6 +61,8 @@ const MODERN_BASE_CAPABILITIES = {
 const HOST_PROFILES = {
   RisuAI: {
     name: 'RisuAI',
+    defaultCbsParser: 'rapidcbs-panpka',
+    scriptCbsMaxPasses: 5,
     activePersonaAutoSyncs: false,
     syncLiteCharError: false,
     capabilities: {
@@ -76,6 +78,8 @@ const HOST_PROFILES = {
   },
   PocketRisu: {
     name: 'PocketRisu',
+    defaultCbsParser: 'rapidcbs-panpka',
+    scriptCbsMaxPasses: 5,
     activePersonaAutoSyncs: false,
     syncLiteCharError: false,
     capabilities: {
@@ -88,6 +92,8 @@ const HOST_PROFILES = {
   },
   RisuBard: {
     name: 'RisuBard',
+    defaultCbsParser: 'rapidcbs-compat',
+    scriptCbsMaxPasses: 1,
     activePersonaAutoSyncs: false,
     syncLiteCharError: false,
     capabilities: {
@@ -99,6 +105,8 @@ const HOST_PROFILES = {
   },
   RisuNest: {
     name: 'RisuNest',
+    defaultCbsParser: 'legacy-js',
+    scriptCbsMaxPasses: 1,
     activePersonaAutoSyncs: true,
     syncLiteCharError: true,
     capabilities: {
@@ -115,6 +123,8 @@ const HOST_PROFILES = {
   },
   HaejeokRisuai: {
     name: 'HaejeokRisuai',
+    defaultCbsParser: 'legacy-js',
+    scriptCbsMaxPasses: 1,
     activePersonaAutoSyncs: true,
     syncLiteCharError: false,
     capabilities: {
@@ -123,6 +133,8 @@ const HOST_PROFILES = {
   },
   'RisuAI-Hardened': {
     name: 'RisuAI-Hardened',
+    defaultCbsParser: 'legacy-js',
+    scriptCbsMaxPasses: 1,
     activePersonaAutoSyncs: false,
     syncLiteCharError: false,
     capabilities: {
@@ -151,6 +163,8 @@ function inferCapabilitiesForFlavor(flavorName) {
   const base = HOST_PROFILES[flavorName] || HOST_PROFILES.RisuAI;
   return {
     name: base.name,
+    defaultCbsParser: base.defaultCbsParser,
+    scriptCbsMaxPasses: base.scriptCbsMaxPasses,
     activePersonaAutoSyncs: base.activePersonaAutoSyncs,
     syncLiteCharError: base.syncLiteCharError,
     capabilities: { ...base.capabilities },
@@ -265,11 +279,117 @@ function flavorFromNonProxyMethods(api) {
     !hasFn(api, 'runLLMModel') &&
     !hasFn(api, 'parseRisuChat') &&
     !hasFn(api, 'sendChat') &&
+    !hasFn(api, 'getRuntimeInfo') &&
+    !hasFn(api, 'setChatToIndex') &&
     hasFn(api, 'getDatabase')
   ) {
     return 'RisuAI-Hardened';
   }
   return null;
+}
+
+function parseHostVersionTuple(verStr) {
+  const m = /^v?(\d+)\.(\d+)\.(\d+)/i.exec(String(verStr ?? '').trim());
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+function isHostVersionAtLeast(verStr, [maj, min, pat]) {
+  const parsed = parseHostVersionTuple(verStr);
+  if (!parsed) return false;
+  if (parsed[0] !== maj) return parsed[0] > maj;
+  if (parsed[1] !== min) return parsed[1] > min;
+  return parsed[2] >= pat;
+}
+
+/**
+ * Resolves conservative effective CBS parser metadata combining host profile,
+ * ambiguity of generic catch-all Proxy RisuAI hosts (e.g. HaejeokRisuai reporting `<title>Risuai</title>`),
+ * and any live `probeCbsParserBehavior()` observation.
+ */
+function resolveEffectiveCbsInfo(flavor, cbsProbe = null) {
+  const name = flavor?.name || 'RisuAI';
+  const ambiguous = Boolean(flavor?.ambiguousGenericRisuaiProxy);
+  if (name === 'PocketRisu') {
+    return {
+      hostDefaultCbsParser: 'rapidcbs-panpka',
+      scriptCbsMaxPasses: 5,
+      legacyToggleSetting: '고급 설정 → 구버전 CBS 파서 사용 (useLegacyCBS)',
+      hostIdentityAmbiguous: false,
+    };
+  }
+  if (name === 'RisuBard') {
+    return {
+      hostDefaultCbsParser: 'rapidcbs-compat',
+      scriptCbsMaxPasses: 1,
+      legacyToggleSetting: '설정 → useLegacyJsCbsParser',
+      hostIdentityAmbiguous: false,
+    };
+  }
+  if (name === 'RisuNest' || name === 'HaejeokRisuai' || name === 'RisuAI-Hardened') {
+    return {
+      hostDefaultCbsParser: 'legacy-js',
+      scriptCbsMaxPasses: 1,
+      legacyToggleSetting: null,
+      hostIdentityAmbiguous: false,
+    };
+  }
+  // RisuAI (may be an ambiguous catch-all Proxy such as HaejeokRisuai)
+  const ver = cbsProbe?.hostVersion || null;
+  if (ver && parseHostVersionTuple(ver)) {
+    if (isHostVersionAtLeast(ver, [2026, 12, 241])) {
+      return {
+        hostDefaultCbsParser: 'rapidcbs-panpka',
+        scriptCbsMaxPasses: 5,
+        legacyToggleSetting: '고급 설정 → 구버전 CBS 파서 사용 (useLegacyCBS)',
+        hostIdentityAmbiguous: false,
+      };
+    }
+    if (isHostVersionAtLeast(ver, [2026, 12, 240])) {
+      return {
+        hostDefaultCbsParser: 'rapidcbs-panpka',
+        scriptCbsMaxPasses: 1,
+        legacyToggleSetting: '고급 설정 → 구버전 CBS 파서 사용 (useLegacyCBS)',
+        hostIdentityAmbiguous: false,
+      };
+    }
+    return {
+      hostDefaultCbsParser: 'legacy-js',
+      scriptCbsMaxPasses: 1,
+      legacyToggleSetting: null,
+      hostIdentityAmbiguous: ambiguous,
+    };
+  }
+  if (ambiguous) {
+    if (cbsProbe?.mode === 'rapidcbs-panpka') {
+      return {
+        hostDefaultCbsParser: 'rapidcbs-panpka',
+        scriptCbsMaxPasses: 1,
+        legacyToggleSetting: '고급 설정 → 구버전 CBS 파서 사용 (useLegacyCBS)',
+        hostIdentityAmbiguous: true,
+      };
+    }
+    return {
+      hostDefaultCbsParser: 'unknown',
+      scriptCbsMaxPasses: 1,
+      legacyToggleSetting: null,
+      hostIdentityAmbiguous: true,
+    };
+  }
+  if (!flavor?.flavorIdentified) {
+    return {
+      hostDefaultCbsParser: 'unknown',
+      scriptCbsMaxPasses: 1,
+      legacyToggleSetting: null,
+      hostIdentityAmbiguous: true,
+    };
+  }
+  return {
+    hostDefaultCbsParser: 'rapidcbs-panpka',
+    scriptCbsMaxPasses: 5,
+    legacyToggleSetting: '고급 설정 → 구버전 CBS 파서 사용 (useLegacyCBS)',
+    hostIdentityAmbiguous: false,
+  };
 }
 
 /**
@@ -280,11 +400,14 @@ function detectHostFlavorSync(api) {
   const identified = !isProxy ? flavorFromNonProxyMethods(api) : null;
   const flavorName = identified || 'RisuAI';
   const profile = inferCapabilitiesForFlavor(flavorName);
+  const ambiguousGenericRisuaiProxy = Boolean(flavorName === 'RisuAI' && isProxy);
   const capabilities = isProxy
     ? profile.capabilities
     : refineNonProxyCapabilities(api, profile.capabilities);
   return {
     ...profile,
+    scriptCbsMaxPasses: ambiguousGenericRisuaiProxy ? 1 : profile.scriptCbsMaxPasses,
+    ambiguousGenericRisuaiProxy,
     capabilities,
     flavorIdentified: Boolean(identified),
     runtime: null,
@@ -316,21 +439,28 @@ async function probeHostCapabilities(api, rootDoc = null) {
   }
 
   // 2. Host document <title> when mainDom is available
+  let flavorFromDocTitle = false;
   if (!flavorName && rootDoc && typeof rootDoc.querySelector === 'function') {
     try {
       const titleEl = await rootDoc.querySelector('title');
       const title = titleEl ? String((await titleEl.textContent()) || '') : '';
       flavorName = flavorFromTitle(title);
+      flavorFromDocTitle = Boolean(flavorName);
     } catch {}
   }
 
-  // 3. Direct own-method inspection (strictly skipped on catch-all Proxy)
-  if (!flavorName && !isProxy) {
-    flavorName = flavorFromNonProxyMethods(api);
+  // 3. Direct own-method inspection (strictly skipped on catch-all Proxy).
+  // Also refine generic `<title>RisuAI</title>` to `RisuAI-Hardened` when Plugin v3 APIs are absent.
+  if (!isProxy && (!flavorName || (flavorFromDocTitle && flavorName === 'RisuAI'))) {
+    const inferred = flavorFromNonProxyMethods(api);
+    if (inferred === 'RisuAI-Hardened' || (!flavorName && inferred)) {
+      flavorName = inferred;
+    }
   }
 
   const resolvedFlavor = flavorName || 'RisuAI';
   const profile = inferCapabilitiesForFlavor(resolvedFlavor);
+  const ambiguousGenericRisuaiProxy = Boolean(resolvedFlavor === 'RisuAI' && isProxy && !runtime?.app?.id);
   const capabilities = isProxy
     ? profile.capabilities
     : refineNonProxyCapabilities(api, profile.capabilities);
@@ -346,6 +476,8 @@ async function probeHostCapabilities(api, rootDoc = null) {
 
   return {
     ...profile,
+    scriptCbsMaxPasses: ambiguousGenericRisuaiProxy ? 1 : profile.scriptCbsMaxPasses,
+    ambiguousGenericRisuaiProxy,
     capabilities,
     flavorIdentified: Boolean(flavorName),
     runtime,
@@ -357,6 +489,8 @@ async function probeHostCapabilities(api, rootDoc = null) {
 export {
   HOST_PROFILES,
   isCatchAllProxyApi,
+  isHostVersionAtLeast,
+  resolveEffectiveCbsInfo,
   inferCapabilitiesForFlavor,
   detectHostFlavorSync,
   probeHostCapabilities,

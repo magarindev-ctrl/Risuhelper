@@ -26,6 +26,7 @@ import { describeDuskTab } from './dusk-ui-guide.js';
 import { cloneDeep } from './undo-journal.js';
 import { bytesToBase64 } from './attachments.js';
 import { applyTextEdits } from './text-edits.js';
+import { parseRisuRegexFlags } from './runtime-tools.js';
 import {
   isOwnPluginName,
   OWN_PLUGIN_NAMES,
@@ -207,20 +208,11 @@ function sanitizeChatPanelHtml(rawHtml) {
 
 function hasInvalidRegexFlags(flagStr) {
   if (flagStr === undefined || flagStr === null || flagStr === '') return false;
-  const s = String(flagStr);
-  if (/[^gimsuydv]/.test(s)) return true;
-  if (new Set(s.split('')).size !== s.length) return true;
-  try {
-    new RegExp('a', s);
-    return false;
-  } catch {
-    return true;
-  }
+  return parseRisuRegexFlags(flagStr, { ableFlag: true }).hasInvalidFlags;
 }
 
 function cleanRegexFlags(flagStr) {
-  const s = String(flagStr ?? '').replace(/[^gimsuy]/g, '');
-  return [...new Set(s.split(''))].join('');
+  return parseRisuRegexFlags(flagStr, { ableFlag: true }).normalizedFlag;
 }
 
 function findOrphanLoreIndices(loreList) {
