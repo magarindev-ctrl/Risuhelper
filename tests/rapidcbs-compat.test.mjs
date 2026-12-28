@@ -795,3 +795,187 @@ test('Astra Re-verification #2: deferred refresh chat-isolation, ID-less chat cl
     }
   }
 });
+
+test('no-active-character (selectedCharID === -1): module regex inspect -> apply -> re-inspect works, mid-flight character open aborts, legacy binding fails closed', async () => {
+  const FENCE = '```';
+  const toolBlock = (calls) => `${FENCE}risuhelper-tool\n${JSON.stringify(calls)}\n${FENCE}`;
+  const proposalBlock = (prop) => `${FENCE}risuhelper-proposal\n${JSON.stringify(prop)}\n${FENCE}`;
+
+  const state = {
+    ci: -1,
+    ti: 0,
+    chars: [
+      {
+        chaId: 'c-opened',
+        type: 'character',
+        name: 'OpenedChar',
+        desc: 'secret char',
+        firstMessage: 'hi',
+        alternateGreetings: [],
+        globalLore: [],
+        customscript: [],
+        triggerscript: [],
+        chatPage: 0,
+        chats: [{ id: 't-opened', name: 'Chat 1', note: '', scriptstate: {}, localLore: [], message: [{ role: 'char', data: 'Opened' }] }],
+      },
+    ],
+    modules: [
+      {
+        id: 'mod-1',
+        name: 'TestModule',
+        description: '모듈 설명',
+        regex: [{ comment: 'rx1', in: 'foo', out: 'bar', type: 'editdisplay', flag: 'g', ableFlag: true }],
+        lorebook: [],
+        trigger: [],
+      },
+    ],
+    personas: [{ id: 'p-1', name: '기본 페르소나', personaPrompt: '유저', note: '', largePortrait: false }],
+    selectedPersona: 0,
+  };
+
+  const titleDoc = {
+    async querySelector(sel) {
+      return sel === 'title' ? { async textContent() { return 'RisuAI'; } } : null;
+    },
+  };
+  const api = {
+    async getCurrentCharacterIndex() { return state.ci; },
+    async getCurrentChatIndex() {
+      if (state.ci < 0) throw new TypeError("Cannot read properties of undefined (reading 'chatPage')");
+      return state.chars[state.ci].chatPage;
+    },
+    async getCharacter() { return state.ci >= 0 ? structuredClone(state.chars[state.ci]) : undefined; },
+    async getCharacterFromIndex(i) { return state.chars[i] ? structuredClone(state.chars[i]) : null; },
+    async setCharacter(c) { if (state.ci >= 0) state.chars[state.ci] = structuredClone(c); },
+    async getDatabase(keys) {
+      const full = { characters: structuredClone(state.chars), modules: structuredClone(state.modules), enabledModules: [], personas: structuredClone(state.personas), selectedPersona: state.selectedPersona };
+      const out = {};
+      for (const k of Array.isArray(keys) ? keys : Object.keys(full)) {
+        if (Object.hasOwn(full, k)) out[k] = full[k];
+      }
+      return out;
+    },
+    async setDatabase(patch) {
+      if (Array.isArray(patch?.modules)) state.modules = structuredClone(patch.modules);
+    },
+    async parseRisuChat(text) {
+      if (state.ci < 0) throw new Error('No character selected');
+      return String(text ?? '');
+    },
+    pluginStorage: {
+      _m: new Map(),
+      async getItem(k) { return this._m.get(k) ?? null; },
+      async setItem(k, v) { this._m.set(k, v); },
+      async removeItem(k) { this._m.delete(k); },
+    },
+  };
+
+  const app = new RisuHelperApp(api, createMockDocument());
+  app.adapter = new HostAdapter(api);
+  await app.adapter.probeHostFlavor(titleDoc);
+
+  try {
+    // 1. Both module_regex and general targets with selectedCharID === -1 + default persona present
+    for (const manualTarget of [
+      { targetKind: 'module_regex', moduleIndex: 0, regexIndex: 0 },
+      { targetKind: 'general', freeTalk: true },
+    ]) {
+      app.manualTarget = manualTarget;
+      let calls = 0;
+      api.runLLMModel = async () => {
+        calls++;
+        if (calls === 1) {
+          return toolBlock([
+            { tool: 'read_item', args: { kind: 'regex', scope: 'module', moduleIndex: 0, regexIndex: 0 } },
+            { tool: 'test_regex_cbs', args: { regex: { in: 'foo', out: '{{char}}', flag: 'g', ableFlag: true }, text: 'foo' } },
+            { tool: 'audit_workspace', args: { scope: 'all', moduleIndex: 0 } },
+            { tool: 'search_workspace', args: { query: 'foo' } },
+          ]);
+        }
+        return proposalBlock({
+          action: 'upsert_regex',
+          scope: 'module',
+          moduleIndex: 0,
+          regexIndex: 0,
+          comment: 'rx1',
+          in: 'foo',
+          out: manualTarget.targetKind === 'module_regex' ? 'baz' : 'qux',
+          type: 'editdisplay',
+          flag: 'g',
+          ableFlag: true,
+        });
+      };
+
+      await app.sendMessage('모듈 정규식 점검하고 고쳐줘');
+      const reply = app.messages.at(-1);
+      assert.equal(reply.error || '', '', `${manualTarget.targetKind}: unexpected error ${reply.error}`);
+      assert.equal(calls, 2, 'read tools must execute without TARGET_CHANGED abort');
+      assert.equal(reply.proposals.length, 1);
+      assert.equal(reply.proposals[0].preview.ok, true, reply.proposals[0].preview.error);
+
+      const applied = await app.adapter.applyProposal(
+        reply.proposals[0].proposal,
+        reply.proposals[0].pinnedTarget,
+        { hostBinding: reply.proposals[0].hostBinding }
+      );
+      assert.equal(applied.ok, true);
+      assert.equal(state.modules[0].regex[0].out, manualTarget.targetKind === 'module_regex' ? 'baz' : 'qux');
+
+      // Simulate clearing conversation and re-inspecting immediately with no character open
+      app.messages = [];
+      let reCalls = 0;
+      api.runLLMModel = async () => {
+        reCalls++;
+        if (reCalls === 1) {
+          return toolBlock([
+            { tool: 'test_regex_cbs', args: { regex: { in: 'foo', out: '{{char}}', flag: 'g', ableFlag: true }, text: 'foo' } },
+            { tool: 'audit_workspace', args: { scope: 'all', moduleIndex: 0 } },
+          ]);
+        }
+        return '재점검 완료했습니다.';
+      };
+      await app.sendMessage('다시 점검해 줘');
+      const reReply = app.messages.at(-1);
+      assert.equal(reReply.error || '', '', `${manualTarget.targetKind} re-inspect: ${reReply.error}`);
+      assert.equal(reCalls, 2);
+      assert.match(reReply.content, /재점검 완료/);
+    }
+
+    // 2. Mid-flight TOCTOU: started with no character open, then character 0 opens -> must abort with TARGET_CHANGED
+    const noCharBinding = await app.adapter.captureActiveRequestBinding();
+    assert.equal(noCharBinding.noActiveCharacterAtRequest, true);
+    assert.equal((await app.adapter.validateRequestBinding(noCharBinding, 'character', '조회')).ok, true);
+    assert.equal((await app.adapter.validateRequestBinding(noCharBinding, 'chat', '조회')).ok, true);
+
+    state.ci = 0;
+    const charOpenedCheck = await app.adapter.validateRequestBinding(noCharBinding, 'character', '조회');
+    assert.equal(charOpenedCheck.ok, false);
+    assert.equal(charOpenedCheck.code, 'TARGET_CHANGED');
+    const chatOpenedCheck = await app.adapter.validateRequestBinding(noCharBinding, 'chat', '조회');
+    assert.equal(chatOpenedCheck.ok, false);
+    assert.equal(chatOpenedCheck.code, 'TARGET_CHANGED');
+    await assert.rejects(
+      () => app.adapter._requireSameActiveCharacter(noCharBinding, '조회'),
+      (err) => err?.code === 'TARGET_CHANGED'
+    );
+    await assert.rejects(
+      () => app.adapter._requireSameActiveChat(noCharBinding, '조회'),
+      (err) => err?.code === 'TARGET_CHANGED'
+    );
+    assert.equal(
+      app.adapter.doesHostBindingMatch(noCharBinding, { charIndex: 0, charId: 'c-opened', charName: 'OpenedChar' }, 'character'),
+      false
+    );
+    assert.equal(
+      app.adapter.doesHostBindingMatch(noCharBinding, { moduleIndex: 0, moduleId: 'mod-1' }, 'character'),
+      true
+    );
+
+    // 3. Legacy identity-less binding (without noActiveCharacterAtRequest) still fails closed
+    const legacyCheck = await app.adapter.validateRequestBinding({ personaIndex: 0, personaId: 'P1' }, 'character', '검증');
+    assert.equal(legacyCheck.ok, false);
+    assert.equal(legacyCheck.code, 'TARGET_CHANGED');
+  } finally {
+    await app.destroy();
+  }
+});

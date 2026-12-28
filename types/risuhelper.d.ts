@@ -284,6 +284,7 @@ interface HostBinding {
   charId?: string | null;
   charName?: string | null;
   charIndex?: number | null;
+  noActiveCharacterAtRequest?: boolean;
   chatId?: string | null;
   chatIndex?: number | null;
   chatName?: string | null;

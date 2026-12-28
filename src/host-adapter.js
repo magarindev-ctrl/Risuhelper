@@ -1837,7 +1837,7 @@ function hasCharacterIdentity(binding) {
   if (!binding || typeof binding !== 'object') return false;
   return Boolean(
     binding.charId ||
-    Number.isInteger(binding.charIndex) ||
+    (Number.isInteger(binding.charIndex) && binding.charIndex >= 0) ||
     (binding.charName !== null && binding.charName !== undefined)
   );
 }
@@ -3663,7 +3663,10 @@ class HostAdapter {
         } catch {}
       }
       if (!char) {
-        return selectedPersonaAtRequest ? { selectedPersonaAtRequest } : null;
+        return {
+          noActiveCharacterAtRequest: true,
+          ...(selectedPersonaAtRequest ? { selectedPersonaAtRequest } : {}),
+        };
       }
       let chatBind = {};
       try {
@@ -3822,6 +3825,9 @@ class HostAdapter {
       }
       return true;
     }
+    if (expected.noActiveCharacterAtRequest && !hasCharacterIdentity(expected)) {
+      return !hasCharacterIdentity(actual);
+    }
     if (!hasCharacterIdentity(expected) || !hasCharacterIdentity(actual)) return false;
     if (expected.charId && actual.charId) {
       if (expected.charId !== actual.charId) return false;
@@ -3895,6 +3901,15 @@ class HostAdapter {
       return { ok: true };
     }
     if (scope === 'chat') {
+      if (binding.noActiveCharacterAtRequest && !hasCharacterIdentity(binding)) {
+        const { char: liveChar } = await this.readActiveCharacter();
+        if (!liveChar) return { ok: true };
+        return {
+          ok: false,
+          code: 'TARGET_CHANGED',
+          error: `요청 시작 시 열려 있는 캐릭터가 없었으나 처리 중 캐릭터("${liveChar.name || '무제'}")가 열려 ${actionVerb}을(를) 중단했습니다. 다시 요청해 주세요.`,
+        };
+      }
       const { chat, char, charIndex, chatIndex } = await this.readActiveChat();
       if (!char || !isSameCharacter(char, charIndex, binding)) {
         return {
@@ -3953,6 +3968,15 @@ class HostAdapter {
       return { ok: true };
     }
     // Default: 'character'
+    if (binding.noActiveCharacterAtRequest && !hasCharacterIdentity(binding)) {
+      const { char: liveChar } = await this.readActiveCharacter();
+      if (!liveChar) return { ok: true };
+      return {
+        ok: false,
+        code: 'TARGET_CHANGED',
+        error: `요청 시작 시 열려 있는 캐릭터가 없었으나 처리 중 캐릭터("${liveChar.name || '무제'}")가 열려 ${actionVerb}을(를) 중단했습니다. 다시 요청해 주세요.`,
+      };
+    }
     const { char, charIndex } = await this.readActiveCharacter();
     if (!char || !isSameCharacter(char, charIndex, binding)) {
       return {
@@ -3974,6 +3998,9 @@ class HostAdapter {
       : null;
     const differentChar = expChar !== null && (!Number.isInteger(requestBinding.charIndex) || expChar !== requestBinding.charIndex);
     if (differentChar) return null;
+    if (requestBinding.noActiveCharacterAtRequest && !hasCharacterIdentity(requestBinding)) {
+      return { noActiveCharacterAtRequest: true };
+    }
     const charPart = {
       ...(Number.isInteger(requestBinding.charIndex) ? { charIndex: requestBinding.charIndex } : {}),
       ...(Object.hasOwn(requestBinding, 'charId') ? { charId: requestBinding.charId } : {}),
@@ -4066,6 +4093,9 @@ class HostAdapter {
   async _requireSameActiveCharacter(binding, actionVerb = '적용') {
     const { char, charIndex, chatIndex } = await this.readActiveCharacter();
     if (!char) throw new Error('선택된 캐릭터가 없습니다.');
+    if (binding?.noActiveCharacterAtRequest && !hasCharacterIdentity(binding)) {
+      throw targetChangedError(`요청 시작 시 열려 있는 캐릭터가 없었으나 처리 중 캐릭터("${char.name || '무제'}")가 열려 ${actionVerb}을(를) 중단했습니다. 다시 요청해 주세요.`);
+    }
     if (binding && !isSameCharacter(char, charIndex, binding)) {
       throw targetChangedError(`다른 캐릭터로 전환되어 ${actionVerb}을(를) 중단했습니다. 원래 캐릭터로 돌아온 뒤 다시 시도해 주세요.`);
     }
@@ -4111,6 +4141,9 @@ class HostAdapter {
   async _requireSameActiveChat(binding, actionVerb = '적용') {
     const { chat, char, charIndex, chatIndex } = await this.readActiveChat();
     if (!chat) throw new Error('활성 채팅을 찾을 수 없습니다.');
+    if (binding?.noActiveCharacterAtRequest && !hasCharacterIdentity(binding)) {
+      throw targetChangedError(`요청 시작 시 열려 있는 캐릭터가 없었으나 처리 중 캐릭터("${char?.name || '무제'}")가 열려 ${actionVerb}을(를) 중단했습니다. 다시 요청해 주세요.`);
+    }
     const allowAppended = actionVerb === '되돌리기';
     if (binding) {
       if (!isSameCharacter(char, charIndex, binding)) {

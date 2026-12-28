@@ -1,22 +1,22 @@
 //@name risuhelper
 //@display-name RisuHelper
 //@api 3.0
-//@version 1.3.14
+//@version 1.3.15
 //@update-url https://raw.githubusercontent.com/magarindev-ctrl/Risuhelper/main/dist/risuhelper.js
 //@link https://github.com/magarindev-ctrl/Risuhelper RisuHelper GitHub
 //@allowed-ipc dusk_atelier
 
 /*
- * RisuHelper v1.3.14 — RisuAI Plugin API v3
+ * RisuHelper v1.3.15 — RisuAI Plugin API v3
  * License: GPL-3.0-only
  * https://github.com/magarindev-ctrl/Risuhelper
  */
 (() => {
   'use strict';
-  const __RISUHELPER_VERSION__ = "1.3.14";
+  const __RISUHELPER_VERSION__ = "1.3.15";
   const __modules = {
   "src/version.js"(__require, __exports) {
-const VERSION = '1.3.14';
+const VERSION = '1.3.15';
 const PLUGIN_NAME = 'risuhelper';
 const STORAGE_KEY = 'risuhelper_state_v1';
 const PRESET_STORAGE_KEY = 'risuhelper_preset_v1';
@@ -21951,7 +21951,7 @@ function hasCharacterIdentity(binding) {
   if (!binding || typeof binding !== 'object') return false;
   return Boolean(
     binding.charId ||
-    Number.isInteger(binding.charIndex) ||
+    (Number.isInteger(binding.charIndex) && binding.charIndex >= 0) ||
     (binding.charName !== null && binding.charName !== undefined)
   );
 }
@@ -23777,7 +23777,10 @@ class HostAdapter {
         } catch {}
       }
       if (!char) {
-        return selectedPersonaAtRequest ? { selectedPersonaAtRequest } : null;
+        return {
+          noActiveCharacterAtRequest: true,
+          ...(selectedPersonaAtRequest ? { selectedPersonaAtRequest } : {}),
+        };
       }
       let chatBind = {};
       try {
@@ -23936,6 +23939,9 @@ class HostAdapter {
       }
       return true;
     }
+    if (expected.noActiveCharacterAtRequest && !hasCharacterIdentity(expected)) {
+      return !hasCharacterIdentity(actual);
+    }
     if (!hasCharacterIdentity(expected) || !hasCharacterIdentity(actual)) return false;
     if (expected.charId && actual.charId) {
       if (expected.charId !== actual.charId) return false;
@@ -24009,6 +24015,15 @@ class HostAdapter {
       return { ok: true };
     }
     if (scope === 'chat') {
+      if (binding.noActiveCharacterAtRequest && !hasCharacterIdentity(binding)) {
+        const { char: liveChar } = await this.readActiveCharacter();
+        if (!liveChar) return { ok: true };
+        return {
+          ok: false,
+          code: 'TARGET_CHANGED',
+          error: `요청 시작 시 열려 있는 캐릭터가 없었으나 처리 중 캐릭터("${liveChar.name || '무제'}")가 열려 ${actionVerb}을(를) 중단했습니다. 다시 요청해 주세요.`,
+        };
+      }
       const { chat, char, charIndex, chatIndex } = await this.readActiveChat();
       if (!char || !isSameCharacter(char, charIndex, binding)) {
         return {
@@ -24067,6 +24082,15 @@ class HostAdapter {
       return { ok: true };
     }
     // Default: 'character'
+    if (binding.noActiveCharacterAtRequest && !hasCharacterIdentity(binding)) {
+      const { char: liveChar } = await this.readActiveCharacter();
+      if (!liveChar) return { ok: true };
+      return {
+        ok: false,
+        code: 'TARGET_CHANGED',
+        error: `요청 시작 시 열려 있는 캐릭터가 없었으나 처리 중 캐릭터("${liveChar.name || '무제'}")가 열려 ${actionVerb}을(를) 중단했습니다. 다시 요청해 주세요.`,
+      };
+    }
     const { char, charIndex } = await this.readActiveCharacter();
     if (!char || !isSameCharacter(char, charIndex, binding)) {
       return {
@@ -24088,6 +24112,9 @@ class HostAdapter {
       : null;
     const differentChar = expChar !== null && (!Number.isInteger(requestBinding.charIndex) || expChar !== requestBinding.charIndex);
     if (differentChar) return null;
+    if (requestBinding.noActiveCharacterAtRequest && !hasCharacterIdentity(requestBinding)) {
+      return { noActiveCharacterAtRequest: true };
+    }
     const charPart = {
       ...(Number.isInteger(requestBinding.charIndex) ? { charIndex: requestBinding.charIndex } : {}),
       ...(Object.hasOwn(requestBinding, 'charId') ? { charId: requestBinding.charId } : {}),
@@ -24180,6 +24207,9 @@ class HostAdapter {
   async _requireSameActiveCharacter(binding, actionVerb = '적용') {
     const { char, charIndex, chatIndex } = await this.readActiveCharacter();
     if (!char) throw new Error('선택된 캐릭터가 없습니다.');
+    if (binding?.noActiveCharacterAtRequest && !hasCharacterIdentity(binding)) {
+      throw targetChangedError(`요청 시작 시 열려 있는 캐릭터가 없었으나 처리 중 캐릭터("${char.name || '무제'}")가 열려 ${actionVerb}을(를) 중단했습니다. 다시 요청해 주세요.`);
+    }
     if (binding && !isSameCharacter(char, charIndex, binding)) {
       throw targetChangedError(`다른 캐릭터로 전환되어 ${actionVerb}을(를) 중단했습니다. 원래 캐릭터로 돌아온 뒤 다시 시도해 주세요.`);
     }
@@ -24225,6 +24255,9 @@ class HostAdapter {
   async _requireSameActiveChat(binding, actionVerb = '적용') {
     const { chat, char, charIndex, chatIndex } = await this.readActiveChat();
     if (!chat) throw new Error('활성 채팅을 찾을 수 없습니다.');
+    if (binding?.noActiveCharacterAtRequest && !hasCharacterIdentity(binding)) {
+      throw targetChangedError(`요청 시작 시 열려 있는 캐릭터가 없었으나 처리 중 캐릭터("${char?.name || '무제'}")가 열려 ${actionVerb}을(를) 중단했습니다. 다시 요청해 주세요.`);
+    }
     const allowAppended = actionVerb === '되돌리기';
     if (binding) {
       if (!isSameCharacter(char, charIndex, binding)) {
@@ -35844,7 +35877,7 @@ const { DUSK_UI_QUERY_RE, searchDuskUiGuide } = __require("src/dusk-ui-guide.js"
 const { validateDuskStorageKey, inspectRawStorageKey, readDuskCurrentChat } = __require("src/dusk-interop.js");
 const { extractLuaFromTriggers, findOrphanedLorebooks, summarizeLoreList, buildShownItemKey, buildLoreEntryUnlockKey, buildPluginUnlockKey, buildContentBoundUnlockKey, buildPinnedLoreIdentity, buildPinnedPersonaIdentity, buildPinnedRegexIdentity, getChatBindingIdentity, sameItemPinEntry, hashTextExact } = __require("src/host-adapter.js");
 const { computeLineStarts, offsetToLineNumber, buildTextOutline, sliceTextByLines, sliceTextByChars, sliceTextAroundAnchor } = __require("src/text-edits.js");
-const { summarizeChatVariables, previewRegexApplication, hasCbsSyntax, scanCbsStructure, checkCbsStructure, inspectCbsCompatRisks } = __require("src/runtime-tools.js");
+const { summarizeChatVariables, previewRegexApplication, parseRisuRegexFlags, hasCbsSyntax, scanCbsStructure, checkCbsStructure, inspectCbsCompatRisks } = __require("src/runtime-tools.js");
 const { resolveEffectiveCbsInfo } = __require("src/host-capabilities.js");
 const { getBardWikiApi } = __require("src/m3-actions.js");
 
@@ -40433,7 +40466,8 @@ function inferReadToolBindingChecks(toolCalls, requestBinding = null) {
       const runsCbsOnActiveChat = args.runCbs !== false && Boolean(
         args.cbs ||
         hasCbsSyntax(String(args.regex?.out || '')) ||
-        hasCbsSyntax(sampleText)
+        hasCbsSyntax(sampleText) ||
+        (parseRisuRegexFlags(args.regex?.flag, { ableFlag: Boolean(args.regex?.ableFlag) }).hasCbsPattern && hasCbsSyntax(String(args.regex?.in || '')))
       );
       if (!readsSampleFromChat && !runsCbsOnActiveChat) continue;
       if (hasChatPin) needsChat = true;
@@ -55564,6 +55598,14 @@ class RisuHelperApp {
         if (!requestBinding.selectedPersonaAtRequest && activeIdentity.selectedPersonaAtRequest) {
           requestBinding.selectedPersonaAtRequest = JSON.parse(JSON.stringify(activeIdentity.selectedPersonaAtRequest));
         }
+        if (
+          activeIdentity.noActiveCharacterAtRequest &&
+          !requestBinding.charId &&
+          !(Number.isInteger(requestBinding.charIndex) && requestBinding.charIndex >= 0) &&
+          requestBinding.charName === undefined
+        ) {
+          requestBinding.noActiveCharacterAtRequest = true;
+        }
       }
     } catch (initErr) {
       this.busy = false;
@@ -56257,6 +56299,14 @@ class RisuHelperApp {
           }
           if (!effectiveBinding.selectedPersonaAtRequest && contActiveIdentity.selectedPersonaAtRequest) {
             effectiveBinding.selectedPersonaAtRequest = JSON.parse(JSON.stringify(contActiveIdentity.selectedPersonaAtRequest));
+          }
+          if (
+            contActiveIdentity.noActiveCharacterAtRequest &&
+            !effectiveBinding.charId &&
+            !(Number.isInteger(effectiveBinding.charIndex) && effectiveBinding.charIndex >= 0) &&
+            effectiveBinding.charName === undefined
+          ) {
+            effectiveBinding.noActiveCharacterAtRequest = true;
           }
         }
       }

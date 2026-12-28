@@ -35,6 +35,7 @@ import {
 import {
   summarizeChatVariables,
   previewRegexApplication,
+  parseRisuRegexFlags,
   hasCbsSyntax,
   scanCbsStructure,
   checkCbsStructure,
@@ -4628,7 +4629,8 @@ function inferReadToolBindingChecks(toolCalls, requestBinding = null) {
       const runsCbsOnActiveChat = args.runCbs !== false && Boolean(
         args.cbs ||
         hasCbsSyntax(String(args.regex?.out || '')) ||
-        hasCbsSyntax(sampleText)
+        hasCbsSyntax(sampleText) ||
+        (parseRisuRegexFlags(args.regex?.flag, { ableFlag: Boolean(args.regex?.ableFlag) }).hasCbsPattern && hasCbsSyntax(String(args.regex?.in || '')))
       );
       if (!readsSampleFromChat && !runsCbsOnActiveChat) continue;
       if (hasChatPin) needsChat = true;

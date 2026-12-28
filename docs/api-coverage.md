@@ -1,6 +1,6 @@
 # RisuAI 및 5대 포크 Plugin API v3 전수 커버리지 매트릭스
 
-> 기준 버전: `1.3.14` (2026년 12월 28일 RapidCBS 6대 호스트 CBS 파서 호환성·라이브 프로브·확장 정규식 디렉티브 무손실 보존 반영 · 공식 `v2026.12.240~242` 및 5대 포크 재감사 · `plugin_v3`/`upsert_plugin` 개발 워크플로우 + deny-by-default 직접 설치 보호 · 정식 `char.onboarding` 스키마 동기화 · 미분류 API 0개) · 대조 대상:
+> 기준 버전: `1.3.15` (2026년 12월 28일 캐릭터 미선택(`selectedCharID === -1`) 상태의 모듈·설정 읽기 도구 `TARGET_CHANGED` 오탐 수정 · RapidCBS 6대 호스트 CBS 파서 호환성·라이브 프로브·확장 정규식 디렉티브 무손실 보존 반영 · 공식 `v2026.12.240~242` 및 5대 포크 재감사 · `plugin_v3`/`upsert_plugin` 개발 워크플로우 + deny-by-default 직접 설치 보호 · 정식 `char.onboarding` 스키마 동기화 · 미분류 API 0개) · 대조 대상:
 > - **원본** [`kwaroran/Risuai`](https://github.com/kwaroran/Risuai) (`src/ts/plugins/apiV3/v3.svelte.ts`, `risuai.d.ts`, `plugins.svelte.ts`, `pluginmcp.ts`)
 > - **PocketRisu** [`PocketRisu/PocketRisu`](https://github.com/PocketRisu/PocketRisu) (`src/ts/plugins/apiV3/v3.svelte.ts`)
 > - **RisuBard** [`rpaddict/RisuBard`](https://github.com/rpaddict/RisuBard) (`src/ts/plugins/apiV3/v3.svelte.ts`, `risuai.d.ts`)

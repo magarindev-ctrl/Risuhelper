@@ -4108,6 +4108,14 @@ class RisuHelperApp {
         if (!requestBinding.selectedPersonaAtRequest && activeIdentity.selectedPersonaAtRequest) {
           requestBinding.selectedPersonaAtRequest = JSON.parse(JSON.stringify(activeIdentity.selectedPersonaAtRequest));
         }
+        if (
+          activeIdentity.noActiveCharacterAtRequest &&
+          !requestBinding.charId &&
+          !(Number.isInteger(requestBinding.charIndex) && requestBinding.charIndex >= 0) &&
+          requestBinding.charName === undefined
+        ) {
+          requestBinding.noActiveCharacterAtRequest = true;
+        }
       }
     } catch (initErr) {
       this.busy = false;
@@ -4801,6 +4809,14 @@ class RisuHelperApp {
           }
           if (!effectiveBinding.selectedPersonaAtRequest && contActiveIdentity.selectedPersonaAtRequest) {
             effectiveBinding.selectedPersonaAtRequest = JSON.parse(JSON.stringify(contActiveIdentity.selectedPersonaAtRequest));
+          }
+          if (
+            contActiveIdentity.noActiveCharacterAtRequest &&
+            !effectiveBinding.charId &&
+            !(Number.isInteger(effectiveBinding.charIndex) && effectiveBinding.charIndex >= 0) &&
+            effectiveBinding.charName === undefined
+          ) {
+            effectiveBinding.noActiveCharacterAtRequest = true;
           }
         }
       }
