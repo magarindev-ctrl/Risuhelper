@@ -98,11 +98,19 @@ test('proposal JSON recovery escapes raw LF/CR/TAB and control chars inside stri
   assert.equal(parsedBroken.errors.length, 1);
   assert.match(parsedBroken.errors[0].error, /제안 블록 파싱 오류:/);
 
-  // 5. Strict scope: default parseJsonTolerant and tool/plan blocks keep rejecting raw control chars
+  // 5. Strict scope: default parseJsonTolerant and plan blocks keep rejecting raw control chars;
+  //    tool blocks recover raw LF/TAB inside strings while still rejecting broken quotes.
   assert.throws(() => parseJsonTolerant(rawControlJson));
+  const planWithRawLf = parseAssistantReply(block('{"mode":"batch_proposals","goal":"a\nb"}', 'plan'));
+  assert.equal(planWithRawLf.plan, null);
+  assert.equal(planWithRawLf.planErrors.length, 1);
   const toolWithRawLf = parseAssistantReply(block('{"tool":"read_chat","args":{"query":"a\nb"}}', 'tool'));
-  assert.equal(toolWithRawLf.toolCalls.length, 0);
-  assert.equal(toolWithRawLf.toolErrors.length, 1);
+  assert.equal(toolWithRawLf.toolCalls.length, 1);
+  assert.equal(toolWithRawLf.toolErrors.length, 0);
+  assert.equal(toolWithRawLf.toolCalls[0].args.query, 'a\nb');
+  const toolWithBrokenQuotes = parseAssistantReply(block('{"tool":"read_chat","args":{"query":"a\n"b"}}', 'tool'));
+  assert.equal(toolWithBrokenQuotes.toolCalls.length, 0);
+  assert.equal(toolWithBrokenQuotes.toolErrors.length, 1);
 });
 
 test('auto-repair prompt tailors JSON escaping guidance and omits unrelated before-match advice on pure parse errors', () => {

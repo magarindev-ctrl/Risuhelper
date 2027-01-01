@@ -317,7 +317,9 @@ function buildReadWindowPayload(rawText, args, kind, maxChars, textProp = 'conte
     };
   }
   if (args.startLine !== undefined || args.endLine !== undefined) {
-    const win = sliceTextByLines(raw, args.startLine ?? 1, args.endLine ?? null, maxChars);
+    const startLineArg = optionalInt(args.startLine) ?? args.startLine;
+    const endLineArg = optionalInt(args.endLine) ?? args.endLine;
+    const win = sliceTextByLines(raw, startLineArg ?? 1, endLineArg ?? null, maxChars);
     return {
       isFull: win.isFull,
       fields: {
@@ -336,7 +338,8 @@ function buildReadWindowPayload(rawText, args, kind, maxChars, textProp = 'conte
     };
   }
   if (args.startChar !== undefined) {
-    const win = sliceTextByChars(raw, args.startChar, maxChars);
+    const startCharArg = optionalInt(args.startChar) ?? args.startChar;
+    const win = sliceTextByChars(raw, startCharArg, maxChars);
     return {
       isFull: win.isFull,
       fields: {
@@ -526,7 +529,12 @@ const LIST_ITEM_KIND_ALIASES = {
 };
 
 function optionalInt(val) {
-  return Number.isInteger(val) && val >= 0 ? val : undefined;
+  if (Number.isInteger(val) && val >= 0) return val;
+  if (typeof val === 'string' && /^\s*\d+\s*$/.test(val)) {
+    const n = Number(val.trim());
+    if (Number.isSafeInteger(n) && n >= 0) return n;
+  }
+  return undefined;
 }
 
 function hasInvalidExplicitModuleIndex(args) {
@@ -1056,7 +1064,18 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
   }
 
   if (kind === 'greeting') {
-    const idx = Number.isInteger(args.greetingIndex) ? args.greetingIndex : -1;
+    let idx;
+    if (args.greetingIndex === undefined) {
+      idx = -1;
+    } else if (args.greetingIndex === -1 || args.greetingIndex === '-1') {
+      idx = -1;
+    } else {
+      const parsedGreetingIdx = optionalInt(args.greetingIndex);
+      if (parsedGreetingIdx === undefined) {
+        return { ok: false, error: 'greetingIndex는 -1(기본) 또는 0 이상의 정수여야 합니다.' };
+      }
+      idx = parsedGreetingIdx;
+    }
     const { char, charIndex, crossCharacter } = await resolveCharBound(adapter, charHint, toolContext, '조회');
     if (char.type === 'group') return { ok: false, error: '그룹 채팅에는 첫 메시지 구조가 없습니다.' };
     let raw;
@@ -1137,8 +1156,8 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     const scopeRes = normalizeReadToolScope('read_item', 'lorebook', args.scope);
     if (!scopeRes.ok) return { ok: false, error: scopeRes.error };
     const scope = scopeRes.scope;
-    const loreIndex = args.loreIndex;
-    if (!Number.isInteger(loreIndex) || loreIndex < 0) {
+    const loreIndex = optionalInt(args.loreIndex);
+    if (loreIndex === undefined) {
       return { ok: false, error: 'lorebook 조회에는 0 이상의 정수 loreIndex가 필요합니다.' };
     }
     let list = [];
@@ -1331,8 +1350,8 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
     const scopeRes = normalizeReadToolScope('read_item', 'regex', args.scope);
     if (!scopeRes.ok) return { ok: false, error: scopeRes.error };
     const scope = scopeRes.scope;
-    const regexIndex = args.regexIndex;
-    if (!Number.isInteger(regexIndex) || regexIndex < 0) {
+    const regexIndex = optionalInt(args.regexIndex);
+    if (regexIndex === undefined) {
       return { ok: false, error: 'regex 조회에는 0 이상의 정수 regexIndex가 필요합니다.' };
     }
     let list = [];
@@ -1409,7 +1428,16 @@ async function runReadItem(adapter, args, pendingUnlocks, toolContext = {}) {
   if (kind === 'persona') {
     const { personas, selectedPersona, permissionDenied } = await adapter.readPersonas();
     if (permissionDenied) return { ok: false, error: 'DB 읽기 권한이 없습니다.' };
-    const idx = Number.isInteger(args.personaIndex) ? args.personaIndex : selectedPersona;
+    let idx;
+    if (args.personaIndex === undefined) {
+      idx = selectedPersona;
+    } else {
+      const parsedPersonaIdx = optionalInt(args.personaIndex);
+      if (parsedPersonaIdx === undefined) {
+        return { ok: false, error: 'personaIndex는 0 이상의 정수여야 합니다.' };
+      }
+      idx = parsedPersonaIdx;
+    }
     const p = personas[idx];
     if (!p) return { ok: false, error: `페르소나 #${idx + 1}을(를) 찾을 수 없습니다. (총 ${personas.length}개)` };
     const rawPrompt = String(p.personaPrompt ?? '');
@@ -1847,32 +1875,54 @@ async function runListItems(adapter, args, toolContext = {}, pendingUnlocks = nu
   if (kind === 'chat') {
     const { char, charIndex, activeChatIndex, crossCharacter } = await resolveCharBound(adapter, charHint, toolContext, '채팅 목록 조회');
     const curIdx = !crossCharacter && Number.isInteger(activeChatIndex) ? activeChatIndex : (char.chatPage ?? 0);
-    // RisuNest fast path: paginated queryConversations (PluginConversationQuery: { characterId, limit, cursor? })
+    // RisuNest fast path: cursor-paginated queryConversations (PluginConversationQuery: { characterId, limit, cursor? })
     if (adapter.hasCapability('risunestQuery') && typeof adapter.api?.queryConversations === 'function' && char?.chaId) {
       try {
-        const res = await adapter.api.queryConversations({
-          characterId: String(char.chaId),
-          limit: Math.min(100, Math.max(1, limit)),
-        });
-        const items = Array.isArray(res) ? res : (Array.isArray(res?.items) ? res.items : null);
-        if (items) {
-          const rows = items.map((c, idx) => ({
-            chatIndex: Number.isInteger(c?.chatIndex) ? c.chatIndex : idx,
-            id: c?.conversationId || c?.id || null,
-            name: c?.name || `채팅 ${idx + 1}`,
-            messages: Number(c?.messageCount ?? c?.messages ?? 0),
-            folderId: c?.folderId || null,
-            coldStored: Boolean(c?.coldStored),
-            current: (Number.isInteger(c?.chatIndex) ? c.chatIndex : idx) === curIdx,
-          }));
+        const allItems = [];
+        let cursor = undefined;
+        let prevCursor = null;
+        let nextCursor = null;
+        let okQuery = false;
+        const MAX_CONV_PAGES = 30;
+        const pageLimit = Math.min(100, Math.max(1, q ? 100 : Math.min(100, Math.max(limit, offset + limit))));
+        for (let pg = 0; pg < MAX_CONV_PAGES; pg++) {
+          const query = { characterId: String(char.chaId), limit: pageLimit };
+          if (cursor) query.cursor = cursor;
+          const res = await adapter.api.queryConversations(query);
+          const pageItems = Array.isArray(res) ? res : (Array.isArray(res?.items) ? res.items : null);
+          if (!pageItems) break;
+          okQuery = true;
+          for (const it of pageItems) {
+            if (it) allItems.push(it);
+          }
+          nextCursor = typeof res?.nextCursor === 'string' && res.nextCursor.length > 0 ? res.nextCursor : null;
+          if (!nextCursor || pageItems.length === 0 || nextCursor === prevCursor) break;
+          if (!q && allItems.length >= offset + limit) break;
+          prevCursor = nextCursor;
+          cursor = nextCursor;
+        }
+        if (okQuery) {
+          const rows = allItems.map((c, idx) => {
+            const ci = Number.isInteger(c?.chatIndex) ? c.chatIndex : idx;
+            return {
+              chatIndex: ci,
+              id: c?.conversationId || c?.id || null,
+              name: c?.name || `채팅 ${idx + 1}`,
+              messages: Number(c?.messageCount ?? c?.messages ?? 0),
+              folderId: c?.folderId || null,
+              coldStored: Boolean(c?.coldStored),
+              current: ci === curIdx,
+            };
+          });
+          const paged = paginate(rows);
           return {
             ok: true,
             kind,
             usedQueryConversations: true,
             charIndex,
             charName: char.name || '(무제)',
-            ...paginate(rows),
-            hasMore: Boolean(res?.nextCursor || (offset + limit < rows.length)),
+            ...paged,
+            hasMore: Boolean(paged.hasMore || Boolean(nextCursor)),
           };
         }
       } catch {}
@@ -1927,59 +1977,91 @@ async function runReadChat(adapter, args, toolContext = {}) {
   }
 
   // RisuNest fast path: paginated queryConversationMessages (PluginConversationMessageQuery)
+  const fromIdx = optionalInt(args.from);
+  const toIdx = optionalInt(args.to);
+  const startArg = optionalInt(args.start);
+  const countArg = optionalInt(args.count);
+  const tailN = optionalInt(args.tail);
   let messages = Array.isArray(chat.message) ? chat.message : [];
   let usedQueryMessages = false;
+  let windowStartIndex = 0;
+  let totalMessagesCount = messages.length;
+  if (
+    args.conversationId !== undefined &&
+    args.conversationId !== null &&
+    String(args.conversationId).trim() !== '' &&
+    (!chat.id || String(args.conversationId).trim() !== String(chat.id))
+  ) {
+    return {
+      ok: false,
+      error: 'conversationId가 조회 대상 채팅 ID와 일치하지 않습니다. 다른 채팅을 조회하려면 chatIndex를 지정하세요.',
+    };
+  }
   if (
     adapter.hasCapability('risunestQuery') &&
     typeof adapter.api?.queryConversationMessages === 'function' &&
     char?.chaId &&
-    (args.conversationId || chat.id)
+    chat.id
   ) {
     try {
-      const fromIdx = optionalInt(args.from);
-      const toIdx = optionalInt(args.to);
-      const tailN = optionalInt(args.tail);
+      const rangeStart = fromIdx ?? startArg;
+      const rangeLimit = fromIdx !== undefined
+        ? Math.min(128, Math.max(1, toIdx !== undefined && toIdx > fromIdx ? toIdx - fromIdx : 30))
+        : startArg !== undefined
+          ? Math.min(128, Math.max(1, countArg ?? 12))
+          : Math.min(128, Math.max(1, tailN ?? 30));
       const queryInput = {
         characterId: String(char.chaId),
-        conversationId: String(args.conversationId || chat.id),
-        ...(fromIdx !== undefined
-          ? { startIndex: fromIdx, limit: Math.min(128, Math.max(1, toIdx !== undefined && toIdx > fromIdx ? toIdx - fromIdx : 30)) }
-          : { limit: Math.min(128, Math.max(1, tailN ?? 30)) }),
+        conversationId: String(chat.id),
+        ...(rangeStart !== undefined ? { startIndex: rangeStart, limit: rangeLimit } : { limit: rangeLimit }),
       };
       const qRes = await adapter.api.queryConversationMessages(queryInput);
+      const qConvId = qRes?.conversationId ? String(qRes.conversationId) : null;
       const qItems = Array.isArray(qRes)
         ? qRes
         : (Array.isArray(qRes?.messages) ? qRes.messages : (Array.isArray(qRes?.items) ? qRes.items : null));
-      if (qItems && qItems.length > 0 && messages.length === 0) {
+      if (
+        qItems &&
+        (!qConvId || qConvId === String(chat.id)) &&
+        messages.length === 0 &&
+        (qItems.length > 0 || Number.isInteger(qRes?.totalMessages))
+      ) {
         messages = qItems;
         usedQueryMessages = true;
+        windowStartIndex = Number.isInteger(qRes?.startIndex) && qRes.startIndex >= 0
+          ? qRes.startIndex
+          : (rangeStart ?? 0);
+        totalMessagesCount = Number.isInteger(qRes?.totalMessages) && qRes.totalMessages >= windowStartIndex + qItems.length
+          ? qRes.totalMessages
+          : (windowStartIndex + qItems.length);
       }
     } catch {}
   }
 
   const maxChars = Math.max(500, Math.min(12000, Number(args.maxChars) || 8000));
+  const windowEndIndex = windowStartIndex + messages.length;
 
   let startIdx;
   let endIdx;
-  if (Number.isInteger(args.from) && args.from >= 0) {
-    startIdx = Math.min(args.from, messages.length);
-    const rawTo = Number.isInteger(args.to) && args.to > startIdx ? args.to : startIdx + 12;
-    endIdx = Math.min(messages.length, Math.min(rawTo, startIdx + 30));
-  } else if (Number.isInteger(args.start) && args.start >= 0) {
-    const count = Math.max(1, Math.min(30, Number.isInteger(args.count) ? args.count : 12));
-    startIdx = Math.min(args.start, messages.length);
-    endIdx = Math.min(startIdx + count, messages.length);
+  if (fromIdx !== undefined) {
+    startIdx = Math.max(windowStartIndex, Math.min(fromIdx, windowEndIndex));
+    const rawTo = toIdx !== undefined && toIdx > startIdx ? toIdx : startIdx + 12;
+    endIdx = Math.min(windowEndIndex, Math.min(rawTo, startIdx + 30));
+  } else if (startArg !== undefined) {
+    const count = Math.max(1, Math.min(30, countArg ?? 12));
+    startIdx = Math.max(windowStartIndex, Math.min(startArg, windowEndIndex));
+    endIdx = Math.min(startIdx + count, windowEndIndex);
   } else {
-    const tail = Math.max(1, Math.min(30, Number.isInteger(args.tail) ? args.tail : 12));
-    endIdx = messages.length;
-    startIdx = Math.max(0, messages.length - tail);
+    const tail = Math.max(1, Math.min(30, tailN ?? 12));
+    endIdx = windowEndIndex;
+    startIdx = Math.max(windowStartIndex, windowEndIndex - tail);
   }
 
   const slice = [];
   let usedChars = 0;
   let truncated = false;
   for (let i = startIdx; i < endIdx; i++) {
-    const m = messages[i] || {};
+    const m = messages[i - windowStartIndex] || {};
     const text = String(m.data ?? '');
     const role = m.role === 'user' ? '유저' : '캐릭터';
     const meta = {
@@ -2019,7 +2101,7 @@ async function runReadChat(adapter, args, toolContext = {}) {
     chatId: chat.id || null,
     chatName: chatName(chat, chatIndex),
     usedQueryMessages,
-    totalMessages: messages.length,
+    totalMessages: totalMessagesCount,
     range: slice.length > 0 ? `${slice[0].n}~${slice[slice.length - 1].n}` : '없음',
     truncated,
     authorNote: clipText(chat.note || '', 1500).text,
@@ -2408,7 +2490,7 @@ async function runAuditWorkspace(adapter, args, toolContext = {}) {
   }
   const auditModIdx = optionalInt(args.moduleIndex);
   const hasBoundAuditMod = Boolean(selectReadModuleBinding(adapter, auditRb, auditModIdx !== undefined ? auditModIdx : null));
-  if (scope === 'module' || (scope === 'all' && (Number.isInteger(args.moduleIndex) || hasBoundAuditMod))) {
+  if (scope === 'module' || (scope === 'all' && (auditModIdx !== undefined || hasBoundAuditMod))) {
     try {
       const { modules, permissionDenied } = await adapter.readModules();
       if (permissionDenied) {
@@ -2983,6 +3065,10 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}, pendingU
 
   // Collect scannable items once so optional multi-token fallback costs 0 extra async adapter calls.
   const targets = [];
+  const permissionDeniedSources = [];
+  const notePermissionDenied = (srcName) => {
+    if (!permissionDeniedSources.includes(srcName)) permissionDeniedSources.push(srcName);
+  };
   const addTarget = (text, meta, fallbackHeader = '') => {
     const src = String(text ?? '');
     const hdr = String(fallbackHeader ?? '').trim();
@@ -3097,6 +3183,7 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}, pendingU
   if (want('module') || want('lorebook') || want('scripts')) {
     try {
       const { modules, permissionDenied } = await cachedRead(readCache, 'modules', () => adapter.readModules());
+      if (permissionDenied) notePermissionDenied('module');
       if (!permissionDenied && Array.isArray(modules)) {
         const targetModIdx = optionalInt(args.moduleIndex);
         const searchRb = toolContext?.requestBinding || null;
@@ -3203,6 +3290,7 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}, pendingU
   if (want('persona')) {
     try {
       const { personas, permissionDenied } = await cachedRead(readCache, 'personas', () => adapter.readPersonas());
+      if (permissionDenied) notePermissionDenied('persona');
       if (!permissionDenied && Array.isArray(personas)) {
         personas.forEach((p, idx) => {
           if (!p) return;
@@ -3238,6 +3326,7 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}, pendingU
     try {
       const catalogMax = scanAllChars ? 500 : 200;
       const catRes = await cachedRead(readCache, `charCatalog:${catalogMax}`, () => adapter.readCharacterCatalog({ maxItems: catalogMax }));
+      if (catRes?.permissionDenied) notePermissionDenied('characters');
       if (!catRes.permissionDenied && Array.isArray(catRes.catalog)) {
         for (const item of catRes.catalog) {
           if (!item) continue;
@@ -3301,6 +3390,7 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}, pendingU
   if (scope === 'all' || want('config') || want('settings')) {
     try {
       const cfg = await cachedRead(readCache, 'allowedConfig', () => adapter.readAllowedConfig());
+      if (!cfg) notePermissionDenied('config');
       if (cfg && typeof cfg === 'object') {
         for (const [key, val] of Object.entries(cfg)) {
           const valStr = typeof val === 'string' ? val : JSON.stringify(val);
@@ -3514,6 +3604,22 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}, pendingU
     }
   }
 
+  const explicitDeniedOnly =
+    passRes.matches.length === 0 && (
+      (scope === 'module' && permissionDeniedSources.includes('module')) ||
+      (scope === 'persona' && permissionDeniedSources.includes('persona')) ||
+      (scope === 'config' && permissionDeniedSources.includes('config')) ||
+      ((scope === 'character' || scope === 'characters') && permissionDeniedSources.includes('characters'))
+    );
+  if (explicitDeniedOnly) {
+    return {
+      ok: false,
+      permissionDenied: true,
+      permissionDeniedSources,
+      error: 'DB 읽기 권한이 없어 해당 범위를 검색할 수 없습니다. 호스트의 플러그인 권한 설정에서 DB 읽기 권한을 허용해 주세요.',
+    };
+  }
+
   return {
     ok: true,
     query,
@@ -3524,6 +3630,10 @@ async function runSearchWorkspace(adapter, args = {}, toolContext = {}, pendingU
     totalMatches: passRes.totalMatches,
     returnedMatches: passRes.matches.length,
     truncated: passRes.totalMatches > passRes.matches.length,
+    ...(permissionDeniedSources.length > 0 ? {
+      permissionDeniedSources,
+      warning: `DB 읽기 권한 거부로 일부 범위(${permissionDeniedSources.join(', ')})는 검색에서 제외되었습니다.`,
+    } : {}),
     ...(matchedByTokens ? { matchedByTokens: true, fallbackTokens } : {}),
     ...(matchedSkills.length > 0 ? { matchedSkills } : {}),
     ...(matchedDuskMethods.length > 0 ? { matchedDuskMethods } : {}),

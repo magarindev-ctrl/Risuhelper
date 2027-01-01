@@ -2701,6 +2701,46 @@ function recordRequiresDbWrite(record) {
  * Cross-fork safe adapter for RisuAI Plugin API v3.
  * Works with kwaroran/Risuai, PocketRisu, RisuBard, HaejeokRisuai, RisuNest, and RisuAI-Hardened.
  */
+function isRisuNestCharacterSummary(item) {
+  return Boolean(
+    item &&
+    typeof item === 'object' &&
+    !Number.isInteger(item.index) &&
+    !Number.isInteger(item.charIndex) &&
+    Number.isInteger(item.configuredIndex)
+  );
+}
+
+/**
+ * Mirrors RisuNest `iterateUnarchivedPinnedCharacterSummaries`: merges active & trashed summaries
+ * ordered by `configuredIndex` ascending (active wins ties), drops archived items (which have no
+ * readable detail slot in `getCharacterFromIndex`), and assigns sequential 0-based `charIndex`.
+ */
+function buildRisuNestIndexedCharacters(activeItems = [], trashItems = []) {
+  const active = Array.isArray(activeItems) ? activeItems.filter(Boolean) : [];
+  const trash = Array.isArray(trashItems) ? trashItems.filter(Boolean) : [];
+  const out = [];
+  let ai = 0;
+  let ti = 0;
+  let charIndex = 0;
+  while (ai < active.length || ti < trash.length) {
+    let pickActive;
+    if (ti >= trash.length) {
+      pickActive = true;
+    } else if (ai >= active.length) {
+      pickActive = false;
+    } else {
+      const aOrd = Number.isInteger(active[ai].configuredIndex) ? active[ai].configuredIndex : Number.MAX_SAFE_INTEGER;
+      const tOrd = Number.isInteger(trash[ti].configuredIndex) ? trash[ti].configuredIndex : Number.MAX_SAFE_INTEGER;
+      pickActive = aOrd <= tOrd;
+    }
+    const item = pickActive ? active[ai++] : trash[ti++];
+    if (item.archived) continue;
+    out.push({ item, charIndex: charIndex++, trashed: !pickActive });
+  }
+  return out;
+}
+
 class HostAdapter {
   constructor(api) {
     this.api = api;
@@ -4725,7 +4765,17 @@ class HostAdapter {
     };
   }
 
-  _summarizeCatalogCharacter(c, charIndex, activeIndex) {
+  _summarizeCatalogCharacter(c, charIndex, activeIndex, { summaryOnly = false } = {}) {
+    if (summaryOnly) {
+      return {
+        charIndex,
+        name: String(c.name || '(이름 없음)'),
+        type: c.type === 'group' ? 'group' : 'character',
+        current: charIndex === activeIndex,
+        summaryOnly: true,
+        ...(Number.isInteger(c.conversationCount) ? { conversationCount: c.conversationCount } : {}),
+      };
+    }
     const lore = Array.isArray(c.globalLore) ? c.globalLore : [];
     const regex = Array.isArray(c.customscript) ? c.customscript : [];
     const lua = extractLuaFromTriggers(c.triggerscript);
@@ -4744,10 +4794,90 @@ class HostAdapter {
   }
 
   /**
-   * Reads a lightweight read-only catalog of characters for cross-character porting and borderless targeting.
-   * Uses RisuNest's paginated `queryCharacters` + `getCharacterFromIndex` fast path when supported to
-   * avoid loading the full `db.characters` array; falls back to `getDatabase(['characters'])` otherwise.
+   * Fetches paginated RisuNest `queryCharacters` summaries using `nextCursor` (up to 100/page).
    */
+  async _fetchRisuNestCharacterPages({ trash = false, firstPage = null, pageLimit = 100, maxPages = 200, maxItemsNeeded = Infinity } = {}) {
+    const items = [];
+    let pagesFetched = 0;
+    let cursor = undefined;
+    let prevCursor = null;
+    let nextRes = firstPage;
+    let sawFirst = Boolean(firstPage);
+    let expectedRevision = null;
+    let expectedTotal = null;
+
+    while (pagesFetched < maxPages) {
+      let res;
+      if (sawFirst) {
+        res = nextRes;
+        sawFirst = false;
+      } else {
+        const query = { order: 'configured', trash, limit: Math.min(100, Math.max(1, pageLimit)) };
+        if (cursor) query.cursor = cursor;
+        res = await this.api.queryCharacters(query);
+      }
+      if (res === null) {
+        return { complete: false, permissionDenied: true, revisionMismatch: false, items, pagesFetched, revision: expectedRevision, total: expectedTotal };
+      }
+      const pageItems = Array.isArray(res) ? res : (Array.isArray(res?.items) ? res.items : null);
+      if (!pageItems) {
+        return { complete: false, permissionDenied: false, revisionMismatch: false, items, pagesFetched, revision: expectedRevision, total: expectedTotal };
+      }
+      if (res?.revision !== undefined && res?.revision !== null) {
+        if (expectedRevision === null) expectedRevision = res.revision;
+        else if (res.revision !== expectedRevision) {
+          return { complete: false, permissionDenied: false, revisionMismatch: true, items, pagesFetched, revision: res.revision, total: expectedTotal };
+        }
+      }
+      if (Number.isInteger(res?.total) && res.total >= 0) expectedTotal = res.total;
+      pagesFetched++;
+      for (const it of pageItems) {
+        if (it) items.push(it);
+      }
+      const nextCursor = typeof res?.nextCursor === 'string' && res.nextCursor.length > 0 ? res.nextCursor : null;
+      if (!nextCursor) {
+        let complete = true;
+        if (expectedTotal !== null) {
+          const explicitIndices = new Set();
+          let allExplicitIndex = items.length > 0;
+          const summaryKeys = new Set();
+          let allSummary = items.length > 0;
+          for (const it of items) {
+            if (Number.isInteger(it?.index)) {
+              explicitIndices.add(it.index);
+            } else if (Number.isInteger(it?.charIndex)) {
+              explicitIndices.add(it.charIndex);
+            } else {
+              allExplicitIndex = false;
+            }
+            if (isRisuNestCharacterSummary(it)) {
+              summaryKeys.add(`${it.configuredIndex}:${it.chaId ?? it.id ?? ''}`);
+            } else {
+              allSummary = false;
+            }
+          }
+          if (allExplicitIndex) {
+            complete = explicitIndices.size >= expectedTotal;
+          } else if (allSummary) {
+            complete = summaryKeys.size >= expectedTotal;
+          } else {
+            complete = pagesFetched === 1 && items.length >= expectedTotal;
+          }
+        }
+        return { complete, permissionDenied: false, revisionMismatch: false, items, pagesFetched, revision: expectedRevision, total: expectedTotal };
+      }
+      if (items.filter(it => !it.archived).length >= maxItemsNeeded) {
+        return { complete: false, capped: true, permissionDenied: false, revisionMismatch: false, items, pagesFetched, revision: expectedRevision, total: expectedTotal };
+      }
+      if (nextCursor === prevCursor) {
+        return { complete: false, permissionDenied: false, revisionMismatch: false, items, pagesFetched, revision: expectedRevision, total: expectedTotal };
+      }
+      prevCursor = nextCursor;
+      cursor = nextCursor;
+    }
+    return { complete: false, permissionDenied: false, revisionMismatch: false, items, pagesFetched, revision: expectedRevision, total: expectedTotal };
+  }
+
   async readCharacterCatalog({ maxItems = 60 } = {}) {
     const cap = Math.max(1, Math.min(1000, Number(maxItems) || 60));
     const { charIndex } = await this._getActiveIndices();
@@ -4755,25 +4885,135 @@ class HostAdapter {
 
     if (this.hasCapability('risunestQuery') && typeof this.api.queryCharacters === 'function') {
       try {
-        const page = await this.api.queryCharacters({ trash: false, limit: cap });
+        const page = await this.api.queryCharacters({ trash: false, order: 'configured', limit: cap });
         const rawItems = Array.isArray(page) ? page : (Array.isArray(page?.items) ? page.items : null);
         if (rawItems) {
-          const catalog = [];
-          for (let i = 0; i < rawItems.length && catalog.length < cap; i++) {
-            const item = rawItems[i];
-            if (!item || item.trashTime) continue;
-            const cIdx = Number.isInteger(item.index)
-              ? item.index
-              : (Number.isInteger(item.charIndex) ? item.charIndex : i);
-            let full = null;
-            if (this.hasCapability('getCharacterFromIndex') && typeof this.api.getCharacterFromIndex === 'function') {
-              try { full = await this.api.getCharacterFromIndex(cIdx); } catch {}
+          const isSummaryMode = rawItems.some(isRisuNestCharacterSummary);
+          const hasCursor = typeof page?.nextCursor === 'string' && page.nextCursor.length > 0;
+          if (isSummaryMode || hasCursor) {
+            const FULL_ENRICH_LIMIT = 60;
+            if (isSummaryMode) {
+              for (let attempt = 0; attempt < 2; attempt++) {
+                const activePages = await this._fetchRisuNestCharacterPages({
+                  trash: false,
+                  firstPage: attempt === 0 ? page : null,
+                  pageLimit: 100,
+                  maxPages: 50,
+                  maxItemsNeeded: cap,
+                });
+                if (activePages.permissionDenied) {
+                  return { characters: [], catalog: [], activeIndex: null, permissionDenied: true, usedQueryCharacters: true };
+                }
+                if (!activePages.complete && !activePages.capped) {
+                  if (attempt === 0 && activePages.revisionMismatch) continue;
+                  break;
+                }
+                const trashPages = await this._fetchRisuNestCharacterPages({
+                  trash: true,
+                  pageLimit: 100,
+                  maxPages: 50,
+                });
+                if (trashPages.permissionDenied) {
+                  return { characters: [], catalog: [], activeIndex: null, permissionDenied: true, usedQueryCharacters: true };
+                }
+                const revisionConflict =
+                  activePages.revisionMismatch ||
+                  trashPages.revisionMismatch ||
+                  (activePages.revision !== null && trashPages.revision !== null && activePages.revision !== trashPages.revision);
+                if (!trashPages.complete || revisionConflict) {
+                  if (attempt === 0) continue;
+                  break;
+                }
+                const indexed = buildRisuNestIndexedCharacters(activePages.items, trashPages.items);
+                const visible = indexed.filter(entry =>
+                  !entry.trashed &&
+                  entry.item &&
+                  !entry.item.trashTime &&
+                  entry.item.chaId !== '§temp' &&
+                  entry.item.id !== '§temp' &&
+                  entry.item.chaId !== '§playground' &&
+                  entry.item.id !== '§playground'
+                );
+                const catalog = [];
+                let staleMismatch = false;
+                const canGetByIndex = this.hasCapability('getCharacterFromIndex') && typeof this.api.getCharacterFromIndex === 'function';
+                for (let i = 0; i < visible.length && catalog.length < cap; i++) {
+                  const { item, charIndex: cIdx } = visible[i];
+                  const itemId = item.chaId ?? item.id ?? null;
+                  if (catalog.length < FULL_ENRICH_LIMIT && canGetByIndex) {
+                    let full = null;
+                    try { full = await this.api.getCharacterFromIndex(cIdx); } catch {}
+                    const fullId = full ? (full.chaId ?? full.id ?? null) : null;
+                    if (itemId && (!full || fullId !== itemId)) {
+                      staleMismatch = true;
+                      break;
+                    }
+                    if (full) {
+                      if (full.trashTime || full.chaId === '§temp' || full.chaId === '§playground') continue;
+                      catalog.push(this._summarizeCatalogCharacter(full, cIdx, activeIndex));
+                      continue;
+                    }
+                  }
+                  const partialSrc = { ...item, chaId: itemId, desc: item.desc ?? item.creatorNotes ?? '' };
+                  catalog.push(this._summarizeCatalogCharacter(partialSrc, cIdx, activeIndex, { summaryOnly: true }));
+                }
+                if (staleMismatch) {
+                  if (attempt === 0) continue;
+                  break;
+                }
+                return { characters: [], catalog, activeIndex, permissionDenied: false, usedQueryCharacters: true };
+              }
+            } else {
+              const activePages = await this._fetchRisuNestCharacterPages({
+                trash: false,
+                firstPage: page,
+                pageLimit: 100,
+                maxPages: 50,
+                maxItemsNeeded: cap,
+              });
+              if (activePages.permissionDenied) {
+                return { characters: [], catalog: [], activeIndex: null, permissionDenied: true, usedQueryCharacters: true };
+              }
+              if ((activePages.complete || activePages.capped) && !activePages.revisionMismatch) {
+                const catalog = [];
+                const canGetByIndex = this.hasCapability('getCharacterFromIndex') && typeof this.api.getCharacterFromIndex === 'function';
+                for (let i = 0; i < activePages.items.length && catalog.length < cap; i++) {
+                  const item = activePages.items[i];
+                  if (!item || item.trashTime) continue;
+                  const cIdx = Number.isInteger(item.index)
+                    ? item.index
+                    : (Number.isInteger(item.charIndex) ? item.charIndex : i);
+                  let src = item;
+                  if (catalog.length < FULL_ENRICH_LIMIT && canGetByIndex) {
+                    try {
+                      const full = await this.api.getCharacterFromIndex(cIdx);
+                      if (full) src = full;
+                    } catch {}
+                  }
+                  if (!src || src.trashTime || src.chaId === '§temp' || src.chaId === '§playground') continue;
+                  catalog.push(this._summarizeCatalogCharacter(src, cIdx, activeIndex));
+                }
+                return { characters: [], catalog, activeIndex, permissionDenied: false, usedQueryCharacters: true };
+              }
             }
-            const src = full || item;
-            if (!src || src.trashTime || src.chaId === '§temp' || src.chaId === '§playground') continue;
-            catalog.push(this._summarizeCatalogCharacter(src, cIdx, activeIndex));
+          } else {
+            const catalog = [];
+            for (let i = 0; i < rawItems.length && catalog.length < cap; i++) {
+              const item = rawItems[i];
+              if (!item || item.trashTime) continue;
+              const cIdx = Number.isInteger(item.index)
+                ? item.index
+                : (Number.isInteger(item.charIndex) ? item.charIndex : i);
+              let full = null;
+              if (this.hasCapability('getCharacterFromIndex') && typeof this.api.getCharacterFromIndex === 'function') {
+                try { full = await this.api.getCharacterFromIndex(cIdx); } catch {}
+              }
+              const src = full || item;
+              if (!src || src.trashTime || src.chaId === '§temp' || src.chaId === '§playground') continue;
+              catalog.push(this._summarizeCatalogCharacter(src, cIdx, activeIndex));
+            }
+            return { characters: [], catalog, activeIndex, permissionDenied: false, usedQueryCharacters: true };
           }
-          return { characters: [], catalog, activeIndex, permissionDenied: false, usedQueryCharacters: true };
         }
       } catch {}
     }
@@ -8008,11 +8248,72 @@ class HostAdapter {
           );
 
         let stalled = false;
+        let handledByCursorOrSummary = false;
         for (let pageGuard = 0; pageGuard < 500; pageGuard++) {
           lastRequestedLimit = PAGE;
           const res = await this.api.queryCharacters({ offset, limit: PAGE });
           const items = Array.isArray(res?.items) ? res.items : (Array.isArray(res) ? res : null);
           if (!items) break;
+          if (pageGuard === 0) {
+            const isCursorMode = typeof res?.nextCursor === 'string' && res.nextCursor.length > 0;
+            const isRisuNestSummaryMode = items.some(isRisuNestCharacterSummary);
+            const pageTotal = Number.isInteger(res?.total) && res.total >= 0 ? res.total : null;
+            if (isCursorMode || (isRisuNestSummaryMode && (pageTotal === null || items.length >= pageTotal))) {
+              handledByCursorOrSummary = true;
+              const activePages = await this._fetchRisuNestCharacterPages({
+                trash: false,
+                firstPage: res,
+                pageLimit: 100,
+              });
+              if (isRisuNestSummaryMode) {
+                const trashPages = activePages.complete && !activePages.revisionMismatch
+                  ? await this._fetchRisuNestCharacterPages({ trash: true, pageLimit: 100 })
+                  : { complete: false, revisionMismatch: false, revision: null, items: [] };
+                const revisionConflict =
+                  activePages.revisionMismatch ||
+                  trashPages.revisionMismatch ||
+                  (activePages.revision !== null && trashPages.revision !== null && activePages.revision !== trashPages.revision);
+                if (activePages.complete && trashPages.complete && !revisionConflict) {
+                  const indexed = buildRisuNestIndexedCharacters(activePages.items, trashPages.items);
+                  for (const { item, charIndex: ci } of indexed) {
+                    const id = item?.chaId ?? item?.id ?? null;
+                    if (id === charId && !seenIdx.has(ci)) {
+                      matches.push({ char: item, charIndex: ci });
+                      seenIdx.add(ci);
+                    }
+                  }
+                  if (matches.length > 1) {
+                    queryOk = true;
+                  } else if (activePages.total !== null || !isCrossWriteLookupNow()) {
+                    let clampedPastEnd = false;
+                    if (!isCursorMode && typeof this.api.getCharacterFromIndex === 'function') {
+                      try {
+                        const probeAfter = await this.api.getCharacterFromIndex(indexed.length);
+                        if (probeAfter) clampedPastEnd = true;
+                      } catch (err) {
+                        if (!isMissingMethodError(err)) clampedPastEnd = true;
+                      }
+                    }
+                    if (!clampedPastEnd) queryOk = true;
+                  }
+                  // Ambiguous total-less summary catalogs must NOT certify cross-character mutating writes
+                  // from a single-null probe (H8 / B1); fall through to authoritative `db.characters` or fail closed.
+                }
+              } else if (!activePages.revisionMismatch) {
+                ingestQueryItems(activePages.items, 0);
+                if (matches.length > 1) {
+                  queryOk = true;
+                } else if (activePages.complete) {
+                  if (activePages.total !== null) {
+                    queryOk = (!anyIndexless || activePages.pagesFetched === 1) && seenQueryIndices.size >= activePages.total;
+                  } else {
+                    queryOk = !isCrossWriteLookupNow();
+                  }
+                }
+              }
+              break;
+            }
+          }
           if (Number.isInteger(res?.total) && res.total >= 0) total = res.total;
           if (items.length === 0) {
             if (matches.length > 1) {
@@ -8052,7 +8353,7 @@ class HostAdapter {
           }
         }
 
-        if (!queryOk && stalled && total === null) {
+        if (!handledByCursorOrSummary && !queryOk && stalled && total === null) {
           if (seenQueryIndices.size >= PAGE) {
             lastRequestedLimit = BUMP_LIMIT;
             const resBump = await this.api.queryCharacters({ offset: 0, limit: BUMP_LIMIT });

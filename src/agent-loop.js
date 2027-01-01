@@ -249,6 +249,7 @@ async function runAgentLoop({
   const toolRuns = Array.isArray(_resumeMeta?.toolRuns) ? [..._resumeMeta.toolRuns] : [];
   const repairHistory = Array.isArray(_resumeMeta?.repairHistory) ? [..._resumeMeta.repairHistory] : [];
   let repairedCount = Number(_resumeMeta?.repairedCount) || 0;
+  let lastRepairKind = _resumeMeta?.lastRepairKind || 'proposal';
   let prevToolSig = _resumeMeta?.prevToolSig ?? null;
   let prevFailedRawReply = _resumeMeta?.prevFailedRawReply ?? null;
   let prevFailedBlockSig = _resumeMeta?.prevFailedBlockSig ?? null;
@@ -286,6 +287,7 @@ async function runAgentLoop({
       : null
   );
 
+  try {
   for (let localCall = 1; localCall <= budget; localCall++) {
     const displayCall = callOffset + localCall;
     throwIfCancelled(job);
@@ -328,7 +330,7 @@ async function runAgentLoop({
       : nextPhase === 'analyze'
         ? `${displayCall}/${displayMaxCalls} · 조회한 데이터 분석 중...${tierTag}`
         : nextPhase === 'repair'
-          ? `${displayCall}/${displayMaxCalls} · 제안 오류 자동 수정 중...`
+          ? `${displayCall}/${displayMaxCalls} · ${lastRepairKind === 'tool' ? '도구 호출 오류' : '제안 오류'} 자동 수정 중...`
           : nextPhase === 'synthesize'
             ? `${displayCall}/${displayMaxCalls} · 메인 모델로 최종 답변·제안 작성 중...`
             : `${displayCall}/${displayMaxCalls} · 요청 분석 및 응답 생성 중...${tierTag}`;
@@ -608,7 +610,7 @@ async function runAgentLoop({
     const repairableFailedProposals = failedProposals.filter(item => item.preview?.code !== 'TARGET_CHANGED');
     const hasParseErrors = parsed.errors.length > 0 || (parsed.planErrors?.length > 0 && parsed.proposals.length === 0);
     const hasPreviewFailures = repairableFailedProposals.length > 0;
-    const hasBlockingToolErrors = parsed.toolErrors.length > 0 && parsed.proposals.length === 0 && !parsed.prose;
+    const hasBlockingToolErrors = parsed.toolErrors.length > 0 && parsed.toolCalls.length === 0 && parsed.proposals.length === 0;
     const needsRepair = hasParseErrors || hasPreviewFailures || hasBlockingToolErrors;
 
     const hasPendingTools = localCall === budget && parsed.toolCalls.length > 0;
@@ -666,13 +668,19 @@ async function runAgentLoop({
       prevFailedRawReply = String(rawReply || '');
       prevFailedBlockSig = currentFailedBlockSig;
       repairedCount++;
+      const isToolOnlyRepair =
+        parsed.toolErrors.length > 0 &&
+        parsed.errors.length === 0 &&
+        (parsed.planErrors || []).length === 0 &&
+        repairableFailedProposals.length === 0;
+      lastRepairKind = isToolOnlyRepair ? 'tool' : 'proposal';
       const repairReasons = formatRepairReasons({
         proposalErrors: parsed.errors,
         planErrors: parsed.planErrors,
         toolErrors: parsed.toolErrors,
         failedProposals: repairableFailedProposals,
       });
-      repairHistory.push({ call: displayCall, reasons: repairReasons });
+      repairHistory.push({ call: displayCall, kind: lastRepairKind, reasons: repairReasons });
       steps.push({
         call: displayCall,
         phase: 'repair',
@@ -687,7 +695,7 @@ async function runAgentLoop({
         maxCalls: displayMaxCalls,
         nextCall: displayCall + 1,
         stage: 'repair',
-        label: `${displayCall + 1}/${displayMaxCalls} · 제안 오류 자동 수정 중...`,
+        label: `${displayCall + 1}/${displayMaxCalls} · ${isToolOnlyRepair ? '도구 호출 오류' : '제안 오류'} 자동 수정 중...`,
       });
 
       const skillHintText = collectMissingRepairSkillHint(adapter, repairableFailedProposals, parsed.errors, knownSkillIds, loadedSkillIds);
@@ -697,6 +705,9 @@ async function runAgentLoop({
         role: 'user',
         content: buildAutoRepairFollowUpMessage({
           parseErrors: [...parsed.errors, ...(parsed.planErrors || []), ...parsed.toolErrors],
+          proposalErrors: parsed.errors,
+          planErrors: parsed.planErrors || [],
+          toolErrors: parsed.toolErrors || [],
           failedProposals: repairableFailedProposals,
           currentSourceExcerpt: lastSourceExcerpt,
           skillHintText,
@@ -797,6 +808,26 @@ async function runAgentLoop({
       continuation,
     };
   }
+  } catch (err) {
+    if (err && typeof err === 'object' && (toolRuns.length > 0 || repairHistory.length > 0) && !err._partialLoopMeta) {
+      err._partialLoopMeta = {
+        callsUsed: Math.max(1, steps.length),
+        attemptsUsed,
+        maxCalls: displayMaxCalls,
+        totalPromptChars,
+        budgetTrimmedNotes: [...budgetTrimmedNotes],
+        pipeline: null,
+        toolRuns: [...toolRuns],
+        repairedCount,
+        repairHistory: [...repairHistory],
+        loadedSkillIds: [...loadedSkillIds],
+        autoAttachedSkillIds: [...autoAttachedSkillIds],
+        twoTier: buildTwoTierSummary(),
+        steps: [...steps],
+      };
+    }
+    throw err;
+  }
 
   // Unreachable defensive fallback
   throw new Error('LLM 요청 루프가 예기치 않게 종료되었습니다.');
@@ -854,6 +885,7 @@ async function continueAgentLoop({
   const toolRuns = Array.isArray(continuation.toolRuns) ? [...continuation.toolRuns] : [];
   const repairHistory = Array.isArray(continuation.repairHistory) ? [...continuation.repairHistory] : [];
   let repairedCount = Number(continuation.repairedCount) || 0;
+  let lastRepairKind = 'proposal';
   let lastSourceExcerpt = String(continuation.lastSourceExcerpt || '');
   let prevToolSig = continuation.prevToolSig ?? null;
   let resumeFailedRawReply = null;
@@ -945,7 +977,14 @@ async function continueAgentLoop({
       toolErrors: hasSplitErrors ? (pr.toolErrors || []) : [],
       failedProposals,
     });
-    repairHistory.push({ call: callOffset, reasons: repairReasons });
+    const isToolOnlyRepair =
+      hasSplitErrors &&
+      (pr.toolErrors || []).length > 0 &&
+      (pr.proposalErrors || []).length === 0 &&
+      (pr.planErrors || []).length === 0 &&
+      failedProposals.length === 0;
+    lastRepairKind = isToolOnlyRepair ? 'tool' : 'proposal';
+    repairHistory.push({ call: callOffset, kind: lastRepairKind, reasons: repairReasons });
 
     resumeFailedRawReply = continuation.prevFailedRawReply ?? (continuation.lastRawReply ? String(continuation.lastRawReply) : null);
     resumeFailedBlockSig = continuation.prevFailedBlockSig ?? null;
@@ -956,6 +995,9 @@ async function continueAgentLoop({
       role: 'user',
       content: buildAutoRepairFollowUpMessage({
         parseErrors,
+        proposalErrors: hasSplitErrors ? (pr.proposalErrors || []) : parseErrors,
+        planErrors: hasSplitErrors ? (pr.planErrors || []) : [],
+        toolErrors: hasSplitErrors ? (pr.toolErrors || []) : [],
         failedProposals,
         currentSourceExcerpt: lastSourceExcerpt,
         skillHintText,
@@ -996,6 +1038,7 @@ async function continueAgentLoop({
       toolRuns,
       repairHistory,
       repairedCount,
+      lastRepairKind,
       prevToolSig,
       prevFailedRawReply: resumeFailedRawReply,
       prevFailedBlockSig: resumeFailedBlockSig,

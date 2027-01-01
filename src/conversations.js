@@ -401,7 +401,10 @@ function serializeMessageForStorage(msg) {
     if (storedAtts.length > 0) out.attachments = storedAtts;
   }
   if (Array.isArray(msg.parseErrors) && msg.parseErrors.length > 0) {
-    out.parseErrors = msg.parseErrors.slice(0, 10).map(e => ({ error: String(e?.error || e) }));
+    out.parseErrors = msg.parseErrors.slice(0, 10).map(e => ({
+      ...(e?.kind ? { kind: String(e.kind) } : {}),
+      error: String(e?.error || e),
+    }));
   }
   if (msg.loopMeta && typeof msg.loopMeta === 'object') {
     out.loopMeta = {

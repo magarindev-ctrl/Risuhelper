@@ -4366,6 +4366,9 @@ class RisuHelperApp {
       assistantMsg.progressLabel = '';
       assistantMsg.content = '';
       assistantMsg._continuation = null;
+      if (err?._partialLoopMeta && (err._partialLoopMeta.toolRuns?.length > 0 || err._partialLoopMeta.repairedCount > 0)) {
+        assistantMsg.loopMeta = err._partialLoopMeta;
+      }
       const rawErr = err.message || String(err);
       const hasImages = turnAttachments.some(a => a.kind === 'image');
       if (hasImages && !job.cancelled && !/중단|취소|프리셋 요청 점검/.test(rawErr)) {
@@ -4436,7 +4439,11 @@ class RisuHelperApp {
     assistantMsg.continueError = '';
     assistantMsg.rawText = rawReply;
     assistantMsg.content = parsed.prose || (parsed.proposals.length > 0 ? '아래 수정·생성 제안을 확인한 뒤 적용해 주세요.' : rawReply);
-    assistantMsg.parseErrors = parsed.errors;
+    assistantMsg.parseErrors = [
+      ...(parsed.errors || []).map(e => ({ ...e, kind: 'proposal' })),
+      ...(parsed.toolErrors || []).map(e => ({ ...e, kind: 'tool' })),
+      ...(parsed.planErrors || []).map(e => ({ ...e, kind: 'plan' })),
+    ];
     assistantMsg._continuation = loopResult.canContinue ? loopResult.continuation : null;
     assistantMsg._readLorePins = Array.isArray(loopResult.readLorePins) ? [...loopResult.readLorePins] : [];
     assistantMsg._readItemPins = Array.isArray(loopResult.readItemPins) ? [...loopResult.readItemPins] : [];
@@ -8416,7 +8423,7 @@ class RisuHelperApp {
           }
 
           const barActionButtons = [];
-          if (!msg.error && !msg.streaming && msg.content) {
+          if (!msg.error && !msg.streaming && (msg.content || msg.rawText)) {
             barActionButtons.push(
               h(doc, 'button', {
                 class: `rh-msg-act${msg.rawView ? ' active' : ''}`,
@@ -8429,7 +8436,7 @@ class RisuHelperApp {
               h(doc, 'button', {
                 class: 'rh-msg-act',
                 type: 'button',
-                onclick: () => this.copyText(msg.content),
+                onclick: () => this.copyText(msg.rawView ? (msg.rawText || msg.content) : (msg.content || msg.rawText)),
               }, '복사')
             );
             if (isLastMsg && !this.busy && !msg._continuation && String(msg.rawText || msg.content).length < MAX_ASSISTANT_RESPONSE_CHARS) {
@@ -8476,7 +8483,7 @@ class RisuHelperApp {
               );
             }
           } else if (msg.rawView) {
-            body.appendChild(h(doc, 'pre', { class: 'rh-raw-pre' }, msg.content));
+            body.appendChild(h(doc, 'pre', { class: 'rh-raw-pre' }, msg.rawText || msg.content));
           } else if (msg.streaming && String(msg.content || '').length > 25000) {
             body.appendChild(h(doc, 'pre', { class: 'rh-stream-pre' }, msg.content));
           } else {
@@ -8492,7 +8499,12 @@ class RisuHelperApp {
           msgWrap.appendChild(bubble);
 
           for (const err of msg.parseErrors || []) {
-            msgWrap.appendChild(h(doc, 'div', { class: 'rh-banner error' }, `제안 블록 파싱 실패: ${err.error}`));
+            const prefix = err?.kind === 'tool'
+              ? '읽기 도구 블록 파싱 실패'
+              : err?.kind === 'plan'
+                ? '작업 계획 블록 파싱 실패'
+                : '제안 블록 파싱 실패';
+            msgWrap.appendChild(h(doc, 'div', { class: 'rh-banner error' }, `${prefix}: ${err.error}`));
           }
           const applicable = this.applicableProposals(msg);
           const showApplyAll = applicable.length >= 2 &&
@@ -9078,7 +9090,7 @@ class RisuHelperApp {
             );
           }
           const barActionButtons = [];
-          if (!msg.error && !msg.streaming && msg.content) {
+          if (!msg.error && !msg.streaming && (msg.content || msg.rawText)) {
             barActionButtons.push(
               h(doc, 'button', {
                 class: `rh-msg-act${msg.rawView ? ' active' : ''}`,
@@ -9091,7 +9103,7 @@ class RisuHelperApp {
               h(doc, 'button', {
                 class: 'rh-msg-act',
                 type: 'button',
-                onclick: () => this.copyText(msg.content),
+                onclick: () => this.copyText(msg.rawView ? (msg.rawText || msg.content) : (msg.content || msg.rawText)),
               }, '복사')
             );
             if (isLastMsg && !this.busy && !msg._continuation && String(msg.rawText || msg.content).length < MAX_ASSISTANT_RESPONSE_CHARS) {
@@ -9160,7 +9172,7 @@ class RisuHelperApp {
               );
             }
           } else if (msg.rawView) {
-            body.appendChild(h(doc, 'pre', { class: 'rh-raw-pre' }, msg.content));
+            body.appendChild(h(doc, 'pre', { class: 'rh-raw-pre' }, msg.rawText || msg.content));
           } else if (msg.streaming && String(msg.content || '').length > 25000) {
             body.appendChild(h(doc, 'pre', { class: 'rh-stream-pre' }, msg.content));
           } else {
@@ -9182,9 +9194,16 @@ class RisuHelperApp {
             if (m.toolRuns?.length > 0) summaryParts.push(`읽기 도구 ${m.toolRuns.length}건 조회`);
             if (autoSkills.length > 0) summaryParts.push(`스킬 자동 첨부 ${autoSkills.length}건`);
             if (m.repairedCount > 0) {
-              summaryParts.push(repairEndedWithoutProposal
-                ? `이전 제안 거부 후 재응답 ${m.repairedCount}회`
-                : `제안 오류 자동 수정 ${m.repairedCount}회`);
+              const allToolOnlyRepairs = repairEntries.length > 0 && repairEntries.every(e => e?.kind === 'tool');
+              if (allToolOnlyRepairs) {
+                summaryParts.push(repairEndedWithoutProposal
+                  ? `도구 호출 오류 재응답 ${m.repairedCount}회`
+                  : `도구 호출 오류 자동 수정 ${m.repairedCount}회`);
+              } else {
+                summaryParts.push(repairEndedWithoutProposal
+                  ? `이전 제안 거부 후 재응답 ${m.repairedCount}회`
+                  : `제안 오류 자동 수정 ${m.repairedCount}회`);
+              }
             }
             bubble.appendChild(
               h(doc, 'details', { class: 'rh-preview-details rh-loop-trace', open: repairEndedWithoutProposal },
@@ -9220,7 +9239,12 @@ class RisuHelperApp {
           msgWrap.appendChild(bubble);
 
           for (const err of msg.parseErrors || []) {
-            msgWrap.appendChild(h(doc, 'div', { class: 'rh-banner error' }, `제안 블록 파싱 실패: ${err.error}`));
+            const prefix = err?.kind === 'tool'
+              ? '읽기 도구 블록 파싱 실패'
+              : err?.kind === 'plan'
+                ? '작업 계획 블록 파싱 실패'
+                : '제안 블록 파싱 실패';
+            msgWrap.appendChild(h(doc, 'div', { class: 'rh-banner error' }, `${prefix}: ${err.error}`));
           }
           const applicable = this.applicableProposals(msg);
           const showApplyAll = applicable.length >= 2 &&

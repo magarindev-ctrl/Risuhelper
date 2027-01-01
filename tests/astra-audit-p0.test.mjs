@@ -247,7 +247,7 @@ test('H-04: preset mode preserves user message under leading 42K system preset, 
     app.manualTarget = mode === 'char_field'
       ? { targetKind: 'char_field', fieldKey: 'desc' }
       : { targetKind: 'general', freeTalk: true };
-    app.settings.maxRequestChars = 48000;
+    app.settings.maxRequestChars = 24000;
     app._maxCallsOverride = 2;
     app.presetState = {
       ...newPresetState(),
@@ -673,7 +673,7 @@ test('H-01/H-04 edge cases: chat_lorebook omitted scope, TOCTOU switch, read_var
     const { state, api, app } = makeDualHost();
     state.chars[0].globalLore[0].content = 'LORE-BEGIN-' + 'f'.repeat(9000) + '-LORE-END';
     app.manualTarget = { targetKind: 'char_lorebook', loreIndex: 0, fieldKey: 'content' };
-    app.settings.maxRequestChars = 48000;
+    app.settings.maxRequestChars = 16000;
     app.presetState = {
       ...newPresetState(),
       mode: 'preset',
